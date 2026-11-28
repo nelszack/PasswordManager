@@ -242,3 +242,144 @@ fn performance_benchmarks() {
         );
     }
 }
+
+/// Search-only workloads keep unrelated strength scoring and disk I/O out of
+/// this experiment. Each call still runs the real management-list path.
+#[test]
+#[ignore = "opt-in SIMD experiment; see docs/simd-search-experiment.md"]
+fn simd_search_benchmarks() {
+    let config = Config::read();
+    for &size in &config.sizes {
+        let vault = fixture(size);
+        let cases = [
+            (
+                "name_hit",
+                SearchFilter {
+                    name: Some("account 000099".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "name_miss",
+                SearchFilter {
+                    name: Some("missing-account".into()),
+                    ..Default::default()
+                },
+            ),
+            ("query_hit", filter()),
+            (
+                "query_miss",
+                SearchFilter {
+                    query: Some("missing-account".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "short_query",
+                SearchFilter {
+                    query: Some("e".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "unicode",
+                SearchFilter {
+                    name: Some("ÉCOLE".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "notes",
+                SearchFilter {
+                    notes: Some("private note 9".into()),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (name, query) in cases {
+            let expected: Vec<_> = vault
+                .search_items(&query)
+                .iter()
+                .map(|item| item.entry.id)
+                .collect();
+            config.measure(
+                "search",
+                name,
+                size,
+                || (),
+                |_| {
+                    let result = vault.search_items(black_box(&query));
+                    assert_eq!(result.len(), expected.len());
+                    result
+                },
+            );
+            config.measure(
+                "management",
+                name,
+                size,
+                || (),
+                |_| vault.management_list(black_box(query.clone())).unwrap(),
+            );
+        }
+        config.measure(
+            "search",
+            "cold_name",
+            size,
+            || vault.clone(),
+            |cold| {
+                cold.search_items(black_box(&SearchFilter {
+                    name: Some("account 000099".into()),
+                    ..Default::default()
+                }))
+                .len()
+            },
+        );
+
+        // Desktop-shaped normalized fields: isolate substring throughput and
+        // compare per-field dispatch with one searcher prepared per query.
+        let fields: Vec<_> = vault
+            .active_items()
+            .map(|item| {
+                vec![
+                    item.entry.name.to_lowercase(),
+                    item.entry.username.as_ref().unwrap().to_lowercase(),
+                    item.entry.url.as_ref().unwrap().to_lowercase(),
+                ]
+            })
+            .collect();
+        for needle in ["account 000099", "missing-account", "e", "école"] {
+            let expected = fields
+                .iter()
+                .filter(|row| row.iter().any(|v| v.contains(needle)))
+                .count();
+            for engine in ["std", "memmem", "finder"] {
+                let name = format!("{engine}/{needle}");
+                config.measure(
+                    "substring",
+                    &name,
+                    size,
+                    || (),
+                    |_| {
+                        let needle = black_box(needle);
+                        let finder = memchr::memmem::Finder::new(needle);
+                        let found = fields
+                            .iter()
+                            .filter(|row| {
+                                row.iter().any(|v| match engine {
+                                    "std" => v.contains(needle),
+                                    "memmem" => {
+                                        memchr::memmem::find(v.as_bytes(), needle.as_bytes())
+                                            .is_some()
+                                    }
+                                    _ => finder.find(v.as_bytes()).is_some(),
+                                })
+                            })
+                            .count();
+                        assert_eq!(found, expected);
+                        black_box(found)
+                    },
+                );
+            }
+        }
+    }
+}
