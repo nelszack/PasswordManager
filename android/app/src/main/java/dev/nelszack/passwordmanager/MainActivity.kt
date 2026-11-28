@@ -1035,7 +1035,9 @@ open class MainActivity : ManagementActivity() {
             if (changedQuery) recycler.scrollToPosition(0)
             val needle = search.text.toString()
             searchText = needle
-            screen.key = listKey()
+            // Commit the key only once the replacement first page lands, so an abandoned or
+            // failed load can never leave the previous model and cursor cached under this key.
+            val key = listKey()
             val kind = selectedKind
             val tag = selectedTag
             val favorites = favoritesOnly
@@ -1096,6 +1098,7 @@ open class MainActivity : ManagementActivity() {
                         load(model.rows.size)
                         return@task
                     }
+                    if (offset == 0) screen.key = key
                     if (selecting && recoveringSelection && offset == 0) {
                         if (selectionCheckRevision == model.revision) {
                             recoveringSelection = false
