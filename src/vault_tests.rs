@@ -759,6 +759,29 @@ fn normalized_search_preserves_unicode_and_combined_field_filters() {
         ..Default::default()
     };
     assert_eq!(vault.management_list(filter).unwrap().items.len(), 1);
+    // Byte searching must keep the existing Unicode normalization and field
+    // boundaries, including empty and longer-than-field needles.
+    for (query, matches) in [
+        ("", true),
+        ("ÉCOLE", true),
+        ("ÜS", true),
+        ("ÖFFENTLICH", true),
+        ("écoleüser", false),
+        ("\0", false),
+        ("école account with a much longer name", false),
+    ] {
+        assert_eq!(
+            vault
+                .management_list(SearchFilter {
+                    query: Some(query.into()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .total,
+            usize::from(matches),
+            "query {query:?}",
+        );
+    }
     assert!(
         vault
             .management_list(SearchFilter {

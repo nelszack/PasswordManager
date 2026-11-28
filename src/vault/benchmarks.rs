@@ -243,60 +243,63 @@ fn performance_benchmarks() {
     }
 }
 
+fn search_cases() -> [(&'static str, SearchFilter); 7] {
+    [
+        (
+            "name_hit",
+            SearchFilter {
+                name: Some("account 000099".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "name_miss",
+            SearchFilter {
+                name: Some("missing-account".into()),
+                ..Default::default()
+            },
+        ),
+        ("query_hit", filter()),
+        (
+            "query_miss",
+            SearchFilter {
+                query: Some("missing-account".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "short_query",
+            SearchFilter {
+                query: Some("e".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "unicode",
+            SearchFilter {
+                name: Some("ÉCOLE".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "notes",
+            SearchFilter {
+                notes: Some("private note 9".into()),
+                ..Default::default()
+            },
+        ),
+    ]
+}
+
 /// Search-only workloads keep unrelated strength scoring and disk I/O out of
 /// this experiment. Each call still runs the real management-list path.
 #[test]
-#[ignore = "opt-in SIMD experiment; see docs/simd-search-experiment.md"]
+#[ignore = "opt-in SIMD experiment; see docs/experiments/simd-search.md"]
 fn simd_search_benchmarks() {
     let config = Config::read();
     for &size in &config.sizes {
         let vault = fixture(size);
-        let cases = [
-            (
-                "name_hit",
-                SearchFilter {
-                    name: Some("account 000099".into()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "name_miss",
-                SearchFilter {
-                    name: Some("missing-account".into()),
-                    ..Default::default()
-                },
-            ),
-            ("query_hit", filter()),
-            (
-                "query_miss",
-                SearchFilter {
-                    query: Some("missing-account".into()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "short_query",
-                SearchFilter {
-                    query: Some("e".into()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "unicode",
-                SearchFilter {
-                    name: Some("ÉCOLE".into()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "notes",
-                SearchFilter {
-                    notes: Some("private note 9".into()),
-                    ..Default::default()
-                },
-            ),
-        ];
-        for (name, query) in cases {
+        for (name, query) in search_cases() {
             let expected: Vec<_> = vault
                 .search_items(&query)
                 .iter()
@@ -379,6 +382,69 @@ fn simd_search_benchmarks() {
                         black_box(found)
                     },
                 );
+            }
+        }
+    }
+}
+
+/// Alternate the original and candidate on the same allocations. The reference
+/// is test-only; no runtime benchmark switch is shipped in the application.
+#[test]
+#[ignore = "opt-in paired SIMD experiment; see docs/experiments/simd-search.md"]
+fn simd_search_paired_benchmarks() {
+    let config = Config::read();
+    for &size in &config.sizes {
+        let vault = fixture(size);
+        for (name, query) in search_cases() {
+            let expected = vault.search_items_scalar(&query);
+            let actual = vault.search_items(&query);
+            assert_eq!(
+                actual.iter().map(|i| i.entry.id).collect::<Vec<_>>(),
+                expected.iter().map(|i| i.entry.id).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                serde_json::to_value(vault.management_list_scalar(query.clone()).unwrap()).unwrap(),
+                serde_json::to_value(vault.management_list(query.clone()).unwrap()).unwrap()
+            );
+            // ABBA order exposes drift; scan and whole-list operations each use
+            // identical warmed vault contents without allocation layout changes.
+            for (round, scalar) in [(1, true), (1, false), (2, false), (2, true)] {
+                let label = format!("{}/{name}/{round}", if scalar { "std" } else { "finder" });
+                if scalar {
+                    config.measure(
+                        "paired-search",
+                        &label,
+                        size,
+                        || (),
+                        |_| vault.search_items_scalar(black_box(&query)),
+                    );
+                    config.measure(
+                        "paired-management",
+                        &label,
+                        size,
+                        || (),
+                        |_| {
+                            vault
+                                .management_list_scalar(black_box(query.clone()))
+                                .unwrap()
+                        },
+                    );
+                } else {
+                    config.measure(
+                        "paired-search",
+                        &label,
+                        size,
+                        || (),
+                        |_| vault.search_items(black_box(&query)),
+                    );
+                    config.measure(
+                        "paired-management",
+                        &label,
+                        size,
+                        || (),
+                        |_| vault.management_list(black_box(query.clone())).unwrap(),
+                    );
+                }
             }
         }
     }

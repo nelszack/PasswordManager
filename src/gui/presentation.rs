@@ -459,6 +459,7 @@ impl App {
                 || cached.source_len != self.items.len()
         }) {
             let query = zeroize::Zeroizing::new(self.query.trim().to_lowercase());
+            let finder = memchr::memmem::Finder::new(query.as_bytes());
             let mut search_text = self.ui.search_text.borrow_mut();
             let indices = self
                 .items
@@ -479,7 +480,7 @@ impl App {
                             }
                             text.values
                                 .iter()
-                                .any(|value| value.contains(query.as_str()))
+                                .any(|value| finder.find(value.as_bytes()).is_some())
                         }))
                     .then_some(index)
                 })
