@@ -2339,3 +2339,60 @@ fn bulk_commit_failures_preserve_all_or_commit_all_and_invalidate_cursors() {
         }
     }
 }
+
+#[test]
+fn simple_search_dispatch_preserves_unicode_filters_and_trash_boundaries() {
+    let mut vault = Vault::from_entries(
+        vec![
+            entry(1, "ÉCOLE", "private-password"),
+            entry(2, "ΟΣ", "synthetic"),
+            entry(3, "İSTANBUL", "synthetic"),
+        ],
+        None,
+    );
+    vault.item_mut(1).unwrap().metadata.favorite = true;
+    for trashed in [false, true] {
+        if trashed {
+            vault
+                .delete_entry(Target::Id(2), &mut VaultCredentials::default())
+                .unwrap();
+        }
+        for name in [
+            None,
+            Some(""),
+            Some("école"),
+            Some("ΟΣ"),
+            Some("ος"),
+            Some("οσ"),
+            Some("İSTANBUL"),
+            Some("private-password"),
+            Some("a longer missing account name"),
+        ] {
+            for kind in [None, Some(ItemKind::Login), Some(ItemKind::SecureNote)] {
+                for favorite in [None, Some(false), Some(true)] {
+                    for has_totp in [None, Some(false), Some(true)] {
+                        let filter = SearchFilter {
+                            name: name.map(Into::into),
+                            list: ListOptions {
+                                kind,
+                                favorite,
+                                has_totp,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        assert_eq!(
+                            serde_json::to_value(vault.management_list(filter.clone()).unwrap())
+                                .unwrap(),
+                            serde_json::to_value(
+                                vault.management_list_before_dispatch(filter).unwrap()
+                            )
+                            .unwrap(),
+                            "name={name:?}, kind={kind:?}, favorite={favorite:?}, totp={has_totp:?}, trashed={trashed}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

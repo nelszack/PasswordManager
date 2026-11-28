@@ -1171,3 +1171,64 @@ fn cumulative_benchmarks() {
         }
     }
 }
+
+#[test]
+#[ignore = "opt-in search dispatch regression comparison"]
+fn dispatch_benchmarks() {
+    let config = Config::read();
+    for &size in &config.sizes {
+        let vault = fixture(size);
+        let mut cases = Vec::from(search_cases());
+        cases.push(("id_all", SearchFilter::default()));
+        cases.push((
+            "first_page",
+            SearchFilter {
+                list: ListOptions {
+                    sort: SortField::Name,
+                    limit: Some(50),
+                    include_facets: true,
+                    cache_results: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ));
+        cases.push((
+            "kind_query",
+            SearchFilter {
+                query: Some("missing-account".into()),
+                list: ListOptions {
+                    kind: Some(ItemKind::SecureNote),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ));
+        for (name, filter) in cases {
+            let a = vault.search_items_before_dispatch(&filter);
+            let b = vault.search_items(&filter);
+            assert_eq!(
+                a.iter().map(|x| x.entry.id).collect::<Vec<_>>(),
+                b.iter().map(|x| x.entry.id).collect::<Vec<_>>()
+            );
+            for (round, old) in [(1, true), (1, false), (2, false), (2, true)] {
+                config.measure(
+                    "dispatch",
+                    &format!("{}/{name}/{round}", if old { "before" } else { "after" }),
+                    size,
+                    || (),
+                    |_| {
+                        let page = if old {
+                            vault
+                                .management_list_before_dispatch(black_box(filter.clone()))
+                                .unwrap()
+                        } else {
+                            vault.management_list(black_box(filter.clone())).unwrap()
+                        };
+                        serde_json::to_vec(&page).unwrap()
+                    },
+                );
+            }
+        }
+    }
+}

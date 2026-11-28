@@ -1,8 +1,11 @@
 # Cumulative performance: before the experiment versus now
 
 Baseline: `4f70d7d`, immediately before the SIMD experiment branch. Current
-production code: `2f3345e`, including all retained optimizations through bulk
+measured production code: `2f3345e`, including all retained optimizations through bulk
 edits, result cursors, RecyclerView and incremental refresh.
+
+A subsequent tuning experiment for the slower cases is documented in
+[search-dispatch.md](search-dispatch.md), including a fresh original-baseline recheck.
 
 ## Fresh cumulative comparison
 

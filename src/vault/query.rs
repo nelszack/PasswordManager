@@ -57,6 +57,30 @@ impl Vault {
         let username = lower(filter.username.as_deref());
         let url = lower(filter.url.as_deref());
         let notes = lower(filter.notes.as_ref().map(SecretString::expose));
+        let metadata_filter = filter.list.kind.is_some()
+            || filter.list.favorite.is_some()
+            || !filter.list.tags.is_empty()
+            || filter.list.has_totp.is_some();
+        if !metadata_filter
+            && query.is_none()
+            && username.is_none()
+            && url.is_none()
+            && notes.is_none()
+        {
+            return match name.as_ref() {
+                Some(needle) => {
+                    let finder = memchr::memmem::Finder::new(needle.as_bytes());
+                    self.active_items()
+                        .filter(|item| {
+                            finder
+                                .find(item.search_metadata().name.as_bytes())
+                                .is_some()
+                        })
+                        .collect()
+                }
+                None => self.active_items().collect(),
+            };
+        }
         // Prepare each query once and borrow its wiped normalized text. Reuse
         // the SIMD-capable searcher across every item and field in this scan.
         fn prepare(value: &Option<Zeroizing<String>>) -> Option<memchr::memmem::Finder<'_>> {
@@ -274,3 +298,7 @@ impl PartialEq for CachedNameOrder {
 #[cfg(test)]
 #[path = "query_list_reference.rs"]
 mod list_reference;
+
+#[cfg(test)]
+#[path = "query_dispatch_reference.rs"]
+mod dispatch_reference;
