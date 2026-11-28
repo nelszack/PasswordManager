@@ -74,31 +74,39 @@ impl Vault {
                     };
                 let normalized_notes = std::cell::OnceCell::new();
                 let notes_match = |needle: &memchr::memmem::Finder<'_>| {
-                    normalized_notes
-                        .get_or_init(|| lower(item.entry.notes.as_ref().map(SecretString::expose)))
-                        .as_ref()
-                        .is_some_and(|value| needle.find(value.as_bytes()).is_some())
+                    let Some(notes) = item.entry.notes.as_ref() else {
+                        return false;
+                    };
+                    let text = notes.expose();
+                    if let Some(found) = ascii_notes_match(text, needle.needle()) {
+                        return found;
+                    }
+                    let normalized =
+                        normalized_notes.get_or_init(|| Zeroizing::new(text.to_lowercase()));
+                    needle.find(normalized.as_bytes()).is_some()
                 };
                 metadata.is_none_or(|m| {
-                    query.as_ref().is_none_or(|q| {
-                        q.find(m.name.as_bytes()).is_some()
-                            || m.username
-                                .as_ref()
-                                .is_some_and(|v| q.find(v.as_bytes()).is_some())
-                            || m.urls.iter().any(|v| q.find(v.as_bytes()).is_some())
-                            || m.tags.iter().any(|v| q.find(v.as_bytes()).is_some())
-                            || notes_match(q)
-                            || m.fields.iter().any(|(name, value)| {
-                                q.find(name.as_bytes()).is_some()
-                                    || value
-                                        .as_ref()
-                                        .is_some_and(|v| q.find(v.as_bytes()).is_some())
-                            })
-                    }) && contains(Some(&m.name), &name)
+                    // Reject cheap field constraints before scanning notes.
+                    contains(Some(&m.name), &name)
                         && contains(m.username.as_deref().map(String::as_str), &username)
                         && url
                             .as_ref()
                             .is_none_or(|q| m.urls.iter().any(|v| q.find(v.as_bytes()).is_some()))
+                        && query.as_ref().is_none_or(|q| {
+                            q.find(m.name.as_bytes()).is_some()
+                                || m.username
+                                    .as_ref()
+                                    .is_some_and(|v| q.find(v.as_bytes()).is_some())
+                                || m.urls.iter().any(|v| q.find(v.as_bytes()).is_some())
+                                || m.tags.iter().any(|v| q.find(v.as_bytes()).is_some())
+                                || m.fields.iter().any(|(name, value)| {
+                                    q.find(name.as_bytes()).is_some()
+                                        || value
+                                            .as_ref()
+                                            .is_some_and(|v| q.find(v.as_bytes()).is_some())
+                                })
+                                || notes_match(q)
+                        })
                 }) && notes.as_ref().is_none_or(notes_match)
             })
             .collect()
@@ -186,3 +194,39 @@ impl SearchMetadata {
 #[cfg(test)]
 #[path = "query_scalar_reference.rs"]
 mod scalar_reference;
+
+/// Search ASCII notes without allocating or retaining a normalized copy.
+/// The needle has already been lowercased when preparing the query finder.
+/// After eight candidate comparisons, fall back to the linear-time finder;
+/// this bounds repeated-prefix inputs to O(haystack.len() + needle.len()).
+/// Non-ASCII notes need whole-string Unicode lowercasing (including expansions
+/// and contextual mappings), so they always use the existing fallback.
+fn ascii_notes_match(text: &str, needle: &[u8]) -> Option<bool> {
+    if !text.is_ascii() {
+        return None;
+    }
+    if needle.is_empty() {
+        return Some(true);
+    }
+    if !needle.is_ascii() || needle.len() > text.len() {
+        return Some(false);
+    }
+    let haystack = text.as_bytes();
+    let first = needle[0];
+    let starts = &haystack[..haystack.len() - needle.len() + 1];
+    for (attempt, start) in
+        memchr::memchr2_iter(first, first.to_ascii_uppercase(), starts).enumerate()
+    {
+        if attempt == 8 {
+            return None;
+        }
+        if haystack[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[cfg(test)]
+#[path = "query_finder_reference.rs"]
+mod finder_reference;

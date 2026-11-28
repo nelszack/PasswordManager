@@ -1,6 +1,8 @@
 # SIMD search experiment
 
 Branch: `experiment/simd-search`, based on `refactor/review-optimizations`.
+This report records the first experiment through `001c0eb`. The branch now also
+contains the follow-up described in [notes-search.md](notes-search.md).
 
 The reference implementation and benchmark harness are committed at `18a68f5`.
 The candidate replaces per-field `str::contains` with a borrowed
@@ -51,7 +53,7 @@ compiler never uses vector instructions.
 
 ## Reproduction
 
-Run from either the reference commit or the candidate, on the same machine,
+Run from the reference commit or candidate commit `001c0eb`, on the same machine,
 with no competing builds or benchmarks:
 
 ```sh

@@ -449,3 +449,92 @@ fn simd_search_paired_benchmarks() {
         }
     }
 }
+
+/// Compare against SIMD search from 001c0eb on the same allocations. The reference
+/// is test-only; no runtime benchmark switch is shipped in the application.
+#[test]
+#[ignore = "opt-in paired SIMD experiment; see docs/experiments/simd-search.md"]
+fn notes_search_paired_benchmarks() {
+    let config = Config::read();
+    for &size in &config.sizes {
+        let vault = fixture(size);
+        let mut cases = Vec::from(search_cases());
+        cases.extend([
+            (
+                "public_field",
+                SearchFilter {
+                    query: Some("production synthetic".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "combined",
+                SearchFilter {
+                    query: Some("missing-account".into()),
+                    name: Some("account 000099".into()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        for (name, query) in cases {
+            let expected = vault.search_items_finder_reference(&query);
+            let actual = vault.search_items(&query);
+            assert_eq!(
+                actual.iter().map(|i| i.entry.id).collect::<Vec<_>>(),
+                expected.iter().map(|i| i.entry.id).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                serde_json::to_value(
+                    vault
+                        .management_list_finder_reference(query.clone())
+                        .unwrap()
+                )
+                .unwrap(),
+                serde_json::to_value(vault.management_list(query.clone()).unwrap()).unwrap()
+            );
+            // ABBA order exposes drift; scan and whole-list operations each use
+            // identical warmed vault contents without allocation layout changes.
+            for (round, scalar) in [(1, true), (1, false), (2, false), (2, true)] {
+                let label = format!(
+                    "{}/{name}/{round}",
+                    if scalar { "previous" } else { "notes-fast" }
+                );
+                if scalar {
+                    config.measure(
+                        "paired-search",
+                        &label,
+                        size,
+                        || (),
+                        |_| vault.search_items_finder_reference(black_box(&query)),
+                    );
+                    config.measure(
+                        "paired-management",
+                        &label,
+                        size,
+                        || (),
+                        |_| {
+                            vault
+                                .management_list_finder_reference(black_box(query.clone()))
+                                .unwrap()
+                        },
+                    );
+                } else {
+                    config.measure(
+                        "paired-search",
+                        &label,
+                        size,
+                        || (),
+                        |_| vault.search_items(black_box(&query)),
+                    );
+                    config.measure(
+                        "paired-management",
+                        &label,
+                        size,
+                        || (),
+                        |_| vault.management_list(black_box(query.clone())).unwrap(),
+                    );
+                }
+            }
+        }
+    }
+}

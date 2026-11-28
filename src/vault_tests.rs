@@ -1786,3 +1786,82 @@ fn schema_two_documents_remain_readable_and_save_as_schema_three() {
     assert_eq!(saved["items"][0]["metadata"]["favorite"], false);
     assert_eq!(saved["items"][0]["attachments"], serde_json::json!([]));
 }
+
+#[test]
+fn notes_search_matches_previous_unicode_semantics_and_repeated_prefixes() {
+    let late = format!("{}aTaRgEt", "a".repeat(4096));
+    for notes in [
+        None,
+        Some(""),
+        Some("MiXeD Private NOTE"),
+        Some("ÖFFENTLICH K İ ΟΣ"),
+        Some(late.as_str()),
+    ] {
+        let mut record = entry(1, "Public account", "synthetic-password");
+        record.notes = notes.map(Into::into);
+        let vault = Vault::from_entries(vec![record], None);
+        for needle in [
+            "",
+            "private note",
+            "NOTE",
+            "öffentlich",
+            "k",
+            "i\u{307}",
+            "ος",
+            "aTARGET",
+            "aaaaab",
+            "\0",
+            "public",
+        ] {
+            for filter in [
+                SearchFilter {
+                    query: Some(needle.into()),
+                    ..Default::default()
+                },
+                SearchFilter {
+                    notes: Some(needle.into()),
+                    ..Default::default()
+                },
+                SearchFilter {
+                    query: Some("public".into()),
+                    notes: Some(needle.into()),
+                    ..Default::default()
+                },
+                SearchFilter {
+                    query: Some(needle.into()),
+                    name: Some("missing".into()),
+                    ..Default::default()
+                },
+            ] {
+                assert_eq!(
+                    serde_json::to_value(vault.management_list(filter.clone()).unwrap()).unwrap(),
+                    serde_json::to_value(vault.management_list_finder_reference(filter).unwrap())
+                        .unwrap(),
+                    "notes {notes:?}, needle {needle:?}",
+                );
+            }
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn notes_search_preserves_reference_results(
+        text in proptest::option::of(proptest::prop_oneof!["[A-Za-z0-9 \\t\\n]{0,512}", ".{0,256}"]),
+        needle in proptest::prop_oneof!["[A-Za-z0-9 ]{0,32}", ".{0,32}"],
+    ) {
+        let mut record = entry(1, "Public account", "synthetic-password");
+        record.notes = text.map(Into::into);
+        let vault = Vault::from_entries(vec![record], None);
+        for filter in [
+            SearchFilter { query: Some(needle.clone()), ..Default::default() },
+            SearchFilter { notes: Some(needle.clone().into()), ..Default::default() },
+            SearchFilter { query: Some(needle.clone()), notes: Some("note".into()), ..Default::default() },
+        ] {
+            prop_assert_eq!(
+                serde_json::to_value(vault.management_list(filter.clone()).unwrap()).unwrap(),
+                serde_json::to_value(vault.management_list_finder_reference(filter).unwrap()).unwrap(),
+            );
+        }
+    }
+}
