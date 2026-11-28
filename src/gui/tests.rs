@@ -622,6 +622,8 @@ fn finish_editor_refresh(app: &mut App, mut updated: ItemDetail) {
         Job::RefreshItem(updated.id, ItemIntent::Edit),
         Arc::new(Ok(reply(
             ResponsePayload::ItemPage(password_manager::vault::ItemPage {
+                revision: 0,
+                facets: None,
                 items: vec![editor_summary(&updated)],
                 total: 1,
             }),
@@ -988,6 +990,8 @@ fn account_hotp_keeps_its_code_and_details_while_refreshing_for_repeated_actions
             Job::RefreshItem(1, ItemIntent::View),
             Arc::new(Ok(reply(
                 ResponsePayload::ItemPage(password_manager::vault::ItemPage {
+                    revision: 0,
+                    facets: None,
                     items: vec![editor_summary(&refreshed)],
                     total: 1,
                 }),
@@ -1579,6 +1583,8 @@ fn saved_edits_reopen_the_current_revision_without_clearing_filters() {
         Job::RefreshItem(updated.id, ItemIntent::View),
         reply(
             ResponsePayload::ItemPage(password_manager::vault::ItemPage {
+                revision: 0,
+                facets: None,
                 items: vec![editor_summary(&updated)],
                 total: 1,
             }),
@@ -1627,6 +1633,8 @@ fn new_save_selects_only_a_unique_new_matching_item() {
             Job::SavedList,
             reply(
                 ResponsePayload::ItemPage(password_manager::vault::ItemPage {
+                    revision: 0,
+                    facets: None,
                     total: rows.len(),
                     items: rows,
                 }),

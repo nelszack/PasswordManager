@@ -578,6 +578,15 @@ pub enum SortField {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct ListOptions {
+    /// Skip this many matches after filtering and sorting.
+    #[serde(default)]
+    pub offset: usize,
+    /// Optional page size (1..=1000). Omitted means return every match.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Return global tag and Duo navigation labels with this response.
+    #[serde(default)]
+    pub include_facets: bool,
     pub kind: Option<ItemKind>,
     pub has_totp: Option<bool>,
     pub weak: bool,

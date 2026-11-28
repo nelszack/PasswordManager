@@ -55,6 +55,11 @@ impl Vault {
         let items = self.apply_list_options(self.search_items_scalar(&filter), &filter.list);
         let total = items.len();
         let items = items.into_iter().map(|item| self.summary(item)).collect();
-        Ok(ItemPage { items, total })
+        Ok(ItemPage {
+            items,
+            total,
+            revision: self.data.revision,
+            facets: None,
+        })
     }
 }

@@ -15,10 +15,50 @@ impl Vault {
         }
     }
     pub fn management_list(&self, filter: SearchFilter) -> Result<ItemPage, VaultError> {
+        if filter
+            .list
+            .limit
+            .is_some_and(|limit| limit == 0 || limit > 1000)
+        {
+            return Err(VaultError::Validation(
+                "List page size must be between 1 and 1000".into(),
+            ));
+        }
         let items = self.apply_list_options(self.search_items(&filter), &filter.list);
         let total = items.len();
-        let items = items.into_iter().map(|item| self.summary(item)).collect();
-        Ok(ItemPage { items, total })
+        let items = items
+            .into_iter()
+            .skip(filter.list.offset)
+            .take(filter.list.limit.unwrap_or(usize::MAX))
+            .map(|item| self.summary(item))
+            .collect();
+        let facets = filter.list.include_facets.then(|| {
+            let mut total = 0;
+            let mut tags = std::collections::BTreeSet::new();
+            let mut duo_accounts = Vec::new();
+            for item in self.active_items() {
+                total += 1;
+                tags.extend(item.metadata.tags.iter().map(String::as_str));
+                if item.duo.is_some() {
+                    duo_accounts.push(pm_contracts::vault::ItemLabel {
+                        id: item.entry.id,
+                        name: item.entry.name.clone(),
+                    });
+                }
+            }
+            duo_accounts.sort_by_cached_key(|item| item.name.to_lowercase());
+            pm_contracts::vault::ListFacets {
+                total,
+                tags: tags.into_iter().map(str::to_owned).collect(),
+                duo_accounts,
+            }
+        });
+        Ok(ItemPage {
+            items,
+            total,
+            revision: self.data.revision,
+            facets,
+        })
     }
     pub fn management_item(&self, id: usize, reveal: bool) -> Result<ItemDetail, VaultError> {
         let item = self

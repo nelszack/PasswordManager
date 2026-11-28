@@ -20,8 +20,25 @@ pub struct ItemSummary {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemPage {
+    /// Identifies the vault snapshot so clients can restart changed page sequences.
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facets: Option<ListFacets>,
     pub items: Vec<ItemSummary>,
     pub total: usize,
+}
+/// Public navigation metadata independent of the current page and filters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListFacets {
+    pub total: usize,
+    pub tags: Vec<String>,
+    pub duo_accounts: Vec<ItemLabel>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemLabel {
+    pub id: usize,
+    pub name: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryPage {

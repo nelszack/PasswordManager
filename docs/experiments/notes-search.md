@@ -1,5 +1,7 @@
 # Reducing work in notes searches
 
+The next experiments are recorded in [list-pipeline.md](list-pipeline.md).
+
 This follow-up compares against SIMD search at `001c0eb`, on
 `experiment/simd-search`. The earlier experiment is recorded in
 [simd-search.md](simd-search.md).

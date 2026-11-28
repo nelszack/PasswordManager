@@ -73,6 +73,9 @@ object VaultCommands {
         descending: Boolean = false,
         tags: List<String> = emptyList(),
         favorite: Boolean? = null,
+        offset: Int = 0,
+        limit: Int? = null,
+        includeFacets: Boolean = false,
     ) =
         command(
             "list",
@@ -85,6 +88,9 @@ object VaultCommands {
                 .put(
                     "list",
                     JSONObject()
+                        .put("offset", offset)
+                        .put("limit", nullable(limit))
+                        .put("include_facets", includeFacets)
                         .put("kind", nullable(kind))
                         .put("has_totp", nullable(hasTotp))
                         .put("weak", weak)
@@ -228,8 +234,7 @@ object VaultCommands {
     fun removeAttachment(id: Long, name: String) =
         command(
             "attachment",
-            JSONObject()
-                .put("Remove", JSONObject().put("target", target(id)).put("name", name)),
+            JSONObject().put("Remove", JSONObject().put("target", target(id)).put("name", name)),
         )
 
     /** Splits a comma-separated tag list as typed by the user. */

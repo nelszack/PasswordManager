@@ -381,6 +381,7 @@ pub struct VaultData {
     vault_id: [u8; 16],
     next_item_id: u64,
     revision: u64,
+    name_order: query::CachedNameOrder,
 }
 impl VaultData {
     fn with_random_id() -> Self {
@@ -391,6 +392,7 @@ impl VaultData {
     /// Wipe item text that `SecretString` does not already cover (names,
     /// usernames, URLs, custom-field names) before freeing the items.
     fn wipe_items(&mut self) {
+        self.name_order.0.take();
         for item in self.items.values_mut() {
             item.wipe();
         }
@@ -410,6 +412,7 @@ impl Default for VaultData {
             vault_id: [0; 16],
             next_item_id: 1,
             revision: 0,
+            name_order: query::CachedNameOrder::default(),
         }
     }
 }
@@ -488,6 +491,7 @@ impl Vault {
         self.data.items.get(&ItemId::from_public(id).ok()?)
     }
     fn item_mut(&mut self, id: usize) -> Option<&mut Item> {
+        self.data.name_order.0.take();
         let item = self.data.items.get_mut(&ItemId::from_public(id).ok()?)?;
         item.strength = CachedStrength::default();
         item.sites = browser::CachedSites::default();

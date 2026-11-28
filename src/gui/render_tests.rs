@@ -534,6 +534,8 @@ fn tool_search_trash_and_audit_pages_bound_widgets_and_keep_item_identity() {
         (
             "search",
             ResponsePayload::ItemPage(ItemPage {
+                revision: 0,
+                facets: None,
                 total: items.len(),
                 items,
             }),

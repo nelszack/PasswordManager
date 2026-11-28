@@ -7,14 +7,7 @@ impl Vault {
     ) -> Vec<&'a Item> {
         let now = crate::clock::now();
         items.retain(|item| {
-            options.kind.is_none_or(|kind| item.metadata.kind == kind)
-                && options
-                    .favorite
-                    .is_none_or(|expected| item.metadata.favorite == expected)
-                && options.tags.iter().all(|tag| item.metadata.has_tag(tag))
-                && options
-                    .has_totp
-                    .is_none_or(|expected| item.authenticator.is_some() == expected)
+            item.matches_list_metadata(options)
                 && (!options.weak
                     || (!item.entry.password.is_empty()
                         && item.password_score() <= zxcvbn::Score::Two))
@@ -23,6 +16,22 @@ impl Vault {
                     .is_none_or(|days| password_is_stale_at(item.password_changed(), days, now))
         });
         match options.sort {
+            SortField::Name
+                if items.len() >= 128
+                    && (self.data.name_order.0.get().is_some()
+                        || items.len() >= self.data.items.len().div_ceil(2)) =>
+            {
+                let ranks = self.data.name_order.0.get_or_init(|| {
+                    let mut ordered: Vec<_> = self.active_items().collect();
+                    ordered.sort_by(|a, b| a.search_metadata().name.cmp(&b.search_metadata().name));
+                    ordered
+                        .into_iter()
+                        .enumerate()
+                        .map(|(rank, item)| (item.entry.id, rank))
+                        .collect()
+                });
+                items.sort_by_cached_key(|item| ranks[&item.entry.id]);
+            }
             SortField::Name => {
                 items.sort_by(|a, b| a.search_metadata().name.cmp(&b.search_metadata().name));
             }
@@ -65,6 +74,9 @@ impl Vault {
             query.is_some() || name.is_some() || username.is_some() || url.is_some();
         self.active_items()
             .filter(|item| {
+                if !item.matches_list_metadata(&filter.list) {
+                    return false;
+                }
                 let metadata = metadata_needed.then(|| item.search_metadata());
                 let contains =
                     |value: Option<&str>, needle: &Option<memchr::memmem::Finder<'_>>| {
@@ -230,3 +242,35 @@ fn ascii_notes_match(text: &str, needle: &[u8]) -> Option<bool> {
 #[cfg(test)]
 #[path = "query_finder_reference.rs"]
 mod finder_reference;
+
+impl Item {
+    fn matches_list_metadata(&self, options: &ListOptions) -> bool {
+        options.kind.is_none_or(|kind| self.metadata.kind == kind)
+            && options
+                .favorite
+                .is_none_or(|expected| self.metadata.favorite == expected)
+            && options.tags.iter().all(|tag| self.metadata.has_tag(tag))
+            && options
+                .has_totp
+                .is_none_or(|expected| self.authenticator.is_some() == expected)
+    }
+}
+
+/// Only numeric IDs/ranks are retained. Invalidation follows the owned vault
+/// data: edits clear it, replacements start empty, and staged copies don't copy it.
+#[derive(Debug, Default)]
+pub(super) struct CachedNameOrder(pub std::sync::OnceLock<HashMap<usize, usize>>);
+impl Clone for CachedNameOrder {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl PartialEq for CachedNameOrder {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+#[path = "query_list_reference.rs"]
+mod list_reference;

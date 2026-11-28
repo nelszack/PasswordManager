@@ -127,7 +127,7 @@ open class MainActivity : ManagementActivity() {
     /** Favorites combine with the type, tag, and text filters. */
     private var favoritesOnly = false
     private var selectedTag: String? = null
-    private var queryVersion = 0L
+    @Volatile private var queryVersion = 0L
     private var pendingSearch: Runnable? = null
     private var codeTick: Runnable? = null
     /** Where the list was scrolled when an item was opened. */
@@ -619,7 +619,10 @@ open class MainActivity : ManagementActivity() {
             search.post {
                 search.requestFocus()
                 getSystemService(android.view.inputmethod.InputMethodManager::class.java)
-                    .showSoftInput(search, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                    .showSoftInput(
+                        search,
+                        android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT,
+                    )
             }
         }
         search.setSingleLine(true)
@@ -660,22 +663,29 @@ open class MainActivity : ManagementActivity() {
             trashChosen.text = if (n == 0) "Move to trash" else "Move $n to trash"
         }
         if (selecting) {
-            val bar = android.widget.LinearLayout(this).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
+            val bar =
+                android.widget.LinearLayout(this).apply {
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                }
             bar.addView(chosen, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
             bar.addView(
                 MobileUi.textButton(this, "Done") {
                     selecting = false
                     selectedIds.clear()
                     items()
-                }
+                },
             )
             pinHeader(bar)
             tagChosen =
                 MobileUi.button(this, "Add tag…", false) {
                     val ids = selectedIds.toList()
-                    val input = android.widget.EditText(this).apply { hint = "Tag (separate several with commas)" }
+                    val input =
+                        android.widget.EditText(this).apply {
+                            hint = "Tag (separate several with commas)"
+                        }
                     track(
-                        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+                        com.google.android.material.dialog
+                            .MaterialAlertDialogBuilder(this)
                             .setTitle("Add a tag to ${ids.size} items")
                             .setView(input)
                             .setNegativeButton("Cancel", null)
@@ -688,10 +698,13 @@ open class MainActivity : ManagementActivity() {
                                 }) {
                                     selecting = false
                                     selectedIds.clear()
-                                    items(message = "Tagged ${ids.size} items “${tags.joinToString(", ")}”.")
+                                    items(
+                                        message =
+                                            "Tagged ${ids.size} items “${tags.joinToString(", ")}”.",
+                                    )
                                 }
                             }
-                            .show()
+                            .show(),
                     )
                 }
             trashChosen =
@@ -707,7 +720,10 @@ open class MainActivity : ManagementActivity() {
                         }) {
                             selecting = false
                             selectedIds.clear()
-                            items(message = "Moved ${ids.size} items to the trash. Restore them from Deleted items.")
+                            items(
+                                message =
+                                    "Moved ${ids.size} items to the trash. Restore them from Deleted items.",
+                            )
                         }
                     }
                 }
@@ -716,10 +732,11 @@ open class MainActivity : ManagementActivity() {
         } else {
             pinHeader(
                 MobileUi.textButton(this, "Select items") {
-                    selecting = true
-                    selectedIds.clear()
-                    items()
-                }.apply { contentDescription = "Select several items to tag or move to trash" }
+                        selecting = true
+                        selectedIds.clear()
+                        items()
+                    }
+                    .apply { contentDescription = "Select several items to tag or move to trash" },
             )
             floatingAction("Add item") { typedEditor(null) }
         }
@@ -734,13 +751,34 @@ open class MainActivity : ManagementActivity() {
                 orientation = android.widget.LinearLayout.VERTICAL
             }
         layout.addView(rows)
-        // Build rows a page at a time: large vaults would otherwise inflate
-        // every result on the UI thread before the first one is visible.
-        fun addRows(entries: JSONArray, from: Int, version: Long) {
+        val rowCache = RevisionCache<android.widget.Button>(ROW_PAGE_SIZE * 3)
+        var cachedFacets: JSONObject? = null
+        var facetsRevision: Long? = null
+        var vaultSize: Int? = null
+        var lastNativeMillis: Long? = null
+        var continuation: android.widget.Button? = null
+        lateinit var load: () -> Unit
+        // Fetch and bind only one backend page. Reuse unchanged rows across searches.
+        fun addRows(
+            entries: JSONArray,
+            version: Long,
+            offset: Int,
+            total: Int,
+            revision: Long,
+            fetchMore: (Int, Long) -> Unit,
+        ) {
             if (version != queryVersion || rows.parent !== layout) return
-            val end = minOf(entries.length(), from + ROW_PAGE_SIZE)
-            for (i in from until end) {
+            continuation?.let(rows::removeView)
+            continuation = null
+            for (i in 0 until entries.length()) {
                 val entry = entries.getJSONObject(i)
+                val itemId = entry.getLong("id")
+                val itemRevision = entry.getLong("revision")
+                val cached = if (selecting) null else rowCache.get(itemId, itemRevision)
+                if (cached != null) {
+                    rows.addView(cached)
+                    continue
+                }
                 val name =
                     (if (entry.optBoolean("favorite")) "★ " else "") + entry.getString("name")
                 val type = entry.getString("kind")
@@ -758,8 +796,7 @@ open class MainActivity : ManagementActivity() {
                         )
                         .filter(String::isNotBlank)
                         .joinToString(" · ")
-                val itemId = entry.getLong("id")
-                rows.addView(
+                val row =
                     MobileUi.row(
                             this,
                             name,
@@ -777,9 +814,15 @@ open class MainActivity : ManagementActivity() {
                                 val plain = background
                                 fun show(picked: Boolean) {
                                     background =
-                                        if (picked) MobileUi.shape(this@MainActivity, R.color.pm_accent_soft) else plain
+                                        if (picked)
+                                            MobileUi.shape(
+                                                this@MainActivity,
+                                                R.color.pm_accent_soft,
+                                            )
+                                        else plain
                                     isActivated = picked
-                                    contentDescription = (if (picked) "Selected, " else "Not selected, ") + spoken
+                                    contentDescription =
+                                        (if (picked) "Selected, " else "Not selected, ") + spoken
                                 }
                                 show(itemId in selectedIds)
                                 setOnClickListener {
@@ -796,21 +839,31 @@ open class MainActivity : ManagementActivity() {
                             }
                             contentDescription = spoken
                             // TalkBack offers the copy actions directly.
-                            androidx.core.view.ViewCompat.addAccessibilityAction(this, "Copy…") { _, _ ->
+                            androidx.core.view.ViewCompat.addAccessibilityAction(this, "Copy…") {
+                                _,
+                                _ ->
                                 guarded { quickCopy(entry) }
                                 true
                             }
                         }
-                )
+                if (!selecting) rowCache.put(itemId, itemRevision, row)
+                rows.addView(row)
             }
-            if (end < entries.length()) {
-                val remaining = entries.length() - end
+            val end = offset + entries.length()
+            if (end < total) {
+                val remaining = total - end
                 lateinit var more: android.widget.Button
                 more =
-                    MobileUi.button(this, "Show ${minOf(ROW_PAGE_SIZE, remaining)} more of $remaining") {
-                        rows.removeView(more)
-                        addRows(entries, end, version)
+                    MobileUi.button(
+                        this,
+                        "Show ${minOf(ROW_PAGE_SIZE, remaining)} more of $remaining",
+                    ) {
+                        if (version == queryVersion && more.isEnabled) {
+                            more.isEnabled = false
+                            fetchMore(end, revision)
+                        }
                     }
+                continuation = more
                 rows.addView(more)
                 // Load the next page as the list scrolls near it; the button stays for TalkBack.
                 more.viewTreeObserver.addOnScrollChangedListener(
@@ -827,14 +880,13 @@ open class MainActivity : ManagementActivity() {
                                 more.post { if (more.parent === rows) more.performClick() }
                             }
                         }
-                    }
+                    },
                 )
             }
         }
-        lateinit var load: () -> Unit
-        fun drawTags(entries: JSONArray) {
+        fun drawTags(values: JSONArray) {
             val tags = sortedSetOf(String.CASE_INSENSITIVE_ORDER)
-            for (i in 0 until entries.length()) tags.addAll(VaultCommands.tags(entries.getJSONObject(i)))
+            for (i in 0 until values.length()) tags.add(values.getString(i))
             selectedTag?.let(tags::add)
             tagFilter.removeAllViews()
             if (tags.isEmpty()) return
@@ -850,7 +902,11 @@ open class MainActivity : ManagementActivity() {
                         )
                     minimumHeight = MobileUi.dp(this@MainActivity, 48)
                     background = MobileUi.shape(this@MainActivity, outline = true, radius = 12)
-                    setSelection(choices.indexOfFirst { it == selectedTag }.coerceAtLeast(0))
+                    setSelection(
+                        choices
+                            .indexOfFirst { it.equals(selectedTag, ignoreCase = true) }
+                            .coerceAtLeast(0),
+                    )
                     onItemSelectedListener =
                         object : android.widget.AdapterView.OnItemSelectedListener {
                             override fun onItemSelected(
@@ -860,13 +916,17 @@ open class MainActivity : ManagementActivity() {
                                 id: Long,
                             ) {
                                 val tag = if (position == 0) null else choices[position]
-                                if (tag == selectedTag) return
+                                if (
+                                    tag == selectedTag ||
+                                        tag?.equals(selectedTag, ignoreCase = true) == true
+                                )
+                                    return
                                 selectedTag = tag
                                 load()
                             }
 
                             override fun onNothingSelected(
-                                parent: android.widget.AdapterView<*>?
+                                parent: android.widget.AdapterView<*>?,
                             ) {}
                         }
                 },
@@ -881,75 +941,133 @@ open class MainActivity : ManagementActivity() {
             val favorites = favoritesOnly
             val filtered = needle.isNotBlank() || kind != null || tag != null || favorites
             val version = ++queryVersion
-            task({
-                Vault.commandJson(
-                    VaultCommands.search(
-                        query = needle.ifBlank { null },
-                        kind = kind,
-                        sort = "name",
-                        tags = listOfNotNull(tag),
-                        favorite = if (favorites) true else null,
-                    )
-                )
-            }) { result ->
-                if (version != queryVersion || rows.parent !== layout) return@task
-                val entries = result.getJSONArray("items")
-                rows.removeAllViews()
-                if (!filtered) drawTags(entries)
-                if (!filtered) {
-                    duoShortcut.removeAllViews()
-                    val accounts = duoAccounts(entries)
-                    if (accounts.isNotEmpty())
-                        duoShortcut.addView(
-                            MobileUi.row(
-                                this,
-                                "Duo Push requests",
-                                if (accounts.size == 1) "Approve or deny a login for ${accounts[0].second}"
-                                else "Approve or deny logins for ${accounts.size} accounts",
-                                "key",
-                            ) {
-                                guarded { duoInbox(accounts, back = { items() }) }
+            fun fetch(offset: Int, expectedRevision: Long?) {
+                val includeFacets = offset == 0 && cachedFacets == null
+                task({
+                    // Superseded queued searches need not enter JNI at all.
+                    if (version != queryVersion) null
+                    else
+                        runCatching {
+                            val started = android.os.SystemClock.elapsedRealtime()
+                            val result =
+                                Vault.commandJson(
+                                    VaultCommands.search(
+                                        query = needle.ifBlank { null },
+                                        kind = kind,
+                                        sort = "name",
+                                        tags = listOfNotNull(tag),
+                                        favorite = if (favorites) true else null,
+                                        offset = offset,
+                                        limit = ROW_PAGE_SIZE,
+                                        includeFacets = includeFacets,
+                                    ),
+                                )
+                            result to (android.os.SystemClock.elapsedRealtime() - started)
+                        }
+                }) { measured ->
+                    if (measured == null || version != queryVersion || rows.parent !== layout)
+                        return@task
+                    val (result, elapsed) =
+                        measured.getOrElse {
+                            continuation?.isEnabled = true
+                            throw it
+                        }
+                    val revision = result.getLong("revision")
+                    if (expectedRevision != null && revision != expectedRevision) {
+                        cachedFacets = null
+                        load()
+                        return@task
+                    }
+                    lastNativeMillis = elapsed
+                    val facets = result.optJSONObject("facets")
+                    if (facets != null) {
+                        cachedFacets = facets
+                        facetsRevision = revision
+                        vaultSize = facets.getInt("total")
+                        drawTags(facets.getJSONArray("tags"))
+                    } else if (offset == 0 && facetsRevision != revision) {
+                        cachedFacets = null
+                        fetch(0, null)
+                        return@task
+                    }
+                    val entries = result.getJSONArray("items")
+                    val total = result.getInt("total")
+                    if (offset == 0) {
+                        rows.removeAllViews()
+                        if (!filtered) {
+                            duoShortcut.removeAllViews()
+                            val labels = cachedFacets?.optJSONArray("duo_accounts") ?: JSONArray()
+                            val accounts =
+                                (0 until labels.length()).map { i ->
+                                    labels.getJSONObject(i).let {
+                                        it.getLong("id") to it.getString("name")
+                                    }
+                                }
+                            if (accounts.isNotEmpty())
+                                duoShortcut.addView(
+                                    MobileUi.row(
+                                        this,
+                                        "Duo Push requests",
+                                        if (accounts.size == 1)
+                                            "Approve or deny a login for ${accounts[0].second}"
+                                        else "Approve or deny logins for ${accounts.size} accounts",
+                                        "key",
+                                    ) {
+                                        guarded { duoInbox(accounts, back = { items() }) }
+                                    },
+                                )
+                        }
+                        count.text =
+                            "$total ${if (total == 1) "item" else "items"}" +
+                                if (filtered) " found" else " in your vault"
+                        if (entries.length() == 0) {
+                            rows.addView(
+                                MobileUi.text(
+                                    this,
+                                    if (filtered) "No matching items" else "Your vault is ready",
+                                    21f,
+                                    bold = true,
+                                ),
+                            )
+                            rows.addView(
+                                MobileUi.text(
+                                    this,
+                                    if (filtered)
+                                        "Nothing matches the search and filters you chose."
+                                    else "Add your first login, note or other important detail.",
+                                    15f,
+                                    muted = true,
+                                ),
+                            )
+                            if (filtered)
+                                rows.addView(
+                                    MobileUi.button(this, "Clear all filters") {
+                                        searchText = ""
+                                        selectedKind = null
+                                        selectedTag = null
+                                        favoritesOnly = false
+                                        items()
+                                    },
+                                )
+                        }
+                    }
+                    addRows(entries, version, offset, total, revision) { next, snapshot ->
+                        fetch(next, snapshot)
+                    }
+                    listScroll?.let { target ->
+                        restoreScroll(target)
+                        rows.post {
+                            if (version != queryVersion || rows.parent !== layout) return@post
+                            if (scrollPosition() >= target || offset + entries.length() >= total) {
+                                listScroll = null
+                            } else {
+                                continuation?.performClick()
                             }
-                        )
+                        }
+                    }
                 }
-                count.text =
-                    "${entries.length()} ${if(entries.length()==1) "item" else "items"}" +
-                        if (filtered) " found" else " in your vault"
-                if (entries.length() == 0) {
-                    rows.addView(
-                        MobileUi.text(
-                            this,
-                            if (filtered) "No matching items"
-                            else "Your vault is ready",
-                            21f,
-                            bold = true,
-                        )
-                    )
-                    rows.addView(
-                        MobileUi.text(
-                            this,
-                            if (filtered) "Nothing matches the search and filters you chose."
-                            else "Add your first login, note or other important detail.",
-                            15f,
-                            muted = true,
-                        )
-                    )
-                    if (filtered)
-                        rows.addView(
-                            MobileUi.button(this, "Clear all filters") {
-                                searchText = ""
-                                selectedKind = null
-                                selectedTag = null
-                                favoritesOnly = false
-                                items()
-                            }
-                        )
-                }
-                addRows(entries, 0, version)
-                // Returning from an item keeps your place in the list.
-                listScroll?.let(::restoreScroll)
-                listScroll = null
             }
+            fetch(0, null)
         }
         fun drawChips() {
             chips.removeAllViews()
@@ -965,7 +1083,7 @@ open class MainActivity : ManagementActivity() {
                             android.widget.LinearLayout.LayoutParams(-2, -2).apply {
                                 marginEnd = MobileUi.dp(this@MainActivity, 8)
                             }
-                    }
+                    },
             )
             for ((title, kind) in options) chips.addView(
                 MobileUi.chip(this, title, selectedKind == kind) {
@@ -985,7 +1103,7 @@ open class MainActivity : ManagementActivity() {
                             android.widget.LinearLayout.LayoutParams(-2, -2).apply {
                                 marginEnd = MobileUi.dp(this@MainActivity, 8)
                             }
-                    }
+                    },
             )
         }
         drawChips()
@@ -999,14 +1117,22 @@ open class MainActivity : ManagementActivity() {
                 ) {}
 
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    queryVersion++
+                    listScroll = null
                     pendingSearch?.let(ui::removeCallbacks)
+                    val delay =
+                        SearchTiming.delayMillis(
+                            s?.toString().orEmpty(),
+                            vaultSize,
+                            lastNativeMillis,
+                        )
                     pendingSearch =
                         Runnable { if (rows.parent === layout) load() }
-                            .also { ui.postDelayed(it, 220) }
+                            .also { ui.postDelayed(it, delay) }
                 }
 
                 override fun afterTextChanged(s: android.text.Editable?) {}
-            }
+            },
         )
         search.setOnEditorActionListener { _, action, _ ->
             if (action == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
@@ -1017,11 +1143,6 @@ open class MainActivity : ManagementActivity() {
                 true
             } else false
         }
-        // A filtered first load cannot list every tag, so read them separately.
-        if (searchText.isNotBlank() || selectedKind != null || selectedTag != null || favoritesOnly)
-            task({ Vault.commandJson(VaultCommands.search(sort = "name")).getJSONArray("items") }) {
-                if (tagFilter.parent === layout) drawTags(it)
-            }
         load()
     }
 

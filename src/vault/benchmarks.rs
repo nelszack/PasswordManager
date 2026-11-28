@@ -60,6 +60,7 @@ fn performance_benchmarks() {
         );
         let id = ItemId::from_public(size.div_ceil(2)).unwrap();
         let mut staged = VaultData {
+            name_order: query::CachedNameOrder::default(),
             items: BTreeMap::from([(id, vault.data.items[&id].clone())]),
             vault_id: vault.data.vault_id,
             next_item_id: vault.data.next_item_id,
@@ -534,6 +535,205 @@ fn notes_search_paired_benchmarks() {
                         |_| vault.management_list(black_box(query.clone())).unwrap(),
                     );
                 }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "opt-in list optimization comparison"]
+fn list_pipeline_benchmarks() {
+    let config = Config::read();
+    for &size in &config.sizes {
+        let mut vault = fixture(size);
+        for (id, item) in &mut vault.data.items {
+            item.entry.name = format!("École account {:06}", id.0 * 7919 % size as u64);
+            item.metadata.kind = if id.0 % 10 == 0 {
+                ItemKind::SecureNote
+            } else {
+                ItemKind::Login
+            };
+            item.metadata.favorite = id.0 % 10 == 0;
+            item.metadata.tags = vec![if id.0 % 10 == 0 { "Work" } else { "Home" }.into()];
+        }
+        let cases = [
+            ("unfiltered_id", SearchFilter::default()),
+            (
+                "kind_query",
+                SearchFilter {
+                    query: Some("missing-account".into()),
+                    list: ListOptions {
+                        kind: Some(ItemKind::SecureNote),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "tag_query",
+                SearchFilter {
+                    query: Some("missing-account".into()),
+                    list: ListOptions {
+                        tags: vec!["work".into()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "favorite_query",
+                SearchFilter {
+                    query: Some("missing-account".into()),
+                    list: ListOptions {
+                        favorite: Some(true),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "name_order",
+                SearchFilter {
+                    list: ListOptions {
+                        sort: SortField::Name,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "name_page",
+                SearchFilter {
+                    list: ListOptions {
+                        sort: SortField::Name,
+                        limit: Some(50),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        ];
+        let mut cases = Vec::from(cases);
+        cases.push((
+            "name_page_facets",
+            SearchFilter {
+                list: ListOptions {
+                    sort: SortField::Name,
+                    limit: Some(50),
+                    include_facets: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ));
+        for (name, filter) in cases {
+            let before = vault
+                .management_list_list_reference(filter.clone())
+                .unwrap();
+            let after = vault.management_list(filter.clone()).unwrap();
+            assert_eq!(before.total, after.total);
+            let expected: Vec<_> = before
+                .items
+                .iter()
+                .take(filter.list.limit.unwrap_or(usize::MAX))
+                .map(|i| i.id)
+                .collect();
+            assert_eq!(
+                expected,
+                after.items.iter().map(|i| i.id).collect::<Vec<_>>()
+            );
+            for (round, previous) in [(1, true), (1, false), (2, false), (2, true)] {
+                let label = format!(
+                    "{}/{name}/{round}",
+                    if previous { "previous" } else { "current" }
+                );
+                if previous {
+                    config.measure(
+                        "list",
+                        &label,
+                        size,
+                        || (),
+                        |_| {
+                            vault
+                                .management_list_list_reference(black_box(filter.clone()))
+                                .unwrap()
+                        },
+                    );
+                    config.measure(
+                        "wire",
+                        &label,
+                        size,
+                        || (),
+                        |_| {
+                            serde_json::to_vec(
+                                &vault
+                                    .management_list_list_reference(black_box(filter.clone()))
+                                    .unwrap(),
+                            )
+                            .unwrap()
+                        },
+                    );
+                } else {
+                    config.measure(
+                        "list",
+                        &label,
+                        size,
+                        || (),
+                        |_| vault.management_list(black_box(filter.clone())).unwrap(),
+                    );
+                    config.measure(
+                        "wire",
+                        &label,
+                        size,
+                        || (),
+                        |_| {
+                            serde_json::to_vec(
+                                &vault.management_list(black_box(filter.clone())).unwrap(),
+                            )
+                            .unwrap()
+                        },
+                    );
+                }
+            }
+            if name == "name_page" || name == "name_page_facets" {
+                println!(
+                    "PAYLOAD {}",
+                    serde_json::json!({ "size": size, "case": name, "previous_bytes": serde_json::to_vec(&before).unwrap().len(), "current_bytes": serde_json::to_vec(&after).unwrap().len() })
+                );
+            }
+        }
+        let filter = SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                limit: Some(50),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (round, previous) in [(1, true), (1, false), (2, false), (2, true)] {
+            let label = format!(
+                "{}/cold_name_page/{round}",
+                if previous { "previous" } else { "current" }
+            );
+            if previous {
+                config.measure(
+                    "list",
+                    &label,
+                    size,
+                    || vault.clone(),
+                    |v| {
+                        v.management_list_list_reference(black_box(filter.clone()))
+                            .unwrap()
+                    },
+                );
+            } else {
+                config.measure(
+                    "list",
+                    &label,
+                    size,
+                    || vault.clone(),
+                    |v| v.management_list(black_box(filter.clone())).unwrap(),
+                );
             }
         }
     }

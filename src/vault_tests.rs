@@ -1865,3 +1865,212 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn paged_lists_preserve_totals_order_and_invalidate_cached_names() {
+    let mut vault = Vault::from_entries(
+        (1..=300)
+            .map(|id| entry(id, &format!("Group {}", id % 7), "synthetic"))
+            .collect(),
+        None,
+    );
+    for (id, item) in &mut vault.data.items {
+        item.metadata.favorite = id.0 % 5 != 0;
+        item.metadata.tags = vec![if id.0 % 2 == 0 { "Work" } else { "Home" }.into()];
+    }
+    for descending in [false, true] {
+        for favorite in [None, Some(true), Some(false)] {
+            let filter = SearchFilter {
+                list: ListOptions {
+                    sort: SortField::Name,
+                    descending,
+                    favorite,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let reference = vault
+                .management_list_list_reference(filter.clone())
+                .unwrap();
+            let mut ids = Vec::new();
+            for offset in (0..reference.total).step_by(37) {
+                let mut page_filter = filter.clone();
+                page_filter.list.offset = offset;
+                page_filter.list.limit = Some(37);
+                let page = vault.management_list(page_filter).unwrap();
+                assert_eq!(page.total, reference.total);
+                assert_eq!(page.revision, vault.data.revision);
+                assert!(page.items.len() <= 37);
+                ids.extend(page.items.iter().map(|item| item.id));
+            }
+            assert_eq!(
+                ids,
+                reference
+                    .items
+                    .iter()
+                    .map(|item| item.id)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    assert!(vault.data.name_order.0.get().is_some());
+    let mut key = VaultCredentials::default();
+    let mut change = update(1, "changed-synthetic");
+    change.entry.update.name = Some("AAA first".into());
+    vault
+        .update_typed_entry_with_limit(change, &mut key, 10)
+        .unwrap();
+    assert!(vault.data.name_order.0.get().is_none());
+    let page = vault
+        .management_list(SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                limit: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.items[0].id, 1);
+    for limit in [0, 1001] {
+        assert!(
+            vault
+                .management_list(SearchFilter {
+                    list: ListOptions {
+                        limit: Some(limit),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
+    let page = vault
+        .management_list(SearchFilter {
+            list: ListOptions {
+                offset: usize::MAX,
+                limit: Some(50),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.total, 300);
+    assert!(page.items.is_empty());
+    vault.zeroize();
+    assert!(vault.data.name_order.0.get().is_none());
+}
+
+#[test]
+fn early_metadata_filters_match_prior_search_and_skip_unneeded_indexes() {
+    let mut vault = memory();
+    vault.item_mut(1).unwrap().metadata.favorite = true;
+    for query in [None, Some("private note"), Some("secret"), Some("")] {
+        for favorite in [None, Some(true), Some(false)] {
+            for kind in [None, Some(ItemKind::Login), Some(ItemKind::SecureNote)] {
+                let filter = SearchFilter {
+                    query: query.map(Into::into),
+                    list: ListOptions {
+                        favorite,
+                        kind,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                assert_eq!(
+                    serde_json::to_value(vault.management_list(filter.clone()).unwrap()).unwrap(),
+                    serde_json::to_value(vault.management_list_list_reference(filter).unwrap())
+                        .unwrap()
+                );
+            }
+        }
+    }
+    let fresh = memory();
+    assert!(fresh.item(1).unwrap().search.0.get().is_none());
+    let page = fresh
+        .management_list(SearchFilter {
+            query: Some("private note".into()),
+            list: ListOptions {
+                kind: Some(ItemKind::SecureNote),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.total, 0);
+    assert!(fresh.item(1).unwrap().search.0.get().is_none());
+}
+
+#[test]
+fn page_facets_include_global_navigation_without_leaking_private_fields() {
+    let mut vault = memory();
+    vault.item_mut(1).unwrap().metadata.tags = vec!["Work".into()];
+    vault.item_mut(2).unwrap().metadata.tags = vec!["Elsewhere".into()];
+    let page = vault
+        .management_list(SearchFilter {
+            query: Some("no matches here".into()),
+            list: ListOptions {
+                limit: Some(1),
+                include_facets: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.total, 0);
+    assert!(page.items.is_empty());
+    let facets = page.facets.unwrap();
+    assert_eq!(facets.total, 2);
+    assert_eq!(facets.tags, ["Elsewhere", "Work"]);
+    let serialized = serde_json::to_string(&facets).unwrap();
+    assert!(!serialized.contains("secret"));
+    assert!(
+        vault
+            .management_list(SearchFilter::default())
+            .unwrap()
+            .facets
+            .is_none()
+    );
+}
+
+#[test]
+fn selective_name_search_does_not_build_a_whole_vault_order() {
+    let vault = Vault::from_entries(
+        (1..=1000)
+            .map(|id| {
+                entry(
+                    id,
+                    if id <= 200 { "Selected" } else { "Other" },
+                    "synthetic",
+                )
+            })
+            .collect(),
+        None,
+    );
+    let filter = SearchFilter {
+        name: Some("selected".into()),
+        list: ListOptions {
+            sort: SortField::Name,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let page = vault.management_list(filter.clone()).unwrap();
+    assert_eq!(page.total, 200);
+    assert!(vault.data.name_order.0.get().is_none());
+    let all = vault
+        .management_list(SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all.total, 1000);
+    assert!(vault.data.name_order.0.get().is_some());
+    assert_eq!(
+        serde_json::to_value(page).unwrap(),
+        serde_json::to_value(vault.management_list(filter).unwrap()).unwrap()
+    );
+}
