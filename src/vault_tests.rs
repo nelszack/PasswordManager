@@ -2074,3 +2074,268 @@ fn selective_name_search_does_not_build_a_whole_vault_order() {
         serde_json::to_value(vault.management_list(filter).unwrap()).unwrap()
     );
 }
+
+#[test]
+fn result_cursors_page_without_repeating_queries_and_never_cross_vaults() {
+    let mut vault = Vault::from_entries(
+        (1..=120)
+            .map(|id| entry(id, &format!("Account {id:03}"), "synthetic"))
+            .collect(),
+        None,
+    );
+    let first = vault
+        .management_list(SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                limit: Some(50),
+                cache_results: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let token = first.cursor.unwrap();
+    let continuation = |token: &str, offset| SearchFilter {
+        list: ListOptions {
+            cursor: Some(token.into()),
+            limit: Some(50),
+            offset,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let next = vault.management_list(continuation(&token, 50)).unwrap();
+    assert_eq!(next.items[0].id, 51);
+    assert_eq!(next.total, 120);
+    let other = memory();
+    assert!(other.management_list(continuation(&token, 0)).is_err());
+    let mut wrong = continuation(&token, 0);
+    wrong.query = Some("different".into());
+    assert!(vault.management_list(wrong).is_err());
+    vault
+        .bulk_edit(
+            vec![1],
+            first.revision,
+            crate::types::BulkAction::Trash,
+            &mut key(42),
+        )
+        .unwrap();
+    assert!(vault.management_list(continuation(&token, 50)).is_err());
+    let refreshed = vault.refresh_list(&token, 50).unwrap().unwrap();
+    assert_eq!(refreshed.order, (2..=51).collect::<Vec<_>>());
+    assert_eq!(
+        refreshed.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+        [51]
+    );
+    assert_eq!(refreshed.total, 119);
+    assert_eq!(
+        vault
+            .management_list(continuation(&refreshed.cursor, 50))
+            .unwrap()
+            .items[0]
+            .id,
+        52
+    );
+    vault.zeroize();
+    assert!(vault.refresh_list(&refreshed.cursor, 50).unwrap().is_none());
+}
+
+#[test]
+fn incremental_list_refresh_matches_full_sort_after_name_edits() {
+    for descending in [false, true] {
+        let mut vault = Vault::from_entries(
+            (1..=200)
+                .map(|id| entry(id, &format!("Group {}", id % 7), "synthetic"))
+                .collect(),
+            None,
+        );
+        let filter = SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                descending,
+                limit: Some(50),
+                cache_results: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let page = vault.management_list(filter.clone()).unwrap();
+        let token = page.cursor.unwrap();
+        let empty = vault.refresh_list(&token, 50).unwrap().unwrap();
+        assert!(empty.items.is_empty());
+        let mut change = update(100, "synthetic");
+        change.entry.update.name = Some("AAA new title".into());
+        vault
+            .update_typed_entry_with_limit(change, &mut key(42), 10)
+            .unwrap();
+        let delta = vault.refresh_list(&token, 50).unwrap().unwrap();
+        let full = vault.management_list(filter).unwrap();
+        let mut known: HashMap<_, _> = page.items.into_iter().map(|item| (item.id, item)).collect();
+        for item in delta.items {
+            known.insert(item.id, item);
+        }
+        let patched: Vec<_> = delta
+            .order
+            .into_iter()
+            .map(|id| known.remove(&id).unwrap())
+            .collect();
+        assert_eq!(
+            serde_json::to_value(patched).unwrap(),
+            serde_json::to_value(full.items).unwrap()
+        );
+        // More than one intervening write must conservatively fall back.
+        vault
+            .bulk_edit(
+                vec![2],
+                vault.data.revision,
+                crate::types::BulkAction::Trash,
+                &mut key(42),
+            )
+            .unwrap();
+        assert!(vault.refresh_list(&token, 50).unwrap().is_none());
+    }
+}
+
+#[test]
+fn result_cache_eviction_and_filtered_refresh_are_conservative() {
+    let vault = memory();
+    let filter = || SearchFilter {
+        list: ListOptions {
+            limit: Some(1),
+            cache_results: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let token = vault.management_list(filter()).unwrap().cursor.unwrap();
+    for _ in 0..4 {
+        vault.management_list(filter()).unwrap();
+    }
+    assert!(vault.refresh_list(&token, 1).unwrap().is_none());
+    let filtered = vault
+        .management_list(SearchFilter {
+            query: Some("first".into()),
+            ..filter()
+        })
+        .unwrap();
+    assert!(
+        vault
+            .refresh_list(filtered.cursor.as_ref().unwrap(), 1)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn bulk_edits_are_atomic_and_reject_stale_or_invalid_selections() {
+    use crate::types::BulkAction;
+    let mut vault = memory();
+    let before = vault.clone();
+    assert!(
+        vault
+            .bulk_edit(vec![1, 99], 0, BulkAction::Trash, &mut key(42))
+            .is_err()
+    );
+    assert!(
+        vault
+            .bulk_edit(vec![1, 1], 0, BulkAction::Trash, &mut key(42))
+            .is_err()
+    );
+    assert_eq!(vault, before);
+    vault
+        .bulk_edit(
+            vec![1, 2],
+            0,
+            BulkAction::AddTags {
+                tags: vec![" Work ".into()],
+            },
+            &mut key(42),
+        )
+        .unwrap();
+    assert_eq!(vault.data.revision, 1);
+    assert_eq!(vault.item(1).unwrap().metadata.tags, ["Work"]);
+    assert_eq!(vault.item(2).unwrap().metadata.tags, ["Work"]);
+    assert!(
+        vault
+            .bulk_edit(vec![1, 2], 0, BulkAction::Trash, &mut key(42))
+            .is_err()
+    );
+    vault
+        .bulk_edit(vec![1, 2], 1, BulkAction::Trash, &mut key(42))
+        .unwrap();
+    assert_eq!(vault.data.revision, 2);
+    assert_eq!(vault.active_items().count(), 0);
+
+    let mut vault = memory();
+    vault.item_mut(2).unwrap().metadata.tags = (0..item_rules::MAX_TAGS)
+        .map(|i| format!("tag-{i}"))
+        .collect();
+    let before = vault.clone();
+    assert!(
+        vault
+            .bulk_edit(
+                vec![1, 2],
+                0,
+                BulkAction::AddTags {
+                    tags: vec!["new".into()]
+                },
+                &mut key(42)
+            )
+            .is_err()
+    );
+    assert_eq!(vault, before);
+}
+
+#[test]
+fn bulk_commit_failures_preserve_all_or_commit_all_and_invalidate_cursors() {
+    use crate::types::BulkAction;
+    for fault in [1, 2] {
+        let (_dir, mut vault, mut key) = persisted();
+        let ids: Vec<_> = vault
+            .data
+            .items
+            .keys()
+            .map(|id| id.public().unwrap())
+            .collect();
+        let before = vault.data.clone();
+        let page = vault
+            .management_list(SearchFilter {
+                list: ListOptions {
+                    limit: Some(50),
+                    cache_results: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let error = persistence::with_write_fault(fault, || {
+            vault.bulk_edit(
+                ids.clone(),
+                vault.vault_revision(),
+                BulkAction::Trash,
+                &mut key,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(error.committed(), fault == 2);
+        if fault == 1 {
+            assert_eq!(vault.data, before);
+        } else {
+            assert_eq!(vault.vault_revision(), before.revision + 1);
+            assert!(ids.iter().all(|id| !vault.item(*id).unwrap().active()));
+            assert_eq!(reopen(&vault).data, vault.data);
+            assert!(
+                vault
+                    .management_list(SearchFilter {
+                        list: ListOptions {
+                            cursor: page.cursor,
+                            limit: Some(50),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .is_err()
+            );
+        }
+    }
+}

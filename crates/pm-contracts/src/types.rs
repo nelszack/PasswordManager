@@ -93,6 +93,10 @@ impl Zeroize for ServerCommand {
                 name.zeroize();
             }
             Self::Update(update) => update.zeroize(),
+            Self::Bulk {
+                action: BulkAction::AddTags { tags },
+                ..
+            } => tags.zeroize(),
             Self::New(key) | Self::Rekey(key) => key.zeroize(),
             Self::Backup(request) | Self::RestoreBackup(request) => request.zeroize(),
             Self::Import(request) => request.zeroize(),
@@ -154,6 +158,12 @@ pub enum ServerCommand {
     },
     GetSecret(Target),
     Delete(Target),
+    /// Apply a selection atomically against the displayed vault revision.
+    Bulk {
+        ids: Vec<usize>,
+        base_revision: u64,
+        action: BulkAction,
+    },
     History(Target),
     RestorePassword {
         target: Target,
@@ -193,6 +203,11 @@ pub enum ServerCommand {
         copy_timeout: Option<u8>,
     },
     List(SearchFilter),
+    /// Refresh a previously unfiltered list using its session-bound cursor.
+    RefreshList {
+        cursor: String,
+        loaded: usize,
+    },
     ManagementItem {
         id: usize,
         reveal: bool,
@@ -288,6 +303,7 @@ impl ServerCommand {
                 | Self::BrowserPasskeys { .. }
                 | Self::BrowserPasskeyGet { .. }
                 | Self::List(_)
+                | Self::RefreshList { .. }
                 | Self::ManagementItem { .. }
                 | Self::GetSecret(_)
                 | Self::OperationStatus(_)
@@ -576,8 +592,21 @@ pub enum SortField {
     PasswordAge,
 }
 
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BulkAction {
+    AddTags { tags: Vec<String> },
+    Trash,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct ListOptions {
+    /// Session-bound ordered result set, returned by an initial cached page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Retain only the matching IDs for subsequent pages (bounded, in-memory).
+    #[serde(default)]
+    pub cache_results: bool,
     /// Skip this many matches after filtering and sorting.
     #[serde(default)]
     pub offset: usize,

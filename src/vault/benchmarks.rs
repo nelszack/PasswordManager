@@ -61,6 +61,7 @@ fn performance_benchmarks() {
         let id = ItemId::from_public(size.div_ceil(2)).unwrap();
         let mut staged = VaultData {
             name_order: query::CachedNameOrder::default(),
+            list_results: list_cache::CachedResults::default(),
             items: BTreeMap::from([(id, vault.data.items[&id].clone())]),
             vault_id: vault.data.vault_id,
             next_item_id: vault.data.next_item_id,
@@ -735,6 +736,233 @@ fn list_pipeline_benchmarks() {
                     |v| v.management_list(black_box(filter.clone())).unwrap(),
                 );
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "opt-in cursor, incremental refresh and durable bulk comparison"]
+fn cursor_bulk_benchmarks() {
+    use crate::types::BulkAction;
+    let config = Config::read();
+    for &size in &config.sizes {
+        let vault = fixture(size);
+        let first = SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                limit: Some(50),
+                cache_results: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let page = vault.management_list(first.clone()).unwrap();
+        let token = page.cursor.unwrap();
+        let offsets: Vec<_> = (50..size).step_by(50).take(19).collect();
+        for (round, cached) in [(1, false), (1, true), (2, true), (2, false)] {
+            config.measure(
+                "cursor",
+                &format!("{}/{round}", if cached { "cached" } else { "scan" }),
+                size,
+                || (),
+                |_| {
+                    let mut bytes = 0;
+                    for &offset in &offsets {
+                        let filter = if cached {
+                            SearchFilter {
+                                list: ListOptions {
+                                    cursor: Some(token.clone()),
+                                    offset,
+                                    limit: Some(50),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }
+                        } else {
+                            SearchFilter {
+                                list: ListOptions {
+                                    sort: SortField::Name,
+                                    offset,
+                                    limit: Some(50),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }
+                        };
+                        let page = vault.management_list(filter).unwrap();
+                        assert_eq!(page.items.len(), (size - offset).min(50));
+                        bytes += serde_json::to_vec(&page).unwrap().len();
+                    }
+                    black_box(bytes)
+                },
+            );
+        }
+        for (round, delta) in [(1, false), (1, true), (2, true), (2, false)] {
+            config.measure(
+                "refresh",
+                &format!("{}/{round}", if delta { "delta" } else { "full" }),
+                size,
+                || {
+                    let mut value = vault.clone();
+                    let mut filter = first.clone();
+                    filter.list.limit = Some(size.min(1000));
+                    let token = value.management_list(filter).unwrap().cursor.unwrap();
+                    value
+                        .update_typed_entry_with_limit(
+                            TypedUpdate::from(EntryUpdate {
+                                target: Target::Id(1),
+                                update: EntryChanges {
+                                    name: Some("A renamed synthetic account".into()),
+                                    ..Default::default()
+                                },
+                                password: None,
+                            }),
+                            &mut VaultCredentials::default(),
+                            0,
+                        )
+                        .unwrap();
+                    (value, token)
+                },
+                |(value, token)| {
+                    if delta {
+                        serde_json::to_vec(
+                            &value.refresh_list(token, size.min(1000)).unwrap().unwrap(),
+                        )
+                        .unwrap()
+                    } else {
+                        serde_json::to_vec(
+                            &value
+                                .management_list(SearchFilter {
+                                    list: ListOptions {
+                                        sort: SortField::Name,
+                                        limit: Some(size.min(1000)),
+                                        include_facets: true,
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                })
+                                .unwrap(),
+                        )
+                        .unwrap()
+                    }
+                },
+            );
+        }
+        let selected: Vec<_> = (1..=size.min(20)).collect();
+        let durable = || {
+            let dir = tempfile::tempdir().unwrap();
+            let mut value = vault.clone();
+            value.store = VaultStore::File {
+                directory: dir.path().into(),
+                filename: "cursor-bulk-benchmark.enc".into(),
+            };
+            let mut key = VaultCredentials::Session {
+                encryption_key: [42; 32],
+                salt: [7; 16],
+                kdf: 1,
+                memory_kib: 8192,
+                iterations: 1,
+                parallelism: 1,
+            };
+            write_vault(&value, &mut key).unwrap();
+            (dir, value, key)
+        };
+        for action in ["tags", "trash"] {
+            for (round, bulk) in [(1, false), (1, true), (2, true), (2, false)] {
+                config.measure(
+                    "bulk",
+                    &format!(
+                        "{action}/{}/{round}",
+                        if bulk { "bulk" } else { "individual" }
+                    ),
+                    size,
+                    durable,
+                    |(_, value, key)| {
+                        if bulk {
+                            value
+                                .bulk_edit(
+                                    selected.clone(),
+                                    value.vault_revision(),
+                                    if action == "tags" {
+                                        BulkAction::AddTags {
+                                            tags: vec!["Bench".into()],
+                                        }
+                                    } else {
+                                        BulkAction::Trash
+                                    },
+                                    key,
+                                )
+                                .unwrap();
+                        } else {
+                            for &id in &selected {
+                                if action == "tags" {
+                                    value
+                                        .update_typed_entry_with_limit(
+                                            TypedUpdate {
+                                                entry: EntryUpdate {
+                                                    target: Target::Id(id),
+                                                    update: EntryChanges::default(),
+                                                    password: None,
+                                                },
+                                                kind: None,
+                                                add_url: vec![],
+                                                remove_url: vec![],
+                                                clear_urls: false,
+                                                set_fields: vec![],
+                                                remove_fields: vec![],
+                                                clear_fields: false,
+                                                clear_tags: false,
+                                                add_tags: vec!["Bench".into()],
+                                                remove_tags: vec![],
+                                                favorite: None,
+                                            },
+                                            key,
+                                            0,
+                                        )
+                                        .unwrap();
+                                } else {
+                                    value.delete_entry(Target::Id(id), key).unwrap();
+                                }
+                            }
+                        }
+                        black_box(value.vault_revision())
+                    },
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "opt-in initial cursor setup overhead"]
+fn cursor_setup_benchmarks() {
+    let config = Config::read();
+    for &size in &config.sizes {
+        let vault = fixture(size);
+        for (round, cached) in [(1, false), (1, true), (2, true), (2, false)] {
+            config.measure(
+                "cursor_setup",
+                &format!("{}/{round}", if cached { "cached" } else { "scan" }),
+                size,
+                || vault.clone(),
+                |value| {
+                    serde_json::to_vec(
+                        &value
+                            .management_list(SearchFilter {
+                                list: ListOptions {
+                                    sort: SortField::Name,
+                                    limit: Some(50),
+                                    include_facets: true,
+                                    cache_results: cached,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            })
+                            .unwrap(),
+                    )
+                    .unwrap()
+                },
+            );
         }
     }
 }

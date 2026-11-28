@@ -56,6 +56,7 @@ impl Vault {
         let total = items.len();
         let items = items.into_iter().map(|item| self.summary(item)).collect();
         Ok(ItemPage {
+            cursor: None,
             items,
             total,
             revision: self.data.revision,

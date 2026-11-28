@@ -22,6 +22,8 @@ internal class MobileScaffold(
             isFillViewport = false
             clipToPadding = false
         }
+    private val body = FrameLayout(activity)
+    private var virtualBody: View? = null
     private val root =
         LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -122,7 +124,6 @@ internal class MobileScaffold(
         content.setPadding(dp(20), dp(12), dp(20), dp(28))
         content.isFocusableInTouchMode = true
         scroll.addView(content, ViewGroup.LayoutParams(-1, -2))
-        val body = android.widget.FrameLayout(activity)
         body.addView(scroll, android.widget.FrameLayout.LayoutParams(-1, -1))
         body.addView(
             fab,
@@ -156,6 +157,15 @@ internal class MobileScaffold(
         ViewCompat.requestApplyInsets(root)
     }
 
+    /** Mount a real virtual list directly in the body, outside the ScrollView. */
+    fun mountVirtual(view: View) {
+        virtualBody?.let(body::removeView)
+        (view.parent as? ViewGroup)?.removeView(view)
+        scroll.visibility = View.GONE
+        body.addView(view, 0, FrameLayout.LayoutParams(-1, -1))
+        virtualBody = view
+    }
+
     /** Pins [view] above the scrolling content until the next page. */
     fun pinHeader(view: View) {
         (view.parent as? ViewGroup)?.removeView(view)
@@ -174,6 +184,9 @@ internal class MobileScaffold(
     }
 
     private fun resetPageChrome() {
+        virtualBody?.let(body::removeView)
+        virtualBody = null
+        scroll.visibility = View.VISIBLE
         barActions.removeAllViews()
         header.removeAllViews()
         header.visibility = View.GONE

@@ -1810,3 +1810,86 @@ async fn locking_ends_a_waiting_passkey_confirmation() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn reads_preserve_incremental_list_changes_without_replaying_mutation_deltas() {
+    let state = test_connection_state();
+    let vault = Vault::from_entries(
+        vec![VaultEntry {
+            id: 1,
+            name: "Synthetic".into(),
+            password: "Synthetic".into(),
+            ..Default::default()
+        }],
+        None,
+    );
+    let worker = test_worker(session(vault), &state);
+    let page = worker
+        .execute(
+            state.clone(),
+            RequestEnvelope::new(ServerCommand::List(SearchFilter {
+                list: ListOptions {
+                    limit: Some(50),
+                    cache_results: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+        )
+        .await
+        .reply
+        .unwrap();
+    let ResponsePayload::ItemPage(page) = page.payload else {
+        panic!("expected list")
+    };
+    let response = worker
+        .execute(
+            state.clone(),
+            RequestEnvelope::new(ServerCommand::Bulk {
+                ids: vec![1],
+                base_revision: page.revision,
+                action: BulkAction::AddTags {
+                    tags: vec!["Synthetic".into()],
+                },
+            }),
+        )
+        .await
+        .reply
+        .unwrap();
+    assert_eq!(response.code, ResponseCode::Success as i32);
+    assert!(response.changes.is_some());
+    for command in [
+        ServerCommand::Status,
+        ServerCommand::ManagementItem {
+            id: 1,
+            reveal: false,
+        },
+    ] {
+        let response = worker
+            .execute(state.clone(), RequestEnvelope::new(command))
+            .await
+            .reply
+            .unwrap();
+        assert!(
+            response.changes.is_none(),
+            "reads must not replay the previous mutation"
+        );
+    }
+    let response = worker
+        .execute(
+            state,
+            RequestEnvelope::new(ServerCommand::RefreshList {
+                cursor: page.cursor.unwrap(),
+                loaded: 50,
+            }),
+        )
+        .await
+        .reply
+        .unwrap();
+    let ResponsePayload::ListRefresh(Some(delta)) = response.payload else {
+        panic!("expected list delta")
+    };
+    assert_eq!(delta.revision, page.revision + 1);
+    assert_eq!(delta.items.len(), 1);
+    assert_eq!(delta.items[0].tags, ["Synthetic"]);
+}

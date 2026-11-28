@@ -107,7 +107,8 @@ internal object MobileUi {
 
     /** A Material text button, for low-emphasis actions such as the app bar's Lock. */
     fun textButton(context: Context, title: String, action: () -> Unit): Button =
-        com.google.android.material.button.MaterialButton(
+        com.google.android.material.button
+            .MaterialButton(
                 context,
                 null,
                 com.google.android.material.R.attr.borderlessButtonStyle,
@@ -140,57 +141,65 @@ internal object MobileUi {
         subtitle: String,
         badge: String = "",
         action: () -> Unit,
-    ): Button =
-        Button(context).apply {
-            isAllCaps = false
-            textSize = 15f
-            stateListAnimator = null
-            setPadding(dp(context, 18), dp(context, 12), dp(context, 18), dp(context, 12))
-            background = ripple(context)
-            setTextColor(color(context, R.color.pm_text))
-            layoutParams = margins(context)
-            setOnClickListener { action() }
-            val value = if (subtitle.isBlank()) title else "$title\n$subtitle"
-            text =
-                SpannableString(value).apply {
+    ): Button = bindRow(Button(context), title, subtitle, badge, action)
+
+    /** Rebind a recycled row; callers replace accessibility/long-click actions separately. */
+    fun bindRow(
+        row: Button,
+        title: String,
+        subtitle: String,
+        badge: String = "",
+        action: () -> Unit,
+    ): Button = row.apply {
+        isAllCaps = false
+        textSize = 15f
+        stateListAnimator = null
+        setPadding(dp(context, 18), dp(context, 12), dp(context, 18), dp(context, 12))
+        background = ripple(context)
+        setTextColor(color(context, R.color.pm_text))
+        layoutParams = margins(context)
+        setOnClickListener { action() }
+        val value = if (subtitle.isBlank()) title else "$title\n$subtitle"
+        text =
+            SpannableString(value).apply {
+                setSpan(
+                    StyleSpan(Typeface.BOLD),
+                    0,
+                    title.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+                if (subtitle.isNotBlank()) {
                     setSpan(
-                        StyleSpan(Typeface.BOLD),
-                        0,
-                        title.length,
+                        RelativeSizeSpan(13f / 15f),
+                        title.length + 1,
+                        length,
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
-                    if (subtitle.isNotBlank()) {
-                        setSpan(
-                            RelativeSizeSpan(13f / 15f),
-                            title.length + 1,
-                            length,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                        )
-                        setSpan(
-                            ForegroundColorSpan(color(context, R.color.pm_muted)),
-                            title.length + 1,
-                            length,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                        )
-                    }
+                    setSpan(
+                        ForegroundColorSpan(color(context, R.color.pm_muted)),
+                        title.length + 1,
+                        length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
                 }
-            tag = title
-            gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            minHeight = dp(context, 76)
-            minimumHeight = dp(context, 76)
-            setLineSpacing(dp(context, 4).toFloat(), 1f)
-            val chevron =
-                ContextCompat.getDrawable(context, R.drawable.pm_chevron)?.apply {
-                    setBounds(0, 0, dp(context, 20), dp(context, 20))
-                }
-            val icon =
-                if (badge.isBlank()) null
-                else
-                    Badge(context, badge, ICONS[badge]?.let { ContextCompat.getDrawable(context, it) })
-                        .apply { setBounds(0, 0, dp(context, 40), dp(context, 40)) }
-            setCompoundDrawablesRelative(icon, null, chevron, null)
-            compoundDrawablePadding = dp(context, 12)
-        }
+            }
+        tag = title
+        gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        minHeight = dp(context, 76)
+        minimumHeight = dp(context, 76)
+        setLineSpacing(dp(context, 4).toFloat(), 1f)
+        val chevron =
+            ContextCompat.getDrawable(context, R.drawable.pm_chevron)?.apply {
+                setBounds(0, 0, dp(context, 20), dp(context, 20))
+            }
+        val icon =
+            if (badge.isBlank()) null
+            else
+                Badge(context, badge, ICONS[badge]?.let { ContextCompat.getDrawable(context, it) })
+                    .apply { setBounds(0, 0, dp(context, 40), dp(context, 40)) }
+        setCompoundDrawablesRelative(icon, null, chevron, null)
+        compoundDrawablePadding = dp(context, 12)
+    }
 
     /** A Material outlined text field; secret fields get a show/hide toggle. */
     fun field(
@@ -201,7 +210,8 @@ internal object MobileUi {
         secret: Boolean,
     ): EditText {
         val box =
-            com.google.android.material.textfield.TextInputLayout(
+            com.google.android.material.textfield
+                .TextInputLayout(
                     context,
                     null,
                     com.google.android.material.R.attr.textInputOutlinedStyle,
@@ -217,7 +227,8 @@ internal object MobileUi {
                     )
                     if (secret)
                         endIconMode =
-                            com.google.android.material.textfield.TextInputLayout.END_ICON_PASSWORD_TOGGLE
+                            com.google.android.material.textfield.TextInputLayout
+                                .END_ICON_PASSWORD_TOGGLE
                     layoutParams = margins(context, 16)
                 }
         val input =
@@ -261,8 +272,8 @@ internal object MobileUi {
             .atZoneSameInstant(java.time.ZoneId.systemDefault())
             .format(
                 java.time.format.DateTimeFormatter.ofLocalizedDateTime(
-                    java.time.format.FormatStyle.MEDIUM
-                )
+                    java.time.format.FormatStyle.MEDIUM,
+                ),
             )
     }
         .getOrDefault(value)

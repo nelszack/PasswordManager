@@ -104,6 +104,8 @@ abstract class ManagementActivity : VaultActivity() {
         if (::scaffold.isInitialized) scaffold.clear()
     }
 
+    internal fun mountVirtual(view: View) = scaffold.mountVirtual(view)
+
     /** Pins two actions below the page, such as Save and Cancel or bulk actions. */
     internal fun pinActions(first: View, second: View) = scaffold.pin(first, second)
 

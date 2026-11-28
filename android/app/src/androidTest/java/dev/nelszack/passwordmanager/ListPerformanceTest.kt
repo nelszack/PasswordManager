@@ -2,7 +2,6 @@ package dev.nelszack.passwordmanager
 
 import android.os.SystemClock
 import android.util.Log
-import android.widget.Button
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.json.JSONArray
 import org.json.JSONObject
@@ -46,62 +45,247 @@ class ListPerformanceTest {
     }
 
     @Test
-    fun pagesReuseRowsAndRestartWhenTheVaultChanges() {
+    fun virtualRowsPageRecycleAndRefreshAfterEdits() {
         vault.requireUnlocked()
         fixture(120)
         Vault.command(VaultCommands.addTags(120, listOf("Beyond first page")))
-        val page =
-            Vault.commandJson(VaultCommands.search(sort = "name", limit = 50, includeFacets = true))
-        assertEquals(120, page.getInt("total"))
-        assertEquals(50, page.getJSONArray("items").length())
-        assertTrue(
-            page
-                .getJSONObject("facets")
-                .getJSONArray("tags")
-                .toString()
-                .contains("Beyond first page"),
-        )
         val scenario = vault.launch(MobileRedesignFixtureActivity::class.java)
         val screen = SyntheticScreen(scenario, vault)
         screen.waitFor("120 items in your vault")
-        var original: Button? = null
+        lateinit var recycler: androidx.recyclerview.widget.RecyclerView
+        lateinit var adapter: androidx.recyclerview.widget.ConcatAdapter
+        var unchanged: JSONObject? = null
         scenario.onActivity { a ->
-            original =
-                screen.views(a.window.decorView).filterIsInstance<Button>().first {
-                    screen.matches(it, "Account 00001")
-                }
-        }
-        screen.input("Search your vault", "Account 00001")
-        screen.waitFor("1 item found")
-        scenario.onActivity { a ->
-            assertSame(
-                original,
-                screen.views(a.window.decorView).filterIsInstance<Button>().first {
-                    screen.matches(it, "Account 00001")
-                },
-            )
-        }
-        screen.input("Search your vault", "Account 00002")
-        screen.input("Search your vault", "Account 00003")
-        screen.waitFor("Account 00003")
-        screen.input("Search your vault", "")
-        screen.waitFor("120 items in your vault")
-        // Change the snapshot between pages. The old continuation must restart.
-        Vault.command(VaultCommands.delete(60))
-        screen.click("Show 50 more of 70")
-        screen.waitFor("119 items in your vault")
-        screen.click("Show 50 more of 69")
-        screen.waitFor("Account 00101")
-        scenario.onActivity { a ->
-            val names =
+            recycler =
                 screen
                     .views(a.window.decorView)
-                    .filterIsInstance<Button>()
-                    .map { it.text.toString().lineSequence().first() }
-                    .filter { it.startsWith("Account ") }
-            assertEquals(100, names.size)
-            assertEquals(names.size, names.toSet().size)
-            assertFalse(names.contains("Account 00060"))
+                    .filterIsInstance<androidx.recyclerview.widget.RecyclerView>()
+                    .single()
+            adapter = recycler.adapter as androidx.recyclerview.widget.ConcatAdapter
+            unchanged =
+                adapter.adapters.filterIsInstance<VaultRowsAdapter>().single().currentList.first()
+            assertTrue("Only visible rows are attached", recycler.childCount < 30)
+        }
+        screen.click("Account 00001")
+        screen.waitFor("Edit item")
+        Vault.command(VaultCommands.delete(2))
+        screen.back()
+        screen.waitFor("119 items in your vault")
+        scenario.onActivity { a ->
+            assertSame(
+                recycler,
+                screen
+                    .views(a.window.decorView)
+                    .filterIsInstance<androidx.recyclerview.widget.RecyclerView>()
+                    .single(),
+            )
+            assertSame(adapter, recycler.adapter)
+            val rows = adapter.adapters.filterIsInstance<VaultRowsAdapter>().single().currentList
+            assertEquals(50, rows.size)
+            assertSame(
+                "Unchanged summaries survive an incremental refresh",
+                unchanged,
+                rows.first(),
+            )
+            assertFalse(rows.any { it.getLong("id") == 2L })
+            assertEquals(51L, rows.last().getLong("id"))
+            recycler.scrollToPosition(45)
+        }
+        // Scrolling to the end requests the next cached page, without retaining 100 widgets.
+        val end = SystemClock.elapsedRealtime() + 15000
+        var loaded = 0
+        while (loaded < 100 && SystemClock.elapsedRealtime() < end) {
+            vault.drain()
+            scenario.onActivity {
+                loaded = adapter.adapters.filterIsInstance<VaultRowsAdapter>().single().itemCount
+                recycler.scrollBy(0, 600)
+                assertTrue(
+                    "Attached widgets must stay bounded while paging",
+                    recycler.childCount < 30,
+                )
+            }
+            Thread.sleep(50)
+        }
+        assertTrue("Expected second page", loaded >= 100)
+        scenario.onActivity {
+            val rows = adapter.adapters.filterIsInstance<VaultRowsAdapter>().single().currentList
+            assertEquals(rows.size, rows.map { it.getLong("id") }.toSet().size)
+            recycler.scrollToPosition(1)
+        }
+        screen.waitFor("Account 00001")
+        screen.input("Search your vault", "Account 00120")
+        screen.waitFor("1 item found")
+        screen.click("Account 00120")
+        screen.waitFor("Edit item")
+        screen.back()
+        screen.waitFor("1 item found")
+        // Filtered views use a fresh page after edits; they never patch against another filter.
+        Vault.command(VaultCommands.delete(120))
+        screen.click("Tools")
+        screen.click("Vault")
+        screen.waitFor("0 items found")
+    }
+
+    @Test
+    fun modelPatchesOnlyKnownRowsAndRejectsMixedSnapshots() {
+        fun entry(id: Long, revision: Long = 1) =
+            JSONObject().put("id", id).put("revision", revision)
+        val model = VaultListModel()
+        assertTrue(
+            model.page(
+                JSONObject()
+                    .put("revision", 1)
+                    .put("total", 3)
+                    .put("items", JSONArray().put(entry(1)).put(entry(2)))
+                    .put("cursor", "old"),
+                0,
+            ),
+        )
+        val unchanged = model.rows[0]
+        assertFalse(model.page(JSONObject().put("revision", 2).put("items", JSONArray()), 2))
+        assertTrue(
+            model.patch(
+                JSONObject()
+                    .put("revision", 2)
+                    .put("total", 3)
+                    .put("cursor", "new")
+                    .put("order", JSONArray(listOf(1, 3)))
+                    .put("items", JSONArray().put(entry(3))),
+            ),
+        )
+        assertSame(unchanged, model.rows[0])
+        assertEquals(listOf(1L, 3L), model.rows.map { it.getLong("id") })
+        assertFalse(
+            model.patch(JSONObject().put("order", JSONArray(listOf(99))).put("items", JSONArray())),
+        )
+        assertEquals(2, model.rows.size)
+    }
+
+    @Test
+    fun mobileBulkActionsCommitOnceAndKeepSelectionBoundToItsRevision() {
+        vault.requireUnlocked()
+        fixture(10)
+        val scenario = vault.launch(MobileRedesignFixtureActivity::class.java)
+        val screen = SyntheticScreen(scenario, vault)
+        fun dialog(): androidx.appcompat.app.AlertDialog {
+            var dialog: androidx.appcompat.app.AlertDialog? = null
+            scenario.onActivity { activity ->
+                @Suppress("UNCHECKED_CAST")
+                val dialogs =
+                    ManagementActivity::class
+                        .java
+                        .getDeclaredField("dialogs")
+                        .apply { isAccessible = true }
+                        .get(activity) as List<android.app.Dialog>
+                dialog = dialogs.filterIsInstance<androidx.appcompat.app.AlertDialog>().last()
+            }
+            return requireNotNull(dialog)
+        }
+        screen.waitFor("10 items in your vault")
+        var revision = Vault.commandJson(VaultCommands.search(limit = 1)).getLong("revision")
+        screen.click("Select items")
+        screen.click("Account 00001")
+        screen.click("Account 00002")
+        screen.click("Add tag…")
+        val tags = dialog()
+        scenario.onActivity {
+            screen
+                .views(tags.window!!.decorView)
+                .filterIsInstance<android.widget.EditText>()
+                .single()
+                .setText("Work")
+            tags.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+        }
+        screen.waitFor("Tagged 2 items “Work”.")
+        var page = Vault.commandJson(VaultCommands.search())
+        assertEquals(revision + 1, page.getLong("revision"))
+        assertEquals(
+            2,
+            page.getJSONArray("items").objects().count { VaultCommands.tags(it).contains("Work") },
+        )
+        revision = page.getLong("revision")
+        screen.click("Select items")
+        screen.click("Account 00001")
+        screen.click("Account 00002")
+        screen.click("Move 2 to trash")
+        val trash = dialog()
+        scenario.onActivity {
+            trash.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+        }
+        screen.waitFor("8 items in your vault")
+        page = Vault.commandJson(VaultCommands.search())
+        assertEquals(revision + 1, page.getLong("revision"))
+        assertFalse(page.getJSONArray("items").objects().any { it.getLong("id") in listOf(1L, 2L) })
+        // A concurrent mutation while the confirmation dialog is open must reject the old
+        // selection.
+        revision = page.getLong("revision")
+        screen.click("Select items")
+        screen.click("Account 00003")
+        screen.click("Account 00004")
+        screen.click("Add tag…")
+        val stale = dialog()
+        Vault.command(VaultCommands.addTags(5, listOf("Concurrent")))
+        scenario.onActivity {
+            screen
+                .views(stale.window!!.decorView)
+                .filterIsInstance<android.widget.EditText>()
+                .single()
+                .setText("Stale")
+            stale.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+        }
+        screen.waitFor("Vault changed; refresh the selection before applying it")
+        page = Vault.commandJson(VaultCommands.search())
+        assertEquals(revision + 1, page.getLong("revision"))
+        assertFalse(page.getJSONArray("items").objects().any { "Stale" in VaultCommands.tags(it) })
+    }
+
+    @Test
+    fun cursorTimings() {
+        org.junit.Assume.assumeTrue(
+            androidx.test.platform.app.InstrumentationRegistry.getArguments()
+                .getString("benchmarkCursors") == "true",
+        )
+        for (size in listOf(10, 100, 1000, 10000)) {
+            fixture(size)
+            val first =
+                Vault.commandJson(
+                    VaultCommands.search(sort = "name", limit = 50, cacheResults = true),
+                )
+            val offset = if (size > 50) 50 else 0
+            val commands =
+                mapOf(
+                    false to VaultCommands.search(sort = "name", offset = offset, limit = 50),
+                    true to
+                        VaultCommands.search(
+                            cursor = first.getString("cursor"),
+                            offset = offset,
+                            limit = 50,
+                        ),
+                )
+            val times = mapOf(false to mutableListOf<Long>(), true to mutableListOf<Long>())
+            // Preheat JSON/JNI/JIT paths before measuring even the smallest fixture.
+            repeat(150) { Vault.commandJson(commands.getValue(it % 2 == 0)) }
+            for (cached in listOf(false, true, true, false)) {
+                repeat(5) { Vault.commandJson(commands.getValue(cached)) }
+                repeat(9) {
+                    val started = SystemClock.elapsedRealtimeNanos()
+                    val result = Vault.commandJson(commands.getValue(cached))
+                    times.getValue(cached).add(SystemClock.elapsedRealtimeNanos() - started)
+                    assertEquals(minOf(50, size - offset), result.getJSONArray("items").length())
+                    assertEquals(
+                        offset + 1L,
+                        result.getJSONArray("items").getJSONObject(0).getLong("id"),
+                    )
+                }
+            }
+            Log.i(
+                "PM_CURSOR_BENCH",
+                JSONObject()
+                    .put("size", size)
+                    .put("scan_ns", JSONArray(times.getValue(false)))
+                    .put("cursor_ns", JSONArray(times.getValue(true)))
+                    .toString(),
+            )
         }
     }
 

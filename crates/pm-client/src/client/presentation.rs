@@ -678,6 +678,7 @@ mod tests {
     #[test]
     fn empty_lists_distinguish_an_empty_vault_from_no_matches() {
         let page = pm_contracts::vault::ItemPage {
+            cursor: None,
             revision: 0,
             facets: None,
             items: vec![],
