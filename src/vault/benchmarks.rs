@@ -966,3 +966,208 @@ fn cursor_setup_benchmarks() {
         }
     }
 }
+
+/// Original search plus original sorting; later references otherwise share modern sorting.
+fn cumulative_original(vault: &Vault, filter: SearchFilter) -> ItemPage {
+    let items =
+        vault.apply_list_options_list_reference(vault.search_items_scalar(&filter), &filter.list);
+    ItemPage {
+        cursor: None,
+        revision: vault.vault_revision(),
+        total: items.len(),
+        items: items.into_iter().map(|i| vault.summary(i)).collect(),
+        facets: None,
+    }
+}
+
+#[test]
+#[ignore = "opt-in cumulative comparison against pre-optimization search and ordering"]
+fn cumulative_benchmarks() {
+    let config = Config::read();
+    for &size in &config.sizes {
+        let mut vault = fixture(size);
+        for (id, item) in &mut vault.data.items {
+            item.entry.name = format!("École account {:06}", id.0 * 7919 % size as u64);
+            item.metadata.kind = if id.0 % 10 == 0 {
+                ItemKind::SecureNote
+            } else {
+                ItemKind::Login
+            };
+            item.metadata.favorite = id.0 % 10 == 0;
+            item.metadata.tags = vec![if id.0 % 10 == 0 { "Work" } else { "Home" }.into()];
+        }
+        let mut cases = Vec::from(search_cases());
+        cases.push((
+            "public_field",
+            SearchFilter {
+                query: Some("production".into()),
+                ..Default::default()
+            },
+        ));
+        cases.push((
+            "combined",
+            SearchFilter {
+                name: Some("account 000099".into()),
+                query: Some("missing-account".into()),
+                ..Default::default()
+            },
+        ));
+        for (label, options) in [
+            (
+                "kind_query",
+                ListOptions {
+                    kind: Some(ItemKind::SecureNote),
+                    ..Default::default()
+                },
+            ),
+            (
+                "tag_query",
+                ListOptions {
+                    tags: vec!["work".into()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "favorite_query",
+                ListOptions {
+                    favorite: Some(true),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            cases.push((
+                label,
+                SearchFilter {
+                    query: Some("missing-account".into()),
+                    list: options,
+                    ..Default::default()
+                },
+            ));
+        }
+        cases.push(("id_all", SearchFilter::default()));
+        cases.push((
+            "name_all",
+            SearchFilter {
+                list: ListOptions {
+                    sort: SortField::Name,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ));
+        cases.push((
+            "first_page",
+            SearchFilter {
+                list: ListOptions {
+                    sort: SortField::Name,
+                    limit: Some(50),
+                    include_facets: true,
+                    cache_results: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ));
+        for (name, filter) in cases {
+            let before = cumulative_original(&vault, filter.clone());
+            let after = vault.management_list(filter.clone()).unwrap();
+            assert_eq!(before.total, after.total);
+            assert_eq!(
+                before
+                    .items
+                    .iter()
+                    .take(filter.list.limit.unwrap_or(usize::MAX))
+                    .map(|i| i.id)
+                    .collect::<Vec<_>>(),
+                after.items.iter().map(|i| i.id).collect::<Vec<_>>()
+            );
+            if filter.list.limit.is_none() {
+                assert_eq!(
+                    serde_json::to_value(&before).unwrap(),
+                    serde_json::to_value(&after).unwrap()
+                );
+            } else {
+                println!(
+                    "CUMULATIVE_PAYLOAD {}",
+                    serde_json::json!({"size":size,"before_bytes":serde_json::to_vec(&before).unwrap().len(),"after_bytes":serde_json::to_vec(&after).unwrap().len()})
+                );
+            }
+            for (round, old) in [(1, true), (1, false), (2, false), (2, true)] {
+                config.measure(
+                    "cumulative",
+                    &format!(
+                        "{}/{name}/{round}",
+                        if old { "original" } else { "current" }
+                    ),
+                    size,
+                    || (),
+                    |_| {
+                        let page = if old {
+                            cumulative_original(&vault, black_box(filter.clone()))
+                        } else {
+                            vault.management_list(black_box(filter.clone())).unwrap()
+                        };
+                        serde_json::to_vec(&page).unwrap()
+                    },
+                );
+            }
+        }
+        // Same edit, old complete refresh versus the current already-loaded prefix delta.
+        for (round, old) in [(1, true), (1, false), (2, false), (2, true)] {
+            config.measure(
+                "cumulative",
+                &format!(
+                    "{}/refresh/{round}",
+                    if old { "original" } else { "current" }
+                ),
+                size,
+                || {
+                    let mut value = vault.clone();
+                    let token = value
+                        .management_list(SearchFilter {
+                            list: ListOptions {
+                                sort: SortField::Name,
+                                limit: Some(size.min(1000)),
+                                cache_results: true,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        })
+                        .unwrap()
+                        .cursor
+                        .unwrap();
+                    let mut edit = TypedUpdate::from(EntryUpdate {
+                        target: Target::Id(1),
+                        update: EntryChanges::default(),
+                        password: None,
+                    });
+                    edit.entry.update.name = Some("A renamed synthetic account".into());
+                    value
+                        .update_typed_entry_with_limit(edit, &mut VaultCredentials::default(), 0)
+                        .unwrap();
+                    (value, token)
+                },
+                |(value, token)| {
+                    if old {
+                        serde_json::to_vec(&cumulative_original(
+                            value,
+                            SearchFilter {
+                                list: ListOptions {
+                                    sort: SortField::Name,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                        ))
+                        .unwrap()
+                    } else {
+                        serde_json::to_vec(
+                            &value.refresh_list(token, size.min(1000)).unwrap().unwrap(),
+                        )
+                        .unwrap()
+                    }
+                },
+            );
+        }
+    }
+}
