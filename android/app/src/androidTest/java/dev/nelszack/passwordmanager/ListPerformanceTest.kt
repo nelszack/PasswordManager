@@ -348,10 +348,10 @@ class ListPerformanceTest {
     @Test
     fun expiredCursorReloadRestoresADeepLoadedPosition() {
         vault.requireUnlocked()
-        fixture(180)
+        fixture(1160)
         val scenario = vault.launch(MobileRedesignFixtureActivity::class.java)
         val screen = SyntheticScreen(scenario, vault)
-        screen.waitFor("180 items in your vault")
+        screen.waitFor("1160 items in your vault")
         lateinit var recycler: androidx.recyclerview.widget.RecyclerView
         lateinit var rows: VaultRowsAdapter
         scenario.onActivity { a ->
@@ -367,19 +367,29 @@ class ListPerformanceTest {
                     .single()
             recycler.scrollToPosition(45)
         }
-        val end = SystemClock.elapsedRealtime() + 15000
+        val end = SystemClock.elapsedRealtime() + 30000
         var loaded = 0
-        while (loaded < 100 && SystemClock.elapsedRealtime() < end) {
+        while (loaded < 1100 && SystemClock.elapsedRealtime() < end) {
             vault.drain()
-            scenario.onActivity {
+            scenario.onActivity { a ->
                 loaded = rows.itemCount
-                if (loaded < 100) recycler.scrollBy(0, 600)
+                if (loaded < 1100) {
+                    val more =
+                        screen
+                            .views(a.window.decorView)
+                            .filterIsInstance<android.widget.Button>()
+                            .firstOrNull {
+                                it.text.startsWith("Show ") && it.text.contains(" more of ")
+                            }
+                    if (more?.isEnabled == true) more.performClick()
+                    else recycler.scrollToPosition(loaded)
+                }
             }
             Thread.sleep(50)
         }
-        assertTrue(loaded >= 100)
-        scenario.onActivity { recycler.scrollToPosition(80) }
-        screen.waitFor("Account 00080")
+        assertTrue("Load 1,100 rows before expiry (loaded $loaded)", loaded >= 1100)
+        scenario.onActivity { recycler.scrollToPosition(1080) }
+        screen.waitFor("Account 01080")
         var anchor = 0
         scenario.onActivity {
             anchor =
@@ -400,25 +410,25 @@ class ListPerformanceTest {
                     as VaultListModel
             oldCursor = requireNotNull(model.cursor)
         }
-        screen.click("Account 00080")
+        screen.click("Account 01080")
         screen.waitFor("Edit item")
         // Four new result sets evict the list's old cursor, without altering the vault.
         repeat(4) { Vault.commandJson(VaultCommands.search(limit = 1, cacheResults = true)) }
         screen.back()
-        val refreshedBy = SystemClock.elapsedRealtime() + 15000
+        val refreshedBy = SystemClock.elapsedRealtime() + 30000
         var replaced = false
         while (!replaced && SystemClock.elapsedRealtime() < refreshedBy) {
             vault.drain()
             scenario.onActivity {
                 replaced =
                     model.cursor != oldCursor &&
-                        rows.itemCount >= 100 &&
+                        rows.itemCount >= 1100 &&
                         rows.currentList.firstOrNull() === model.rows.firstOrNull()
             }
             if (!replaced) Thread.sleep(50)
         }
         assertTrue("Wait for the replacement snapshot, not the cached view", replaced)
-        screen.waitFor("Account 00080")
+        screen.waitFor("Account 01080")
         vault.drain()
         scenario.onActivity { a ->
             assertSame(
@@ -428,7 +438,7 @@ class ListPerformanceTest {
                     .filterIsInstance<androidx.recyclerview.widget.RecyclerView>()
                     .single(),
             )
-            assertTrue(rows.itemCount >= 100)
+            assertTrue(rows.itemCount >= 1100)
             val restored =
                 (recycler.layoutManager as androidx.recyclerview.widget.LinearLayoutManager)
                     .findFirstVisibleItemPosition()

@@ -893,6 +893,7 @@ open class MainActivity : ManagementActivity() {
         lateinit var load: (Int) -> Unit
         lateinit var fetchPage: (Int, String?, Int) -> Unit
         var pagingVersion = 0L
+        var cancelRestore: () -> Unit = {}
         fun drawTags(values: JSONArray) {
             val tags = sortedSetOf(String.CASE_INSENSITIVE_ORDER)
             for (i in 0 until values.length()) tags.add(values.getString(i))
@@ -1022,9 +1023,14 @@ open class MainActivity : ManagementActivity() {
             footer.shown = remaining > 0
         }
         load = { restoreCount ->
-            val savedPosition =
+            var restoreGoal = restoreCount
+            var savedPosition =
                 if (restoreCount > ROW_PAGE_SIZE) recycler.layoutManager?.onSaveInstanceState()
                 else null
+            cancelRestore = {
+                savedPosition = null
+                restoreGoal = 0
+            }
             val changedQuery = screen.key != listKey()
             if (changedQuery) recycler.scrollToPosition(0)
             val needle = search.text.toString()
@@ -1104,19 +1110,21 @@ open class MainActivity : ManagementActivity() {
                         updateChosen()
                     }
                     draw {
+                        val position = savedPosition
                         if (
-                            targetCount > 0 &&
-                                version == queryVersion &&
-                                savedPosition != null &&
-                                model.rows.size >= minOf(targetCount, model.total)
-                        )
-                            recycler.layoutManager?.onRestoreInstanceState(savedPosition)
+                            version == queryVersion &&
+                                position != null &&
+                                model.rows.size >= minOf(restoreGoal, model.total)
+                        ) {
+                            savedPosition = null
+                            recycler.layoutManager?.onRestoreInstanceState(position)
+                        }
                     }
                     requestNext = {
                         if (!loading && version == queryVersion && model.rows.size < model.total)
                             fetchPage(model.rows.size, model.cursor, 0)
                     }
-                    if (model.rows.size < minOf(targetCount, model.total)) requestNext()
+                    if (model.rows.size < minOf(restoreGoal, model.total)) requestNext()
                 }
             }
             fetchPage(0, null, restoreCount)
@@ -1170,6 +1178,7 @@ open class MainActivity : ManagementActivity() {
                 restoreChrome,
                 { focusPendingSearch(search) },
                 { info ->
+                    cancelRestore()
                     status.text = info
                     status.visibility =
                         if (info.isBlank()) android.view.View.GONE else android.view.View.VISIBLE
@@ -1201,6 +1210,7 @@ open class MainActivity : ManagementActivity() {
                     }
                 },
                 {
+                    cancelRestore()
                     recycler.adapter = null
                     model.clear()
                     pinned.clear()
@@ -1209,6 +1219,14 @@ open class MainActivity : ManagementActivity() {
         listScreen = screen
         recycler.addOnScrollListener(
             object : androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
+                override fun onScrollStateChanged(
+                    view: androidx.recyclerview.widget.RecyclerView,
+                    newState: Int,
+                ) {
+                    if (newState == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_DRAGGING)
+                        cancelRestore()
+                }
+
                 override fun onScrolled(
                     view: androidx.recyclerview.widget.RecyclerView,
                     dx: Int,

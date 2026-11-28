@@ -94,3 +94,27 @@ exercise the action after reattachment. Initial failing logs are retained.
 There are no new physical-phone/ARM, Android release, frame-time or end-to-end
 latency measurements. Earlier benchmark reports remain historical measurements
 of their documented commits and fixtures.
+
+## Pre-PR review: restoring more than 1,000 rows
+
+Local review found that a cursor-expiry reload lost its original restoration
+target after the first continuation. A list with more than 1,000 loaded rows
+could stop reloading after 1,050 rows and never restore its deep scroll position.
+The reload now retains its target across every continuation, restores the saved
+position once the prefix is ready, and abandons that target when the user starts
+dragging or leaves the pending restoration behind during navigation.
+
+The regression fixture now contains 1,160 entries, loads at least 1,100, opens
+entry 1,080, evicts the cursor and verifies the replacement snapshot and restored
+position. The test reaches the restoration assertion and fails against the
+previous `2de9187` APK, confirming that it detects the defect. The earlier failed
+test setup and the conclusive negative-control logs are retained separately in
+`test-results/pr-review/`.
+
+The final APKs, all 14 JVM tests and Android lint passed. All 11 isolated-emulator
+class runs then passed without retries, including the expanded list regression;
+the two opt-in timing tests and live biometric test remained skipped. Ten
+light/dark screenshots were captured. This Kotlin-only follow-up reused the
+unchanged, freshly built `2de9187` x86_64 JNI library; the Windows/Linux Rust and
+extension validation above was not rerun. Final logs and APKs are under
+`test-results/pr-review/`.
