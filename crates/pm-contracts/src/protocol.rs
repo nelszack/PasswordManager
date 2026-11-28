@@ -326,6 +326,7 @@ pub enum ResponsePayload {
     Vault(VaultReference),
     ItemPage(crate::vault::ItemPage),
     ListRefresh(Option<crate::vault::ListRefresh>),
+    Selection(crate::vault::ItemSelection),
     Item(crate::vault::ItemDetail),
     Summaries(Vec<crate::vault::ItemSummary>),
     Login(crate::vault::BrowserLogin),
@@ -352,6 +353,9 @@ impl ResponsePayload {
                 serde_json::to_value(value).expect("code is serializable")
             }
             Self::Vault(value) => serde_json::to_value(value).expect("vault reference serializes"),
+            Self::Selection(value) => {
+                serde_json::to_value(value).expect("selection is serializable")
+            }
             Self::ItemPage(value) => serde_json::to_value(value).expect("page is serializable"),
             Self::ListRefresh(value) => {
                 serde_json::to_value(value).expect("list refresh serializes")

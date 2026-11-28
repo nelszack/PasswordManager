@@ -183,3 +183,10 @@ pub struct ItemChanges {
     pub items: Vec<ItemSummary>,
     pub removed: Vec<usize>,
 }
+
+/// Active members of a UI selection at one atomic vault snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemSelection {
+    pub revision: u64,
+    pub ids: Vec<usize>,
+}

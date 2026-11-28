@@ -221,6 +221,7 @@ pub(crate) fn execute_unlocked(
             Deferred::None
         }
         msg @ (ServerCommand::List(..)
+        | ServerCommand::Selection { .. }
         | ServerCommand::RefreshList { .. }
         | ServerCommand::ManagementItem { .. }
         | ServerCommand::ManagementCopy { .. }
@@ -516,6 +517,9 @@ fn management_command(
     vault: &mut Vault,
 ) -> Deferred {
     match msg {
+        ServerCommand::Selection { ids } => {
+            respond_result(vault.selection(&ids), ResponsePayload::Selection, reply)
+        }
         ServerCommand::RefreshList { cursor, loaded } => respond_result(
             vault.refresh_list(&cursor, loaded),
             ResponsePayload::ListRefresh,

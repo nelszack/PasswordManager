@@ -1485,6 +1485,7 @@ fn mobile_command(command: &ServerCommand) -> Result<(), &'static str> {
     use ServerCommand as C;
     let allowed = match command {
         C::List(_)
+        | C::Selection { .. }
         | C::RefreshList { .. }
         | C::Bulk { .. }
         | C::ManagementItem { .. }

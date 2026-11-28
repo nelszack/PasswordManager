@@ -106,6 +106,8 @@ object VaultCommands {
                 ),
         )
 
+    fun selection(ids: List<Long>) = command("selection", JSONObject().put("ids", JSONArray(ids)))
+
     fun bulkTags(ids: List<Long>, revision: Long, tags: List<String>) =
         command(
             "bulk",

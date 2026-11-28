@@ -140,7 +140,9 @@ open class MainActivity : ManagementActivity() {
     private class ListScreen(
         var key: ListKey,
         val recycler: androidx.recyclerview.widget.RecyclerView,
+        val model: VaultListModel,
         val restoreChrome: () -> Unit,
+        val focusSearch: () -> Unit,
         val refresh: (String) -> Unit,
         val dispose: () -> Unit,
     )
@@ -607,6 +609,18 @@ open class MainActivity : ManagementActivity() {
         button("Back") { home() }
     }
 
+    private fun focusPendingSearch(search: android.widget.EditText) {
+        if (pendingShortcut != "search") return
+        pendingShortcut = null
+        search.post {
+            if (search.isAttachedToWindow) {
+                search.requestFocus()
+                getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                    .showSoftInput(search, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+    }
+
     private fun items(query: String = searchText, message: String = "") {
         pendingAddKind?.let { kind ->
             pendingAddKind = null
@@ -632,6 +646,7 @@ open class MainActivity : ManagementActivity() {
             rootNavigation("Vault")
             cached.restoreChrome()
             mountVirtual(cached.recycler)
+            cached.focusSearch()
             cached.refresh(message)
             return
         }
@@ -653,17 +668,7 @@ open class MainActivity : ManagementActivity() {
         val search = edit("Search your vault", searchText)
         // Search stays pinned at the top while the list scrolls.
         pinListHeader(MobileUi.layoutOf(search) ?: search)
-        if (pendingShortcut == "search") {
-            pendingShortcut = null
-            search.post {
-                search.requestFocus()
-                getSystemService(android.view.inputmethod.InputMethodManager::class.java)
-                    .showSoftInput(
-                        search,
-                        android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT,
-                    )
-            }
-        }
+        focusPendingSearch(search)
         search.setSingleLine(true)
         search.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
         val filters =
@@ -694,11 +699,16 @@ open class MainActivity : ManagementActivity() {
         val chosen = MobileUi.text(this, "", 14f, muted = true)
         lateinit var tagChosen: android.widget.Button
         lateinit var trashChosen: android.widget.Button
+        var recoveringSelection = false
+        var selectionCheckRevision: Long? = null
+        var recoveryAttempts = 0
+        lateinit var recoverSelection: (String) -> Unit
+        lateinit var checkSelection: () -> Unit
         fun updateChosen() {
             val n = selectedIds.size
             chosen.text = if (n == 0) "Tap items to select them" else "$n selected"
-            tagChosen.isEnabled = n > 0
-            trashChosen.isEnabled = n > 0
+            tagChosen.isEnabled = n in 1..MAX_BULK_SELECTION && !recoveringSelection
+            trashChosen.isEnabled = n in 1..MAX_BULK_SELECTION && !recoveringSelection
             trashChosen.text = if (n == 0) "Move to trash" else "Move $n to trash"
         }
         if (selecting) {
@@ -713,6 +723,12 @@ open class MainActivity : ManagementActivity() {
                     selectedIds.clear()
                     items()
                 },
+            )
+            bar.addView(
+                MobileUi.textButton(this, "Refresh") {
+                        recoverSelection("Review the refreshed selection before continuing.")
+                    }
+                    .apply { contentDescription = "Refresh selected items" },
             )
             pinListHeader(bar)
             tagChosen =
@@ -733,16 +749,24 @@ open class MainActivity : ManagementActivity() {
                                 val tags = VaultCommands.parseTags(input.text.toString())
                                 if (tags.isEmpty()) return@setPositiveButton
                                 task({
-                                    Vault.command(
-                                        VaultCommands.bulkTags(ids, selectionRevision, tags),
-                                    )
-                                    syncAfterChange()
-                                }) {
+                                    runCatching {
+                                        Vault.command(
+                                            VaultCommands.bulkTags(ids, selectionRevision, tags),
+                                        )
+                                        syncAfterChange()
+                                    }
+                                }) { result ->
+                                    if (result.isFailure) {
+                                        recoverSelection(
+                                            "Review the refreshed selection. ${friendlyError(result.exceptionOrNull()?.message)}",
+                                        )
+                                        return@task
+                                    }
                                     selecting = false
                                     selectedIds.clear()
                                     items(
                                         message =
-                                            "Tagged ${ids.size} items “${tags.joinToString(", ")}”.",
+                                            "Tagged ${ids.size} ${if (ids.size == 1) "item" else "items"} “${tags.joinToString(", ")}”.",
                                     )
                                 }
                             }
@@ -758,9 +782,17 @@ open class MainActivity : ManagementActivity() {
                         "Move to trash",
                     ) {
                         task({
-                            Vault.command(VaultCommands.bulkTrash(ids, selectionRevision))
-                            syncAfterChange()
-                        }) {
+                            runCatching {
+                                Vault.command(VaultCommands.bulkTrash(ids, selectionRevision))
+                                syncAfterChange()
+                            }
+                        }) { result ->
+                            if (result.isFailure) {
+                                recoverSelection(
+                                    "Review the refreshed selection. ${friendlyError(result.exceptionOrNull()?.message)}",
+                                )
+                                return@task
+                            }
                             selecting = false
                             selectedIds.clear()
                             items(
@@ -826,8 +858,14 @@ open class MainActivity : ManagementActivity() {
                 { entry ->
                     val id = entry.getLong("id")
                     if (selecting) {
-                        if (!selectedIds.remove(id)) selectedIds.add(id)
-                        updateChosen()
+                        if (!recoveringSelection) {
+                            if (!toggleVaultSelection(selectedIds, id)) {
+                                showFailure(
+                                    IllegalStateException("Select up to 1,000 items at a time."),
+                                )
+                            }
+                            updateChosen()
+                        }
                     } else guarded { detail(id) }
                 },
                 { entry -> guarded { quickCopy(entry) } },
@@ -1047,10 +1085,23 @@ open class MainActivity : ManagementActivity() {
                         return@task
                     }
                     val (result, elapsed) = measured.getOrThrow()
-                    lastNativeMillis = elapsed
+                    if (offset == 0) lastNativeMillis = elapsed
                     if (!model.page(result, offset)) {
                         load(model.rows.size)
                         return@task
+                    }
+                    if (selecting && recoveringSelection && offset == 0) {
+                        if (selectionCheckRevision == model.revision) {
+                            recoveringSelection = false
+                        } else if (recoveryAttempts < 3) {
+                            checkSelection()
+                            return@task
+                        } else {
+                            status.text =
+                                "Your vault keeps changing. Use Refresh to review the selection."
+                            status.visibility = android.view.View.VISIBLE
+                        }
+                        updateChosen()
                     }
                     draw {
                         if (
@@ -1070,6 +1121,42 @@ open class MainActivity : ManagementActivity() {
             }
             fetchPage(0, null, restoreCount)
         }
+        checkSelection = {
+            val version = ++queryVersion
+            val ids = selectedIds.toList()
+            recoveryAttempts++
+            task({ runCatching { Vault.commandJson(VaultCommands.selection(ids)) } }) { result ->
+                if (version == queryVersion && active()) {
+                    result.fold(
+                        { state ->
+                            val activeIds = state.getJSONArray("ids")
+                            selectedIds.retainAll(
+                                (0 until activeIds.length()).map { activeIds.getLong(it) }.toSet(),
+                            )
+                            selectionCheckRevision = state.getLong("revision")
+                            load(model.rows.size)
+                        },
+                        { error ->
+                            status.text =
+                                "Selection could not be refreshed. Use Refresh to try again."
+                            status.visibility = android.view.View.VISIBLE
+                            showFailure(error)
+                        },
+                    )
+                }
+            }
+        }
+        recoverSelection = { info ->
+            pendingSearch?.let(ui::removeCallbacks)
+            pendingSearch = null
+            recoveringSelection = true
+            selectionCheckRevision = null
+            recoveryAttempts = 0
+            status.text = info
+            status.visibility = android.view.View.VISIBLE
+            updateChosen()
+            checkSelection()
+        }
         val restoreChrome = {
             pinned.forEach(::pinHeader)
             if (selecting) pinActions(tagChosen, trashChosen)
@@ -1079,7 +1166,9 @@ open class MainActivity : ManagementActivity() {
             ListScreen(
                 listKey(),
                 recycler,
+                model,
                 restoreChrome,
+                { focusPendingSearch(search) },
                 { info ->
                     status.text = info
                     status.visibility =

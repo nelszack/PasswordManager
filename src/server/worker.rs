@@ -233,7 +233,14 @@ impl Owner {
             });
         }
         let before = self.session.epoch();
+        let before_revision = self.session.vault().map(Vault::vault_revision);
         let mut result = execute_command(state, request.command, &mut self.session);
+        debug_assert!(
+            mutating
+                || before != self.session.epoch()
+                || before_revision == self.session.vault().map(Vault::vault_revision),
+            "read-only command changed the vault revision"
+        );
         if before != self.session.epoch() || self.session.is_locked() {
             self.clear_results();
         }

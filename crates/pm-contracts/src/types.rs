@@ -203,6 +203,10 @@ pub enum ServerCommand {
         copy_timeout: Option<u8>,
     },
     List(SearchFilter),
+    /// Reconcile a bounded UI selection without transferring item contents.
+    Selection {
+        ids: Vec<usize>,
+    },
     /// Refresh a previously unfiltered list using its session-bound cursor.
     RefreshList {
         cursor: String,
@@ -303,6 +307,7 @@ impl ServerCommand {
                 | Self::BrowserPasskeys { .. }
                 | Self::BrowserPasskeyGet { .. }
                 | Self::List(_)
+                | Self::Selection { .. }
                 | Self::RefreshList { .. }
                 | Self::ManagementItem { .. }
                 | Self::GetSecret(_)

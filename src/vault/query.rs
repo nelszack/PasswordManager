@@ -30,7 +30,21 @@ impl Vault {
                         .map(|(rank, item)| (item.entry.id, rank))
                         .collect()
                 });
-                items.sort_by_cached_key(|item| ranks[&item.entry.id]);
+                items.sort_by_cached_key(|item| {
+                    ranks.get(&item.entry.id).copied().unwrap_or(usize::MAX)
+                });
+                // A missing rank sorts last; recover if a future mutation misses invalidation.
+                if items
+                    .last()
+                    .is_some_and(|item| !ranks.contains_key(&item.entry.id))
+                {
+                    items.sort_by(|a, b| {
+                        a.search_metadata()
+                            .name
+                            .cmp(&b.search_metadata().name)
+                            .then_with(|| a.entry.id.cmp(&b.entry.id))
+                    });
+                }
             }
             SortField::Name => {
                 items.sort_by(|a, b| a.search_metadata().name.cmp(&b.search_metadata().name));

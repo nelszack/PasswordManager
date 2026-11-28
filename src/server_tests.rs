@@ -1893,3 +1893,26 @@ async fn reads_preserve_incremental_list_changes_without_replaying_mutation_delt
     assert_eq!(delta.items.len(), 1);
     assert_eq!(delta.items[0].tags, ["Synthetic"]);
 }
+
+#[tokio::test]
+async fn selection_command_is_read_only_and_reports_only_active_ids() {
+    let state = test_connection_state();
+    let worker = test_worker(session(sample_vault()), &state);
+    let request = RequestEnvelope::new(ServerCommand::Selection { ids: vec![1, 999] });
+    assert!(request.operation_id.is_none());
+    let response = worker.execute(state, request).await.reply.unwrap();
+    assert_eq!(response.code, ResponseCode::Success as i32);
+    assert!(response.changes.is_none());
+    let ResponsePayload::Selection(selection) = response.payload else {
+        panic!("expected selection snapshot")
+    };
+    assert_eq!(selection.ids, [1]);
+    assert_eq!(selection.revision, 0);
+    let response = dispatch(
+        sample_vault(),
+        ServerCommand::Selection { ids: vec![1] },
+        true,
+    )
+    .await;
+    assert_ne!(response.code, ResponseCode::Success as i32);
+}

@@ -31,22 +31,23 @@ internal class VaultRowsAdapter(
 
     override fun getItemId(position: Int) = getItem(position).getLong("id")
 
-    class Holder(val button: Button) : RecyclerView.ViewHolder(button) {
+    class Holder(val button: Button, val style: MobileUi.RowStyle) :
+        RecyclerView.ViewHolder(button) {
         var copyAction = View.NO_ID
     }
 
-    override fun onCreateViewHolder(parent: ViewGroup, type: Int): Holder =
-        Holder(
-            MobileUi.row(parent.context, "Loading item", "") {}
-                .apply {
-                    layoutParams =
-                        RecyclerView.LayoutParams(-1, -2).apply {
-                            bottomMargin = MobileUi.dp(context, 10)
-                            leftMargin = MobileUi.dp(context, 20)
-                            rightMargin = leftMargin
-                        }
-                },
-        )
+    override fun onCreateViewHolder(parent: ViewGroup, type: Int): Holder {
+        val button = Button(parent.context)
+        val style = MobileUi.RowStyle(parent.context)
+        style.prepare(button, linearLayout = false)
+        button.layoutParams =
+            RecyclerView.LayoutParams(-1, -2).apply {
+                bottomMargin = MobileUi.dp(parent.context, 10)
+                leftMargin = MobileUi.dp(parent.context, 20)
+                rightMargin = leftMargin
+            }
+        return Holder(button, style)
+    }
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val entry = getItem(position)
@@ -74,29 +75,21 @@ internal class VaultRowsAdapter(
         clearActions(holder)
         MobileUi.bindRow(
             holder.button,
+            holder.style,
             name,
             subtitle,
             if (kind == "login") MobileUi.initial(rawName, kind) else MobileUi.kindBadge(kind),
+            selected = selecting && selected(id),
         ) {
             if (holder.bindingAdapterPosition != RecyclerView.NO_POSITION) {
                 click(entry)
                 if (selecting) notifyItemChanged(holder.bindingAdapterPosition)
             }
         }
-        // bindRow's default margins belong to LinearLayout; the virtual list owns these.
-        holder.button.layoutParams =
-            RecyclerView.LayoutParams(-1, -2).apply {
-                bottomMargin = MobileUi.dp(holder.button.context, 10)
-                leftMargin = MobileUi.dp(holder.button.context, 20)
-                rightMargin = leftMargin
-            }
         val spoken = name + if (subtitle.isBlank()) "" else ", $subtitle"
         holder.button.contentDescription =
             if (selecting) (if (selected(id)) "Selected, " else "Not selected, ") + spoken
             else spoken
-        holder.button.isActivated = selecting && selected(id)
-        if (holder.button.isActivated)
-            holder.button.background = MobileUi.shape(holder.button.context, R.color.pm_accent_soft)
         if (!selecting) {
             holder.button.setOnLongClickListener {
                 if (holder.bindingAdapterPosition != RecyclerView.NO_POSITION) copy(entry)
@@ -123,6 +116,8 @@ internal class VaultRowsAdapter(
         holder.button.setOnClickListener(null)
         holder.button.contentDescription = null
         holder.button.text = ""
+        holder.button.tag = null
+        holder.style.clear()
         super.onViewRecycled(holder)
     }
 }

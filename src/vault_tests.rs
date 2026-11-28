@@ -2396,3 +2396,174 @@ fn simple_search_dispatch_preserves_unicode_filters_and_trash_boundaries() {
         }
     }
 }
+
+#[test]
+fn incremental_refresh_handles_add_restore_purge_and_id_order() {
+    for sort in [SortField::Id, SortField::Name] {
+        for descending in [false, true] {
+            for action in ["add", "restore", "purge"] {
+                let mut vault = Vault::from_entries(
+                    (1..=30)
+                        .map(|id| entry(id, &format!("Name {:03}", id * 7 % 31), "synthetic"))
+                        .collect(),
+                    None,
+                );
+                if action != "add" {
+                    vault.delete_entry(Target::Id(5), &mut key(42)).unwrap();
+                }
+                let filter = SearchFilter {
+                    list: ListOptions {
+                        sort,
+                        descending,
+                        limit: Some(12),
+                        cache_results: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let page = vault.management_list(filter.clone()).unwrap();
+                match action {
+                    "add" => {
+                        vault
+                            .add_entry(
+                                crate::types::PasswordEntry {
+                                    name: "AAA new item".into(),
+                                    username: None,
+                                    password: "synthetic".into(),
+                                    url: None,
+                                    notes: None,
+                                    copy: false,
+                                },
+                                &mut key(42),
+                            )
+                            .unwrap();
+                    }
+                    "restore" => {
+                        vault.restore_trashed(5, &mut key(42)).unwrap();
+                    }
+                    _ => {
+                        vault.purge_trash(Some(5), &mut key(42)).unwrap();
+                    }
+                }
+                let delta = vault
+                    .refresh_list(page.cursor.as_ref().unwrap(), 12)
+                    .unwrap()
+                    .unwrap();
+                let full = vault
+                    .management_list(SearchFilter {
+                        list: ListOptions {
+                            sort,
+                            descending,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let mut known: HashMap<_, _> = page.items.into_iter().map(|i| (i.id, i)).collect();
+                for item in delta.items {
+                    known.insert(item.id, item);
+                }
+                let patched: Vec<_> = delta
+                    .order
+                    .iter()
+                    .map(|id| known.get(id).unwrap())
+                    .collect();
+                assert_eq!(
+                    serde_json::to_value(patched).unwrap(),
+                    serde_json::to_value(&full.items[..12]).unwrap(),
+                    "{action}, {sort:?}, descending={descending}"
+                );
+                assert_eq!(delta.total, full.total);
+                let next = vault
+                    .management_list(SearchFilter {
+                        list: ListOptions {
+                            cursor: Some(delta.cursor),
+                            offset: 12,
+                            limit: Some(12),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(next.items).unwrap(),
+                    serde_json::to_value(&full.items[12..24]).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn selection_reconciliation_preserves_active_ids_without_item_contents() {
+    let mut vault = memory();
+    let before = vault.vault_revision();
+    let selection = vault.selection(&[2, 1, 999]).unwrap();
+    assert_eq!(selection.ids, [2, 1]);
+    assert_eq!(selection.revision, before);
+    assert!(vault.selection(&[1, 1]).is_err());
+    assert!(vault.selection(&(1..=1001).collect::<Vec<_>>()).is_err());
+    vault.delete_entry(Target::Id(2), &mut key(42)).unwrap();
+    let selection = vault.selection(&[2, 1]).unwrap();
+    assert_eq!(selection.ids, [1]);
+    assert_eq!(selection.revision, before + 1);
+    let wire = serde_json::to_value(selection).unwrap();
+    assert_eq!(wire.as_object().unwrap().len(), 2);
+    assert!(vault.selection(&[]).unwrap().ids.is_empty());
+}
+
+#[test]
+fn invalid_derived_caches_fall_back_without_panicking() {
+    let mut vault = Vault::from_entries(
+        (2..=201).map(|id| entry(id, "Same", "synthetic")).collect(),
+        None,
+    );
+    let page = vault
+        .management_list(SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                limit: Some(200),
+                cache_results: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    // Simulate a future mutation accidentally bypassing the invalidation hooks.
+    let mut extra = Vault::from_entries(vec![entry(1, "Same", "synthetic")], None);
+    vault.data.items.append(&mut extra.data.items);
+    let sorted = vault
+        .management_list(SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(sorted.items[0].id, 1);
+    vault.data.items.retain(|id, _| id.public().unwrap() == 1);
+    assert!(
+        vault
+            .management_list(SearchFilter {
+                list: ListOptions {
+                    cursor: page.cursor.clone(),
+                    limit: Some(200),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .is_err()
+    );
+    let mut edit = update(1, "synthetic");
+    edit.entry.update.name = Some("ZZZ changed".into());
+    vault
+        .update_typed_entry_with_limit(edit, &mut key(42), 0)
+        .unwrap();
+    assert!(
+        vault
+            .refresh_list(page.cursor.as_ref().unwrap(), 200)
+            .unwrap()
+            .is_none()
+    );
+}

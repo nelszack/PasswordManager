@@ -144,9 +144,13 @@ impl Vault {
                 let Some(item) = self.item(id).filter(|i| i.active()) else {
                     continue;
                 };
+                let mut invalid = false;
                 let index = ordered
                     .binary_search_by(|&existing| {
-                        let other = self.item(existing).expect("unchanged cached item");
+                        let Some(other) = self.item(existing).filter(|item| item.active()) else {
+                            invalid = true;
+                            return std::cmp::Ordering::Equal;
+                        };
                         let cmp = match old.sort {
                             SortField::Name => other
                                 .search_metadata()
@@ -158,6 +162,9 @@ impl Vault {
                         if old.descending { cmp.reverse() } else { cmp }
                     })
                     .unwrap_or_else(|index| index);
+                if invalid {
+                    return Ok(None);
+                }
                 ordered.insert(index, id);
             }
             let filter = SearchFilter {

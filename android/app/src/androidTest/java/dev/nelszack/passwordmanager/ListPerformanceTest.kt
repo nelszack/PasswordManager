@@ -224,7 +224,7 @@ class ListPerformanceTest {
         screen.click("Account 00004")
         screen.click("Add tag…")
         val stale = dialog()
-        Vault.command(VaultCommands.addTags(5, listOf("Concurrent")))
+        Vault.command(VaultCommands.delete(4))
         scenario.onActivity {
             screen
                 .views(stale.window!!.decorView)
@@ -233,10 +233,288 @@ class ListPerformanceTest {
                 .setText("Stale")
             stale.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
         }
-        screen.waitFor("Vault changed; refresh the selection before applying it")
+        screen.waitFor(
+            "Review the refreshed selection. Vault changed; refresh the selection before applying it",
+        )
+        screen.waitFor("1 selected")
         page = Vault.commandJson(VaultCommands.search())
         assertEquals(revision + 1, page.getLong("revision"))
         assertFalse(page.getJSONArray("items").objects().any { "Stale" in VaultCommands.tags(it) })
+        screen.click("Add tag…")
+        val retry = dialog()
+        scenario.onActivity {
+            screen
+                .views(retry.window!!.decorView)
+                .filterIsInstance<android.widget.EditText>()
+                .single()
+                .setText("Reviewed")
+            retry.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+        }
+        screen.waitFor("Tagged 1 item “Reviewed”.")
+        page = Vault.commandJson(VaultCommands.search())
+        assertEquals(revision + 2, page.getLong("revision"))
+        assertFalse(page.getJSONArray("items").objects().any { it.getLong("id") == 4L })
+        assertTrue(
+            VaultCommands.tags(
+                    page.getJSONArray("items").objects().single { it.getLong("id") == 3L },
+                )
+                .contains("Reviewed"),
+        )
+    }
+
+    @Test
+    fun cachedSearchShortcutFocusesAndConsumesTheRequest() {
+        vault.requireUnlocked()
+        fixture(10)
+        val scenario = vault.launch(MobileRedesignFixtureActivity::class.java)
+        val screen = SyntheticScreen(scenario, vault)
+        screen.waitFor("10 items in your vault")
+        var original: androidx.recyclerview.widget.RecyclerView? = null
+        scenario.onActivity { a ->
+            original =
+                screen
+                    .views(a.window.decorView)
+                    .filterIsInstance<androidx.recyclerview.widget.RecyclerView>()
+                    .single()
+            screen.field(a, "Search your vault")!!.clearFocus()
+            original!!.requestFocus()
+            MainActivity::class
+                .java
+                .getDeclaredField("pendingShortcut")
+                .apply { isAccessible = true }
+                .set(a, "search")
+            MainActivity::class
+                .java
+                .getDeclaredMethod("items", String::class.java, String::class.java)
+                .apply { isAccessible = true }
+                .invoke(a, "", "")
+        }
+        vault.drain()
+        scenario.onActivity { a ->
+            assertSame(
+                original,
+                screen
+                    .views(a.window.decorView)
+                    .filterIsInstance<androidx.recyclerview.widget.RecyclerView>()
+                    .single(),
+            )
+            assertTrue(screen.field(a, "Search your vault")!!.hasFocus())
+            assertNull(
+                MainActivity::class
+                    .java
+                    .getDeclaredField("pendingShortcut")
+                    .apply { isAccessible = true }
+                    .get(a),
+            )
+        }
+    }
+
+    @Test
+    fun selectionLimitIsEnforcedBeforeSubmittingABulkAction() {
+        vault.requireUnlocked()
+        fixture(1001)
+        val scenario = vault.launch(MobileRedesignFixtureActivity::class.java)
+        val screen = SyntheticScreen(scenario, vault)
+        screen.waitFor("1001 items in your vault")
+        screen.click("Select items")
+        screen.input("Search your vault", "Account 01001")
+        screen.waitFor("1 item found")
+        scenario.onActivity { a ->
+            @Suppress("UNCHECKED_CAST")
+            val ids =
+                MainActivity::class
+                    .java
+                    .getDeclaredField("selectedIds")
+                    .apply { isAccessible = true }
+                    .get(a) as MutableSet<Long>
+            ids.addAll(1L..1000L)
+        }
+        screen.click("Account 01001")
+        screen.waitFor("Select up to 1,000 items at a time.")
+        screen.waitFor("1000 selected")
+        scenario.onActivity { a ->
+            @Suppress("UNCHECKED_CAST")
+            val ids =
+                MainActivity::class
+                    .java
+                    .getDeclaredField("selectedIds")
+                    .apply { isAccessible = true }
+                    .get(a) as MutableSet<Long>
+            assertEquals(1000, ids.size)
+            assertFalse(1001L in ids)
+        }
+    }
+
+    @Test
+    fun expiredCursorReloadRestoresADeepLoadedPosition() {
+        vault.requireUnlocked()
+        fixture(180)
+        val scenario = vault.launch(MobileRedesignFixtureActivity::class.java)
+        val screen = SyntheticScreen(scenario, vault)
+        screen.waitFor("180 items in your vault")
+        lateinit var recycler: androidx.recyclerview.widget.RecyclerView
+        lateinit var rows: VaultRowsAdapter
+        scenario.onActivity { a ->
+            recycler =
+                screen
+                    .views(a.window.decorView)
+                    .filterIsInstance<androidx.recyclerview.widget.RecyclerView>()
+                    .single()
+            rows =
+                (recycler.adapter as androidx.recyclerview.widget.ConcatAdapter)
+                    .adapters
+                    .filterIsInstance<VaultRowsAdapter>()
+                    .single()
+            recycler.scrollToPosition(45)
+        }
+        val end = SystemClock.elapsedRealtime() + 15000
+        var loaded = 0
+        while (loaded < 100 && SystemClock.elapsedRealtime() < end) {
+            vault.drain()
+            scenario.onActivity {
+                loaded = rows.itemCount
+                if (loaded < 100) recycler.scrollBy(0, 600)
+            }
+            Thread.sleep(50)
+        }
+        assertTrue(loaded >= 100)
+        scenario.onActivity { recycler.scrollToPosition(80) }
+        screen.waitFor("Account 00080")
+        var anchor = 0
+        scenario.onActivity {
+            anchor =
+                (recycler.layoutManager as androidx.recyclerview.widget.LinearLayoutManager)
+                    .findFirstVisibleItemPosition()
+        }
+        lateinit var model: VaultListModel
+        lateinit var oldCursor: String
+        scenario.onActivity { a ->
+            val cached =
+                MainActivity::class
+                    .java
+                    .getDeclaredField("listScreen")
+                    .apply { isAccessible = true }
+                    .get(a)!!
+            model =
+                cached.javaClass.getDeclaredField("model").apply { isAccessible = true }.get(cached)
+                    as VaultListModel
+            oldCursor = requireNotNull(model.cursor)
+        }
+        screen.click("Account 00080")
+        screen.waitFor("Edit item")
+        // Four new result sets evict the list's old cursor, without altering the vault.
+        repeat(4) { Vault.commandJson(VaultCommands.search(limit = 1, cacheResults = true)) }
+        screen.back()
+        val refreshedBy = SystemClock.elapsedRealtime() + 15000
+        var replaced = false
+        while (!replaced && SystemClock.elapsedRealtime() < refreshedBy) {
+            vault.drain()
+            scenario.onActivity {
+                replaced =
+                    model.cursor != oldCursor &&
+                        rows.itemCount >= 100 &&
+                        rows.currentList.firstOrNull() === model.rows.firstOrNull()
+            }
+            if (!replaced) Thread.sleep(50)
+        }
+        assertTrue("Wait for the replacement snapshot, not the cached view", replaced)
+        screen.waitFor("Account 00080")
+        vault.drain()
+        scenario.onActivity { a ->
+            assertSame(
+                recycler,
+                screen
+                    .views(a.window.decorView)
+                    .filterIsInstance<androidx.recyclerview.widget.RecyclerView>()
+                    .single(),
+            )
+            assertTrue(rows.itemCount >= 100)
+            val restored =
+                (recycler.layoutManager as androidx.recyclerview.widget.LinearLayoutManager)
+                    .findFirstVisibleItemPosition()
+            assertTrue(
+                "Restore the deep position ($anchor → $restored)",
+                kotlin.math.abs(restored - anchor) <= 1,
+            )
+        }
+    }
+
+    @Test
+    fun recycledCopyActionsOnlyTargetTheNewItem() {
+        vault.requireUnlocked()
+        fixture(2)
+        val scenario = vault.launch(MobileRedesignFixtureActivity::class.java)
+        val screen = SyntheticScreen(scenario, vault)
+        screen.waitFor("2 items in your vault")
+        val copied = mutableListOf<Long>()
+        lateinit var recycler: androidx.recyclerview.widget.RecyclerView
+        lateinit var adapter: VaultRowsAdapter
+        fun item(id: Long, name: String) =
+            JSONObject().put("id", id).put("revision", 1).put("name", name).put("kind", "login")
+        scenario.onActivity { a ->
+            recycler =
+                androidx.recyclerview.widget.RecyclerView(a).apply {
+                    layoutManager = androidx.recyclerview.widget.LinearLayoutManager(a)
+                    itemAnimator = null
+                    setItemViewCacheSize(0)
+                    recycledViewPool.setMaxRecycledViews(0, 1)
+                }
+            adapter = VaultRowsAdapter(false, { false }, {}, { copied.add(it.getLong("id")) })
+            recycler.adapter = adapter
+            a.mountVirtual(recycler)
+            adapter.submitList(listOf(item(1, "Alpha recycled")))
+        }
+        screen.waitFor("Alpha recycled")
+        lateinit var old: VaultRowsAdapter.Holder
+        var oldAction = 0
+        scenario.onActivity {
+            old = recycler.findViewHolderForAdapterPosition(0) as VaultRowsAdapter.Holder
+            oldAction = old.copyAction
+            assertTrue(old.button.performLongClick())
+            assertTrue(
+                androidx.core.view.ViewCompat.performAccessibilityAction(
+                    old.button,
+                    oldAction,
+                    null,
+                ),
+            )
+            old.style.bind(old.button, "A", true)
+            adapter.submitList(emptyList())
+        }
+        val end = SystemClock.elapsedRealtime() + 10000
+        var detached = false
+        while (!detached && SystemClock.elapsedRealtime() < end) {
+            vault.drain()
+            scenario.onActivity { detached = recycler.childCount == 0 }
+            if (!detached) Thread.sleep(50)
+        }
+        assertTrue(detached)
+        scenario.onActivity {
+            assertFalse(old.button.isLongClickable)
+            assertFalse(
+                androidx.core.view.ViewCompat.performAccessibilityAction(
+                    old.button,
+                    oldAction,
+                    null,
+                ),
+            )
+            adapter.submitList(listOf(item(2, "Beta recycled")))
+        }
+        screen.waitFor("Beta recycled")
+        scenario.onActivity {
+            val rebound = recycler.findViewHolderForAdapterPosition(0) as VaultRowsAdapter.Holder
+            assertSame("Exercise the very same recycled widget", old, rebound)
+            assertFalse(rebound.button.isActivated)
+            assertTrue(rebound.button.performLongClick())
+            assertTrue(
+                androidx.core.view.ViewCompat.performAccessibilityAction(
+                    rebound.button,
+                    rebound.copyAction,
+                    null,
+                ),
+            )
+            assertEquals(listOf(1L, 1L, 2L, 2L), copied)
+        }
     }
 
     @Test

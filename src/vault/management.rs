@@ -14,6 +14,24 @@ impl Vault {
             favorite: item.metadata.favorite,
         }
     }
+    pub fn selection(
+        &self,
+        ids: &[usize],
+    ) -> Result<pm_contracts::vault::ItemSelection, VaultError> {
+        if ids.len() > 1000 || ids.iter().copied().collect::<HashSet<_>>().len() != ids.len() {
+            return Err(VaultError::Validation(
+                "Select at most 1000 distinct items".into(),
+            ));
+        }
+        Ok(pm_contracts::vault::ItemSelection {
+            revision: self.data.revision,
+            ids: ids
+                .iter()
+                .copied()
+                .filter(|id| self.item(*id).is_some_and(Item::active))
+                .collect(),
+        })
+    }
     pub fn management_list(&self, filter: SearchFilter) -> Result<ItemPage, VaultError> {
         if filter
             .list
@@ -56,8 +74,13 @@ impl Vault {
                 .iter()
                 .skip(filter.list.offset)
                 .take(filter.list.limit.unwrap())
-                .map(|&id| self.summary(self.item(id).expect("current cached item")))
-                .collect();
+                .map(|&id| {
+                    self.item(id)
+                        .filter(|item| item.active())
+                        .map(|item| self.summary(item))
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| VaultError::Conflict(list_cache::CURSOR_EXPIRED.into()))?;
             (items, set.ids.len(), Some(set.token()))
         } else {
             let matches = self.apply_list_options(self.search_items(&filter), &filter.list);
