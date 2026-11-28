@@ -73,6 +73,11 @@ object VaultCommands {
         descending: Boolean = false,
         tags: List<String> = emptyList(),
         favorite: Boolean? = null,
+        offset: Int = 0,
+        limit: Int? = null,
+        includeFacets: Boolean = false,
+        cursor: String? = null,
+        cacheResults: Boolean = false,
     ) =
         command(
             "list",
@@ -85,6 +90,11 @@ object VaultCommands {
                 .put(
                     "list",
                     JSONObject()
+                        .put("cursor", nullable(cursor))
+                        .put("cache_results", cacheResults)
+                        .put("offset", offset)
+                        .put("limit", nullable(limit))
+                        .put("include_facets", includeFacets)
                         .put("kind", nullable(kind))
                         .put("has_totp", nullable(hasTotp))
                         .put("weak", weak)
@@ -95,6 +105,29 @@ object VaultCommands {
                         .put("favorite", nullable(favorite)),
                 ),
         )
+
+    fun selection(ids: List<Long>) = command("selection", JSONObject().put("ids", JSONArray(ids)))
+
+    fun bulkTags(ids: List<Long>, revision: Long, tags: List<String>) =
+        command(
+            "bulk",
+            JSONObject()
+                .put("ids", JSONArray(ids))
+                .put("base_revision", revision)
+                .put("action", JSONObject().put("kind", "add_tags").put("tags", JSONArray(tags))),
+        )
+
+    fun bulkTrash(ids: List<Long>, revision: Long) =
+        command(
+            "bulk",
+            JSONObject()
+                .put("ids", JSONArray(ids))
+                .put("base_revision", revision)
+                .put("action", JSONObject().put("kind", "trash")),
+        )
+
+    fun refreshList(cursor: String, loaded: Int) =
+        command("refresh_list", JSONObject().put("cursor", cursor).put("loaded", loaded))
 
     fun audit(staleDays: Long?, requireTotp: Boolean, checkBreaches: Boolean) =
         command(
@@ -228,8 +261,7 @@ object VaultCommands {
     fun removeAttachment(id: Long, name: String) =
         command(
             "attachment",
-            JSONObject()
-                .put("Remove", JSONObject().put("target", target(id)).put("name", name)),
+            JSONObject().put("Remove", JSONObject().put("target", target(id)).put("name", name)),
         )
 
     /** Splits a comma-separated tag list as typed by the user. */

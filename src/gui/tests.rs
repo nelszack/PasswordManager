@@ -622,6 +622,9 @@ fn finish_editor_refresh(app: &mut App, mut updated: ItemDetail) {
         Job::RefreshItem(updated.id, ItemIntent::Edit),
         Arc::new(Ok(reply(
             ResponsePayload::ItemPage(password_manager::vault::ItemPage {
+                cursor: None,
+                revision: 0,
+                facets: None,
                 items: vec![editor_summary(&updated)],
                 total: 1,
             }),
@@ -988,6 +991,9 @@ fn account_hotp_keeps_its_code_and_details_while_refreshing_for_repeated_actions
             Job::RefreshItem(1, ItemIntent::View),
             Arc::new(Ok(reply(
                 ResponsePayload::ItemPage(password_manager::vault::ItemPage {
+                    cursor: None,
+                    revision: 0,
+                    facets: None,
                     items: vec![editor_summary(&refreshed)],
                     total: 1,
                 }),
@@ -1579,6 +1585,9 @@ fn saved_edits_reopen_the_current_revision_without_clearing_filters() {
         Job::RefreshItem(updated.id, ItemIntent::View),
         reply(
             ResponsePayload::ItemPage(password_manager::vault::ItemPage {
+                cursor: None,
+                revision: 0,
+                facets: None,
                 items: vec![editor_summary(&updated)],
                 total: 1,
             }),
@@ -1627,6 +1636,9 @@ fn new_save_selects_only_a_unique_new_matching_item() {
             Job::SavedList,
             reply(
                 ResponsePayload::ItemPage(password_manager::vault::ItemPage {
+                    cursor: None,
+                    revision: 0,
+                    facets: None,
                     total: rows.len(),
                     items: rows,
                 }),
@@ -2413,4 +2425,35 @@ fn bulk_trash_confirms_then_changes_each_selected_item_in_turn() {
     let _ = app.update(Message::BulkTag("work".into()));
     let _ = app.update(Message::BulkStart(BulkOp::Tag(String::new())));
     assert_eq!(app.ui.bulk.as_ref().unwrap().op, BulkOp::Tag("work".into()));
+}
+
+#[test]
+fn search_preserves_unicode_boundaries_and_refreshes_normalized_text() {
+    let mut app = unlocked();
+    app.replace_items(vec![ItemSummary {
+        name: "ÉCOLE".into(),
+        username: Some("ÜSER".into()),
+        ..summary(1)
+    }]);
+    for (query, expected) in [
+        ("  ÉCOLE  ", vec![0]),
+        ("ÜS", vec![0]),
+        ("écoleüser", vec![]),
+        ("\0", vec![]),
+        ("", vec![0]),
+    ] {
+        app.query = query.into();
+        assert_eq!(*app.matching_items(), expected, "query {query:?}");
+        assert_eq!(*app.matching_items(), expected, "cached query {query:?}");
+    }
+    app.query = "école".into();
+    assert_eq!(*app.matching_items(), vec![0]);
+    app.replace_items(vec![ItemSummary {
+        name: "Changed".into(),
+        revision: 2,
+        ..summary(1)
+    }]);
+    assert!(app.matching_items().is_empty());
+    app.query = "changed".into();
+    assert_eq!(*app.matching_items(), vec![0]);
 }

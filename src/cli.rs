@@ -1052,6 +1052,7 @@ impl From<ListArgs> for ListOptions {
             descending: value.descending,
             tags: value.tags,
             favorite: value.favorites.then_some(true),
+            ..Default::default()
         }
     }
 }

@@ -20,8 +20,37 @@ pub struct ItemSummary {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemPage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Identifies the vault snapshot so clients can restart changed page sequences.
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facets: Option<ListFacets>,
     pub items: Vec<ItemSummary>,
     pub total: usize,
+}
+/// Minimal replacement for a client's already loaded prefix, after one commit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListRefresh {
+    pub cursor: String,
+    pub revision: u64,
+    pub total: usize,
+    pub order: Vec<usize>,
+    pub items: Vec<ItemSummary>,
+    pub facets: Option<ListFacets>,
+}
+/// Public navigation metadata independent of the current page and filters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListFacets {
+    pub total: usize,
+    pub tags: Vec<String>,
+    pub duo_accounts: Vec<ItemLabel>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemLabel {
+    pub id: usize,
+    pub name: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryPage {
@@ -153,4 +182,11 @@ pub struct ItemChanges {
     pub revision: u64,
     pub items: Vec<ItemSummary>,
     pub removed: Vec<usize>,
+}
+
+/// Active members of a UI selection at one atomic vault snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemSelection {
+    pub revision: u64,
+    pub ids: Vec<usize>,
 }

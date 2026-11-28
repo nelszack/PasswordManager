@@ -64,6 +64,7 @@ run() {
 
 run MobileIntegrationTest -e class "$app.MobileIntegrationTest"
 run MobileParityNativeTest -e class "$app.MobileParityNativeTest"
+run ListPerformanceTest -e class "$app.ListPerformanceTest"
 run MobileParityTest -e class "$app.MobileParityTest"
 run AutofillHostnameTest -e class "$app.AutofillHostnameTest"
 run AutofillSessionLifecycleTest -e class "$app.AutofillSessionLifecycleTest"

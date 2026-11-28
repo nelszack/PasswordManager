@@ -1118,6 +1118,7 @@ impl State {
                 stale_days: optional_number(&self.audit.stale_days)?,
                 sort: self.search.sort,
                 descending: self.search.descending,
+                ..Default::default()
             },
         }))
     }

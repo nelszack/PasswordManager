@@ -247,6 +247,8 @@ fn merge(local: &VaultData, remote: &VaultData, choices: &[Choice]) -> Result<Va
         next_revision(local.revision.max(remote.revision)).ok_or("Vault revision exhausted")?;
     let separate = separate_ids(local, remote)?;
     let mut data = VaultData {
+        name_order: query::CachedNameOrder::default(),
+        list_results: list_cache::CachedResults::default(),
         items: local.items.clone(),
         vault_id: local.vault_id,
         next_item_id: local.next_item_id.max(remote.next_item_id),

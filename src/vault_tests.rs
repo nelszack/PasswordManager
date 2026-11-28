@@ -759,6 +759,29 @@ fn normalized_search_preserves_unicode_and_combined_field_filters() {
         ..Default::default()
     };
     assert_eq!(vault.management_list(filter).unwrap().items.len(), 1);
+    // Byte searching must keep the existing Unicode normalization and field
+    // boundaries, including empty and longer-than-field needles.
+    for (query, matches) in [
+        ("", true),
+        ("ÉCOLE", true),
+        ("ÜS", true),
+        ("ÖFFENTLICH", true),
+        ("écoleüser", false),
+        ("\0", false),
+        ("école account with a much longer name", false),
+    ] {
+        assert_eq!(
+            vault
+                .management_list(SearchFilter {
+                    query: Some(query.into()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .total,
+            usize::from(matches),
+            "query {query:?}",
+        );
+    }
     assert!(
         vault
             .management_list(SearchFilter {
@@ -1762,4 +1785,785 @@ fn schema_two_documents_remain_readable_and_save_as_schema_three() {
     assert_eq!(saved["items"][0]["metadata"]["tags"], serde_json::json!([]));
     assert_eq!(saved["items"][0]["metadata"]["favorite"], false);
     assert_eq!(saved["items"][0]["attachments"], serde_json::json!([]));
+}
+
+#[test]
+fn notes_search_matches_previous_unicode_semantics_and_repeated_prefixes() {
+    let late = format!("{}aTaRgEt", "a".repeat(4096));
+    for notes in [
+        None,
+        Some(""),
+        Some("MiXeD Private NOTE"),
+        Some("ÖFFENTLICH K İ ΟΣ"),
+        Some(late.as_str()),
+    ] {
+        let mut record = entry(1, "Public account", "synthetic-password");
+        record.notes = notes.map(Into::into);
+        let vault = Vault::from_entries(vec![record], None);
+        for needle in [
+            "",
+            "private note",
+            "NOTE",
+            "öffentlich",
+            "k",
+            "i\u{307}",
+            "ος",
+            "aTARGET",
+            "aaaaab",
+            "\0",
+            "public",
+        ] {
+            for filter in [
+                SearchFilter {
+                    query: Some(needle.into()),
+                    ..Default::default()
+                },
+                SearchFilter {
+                    notes: Some(needle.into()),
+                    ..Default::default()
+                },
+                SearchFilter {
+                    query: Some("public".into()),
+                    notes: Some(needle.into()),
+                    ..Default::default()
+                },
+                SearchFilter {
+                    query: Some(needle.into()),
+                    name: Some("missing".into()),
+                    ..Default::default()
+                },
+            ] {
+                assert_eq!(
+                    serde_json::to_value(vault.management_list(filter.clone()).unwrap()).unwrap(),
+                    serde_json::to_value(vault.management_list_finder_reference(filter).unwrap())
+                        .unwrap(),
+                    "notes {notes:?}, needle {needle:?}",
+                );
+            }
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn notes_search_preserves_reference_results(
+        text in proptest::option::of(proptest::prop_oneof!["[A-Za-z0-9 \\t\\n]{0,512}", ".{0,256}"]),
+        needle in proptest::prop_oneof!["[A-Za-z0-9 ]{0,32}", ".{0,32}"],
+    ) {
+        let mut record = entry(1, "Public account", "synthetic-password");
+        record.notes = text.map(Into::into);
+        let vault = Vault::from_entries(vec![record], None);
+        for filter in [
+            SearchFilter { query: Some(needle.clone()), ..Default::default() },
+            SearchFilter { notes: Some(needle.clone().into()), ..Default::default() },
+            SearchFilter { query: Some(needle.clone()), notes: Some("note".into()), ..Default::default() },
+        ] {
+            prop_assert_eq!(
+                serde_json::to_value(vault.management_list(filter.clone()).unwrap()).unwrap(),
+                serde_json::to_value(vault.management_list_finder_reference(filter).unwrap()).unwrap(),
+            );
+        }
+    }
+}
+
+#[test]
+fn paged_lists_preserve_totals_order_and_invalidate_cached_names() {
+    let mut vault = Vault::from_entries(
+        (1..=300)
+            .map(|id| entry(id, &format!("Group {}", id % 7), "synthetic"))
+            .collect(),
+        None,
+    );
+    for (id, item) in &mut vault.data.items {
+        item.metadata.favorite = id.0 % 5 != 0;
+        item.metadata.tags = vec![if id.0 % 2 == 0 { "Work" } else { "Home" }.into()];
+    }
+    for descending in [false, true] {
+        for favorite in [None, Some(true), Some(false)] {
+            let filter = SearchFilter {
+                list: ListOptions {
+                    sort: SortField::Name,
+                    descending,
+                    favorite,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let reference = vault
+                .management_list_list_reference(filter.clone())
+                .unwrap();
+            let mut ids = Vec::new();
+            for offset in (0..reference.total).step_by(37) {
+                let mut page_filter = filter.clone();
+                page_filter.list.offset = offset;
+                page_filter.list.limit = Some(37);
+                let page = vault.management_list(page_filter).unwrap();
+                assert_eq!(page.total, reference.total);
+                assert_eq!(page.revision, vault.data.revision);
+                assert!(page.items.len() <= 37);
+                ids.extend(page.items.iter().map(|item| item.id));
+            }
+            assert_eq!(
+                ids,
+                reference
+                    .items
+                    .iter()
+                    .map(|item| item.id)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    assert!(vault.data.name_order.0.get().is_some());
+    let mut key = VaultCredentials::default();
+    let mut change = update(1, "changed-synthetic");
+    change.entry.update.name = Some("AAA first".into());
+    vault
+        .update_typed_entry_with_limit(change, &mut key, 10)
+        .unwrap();
+    assert!(vault.data.name_order.0.get().is_none());
+    let page = vault
+        .management_list(SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                limit: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.items[0].id, 1);
+    for limit in [0, 1001] {
+        assert!(
+            vault
+                .management_list(SearchFilter {
+                    list: ListOptions {
+                        limit: Some(limit),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
+    let page = vault
+        .management_list(SearchFilter {
+            list: ListOptions {
+                offset: usize::MAX,
+                limit: Some(50),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.total, 300);
+    assert!(page.items.is_empty());
+    vault.zeroize();
+    assert!(vault.data.name_order.0.get().is_none());
+}
+
+#[test]
+fn early_metadata_filters_match_prior_search_and_skip_unneeded_indexes() {
+    let mut vault = memory();
+    vault.item_mut(1).unwrap().metadata.favorite = true;
+    for query in [None, Some("private note"), Some("secret"), Some("")] {
+        for favorite in [None, Some(true), Some(false)] {
+            for kind in [None, Some(ItemKind::Login), Some(ItemKind::SecureNote)] {
+                let filter = SearchFilter {
+                    query: query.map(Into::into),
+                    list: ListOptions {
+                        favorite,
+                        kind,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                assert_eq!(
+                    serde_json::to_value(vault.management_list(filter.clone()).unwrap()).unwrap(),
+                    serde_json::to_value(vault.management_list_list_reference(filter).unwrap())
+                        .unwrap()
+                );
+            }
+        }
+    }
+    let fresh = memory();
+    assert!(fresh.item(1).unwrap().search.0.get().is_none());
+    let page = fresh
+        .management_list(SearchFilter {
+            query: Some("private note".into()),
+            list: ListOptions {
+                kind: Some(ItemKind::SecureNote),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.total, 0);
+    assert!(fresh.item(1).unwrap().search.0.get().is_none());
+}
+
+#[test]
+fn page_facets_include_global_navigation_without_leaking_private_fields() {
+    let mut vault = memory();
+    vault.item_mut(1).unwrap().metadata.tags = vec!["Work".into()];
+    vault.item_mut(2).unwrap().metadata.tags = vec!["Elsewhere".into()];
+    let page = vault
+        .management_list(SearchFilter {
+            query: Some("no matches here".into()),
+            list: ListOptions {
+                limit: Some(1),
+                include_facets: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.total, 0);
+    assert!(page.items.is_empty());
+    let facets = page.facets.unwrap();
+    assert_eq!(facets.total, 2);
+    assert_eq!(facets.tags, ["Elsewhere", "Work"]);
+    let serialized = serde_json::to_string(&facets).unwrap();
+    assert!(!serialized.contains("secret"));
+    assert!(
+        vault
+            .management_list(SearchFilter::default())
+            .unwrap()
+            .facets
+            .is_none()
+    );
+}
+
+#[test]
+fn selective_name_search_does_not_build_a_whole_vault_order() {
+    let vault = Vault::from_entries(
+        (1..=1000)
+            .map(|id| {
+                entry(
+                    id,
+                    if id <= 200 { "Selected" } else { "Other" },
+                    "synthetic",
+                )
+            })
+            .collect(),
+        None,
+    );
+    let filter = SearchFilter {
+        name: Some("selected".into()),
+        list: ListOptions {
+            sort: SortField::Name,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let page = vault.management_list(filter.clone()).unwrap();
+    assert_eq!(page.total, 200);
+    assert!(vault.data.name_order.0.get().is_none());
+    let all = vault
+        .management_list(SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all.total, 1000);
+    assert!(vault.data.name_order.0.get().is_some());
+    assert_eq!(
+        serde_json::to_value(page).unwrap(),
+        serde_json::to_value(vault.management_list(filter).unwrap()).unwrap()
+    );
+}
+
+#[test]
+fn result_cursors_page_without_repeating_queries_and_never_cross_vaults() {
+    let mut vault = Vault::from_entries(
+        (1..=120)
+            .map(|id| entry(id, &format!("Account {id:03}"), "synthetic"))
+            .collect(),
+        None,
+    );
+    let first = vault
+        .management_list(SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                limit: Some(50),
+                cache_results: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let token = first.cursor.unwrap();
+    let continuation = |token: &str, offset| SearchFilter {
+        list: ListOptions {
+            cursor: Some(token.into()),
+            limit: Some(50),
+            offset,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let next = vault.management_list(continuation(&token, 50)).unwrap();
+    assert_eq!(next.items[0].id, 51);
+    assert_eq!(next.total, 120);
+    let other = memory();
+    assert!(other.management_list(continuation(&token, 0)).is_err());
+    let mut wrong = continuation(&token, 0);
+    wrong.query = Some("different".into());
+    assert!(vault.management_list(wrong).is_err());
+    vault
+        .bulk_edit(
+            vec![1],
+            first.revision,
+            crate::types::BulkAction::Trash,
+            &mut key(42),
+        )
+        .unwrap();
+    assert!(vault.management_list(continuation(&token, 50)).is_err());
+    let refreshed = vault.refresh_list(&token, 50).unwrap().unwrap();
+    assert_eq!(refreshed.order, (2..=51).collect::<Vec<_>>());
+    assert_eq!(
+        refreshed.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+        [51]
+    );
+    assert_eq!(refreshed.total, 119);
+    assert_eq!(
+        vault
+            .management_list(continuation(&refreshed.cursor, 50))
+            .unwrap()
+            .items[0]
+            .id,
+        52
+    );
+    vault.zeroize();
+    assert!(vault.refresh_list(&refreshed.cursor, 50).unwrap().is_none());
+}
+
+#[test]
+fn incremental_list_refresh_matches_full_sort_after_name_edits() {
+    for descending in [false, true] {
+        let mut vault = Vault::from_entries(
+            (1..=200)
+                .map(|id| entry(id, &format!("Group {}", id % 7), "synthetic"))
+                .collect(),
+            None,
+        );
+        let filter = SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                descending,
+                limit: Some(50),
+                cache_results: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let page = vault.management_list(filter.clone()).unwrap();
+        let token = page.cursor.unwrap();
+        let empty = vault.refresh_list(&token, 50).unwrap().unwrap();
+        assert!(empty.items.is_empty());
+        let mut change = update(100, "synthetic");
+        change.entry.update.name = Some("AAA new title".into());
+        vault
+            .update_typed_entry_with_limit(change, &mut key(42), 10)
+            .unwrap();
+        let delta = vault.refresh_list(&token, 50).unwrap().unwrap();
+        let full = vault.management_list(filter).unwrap();
+        let mut known: HashMap<_, _> = page.items.into_iter().map(|item| (item.id, item)).collect();
+        for item in delta.items {
+            known.insert(item.id, item);
+        }
+        let patched: Vec<_> = delta
+            .order
+            .into_iter()
+            .map(|id| known.remove(&id).unwrap())
+            .collect();
+        assert_eq!(
+            serde_json::to_value(patched).unwrap(),
+            serde_json::to_value(full.items).unwrap()
+        );
+        // More than one intervening write must conservatively fall back.
+        vault
+            .bulk_edit(
+                vec![2],
+                vault.data.revision,
+                crate::types::BulkAction::Trash,
+                &mut key(42),
+            )
+            .unwrap();
+        assert!(vault.refresh_list(&token, 50).unwrap().is_none());
+    }
+}
+
+#[test]
+fn result_cache_eviction_and_filtered_refresh_are_conservative() {
+    let vault = memory();
+    let filter = || SearchFilter {
+        list: ListOptions {
+            limit: Some(1),
+            cache_results: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let token = vault.management_list(filter()).unwrap().cursor.unwrap();
+    for _ in 0..4 {
+        vault.management_list(filter()).unwrap();
+    }
+    assert!(vault.refresh_list(&token, 1).unwrap().is_none());
+    let filtered = vault
+        .management_list(SearchFilter {
+            query: Some("first".into()),
+            ..filter()
+        })
+        .unwrap();
+    assert!(
+        vault
+            .refresh_list(filtered.cursor.as_ref().unwrap(), 1)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn bulk_edits_are_atomic_and_reject_stale_or_invalid_selections() {
+    use crate::types::BulkAction;
+    let mut vault = memory();
+    let before = vault.clone();
+    assert!(
+        vault
+            .bulk_edit(vec![1, 99], 0, BulkAction::Trash, &mut key(42))
+            .is_err()
+    );
+    assert!(
+        vault
+            .bulk_edit(vec![1, 1], 0, BulkAction::Trash, &mut key(42))
+            .is_err()
+    );
+    assert_eq!(vault, before);
+    vault
+        .bulk_edit(
+            vec![1, 2],
+            0,
+            BulkAction::AddTags {
+                tags: vec![" Work ".into()],
+            },
+            &mut key(42),
+        )
+        .unwrap();
+    assert_eq!(vault.data.revision, 1);
+    assert_eq!(vault.item(1).unwrap().metadata.tags, ["Work"]);
+    assert_eq!(vault.item(2).unwrap().metadata.tags, ["Work"]);
+    assert!(
+        vault
+            .bulk_edit(vec![1, 2], 0, BulkAction::Trash, &mut key(42))
+            .is_err()
+    );
+    vault
+        .bulk_edit(vec![1, 2], 1, BulkAction::Trash, &mut key(42))
+        .unwrap();
+    assert_eq!(vault.data.revision, 2);
+    assert_eq!(vault.active_items().count(), 0);
+
+    let mut vault = memory();
+    vault.item_mut(2).unwrap().metadata.tags = (0..item_rules::MAX_TAGS)
+        .map(|i| format!("tag-{i}"))
+        .collect();
+    let before = vault.clone();
+    assert!(
+        vault
+            .bulk_edit(
+                vec![1, 2],
+                0,
+                BulkAction::AddTags {
+                    tags: vec!["new".into()]
+                },
+                &mut key(42)
+            )
+            .is_err()
+    );
+    assert_eq!(vault, before);
+}
+
+#[test]
+fn bulk_commit_failures_preserve_all_or_commit_all_and_invalidate_cursors() {
+    use crate::types::BulkAction;
+    for fault in [1, 2] {
+        let (_dir, mut vault, mut key) = persisted();
+        let ids: Vec<_> = vault
+            .data
+            .items
+            .keys()
+            .map(|id| id.public().unwrap())
+            .collect();
+        let before = vault.data.clone();
+        let page = vault
+            .management_list(SearchFilter {
+                list: ListOptions {
+                    limit: Some(50),
+                    cache_results: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let error = persistence::with_write_fault(fault, || {
+            vault.bulk_edit(
+                ids.clone(),
+                vault.vault_revision(),
+                BulkAction::Trash,
+                &mut key,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(error.committed(), fault == 2);
+        if fault == 1 {
+            assert_eq!(vault.data, before);
+        } else {
+            assert_eq!(vault.vault_revision(), before.revision + 1);
+            assert!(ids.iter().all(|id| !vault.item(*id).unwrap().active()));
+            assert_eq!(reopen(&vault).data, vault.data);
+            assert!(
+                vault
+                    .management_list(SearchFilter {
+                        list: ListOptions {
+                            cursor: page.cursor,
+                            limit: Some(50),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn simple_search_dispatch_preserves_unicode_filters_and_trash_boundaries() {
+    let mut vault = Vault::from_entries(
+        vec![
+            entry(1, "ÉCOLE", "private-password"),
+            entry(2, "ΟΣ", "synthetic"),
+            entry(3, "İSTANBUL", "synthetic"),
+        ],
+        None,
+    );
+    vault.item_mut(1).unwrap().metadata.favorite = true;
+    for trashed in [false, true] {
+        if trashed {
+            vault
+                .delete_entry(Target::Id(2), &mut VaultCredentials::default())
+                .unwrap();
+        }
+        for name in [
+            None,
+            Some(""),
+            Some("école"),
+            Some("ΟΣ"),
+            Some("ος"),
+            Some("οσ"),
+            Some("İSTANBUL"),
+            Some("private-password"),
+            Some("a longer missing account name"),
+        ] {
+            for kind in [None, Some(ItemKind::Login), Some(ItemKind::SecureNote)] {
+                for favorite in [None, Some(false), Some(true)] {
+                    for has_totp in [None, Some(false), Some(true)] {
+                        let filter = SearchFilter {
+                            name: name.map(Into::into),
+                            list: ListOptions {
+                                kind,
+                                favorite,
+                                has_totp,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        assert_eq!(
+                            serde_json::to_value(vault.management_list(filter.clone()).unwrap())
+                                .unwrap(),
+                            serde_json::to_value(
+                                vault.management_list_before_dispatch(filter).unwrap()
+                            )
+                            .unwrap(),
+                            "name={name:?}, kind={kind:?}, favorite={favorite:?}, totp={has_totp:?}, trashed={trashed}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn incremental_refresh_handles_add_restore_purge_and_id_order() {
+    for sort in [SortField::Id, SortField::Name] {
+        for descending in [false, true] {
+            for action in ["add", "restore", "purge"] {
+                let mut vault = Vault::from_entries(
+                    (1..=30)
+                        .map(|id| entry(id, &format!("Name {:03}", id * 7 % 31), "synthetic"))
+                        .collect(),
+                    None,
+                );
+                if action != "add" {
+                    vault.delete_entry(Target::Id(5), &mut key(42)).unwrap();
+                }
+                let filter = SearchFilter {
+                    list: ListOptions {
+                        sort,
+                        descending,
+                        limit: Some(12),
+                        cache_results: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let page = vault.management_list(filter.clone()).unwrap();
+                match action {
+                    "add" => {
+                        vault
+                            .add_entry(
+                                crate::types::PasswordEntry {
+                                    name: "AAA new item".into(),
+                                    username: None,
+                                    password: "synthetic".into(),
+                                    url: None,
+                                    notes: None,
+                                    copy: false,
+                                },
+                                &mut key(42),
+                            )
+                            .unwrap();
+                    }
+                    "restore" => {
+                        vault.restore_trashed(5, &mut key(42)).unwrap();
+                    }
+                    _ => {
+                        vault.purge_trash(Some(5), &mut key(42)).unwrap();
+                    }
+                }
+                let delta = vault
+                    .refresh_list(page.cursor.as_ref().unwrap(), 12)
+                    .unwrap()
+                    .unwrap();
+                let full = vault
+                    .management_list(SearchFilter {
+                        list: ListOptions {
+                            sort,
+                            descending,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let mut known: HashMap<_, _> = page.items.into_iter().map(|i| (i.id, i)).collect();
+                for item in delta.items {
+                    known.insert(item.id, item);
+                }
+                let patched: Vec<_> = delta
+                    .order
+                    .iter()
+                    .map(|id| known.get(id).unwrap())
+                    .collect();
+                assert_eq!(
+                    serde_json::to_value(patched).unwrap(),
+                    serde_json::to_value(&full.items[..12]).unwrap(),
+                    "{action}, {sort:?}, descending={descending}"
+                );
+                assert_eq!(delta.total, full.total);
+                let next = vault
+                    .management_list(SearchFilter {
+                        list: ListOptions {
+                            cursor: Some(delta.cursor),
+                            offset: 12,
+                            limit: Some(12),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(next.items).unwrap(),
+                    serde_json::to_value(&full.items[12..24]).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn selection_reconciliation_preserves_active_ids_without_item_contents() {
+    let mut vault = memory();
+    let before = vault.vault_revision();
+    let selection = vault.selection(&[2, 1, 999]).unwrap();
+    assert_eq!(selection.ids, [2, 1]);
+    assert_eq!(selection.revision, before);
+    assert!(vault.selection(&[1, 1]).is_err());
+    assert!(vault.selection(&(1..=1001).collect::<Vec<_>>()).is_err());
+    vault.delete_entry(Target::Id(2), &mut key(42)).unwrap();
+    let selection = vault.selection(&[2, 1]).unwrap();
+    assert_eq!(selection.ids, [1]);
+    assert_eq!(selection.revision, before + 1);
+    let wire = serde_json::to_value(selection).unwrap();
+    assert_eq!(wire.as_object().unwrap().len(), 2);
+    assert!(vault.selection(&[]).unwrap().ids.is_empty());
+}
+
+#[test]
+fn invalid_derived_caches_fall_back_without_panicking() {
+    let mut vault = Vault::from_entries(
+        (2..=201).map(|id| entry(id, "Same", "synthetic")).collect(),
+        None,
+    );
+    let page = vault
+        .management_list(SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                limit: Some(200),
+                cache_results: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    // Simulate a future mutation accidentally bypassing the invalidation hooks.
+    let mut extra = Vault::from_entries(vec![entry(1, "Same", "synthetic")], None);
+    vault.data.items.append(&mut extra.data.items);
+    let sorted = vault
+        .management_list(SearchFilter {
+            list: ListOptions {
+                sort: SortField::Name,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(sorted.items[0].id, 1);
+    vault.data.items.retain(|id, _| id.public().unwrap() == 1);
+    assert!(
+        vault
+            .management_list(SearchFilter {
+                list: ListOptions {
+                    cursor: page.cursor.clone(),
+                    limit: Some(200),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .is_err()
+    );
+    let mut edit = update(1, "synthetic");
+    edit.entry.update.name = Some("ZZZ changed".into());
+    vault
+        .update_typed_entry_with_limit(edit, &mut key(42), 0)
+        .unwrap();
+    assert!(
+        vault
+            .refresh_list(page.cursor.as_ref().unwrap(), 200)
+            .unwrap()
+            .is_none()
+    );
 }

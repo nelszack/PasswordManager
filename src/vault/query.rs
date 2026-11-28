@@ -7,14 +7,7 @@ impl Vault {
     ) -> Vec<&'a Item> {
         let now = crate::clock::now();
         items.retain(|item| {
-            options.kind.is_none_or(|kind| item.metadata.kind == kind)
-                && options
-                    .favorite
-                    .is_none_or(|expected| item.metadata.favorite == expected)
-                && options.tags.iter().all(|tag| item.metadata.has_tag(tag))
-                && options
-                    .has_totp
-                    .is_none_or(|expected| item.authenticator.is_some() == expected)
+            item.matches_list_metadata(options)
                 && (!options.weak
                     || (!item.entry.password.is_empty()
                         && item.password_score() <= zxcvbn::Score::Two))
@@ -23,6 +16,36 @@ impl Vault {
                     .is_none_or(|days| password_is_stale_at(item.password_changed(), days, now))
         });
         match options.sort {
+            SortField::Name
+                if items.len() >= 128
+                    && (self.data.name_order.0.get().is_some()
+                        || items.len() >= self.data.items.len().div_ceil(2)) =>
+            {
+                let ranks = self.data.name_order.0.get_or_init(|| {
+                    let mut ordered: Vec<_> = self.active_items().collect();
+                    ordered.sort_by(|a, b| a.search_metadata().name.cmp(&b.search_metadata().name));
+                    ordered
+                        .into_iter()
+                        .enumerate()
+                        .map(|(rank, item)| (item.entry.id, rank))
+                        .collect()
+                });
+                items.sort_by_cached_key(|item| {
+                    ranks.get(&item.entry.id).copied().unwrap_or(usize::MAX)
+                });
+                // A missing rank sorts last; recover if a future mutation misses invalidation.
+                if items
+                    .last()
+                    .is_some_and(|item| !ranks.contains_key(&item.entry.id))
+                {
+                    items.sort_by(|a, b| {
+                        a.search_metadata()
+                            .name
+                            .cmp(&b.search_metadata().name)
+                            .then_with(|| a.entry.id.cmp(&b.entry.id))
+                    });
+                }
+            }
             SortField::Name => {
                 items.sort_by(|a, b| a.search_metadata().name.cmp(&b.search_metadata().name));
             }
@@ -48,41 +71,93 @@ impl Vault {
         let username = lower(filter.username.as_deref());
         let url = lower(filter.url.as_deref());
         let notes = lower(filter.notes.as_ref().map(SecretString::expose));
+        let metadata_filter = filter.list.kind.is_some()
+            || filter.list.favorite.is_some()
+            || !filter.list.tags.is_empty()
+            || filter.list.has_totp.is_some();
+        if !metadata_filter
+            && query.is_none()
+            && username.is_none()
+            && url.is_none()
+            && notes.is_none()
+        {
+            return match name.as_ref() {
+                Some(needle) => {
+                    let finder = memchr::memmem::Finder::new(needle.as_bytes());
+                    self.active_items()
+                        .filter(|item| {
+                            finder
+                                .find(item.search_metadata().name.as_bytes())
+                                .is_some()
+                        })
+                        .collect()
+                }
+                None => self.active_items().collect(),
+            };
+        }
+        // Prepare each query once and borrow its wiped normalized text. Reuse
+        // the SIMD-capable searcher across every item and field in this scan.
+        fn prepare(value: &Option<Zeroizing<String>>) -> Option<memchr::memmem::Finder<'_>> {
+            value
+                .as_ref()
+                .map(|v| memchr::memmem::Finder::new(v.as_bytes()))
+        }
+        let query = prepare(&query);
+        let name = prepare(&name);
+        let username = prepare(&username);
+        let url = prepare(&url);
+        let notes = prepare(&notes);
         // An unfiltered list needs neither an index nor copies of metadata.
         let metadata_needed =
             query.is_some() || name.is_some() || username.is_some() || url.is_some();
         self.active_items()
             .filter(|item| {
+                if !item.matches_list_metadata(&filter.list) {
+                    return false;
+                }
                 let metadata = metadata_needed.then(|| item.search_metadata());
-                let contains = |value: Option<&str>, needle: &Option<Zeroizing<String>>| {
-                    needle
-                        .as_ref()
-                        .is_none_or(|n| value.is_some_and(|v| v.contains(n.as_str())))
-                };
+                let contains =
+                    |value: Option<&str>, needle: &Option<memchr::memmem::Finder<'_>>| {
+                        needle
+                            .as_ref()
+                            .is_none_or(|n| value.is_some_and(|v| n.find(v.as_bytes()).is_some()))
+                    };
                 let normalized_notes = std::cell::OnceCell::new();
-                let notes_match = |needle: &str| {
-                    normalized_notes
-                        .get_or_init(|| lower(item.entry.notes.as_ref().map(SecretString::expose)))
-                        .as_ref()
-                        .is_some_and(|value| value.contains(needle))
+                let notes_match = |needle: &memchr::memmem::Finder<'_>| {
+                    let Some(notes) = item.entry.notes.as_ref() else {
+                        return false;
+                    };
+                    let text = notes.expose();
+                    if let Some(found) = ascii_notes_match(text, needle.needle()) {
+                        return found;
+                    }
+                    let normalized =
+                        normalized_notes.get_or_init(|| Zeroizing::new(text.to_lowercase()));
+                    needle.find(normalized.as_bytes()).is_some()
                 };
                 metadata.is_none_or(|m| {
-                    query.as_ref().is_none_or(|q| {
-                        m.name.contains(q.as_str())
-                            || m.username.as_ref().is_some_and(|v| v.contains(q.as_str()))
-                            || m.urls.iter().any(|v| v.contains(q.as_str()))
-                            || m.tags.iter().any(|v| v.contains(q.as_str()))
-                            || notes_match(q)
-                            || m.fields.iter().any(|(name, value)| {
-                                name.contains(q.as_str())
-                                    || value.as_ref().is_some_and(|v| v.contains(q.as_str()))
-                            })
-                    }) && contains(Some(&m.name), &name)
+                    // Reject cheap field constraints before scanning notes.
+                    contains(Some(&m.name), &name)
                         && contains(m.username.as_deref().map(String::as_str), &username)
                         && url
                             .as_ref()
-                            .is_none_or(|q| m.urls.iter().any(|v| v.contains(q.as_str())))
-                }) && notes.as_ref().is_none_or(|q| notes_match(q))
+                            .is_none_or(|q| m.urls.iter().any(|v| q.find(v.as_bytes()).is_some()))
+                        && query.as_ref().is_none_or(|q| {
+                            q.find(m.name.as_bytes()).is_some()
+                                || m.username
+                                    .as_ref()
+                                    .is_some_and(|v| q.find(v.as_bytes()).is_some())
+                                || m.urls.iter().any(|v| q.find(v.as_bytes()).is_some())
+                                || m.tags.iter().any(|v| q.find(v.as_bytes()).is_some())
+                                || m.fields.iter().any(|(name, value)| {
+                                    q.find(name.as_bytes()).is_some()
+                                        || value
+                                            .as_ref()
+                                            .is_some_and(|v| q.find(v.as_bytes()).is_some())
+                                })
+                                || notes_match(q)
+                        })
+                }) && notes.as_ref().is_none_or(notes_match)
             })
             .collect()
     }
@@ -165,3 +240,79 @@ impl SearchMetadata {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "query_scalar_reference.rs"]
+mod scalar_reference;
+
+/// Search ASCII notes without allocating or retaining a normalized copy.
+/// The needle has already been lowercased when preparing the query finder.
+/// After eight candidate comparisons, fall back to the linear-time finder;
+/// this bounds repeated-prefix inputs to O(haystack.len() + needle.len()).
+/// Non-ASCII notes need whole-string Unicode lowercasing (including expansions
+/// and contextual mappings), so they always use the existing fallback.
+fn ascii_notes_match(text: &str, needle: &[u8]) -> Option<bool> {
+    if !text.is_ascii() {
+        return None;
+    }
+    if needle.is_empty() {
+        return Some(true);
+    }
+    if !needle.is_ascii() || needle.len() > text.len() {
+        return Some(false);
+    }
+    let haystack = text.as_bytes();
+    let first = needle[0];
+    let starts = &haystack[..haystack.len() - needle.len() + 1];
+    for (attempt, start) in
+        memchr::memchr2_iter(first, first.to_ascii_uppercase(), starts).enumerate()
+    {
+        if attempt == 8 {
+            return None;
+        }
+        if haystack[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[cfg(test)]
+#[path = "query_finder_reference.rs"]
+mod finder_reference;
+
+impl Item {
+    fn matches_list_metadata(&self, options: &ListOptions) -> bool {
+        options.kind.is_none_or(|kind| self.metadata.kind == kind)
+            && options
+                .favorite
+                .is_none_or(|expected| self.metadata.favorite == expected)
+            && options.tags.iter().all(|tag| self.metadata.has_tag(tag))
+            && options
+                .has_totp
+                .is_none_or(|expected| self.authenticator.is_some() == expected)
+    }
+}
+
+/// Only numeric IDs/ranks are retained. Invalidation follows the owned vault
+/// data: edits clear it, replacements start empty, and staged copies don't copy it.
+#[derive(Debug, Default)]
+pub(super) struct CachedNameOrder(pub std::sync::OnceLock<HashMap<usize, usize>>);
+impl Clone for CachedNameOrder {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl PartialEq for CachedNameOrder {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+#[path = "query_list_reference.rs"]
+mod list_reference;
+
+#[cfg(test)]
+#[path = "query_dispatch_reference.rs"]
+mod dispatch_reference;

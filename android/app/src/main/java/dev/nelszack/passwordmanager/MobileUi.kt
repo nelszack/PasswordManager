@@ -107,7 +107,8 @@ internal object MobileUi {
 
     /** A Material text button, for low-emphasis actions such as the app bar's Lock. */
     fun textButton(context: Context, title: String, action: () -> Unit): Button =
-        com.google.android.material.button.MaterialButton(
+        com.google.android.material.button
+            .MaterialButton(
                 context,
                 null,
                 com.google.android.material.R.attr.borderlessButtonStyle,
@@ -134,63 +135,96 @@ internal object MobileUi {
             setOnClickListener { action() }
         }
 
+    /** Per-widget decorations. No global cache of item labels or contexts. */
+    class RowStyle(private val context: Context) {
+        private val normal = ripple(context)
+        private val selected by lazy { shape(context, R.color.pm_accent_soft) }
+        private val chevron =
+            ContextCompat.getDrawable(context, R.drawable.pm_chevron)?.apply {
+                setBounds(0, 0, dp(context, 20), dp(context, 20))
+            }
+        private val badge = Badge(context, "")
+
+        fun prepare(row: Button, linearLayout: Boolean) = row.apply {
+            isAllCaps = false
+            textSize = 15f
+            stateListAnimator = null
+            setPadding(dp(context, 18), dp(context, 12), dp(context, 18), dp(context, 12))
+            setTextColor(color(context, R.color.pm_text))
+            if (linearLayout) layoutParams = margins(context)
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            minHeight = dp(context, 76)
+            minimumHeight = dp(context, 76)
+            setLineSpacing(dp(context, 4).toFloat(), 1f)
+            compoundDrawablePadding = dp(context, 12)
+        }
+
+        fun bind(row: Button, value: String, activated: Boolean) {
+            row.background = if (activated) selected else normal
+            row.isActivated = activated
+            badge.update(value)
+            row.setCompoundDrawablesRelative(
+                if (value.isBlank()) null else badge,
+                null,
+                chevron,
+                null,
+            )
+        }
+
+        fun clear() = badge.update("")
+    }
+
     fun row(
         context: Context,
         title: String,
         subtitle: String,
         badge: String = "",
         action: () -> Unit,
-    ): Button =
-        Button(context).apply {
-            isAllCaps = false
-            textSize = 15f
-            stateListAnimator = null
-            setPadding(dp(context, 18), dp(context, 12), dp(context, 18), dp(context, 12))
-            background = ripple(context)
-            setTextColor(color(context, R.color.pm_text))
-            layoutParams = margins(context)
-            setOnClickListener { action() }
-            val value = if (subtitle.isBlank()) title else "$title\n$subtitle"
-            text =
-                SpannableString(value).apply {
+    ): Button {
+        val row = Button(context)
+        val style = RowStyle(context)
+        style.prepare(row, linearLayout = true)
+        return bindRow(row, style, title, subtitle, badge, action = action)
+    }
+
+    /** Bind changing content/actions while retaining widget setup and decorations. */
+    fun bindRow(
+        row: Button,
+        style: RowStyle,
+        title: String,
+        subtitle: String,
+        badge: String = "",
+        selected: Boolean = false,
+        action: () -> Unit,
+    ): Button = row.apply {
+        style.bind(this, badge, selected)
+        setOnClickListener { action() }
+        val value = if (subtitle.isBlank()) title else "$title\n$subtitle"
+        text =
+            SpannableString(value).apply {
+                setSpan(
+                    StyleSpan(Typeface.BOLD),
+                    0,
+                    title.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+                if (subtitle.isNotBlank()) {
                     setSpan(
-                        StyleSpan(Typeface.BOLD),
-                        0,
-                        title.length,
+                        RelativeSizeSpan(13f / 15f),
+                        title.length + 1,
+                        length,
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
-                    if (subtitle.isNotBlank()) {
-                        setSpan(
-                            RelativeSizeSpan(13f / 15f),
-                            title.length + 1,
-                            length,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                        )
-                        setSpan(
-                            ForegroundColorSpan(color(context, R.color.pm_muted)),
-                            title.length + 1,
-                            length,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                        )
-                    }
+                    setSpan(
+                        ForegroundColorSpan(color(context, R.color.pm_muted)),
+                        title.length + 1,
+                        length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
                 }
-            tag = title
-            gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            minHeight = dp(context, 76)
-            minimumHeight = dp(context, 76)
-            setLineSpacing(dp(context, 4).toFloat(), 1f)
-            val chevron =
-                ContextCompat.getDrawable(context, R.drawable.pm_chevron)?.apply {
-                    setBounds(0, 0, dp(context, 20), dp(context, 20))
-                }
-            val icon =
-                if (badge.isBlank()) null
-                else
-                    Badge(context, badge, ICONS[badge]?.let { ContextCompat.getDrawable(context, it) })
-                        .apply { setBounds(0, 0, dp(context, 40), dp(context, 40)) }
-            setCompoundDrawablesRelative(icon, null, chevron, null)
-            compoundDrawablePadding = dp(context, 12)
-        }
+            }
+        tag = title
+    }
 
     /** A Material outlined text field; secret fields get a show/hide toggle. */
     fun field(
@@ -201,7 +235,8 @@ internal object MobileUi {
         secret: Boolean,
     ): EditText {
         val box =
-            com.google.android.material.textfield.TextInputLayout(
+            com.google.android.material.textfield
+                .TextInputLayout(
                     context,
                     null,
                     com.google.android.material.R.attr.textInputOutlinedStyle,
@@ -217,7 +252,8 @@ internal object MobileUi {
                     )
                     if (secret)
                         endIconMode =
-                            com.google.android.material.textfield.TextInputLayout.END_ICON_PASSWORD_TOGGLE
+                            com.google.android.material.textfield.TextInputLayout
+                                .END_ICON_PASSWORD_TOGGLE
                     layoutParams = margins(context, 16)
                 }
         val input =
@@ -261,8 +297,8 @@ internal object MobileUi {
             .atZoneSameInstant(java.time.ZoneId.systemDefault())
             .format(
                 java.time.format.DateTimeFormatter.ofLocalizedDateTime(
-                    java.time.format.FormatStyle.MEDIUM
-                )
+                    java.time.format.FormatStyle.MEDIUM,
+                ),
             )
     }
         .getOrDefault(value)
@@ -327,10 +363,22 @@ internal object MobileUi {
 
     private class Badge(
         private val context: Context,
-        private val value: String,
-        private val icon: Drawable? = null,
+        private var value: String,
+        private var icon: Drawable? = null,
     ) : Drawable() {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var iconId: Int? = null
+
+        fun update(next: String) {
+            value = next
+            val nextId = ICONS[next]
+            if (nextId != iconId) {
+                iconId = nextId
+                icon = nextId?.let { ContextCompat.getDrawable(context, it) }
+            }
+            setBounds(0, 0, dp(context, 40), dp(context, 40))
+            invalidateSelf()
+        }
 
         override fun draw(canvas: Canvas) {
             paint.color = color(context, R.color.pm_accent_soft)
@@ -340,16 +388,17 @@ internal object MobileUi {
                 dp(context, 12).toFloat(),
                 paint,
             )
-            if (icon != null) {
+            val image = icon
+            if (image != null) {
                 val inset = bounds.width() / 4
-                icon.setBounds(
+                image.setBounds(
                     bounds.left + inset,
                     bounds.top + inset,
                     bounds.right - inset,
                     bounds.bottom - inset,
                 )
-                icon.setTint(color(context, R.color.pm_accent))
-                icon.draw(canvas)
+                image.setTint(color(context, R.color.pm_accent))
+                image.draw(canvas)
                 return
             }
             paint.color = color(context, R.color.pm_accent)

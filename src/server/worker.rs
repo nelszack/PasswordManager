@@ -225,12 +225,22 @@ impl Owner {
             }
             return rejected;
         }
-        let _ = self.session.with_unlocked(|vault, _| {
-            vault.metadata.changes = None;
-            Ok(())
-        });
+        let mutating = request.command.is_mutation();
+        if mutating {
+            let _ = self.session.with_unlocked(|vault, _| {
+                vault.metadata.changes = None;
+                Ok(())
+            });
+        }
         let before = self.session.epoch();
+        let before_revision = self.session.vault().map(Vault::vault_revision);
         let mut result = execute_command(state, request.command, &mut self.session);
+        debug_assert!(
+            mutating
+                || before != self.session.epoch()
+                || before_revision == self.session.vault().map(Vault::vault_revision),
+            "read-only command changed the vault revision"
+        );
         if before != self.session.epoch() || self.session.is_locked() {
             self.clear_results();
         }
@@ -238,7 +248,11 @@ impl Owner {
         if let Some(response) = result.reply.as_mut() {
             response.session_id = result.session_id.clone();
             response.vault_revision = self.session.vault().map(Vault::vault_revision);
-            response.changes = self.session.vault().and_then(Vault::mutation_changes);
+            response.changes = if mutating {
+                self.session.vault().and_then(Vault::mutation_changes)
+            } else {
+                None
+            };
         }
         if let Some(id) = operation_id {
             if matches!(

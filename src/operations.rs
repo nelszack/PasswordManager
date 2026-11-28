@@ -210,6 +210,7 @@ pub(crate) fn execute_unlocked(
     match msg {
         msg @ (ServerCommand::Add { .. }
         | ServerCommand::Delete(..)
+        | ServerCommand::Bulk { .. }
         | ServerCommand::History(..)
         | ServerCommand::RestorePassword { .. }
         | ServerCommand::Update(..)
@@ -220,6 +221,8 @@ pub(crate) fn execute_unlocked(
             Deferred::None
         }
         msg @ (ServerCommand::List(..)
+        | ServerCommand::Selection { .. }
+        | ServerCommand::RefreshList { .. }
         | ServerCommand::ManagementItem { .. }
         | ServerCommand::ManagementCopy { .. }
         | ServerCommand::Audit(..)) => management_command(reply, msg, vault),
@@ -389,6 +392,24 @@ fn item_command(
                 Err(error) => respond_failed("Add failed", &error, reply),
             }
         }
+        ServerCommand::Bulk {
+            ids,
+            base_revision,
+            action,
+        } => respond_result(
+            vault.bulk_edit(ids, base_revision, action, server_info),
+            |changed| {
+                ResponsePayload::Message(
+                    if changed {
+                        "Selected items updated."
+                    } else {
+                        "Selected items are unchanged."
+                    }
+                    .into(),
+                )
+            },
+            reply,
+        ),
         ServerCommand::Delete(target) => respond_change(
             vault.delete_entry(target, server_info),
             "Item moved to trash.",
@@ -496,6 +517,14 @@ fn management_command(
     vault: &mut Vault,
 ) -> Deferred {
     match msg {
+        ServerCommand::Selection { ids } => {
+            respond_result(vault.selection(&ids), ResponsePayload::Selection, reply)
+        }
+        ServerCommand::RefreshList { cursor, loaded } => respond_result(
+            vault.refresh_list(&cursor, loaded),
+            ResponsePayload::ListRefresh,
+            reply,
+        ),
         ServerCommand::List(filter) => {
             if let Some(pending) = vault.prepare_weak_list(&filter) {
                 return Deferred::WeakList(pending, Box::new(filter));

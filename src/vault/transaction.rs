@@ -20,6 +20,8 @@ impl Vault {
         };
         let mut staged = Vault {
             data: VaultData {
+                name_order: query::CachedNameOrder::default(),
+                list_results: list_cache::CachedResults::default(),
                 vault_id: self.data.vault_id,
                 items: selected
                     .iter()
@@ -81,6 +83,7 @@ impl Vault {
             for id in selected {
                 self.data.items.remove(&id);
             }
+            self.data.name_order.0.take();
             self.data.items.append(&mut staged.data.items);
             self.data.next_item_id = staged.data.next_item_id;
             self.data.revision = staged.data.revision;
@@ -126,5 +129,69 @@ impl Vault {
             .checked_add(1)
             .ok_or_else(|| VaultError::InvalidInput("item ID space exhausted".into()))?;
         Ok(id)
+    }
+}
+
+impl Vault {
+    pub fn bulk_edit(
+        &mut self,
+        ids: Vec<usize>,
+        base_revision: u64,
+        action: crate::types::BulkAction,
+        key: &mut VaultCredentials,
+    ) -> Result<bool, VaultError> {
+        use crate::types::BulkAction;
+        if self.data.revision != base_revision {
+            return Err(VaultError::Conflict(
+                "Vault changed; refresh the selection before applying it".into(),
+            ));
+        }
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        if ids.is_empty() || ids.len() > 1000 || selected.len() != ids.len() {
+            return Err(VaultError::Validation(
+                "Select between 1 and 1000 distinct items".into(),
+            ));
+        }
+        for &id in &ids {
+            self.require_target(&Target::Id(id))?;
+        }
+        match action {
+            BulkAction::AddTags { mut tags } => {
+                item_rules::normalize_tags(&mut tags)?;
+                if tags.is_empty() {
+                    return Err(VaultError::Validation("Enter at least one tag".into()));
+                }
+                let changes = ids
+                    .into_iter()
+                    .map(|id| {
+                        let mut change = TypedUpdate::from(crate::types::EntryUpdate {
+                            target: Target::Id(id),
+                            update: EntryChanges::default(),
+                            password: None,
+                        });
+                        change.add_tags = tags.clone();
+                        change
+                    })
+                    .collect();
+                self.update_many(changes, key, 0)
+            }
+            BulkAction::Trash => self.transaction(
+                TransactionScope::Items(
+                    ids.into_iter()
+                        .map(ItemId::from_public)
+                        .collect::<Result<_, _>>()?,
+                ),
+                key,
+                |staged| {
+                    let deleted_at = Timestamp::now();
+                    for item in staged.data.items.values_mut() {
+                        item.lifecycle = Lifecycle::Trashed {
+                            deleted_at: deleted_at.clone(),
+                        };
+                    }
+                    Ok((true, true))
+                },
+            ),
+        }
     }
 }
