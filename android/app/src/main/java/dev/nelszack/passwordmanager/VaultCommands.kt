@@ -24,7 +24,9 @@ object VaultCommands {
 
     private fun nullable(value: Any?): Any = value ?: JSONObject.NULL
 
-    fun item(id: Long) = command("management_item", JSONObject().put("id", id).put("reveal", true))
+    /** One item's details; [reveal] also returns the primary secret and secret field values. */
+    fun item(id: Long, reveal: Boolean = true) =
+        command("management_item", JSONObject().put("id", id).put("reveal", reveal))
 
     fun delete(id: Long) = command("delete", target(id))
 

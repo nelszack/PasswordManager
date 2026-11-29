@@ -472,12 +472,13 @@ open class MainActivity : ManagementActivity() {
         val profile = runCatching { Vault.itemProfiles()[entry.getString("kind")] }.getOrNull()
         val owner = profile?.optString("owner")?.substringBefore(" (")?.ifBlank { null } ?: "Username"
         val secret = profile?.optString("secret")?.substringBefore(" (")?.ifBlank { null } ?: "Password"
+        val secretWord = profile?.optString("secret_phrase")?.ifBlank { null } ?: "password"
         val choices = mutableListOf<Pair<String, () -> Unit>>()
         if (username.isNotBlank())
             choices += "Copy ${owner.replaceFirstChar { it.lowercase() }}" to
                 { SecretClipboard.copy(this, username, what = "$owner copied") }
         choices +=
-            "Copy ${secret.replaceFirstChar { it.lowercase() }}" to
+            "Copy $secretWord" to
                 {
                     task({ Vault.commandJson(VaultCommands.item(id)).optString("password") }) {
                         if (it.isNotEmpty()) SecretClipboard.copy(this, it, what = "$secret copied")
@@ -1524,9 +1525,8 @@ open class MainActivity : ManagementActivity() {
                 profile?.optString(key)?.substringBefore(" (")?.ifBlank { null } ?: fallback
             val ownerLabel = shortLabel("owner", "Username")
             val secretLabel = shortLabel("secret", "Password")
-            val secretWord =
-                if (secretLabel.length > 1 && secretLabel[1].isUpperCase()) secretLabel
-                else secretLabel.replaceFirstChar { it.lowercase() }
+            // "password", "card number", but "API key or token" and "Wi-Fi password".
+            val secretWord = shortLabel("secret_phrase", "password")
             pageBack = { items() }
             label(entry.getString("name"), 28f)
             label(MobileUi.kindLabel(entry.getString("kind")).uppercase(), 12f)

@@ -3,6 +3,9 @@ use super::*;
 pub(super) enum TransactionScope {
     Entry(usize),
     Items(HashSet<ItemId>),
+    /// Items the transaction deletes. Nothing is staged for them: absence from
+    /// the staged overlay is the deletion, so they are never copied.
+    Remove(HashSet<ItemId>),
 }
 
 impl Vault {
@@ -14,19 +17,24 @@ impl Vault {
         key: &mut VaultCredentials,
         mutate: impl FnOnce(&mut Vault) -> Result<(bool, T), VaultError>,
     ) -> Result<T, VaultError> {
-        let selected = match scope {
-            TransactionScope::Entry(id) => HashSet::from([ItemId::from_public(id)?]),
-            TransactionScope::Items(ids) => ids,
+        let (selected, stage) = match scope {
+            TransactionScope::Entry(id) => (HashSet::from([ItemId::from_public(id)?]), true),
+            TransactionScope::Items(ids) => (ids, true),
+            TransactionScope::Remove(ids) => (ids, false),
         };
         let mut staged = Vault {
             data: VaultData {
                 name_order: query::CachedNameOrder::default(),
                 list_results: list_cache::CachedResults::default(),
                 vault_id: self.data.vault_id,
-                items: selected
-                    .iter()
-                    .filter_map(|id| self.data.items.get(id).map(|item| (*id, item.clone())))
-                    .collect(),
+                items: if stage {
+                    selected
+                        .iter()
+                        .filter_map(|id| self.data.items.get(id).map(|item| (*id, item.clone())))
+                        .collect()
+                } else {
+                    Default::default()
+                },
                 next_item_id: self.data.next_item_id,
                 revision: self.data.revision,
             },

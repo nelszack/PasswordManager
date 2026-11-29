@@ -274,6 +274,20 @@ impl App {
 }
 
 impl App {
+    /// Show or hide the current value's stats after the settings change.
+    pub(super) fn refresh_generator_stats(&mut self, conf: &Config) {
+        self.show_generator_stats(self.generation.options.stats_enabled(conf));
+    }
+
+    /// Show the current value's stats report, scored when the value was made.
+    fn show_generator_stats(&mut self, enabled: bool) {
+        self.generation.stats = if enabled {
+            self.generation.value.report().to_owned()
+        } else {
+            String::new()
+        };
+    }
+
     /// Show a fresh value without copying it: when the Generator opens empty, or
     /// when an option changes so the displayed value always matches the options.
     pub(super) fn preview_generated(&mut self) {
@@ -290,11 +304,7 @@ impl App {
         self.ui.transfer_generated = false;
         self.generation.value = value.into();
         self.generation.value.set_visible(false);
-        self.generation.stats = if policy.stats {
-            password_manager::password::password_strength_output(self.generation.value.expose())
-        } else {
-            String::new()
-        };
+        self.show_generator_stats(policy.stats);
     }
 
     fn refresh_preview(&mut self) {
@@ -334,13 +344,7 @@ impl App {
                 } else {
                     self.ui.transfer_generated = false;
                     self.generation.value = value.into();
-                    self.generation.stats = if policy.stats {
-                        password_manager::password::password_strength_output(
-                            self.generation.value.expose(),
-                        )
-                    } else {
-                        String::new()
-                    };
+                    self.show_generator_stats(policy.stats);
                     self.generation.value.set_visible(false);
                     self.notice = "New secret ready. Copy it or save it in an item; it clears \
                                    from this screen after 60 seconds."

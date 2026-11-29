@@ -133,7 +133,7 @@ impl Output {
             eprintln!(
                 "{} {}",
                 label("Error:", "31"),
-                terminal_output(&plain_punctuation(self.style, &cli_error(error)))
+                terminal_output(&plain_punctuation(self.style, &cli_error(error))).as_str()
             );
         }
     }
@@ -201,7 +201,7 @@ impl Output {
         } else {
             Some(format!(
                 "{}{}",
-                terminal_output(value),
+                terminal_output(value).as_str(),
                 if value.ends_with('\n') { "" } else { "\n" }
             ))
         }
@@ -217,7 +217,7 @@ impl Output {
     pub fn print_watch(&self, value: &str) -> io::Result<()> {
         let mut stdout = io::stdout().lock();
         let result = if self.watch_in_place() {
-            write!(stdout, "\r{}\x1b[K", terminal_output(value))
+            write!(stdout, "\r{}\x1b[K", terminal_output(value).as_str())
         } else if let Some(rendered) = self.success_output(value) {
             stdout.write_all(rendered.as_bytes())
         } else {
@@ -233,7 +233,10 @@ impl Output {
     /// Informational stderr line that keeps stdout clean for pipes and JSON.
     pub fn print_note(&self, note: &str) {
         if !self.quiet && !self.json {
-            eprintln!("{}", terminal_output(&plain_punctuation(self.style, note)));
+            eprintln!(
+                "{}",
+                terminal_output(&plain_punctuation(self.style, note)).as_str()
+            );
         }
     }
     pub fn print_warning(&self, warning: &str) {
@@ -241,7 +244,7 @@ impl Output {
             eprintln!(
                 "{} {}",
                 label("Warning:", "33"),
-                terminal_output(&plain_punctuation(self.style, warning))
+                terminal_output(&plain_punctuation(self.style, warning)).as_str()
             );
         }
     }
@@ -330,11 +333,11 @@ impl Output {
                 }
                 eprintln!(
                     "Error: {}",
-                    terminal_output(&cli_error(&response.error_message()))
+                    terminal_output(&cli_error(&response.error_message())).as_str()
                 );
             } else if let ResponsePayload::Secret(secret) = &response.payload {
                 if io::stdout().is_terminal() {
-                    self.write_stdout(format!("{}\n", terminal_output(secret.expose())));
+                    self.write_stdout(format!("{}\n", terminal_output(secret.expose()).as_str()));
                 } else {
                     self.write_stdout(secret.expose().to_owned());
                 }
@@ -374,7 +377,7 @@ impl Output {
                 eprintln!(
                     "{} {}",
                     label("Error:", "31"),
-                    terminal_output(&copy_problem(&notice))
+                    terminal_output(&copy_problem(&notice)).as_str()
                 );
             } else {
                 self.print_warning(&notice);

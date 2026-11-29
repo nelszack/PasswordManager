@@ -37,8 +37,10 @@ pub fn hidden(prompt: &str, what: &str) -> Result<String, String> {
                  one value per line)"
             ));
         }
-        let trimmed = line.trim_end_matches(['\n', '\r']);
-        return Ok(trimmed.to_owned());
+        let length = line.trim_end_matches(['\n', '\r']).len();
+        line.truncate(length);
+        // Move the buffer out rather than copying it, so no unwiped copy is left behind.
+        return Ok(std::mem::take(&mut *line));
     }
     rpassword::prompt_password(prompt).map_err(|error| describe(&error, what))
 }

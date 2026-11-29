@@ -1547,16 +1547,8 @@ fn item_entries(app: &App) -> Column<'_, Message> {
     entries
 }
 
-/// The secret's name mid-sentence: "password", "card number", "API key or token".
 fn secret_phrase(kind: ItemKind) -> String {
-    let name = model::secret_label(kind);
-    let mut chars = name.chars();
-    match (chars.next(), chars.next()) {
-        (Some(first), Some(second)) if !second.is_uppercase() => {
-            first.to_lowercase().collect::<String>() + &name[first.len_utf8()..]
-        }
-        _ => name,
-    }
+    model::profile(kind).secret_phrase()
 }
 
 /// At most `limit` characters, ending in "…" when shortened.

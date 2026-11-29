@@ -124,19 +124,25 @@ pub fn generate_passphrase(words: u8, separator: &str) -> Result<String, String>
         .join(separator))
 }
 
+/// The display text for a generated password, with an optional stats report,
+/// plus a warning when copying was requested and failed.
 pub fn generated_password_output(
-    pass: String,
-    stats: bool,
+    pass: &str,
+    report: Option<&str>,
     copy: bool,
     copy_time: u8,
-) -> (String, Option<String>) {
-    let pass = zeroize::Zeroizing::new(pass);
-    let mut output = format!("Password: {}\n", pass.as_str());
-    if stats {
-        output.push_str(&password_strength_output(&pass));
+) -> (zeroize::Zeroizing<String>, Option<String>) {
+    let mut output = zeroize::Zeroizing::new(String::with_capacity(
+        pass.len() + 11 + report.map_or(0, str::len),
+    ));
+    output.push_str("Password: ");
+    output.push_str(pass);
+    output.push('\n');
+    if let Some(report) = report {
+        output.push_str(report);
     }
     let warning = if copy {
-        copy_with_timeout(&pass, copy_time)
+        copy_with_timeout(pass, copy_time)
             .err()
             .map(|error| format!("Not copied: {}.", crate::clipboard::describe_error(&error)))
     } else {
@@ -148,6 +154,24 @@ pub fn generated_password_output(
 /// zxcvbn score (0–4) and its plain-language rating, for strength meters.
 pub fn strength_rating(pass: &str) -> (u8, &'static str) {
     rating(zxcvbn(pass, &[]).score())
+}
+
+/// One zxcvbn estimate as both the meter rating and the stats report.
+pub struct Assessment {
+    pub score: u8,
+    pub rating: &'static str,
+    pub report: String,
+}
+
+/// Score a password once for callers that need the rating and the report.
+pub fn assess(pass: &str) -> Assessment {
+    let estimate = zxcvbn(pass, &[]);
+    let (score, rating) = rating(estimate.score());
+    Assessment {
+        score,
+        rating,
+        report: strength_report(&estimate),
+    }
 }
 
 /// The display rating for an already computed score.
@@ -162,8 +186,11 @@ pub fn rating(score: Score) -> (u8, &'static str) {
 }
 
 pub fn password_strength_output(pass: &str) -> String {
+    strength_report(&zxcvbn(pass, &[]))
+}
+
+fn strength_report(estimate: &zxcvbn::Entropy) -> String {
     let mut output = String::from("Password stats:\n");
-    let estimate = zxcvbn(pass, &[]);
     let entropy = (estimate.guesses() as f64).log2();
     output.push_str(&format!("    Score (0-4): {}\n", estimate.score()));
     output.push_str(&format!("    Entropy: {entropy:.2} bits\n"));

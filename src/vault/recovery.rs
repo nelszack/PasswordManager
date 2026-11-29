@@ -140,15 +140,11 @@ impl Vault {
         if ids.is_empty() {
             return Ok(0);
         }
+        let count = ids.len();
         self.transaction(
-            TransactionScope::Items(ids.iter().copied().collect()),
+            TransactionScope::Remove(ids.into_iter().collect()),
             key,
-            |v| {
-                for id in &ids {
-                    v.data.items.remove(id);
-                }
-                Ok((true, ids.len()))
-            },
+            |_| Ok((true, count)),
         )
     }
 }

@@ -195,6 +195,8 @@ struct Bulk {
     op: BulkOp,
     queue: std::collections::VecDeque<(usize, u64)>,
     total: usize,
+    /// A step's reply could not update the list in place, so reload it at the end.
+    reload: bool,
 }
 
 /// Work that must use freshly reloaded preferences, so a setting changed by the
@@ -1549,15 +1551,7 @@ impl App {
                     self.settings = SettingsDraft::from(&conf);
                     self.connection.unlock_timeout = conf.unlock.timeout.to_string();
                     self.generation.length = conf.genpass.length.to_string();
-                    self.generation.stats = if self.generation.options.stats_enabled(&conf)
-                        && !self.generation.value.is_empty()
-                    {
-                        password_manager::password::password_strength_output(
-                            self.generation.value.expose(),
-                        )
-                    } else {
-                        String::new()
-                    };
+                    self.refresh_generator_stats(&conf);
                     self.conf = conf;
                     self.ui.restart_needed |= restart_required;
                     self.notice = if restart_required {

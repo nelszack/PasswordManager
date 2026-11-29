@@ -2374,6 +2374,44 @@ fn passkey_requests_are_confirmed_in_the_desktop_without_keeping_the_secret() {
 }
 
 #[test]
+fn bulk_changes_applied_as_deltas_finish_without_reloading_the_list() {
+    let mut app = unlocked();
+    app.editor = Editor::Closed;
+    app.query.clear();
+    app.replace_items(vec![summary(1), summary(2)]);
+    app.vault_revision = Some(10);
+    app.items_revision = Some(10);
+    let _ = app.update(Message::ToggleSelecting);
+    let _ = app.update(Message::SelectAllShown);
+    let _ = app.update(Message::BulkStart(BulkOp::Favorite(true)));
+    assert!(app.busy());
+    for (step, id) in [1, 2].into_iter().enumerate() {
+        let mut changed = summary(id);
+        changed.favorite = true;
+        changed.revision = 2;
+        let mut response = RpcResponse::success(ResponsePayload::Message("Updated.".into()));
+        response.session_id = app.connection.session.clone();
+        response.changes = Some(password_manager::vault::ItemChanges {
+            base_revision: 10 + step as u64,
+            revision: 11 + step as u64,
+            items: vec![changed],
+            removed: vec![],
+        });
+        // `finish` marks the request idle before completing it.
+        app.request_state = RequestState::Idle;
+        let _ = app.complete(Job::Bulk, server_reply(response));
+    }
+    assert!(app.ui.bulk.is_none());
+    assert!(app.notice.contains("Added 2 items"), "{}", app.notice);
+    assert!(
+        !app.busy(),
+        "deltas updated the list, so no full reload was sent"
+    );
+    assert!(app.items.iter().all(|item| item.favorite));
+    assert_eq!(app.items_revision, Some(12));
+}
+
+#[test]
 fn bulk_trash_confirms_then_changes_each_selected_item_in_turn() {
     let mut app = unlocked();
     app.editor = Editor::Closed;

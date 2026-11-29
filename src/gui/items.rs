@@ -406,7 +406,12 @@ impl App {
             (Job::Favorite(id), _) => {
                 return self.refresh_item(id, ItemIntent::View, incremental);
             }
-            (Job::Bulk, _) => return self.next_bulk(),
+            (Job::Bulk, _) => {
+                if let Some(bulk) = self.ui.bulk.as_mut() {
+                    bulk.reload |= !incremental;
+                }
+                return self.next_bulk();
+            }
             (Job::SaveEditor, _) => {
                 if let Some(id) = self.editor.as_ref().and_then(|draft| draft.id) {
                     self.notice = "Item saved. You can configure its authenticators below.".into();
@@ -534,6 +539,7 @@ impl App {
             op,
             total: queue.len(),
             queue,
+            reload: false,
         });
         self.next_bulk()
     }
@@ -560,7 +566,12 @@ impl App {
             self.ui.selected.clear();
             self.ui.selecting = false;
             self.ui.bulk_tag.clear();
-            return self.load_items();
+            // Each step's delta already updated the list unless one could not.
+            return if bulk.reload {
+                self.load_items()
+            } else {
+                Task::none()
+            };
         };
         let command = match &bulk.op {
             BulkOp::Trash => ServerCommand::Delete(Target::Id(id)),

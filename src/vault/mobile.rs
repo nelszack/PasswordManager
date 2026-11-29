@@ -1044,11 +1044,11 @@ impl MobileState {
             }
             Request::Generate(options) => options.generate(&self.settings),
             Request::Passcheck { password } => {
-                let (score, rating) = crate::password::strength_rating(&password);
+                let assessment = crate::password::assess(&password);
                 Ok(json!({
-                    "assessment": crate::password::password_strength_output(&password),
-                    "score": score,
-                    "rating": rating,
+                    "assessment": assessment.report,
+                    "score": assessment.score,
+                    "rating": assessment.rating,
                     // The same rule vault creation applies, for live feedback.
                     "master_problem": crate::encryption::validate_new_password(&password).err(),
                 }))
