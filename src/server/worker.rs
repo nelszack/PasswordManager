@@ -109,9 +109,11 @@ impl Owner {
                     _ => return None,
                 };
                 (size + 512 <= RESULT_BYTES).then(|| {
-                    let mut retained = response.clone();
-                    // Deltas are disposable metadata, not part of retry receipts.
-                    retained.changes = None;
+                    // Deltas are disposable metadata, not part of retry receipts,
+                    // so set them aside rather than cloning them with the reply.
+                    let changes = response.changes.take();
+                    let retained = response.clone();
+                    response.changes = changes;
                     retained
                 })
             });

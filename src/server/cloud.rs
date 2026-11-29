@@ -97,18 +97,27 @@ pub(super) async fn command(
     expected_session: Option<String>,
     stopping: Arc<AtomicBool>,
 ) -> Result<ResponsePayload, String> {
+    use crate::cloud::Action;
+    let ready = || {
+        if stopping.load(Ordering::Acquire) {
+            return Err("Server is stopping".to_owned());
+        }
+        if expected_session.is_some() && worker.session_id() != expected_session {
+            return Err("Unlock session changed before sync could start".into());
+        }
+        Ok(())
+    };
+    // Listing only reads remote metadata, so it does not wait behind a transfer.
+    if matches!(action, Action::List) {
+        ready()?;
+        return Ok(ResponsePayload::CloudVaults(client().await?.list().await?));
+    }
     let _guard = SYNC.lock().await;
-    if stopping.load(Ordering::Acquire) {
-        return Err("Server is stopping".into());
-    }
-    if expected_session.is_some() && worker.session_id() != expected_session {
-        return Err("Unlock session changed before sync could start".into());
-    }
+    ready()?;
     let host = DesktopHost { worker, stopping };
     let expected = expected_session.as_deref();
-    use crate::cloud::Action;
     let message = match action {
-        Action::List => return Ok(ResponsePayload::CloudVaults(client().await?.list().await?)),
+        Action::List => unreachable!("listed above without the sync lock"),
         Action::Pull(id) | Action::PullCopy(id) if !crate::cloud::valid_id(&id) => {
             return Err("Invalid cloud vault ID".into());
         }

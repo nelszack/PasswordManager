@@ -8,8 +8,10 @@ pub use transport::{AuthenticatedClient, RequestFailure, StatusEvents, StatusEve
 pub fn render_response(style: Style, payload: &crate::protocol::ResponsePayload) -> String {
     presentation::render(style, payload)
 }
-pub fn terminal_output(text: &str) -> String {
-    crate::terminal::output(text).to_string()
+/// Escape text for the terminal. The copy is wiped on drop because command
+/// output can contain secrets.
+pub fn terminal_output(text: &str) -> zeroize::Zeroizing<String> {
+    crate::terminal::output(text)
 }
 
 /// Escape untrusted metadata without allowing it to change terminal layout.

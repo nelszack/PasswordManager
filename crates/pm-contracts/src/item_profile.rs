@@ -30,6 +30,20 @@ impl Profile {
     pub fn secret_name(&self) -> &'static str {
         self.secret.split(" (").next().unwrap_or(self.secret)
     }
+
+    /// The secret's name mid-sentence: "password", "card number", but
+    /// "API key or token" and "Wi-Fi password" keep their capitals.
+    pub fn secret_phrase(&self) -> String {
+        let name = self.secret_name();
+        let first_word = name.split(' ').next().unwrap_or(name);
+        if first_word.chars().skip(1).any(char::is_uppercase) {
+            return name.to_owned();
+        }
+        let mut chars = name.chars();
+        chars.next().map_or_else(String::new, |first| {
+            first.to_lowercase().chain(chars).collect()
+        })
+    }
 }
 
 pub fn profile(kind: ItemKind) -> Profile {
@@ -150,6 +164,17 @@ pub fn profiles_json() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_phrases_keep_acronyms_and_lowercase_ordinary_names() {
+        let phrase = |kind| profile(kind).secret_phrase();
+        assert_eq!(phrase(ItemKind::Login), "password");
+        assert_eq!(phrase(ItemKind::PaymentCard), "card number");
+        assert_eq!(phrase(ItemKind::Identity), "identity number");
+        assert_eq!(phrase(ItemKind::Wifi), "Wi-Fi password");
+        assert_eq!(phrase(ItemKind::SshKey), "private key");
+        assert_eq!(phrase(ItemKind::ApiSecret), "API key or token");
+    }
 
     #[test]
     fn mobile_profiles_cover_every_kind_with_serialized_names() {

@@ -138,6 +138,8 @@ pub(super) enum GeneratedSecret {
         value: SecretString,
         /// Scored once on creation so redraws never rerun the estimator.
         strength: Strength,
+        /// The stats report from the same estimate, shown when stats are on.
+        report: String,
         until: Instant,
         visible: bool,
     },
@@ -145,8 +147,10 @@ pub(super) enum GeneratedSecret {
 
 impl GeneratedSecret {
     pub fn new(value: SecretString) -> Self {
+        let assessment = password_manager::password::assess(value.expose());
         Self::Ready {
-            strength: password_manager::password::strength_rating(value.expose()),
+            strength: (assessment.score, assessment.rating),
+            report: assessment.report,
             value,
             until: Instant::now() + Duration::from_secs(60),
             visible: false,
@@ -156,6 +160,13 @@ impl GeneratedSecret {
         match self {
             Self::Empty => None,
             Self::Ready { strength, .. } => Some(*strength),
+        }
+    }
+    /// The stats report computed with the strength, or "" when empty.
+    pub fn report(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Ready { report, .. } => report,
         }
     }
     pub fn expose(&self) -> &str {

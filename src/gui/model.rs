@@ -239,7 +239,7 @@ impl Draft {
                     .as_ref()
                     .map(SecretString::expose)
                     .unwrap_or_default(),
-                &self.notes.text(),
+                &zeroize::Zeroizing::new(self.notes.text()),
             ));
         }
         if self.replace_password {

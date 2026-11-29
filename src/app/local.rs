@@ -8,7 +8,7 @@ use password_manager::{
     docs, native_messaging,
     password::{
         PasswordOptions, generate_passphrase, generate_password_with_options,
-        generated_password_output, password_strength_output,
+        generated_password_output,
     },
     server::{server, start},
 };
@@ -152,20 +152,26 @@ pub(super) async fn run(
             match generated {
                 Ok(password) => {
                     let password = zeroize::Zeroizing::new(password);
-                    let (score, rating) = password_manager::password::strength_rating(&password);
+                    let json = console.is_json();
+                    // zxcvbn is the slowest part of the command; score only when shown.
+                    let assessment =
+                        (json || show_stats).then(|| password_manager::password::assess(&password));
                     let (output, warning) = generated_password_output(
-                        password.to_string(),
-                        show_stats,
+                        &password,
+                        assessment
+                            .as_ref()
+                            .filter(|_| show_stats && !json)
+                            .map(|assessment| assessment.report.as_str()),
                         should_copy,
                         copy_time.unwrap_or(conf.clipboard.timeout),
                     );
-                    if console.is_json() {
+                    if let Some(assessment) = assessment.filter(|_| json) {
                         // Typed data for scripts instead of display text.
                         console.print_data(
                             serde_json::json!({
                                 "password": password.as_str(),
-                                "score": score,
-                                "rating": rating,
+                                "score": assessment.score,
+                                "rating": assessment.rating,
                                 "copied": should_copy && warning.is_none(),
                                 "copy_error": warning,
                             }),
@@ -185,14 +191,14 @@ pub(super) async fn run(
             }
         }
         CliCommands::Passcheck { password } => {
-            let password = password.unwrap_or_else(|| {
+            let password = zeroize::Zeroizing::new(password.unwrap_or_else(|| {
                 password_manager::prompt::hidden("Password to check: ", "password")
                     .unwrap_or_else(|error| console.exit_error(&error, 1))
-            });
-            let (score, rating) = password_manager::password::strength_rating(&password);
+            }));
+            let assessment = password_manager::password::assess(&password);
             console.print_data(
-                serde_json::json!({"score": score, "rating": rating}),
-                &password_strength_output(&password),
+                serde_json::json!({"score": assessment.score, "rating": assessment.rating}),
+                &assessment.report,
             );
         }
         CliCommands::Completions { shell, output } => {

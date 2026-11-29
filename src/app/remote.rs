@@ -31,15 +31,9 @@ fn hidden(console: &Output, prompt: &str, what: &str) -> String {
         .unwrap_or_else(|error| console.exit_error(&error, 1))
 }
 
-/// The lower-case name of an item type's main secret, for prompts.
+/// The mid-sentence name of an item type's main secret, for prompts.
 fn secret_label(kind: types::ItemKind) -> String {
-    let label = password_manager::item_profile::profile(kind).secret;
-    let label = label.split(" (").next().unwrap_or(label);
-    if label.starts_with("API") || label.starts_with("SSH") || label.starts_with("Wi-Fi") {
-        label.to_owned()
-    } else {
-        label.to_lowercase()
-    }
+    password_manager::item_profile::profile(kind).secret_phrase()
 }
 
 pub(super) fn target_type(target: EntryArgs) -> Target {

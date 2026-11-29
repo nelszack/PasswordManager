@@ -564,14 +564,10 @@ pub(super) fn authenticator_editor<'a>(state: &'a State, app: &'a App) -> Column
     form
 }
 
-pub(super) fn view<'a>(state: &'a State, app: &'a App) -> Element<'a, AppMessage> {
-    let enabled = !app.busy();
-    let unlocked = enabled && app.connection.running && app.connection.session.is_some();
-    let writes = unlocked && app.recovery.id().is_none();
-    let server_writes = enabled && app.connection.running && app.recovery.id().is_none();
-    // Name, account and website tell two same-named items apart; the ID is the tiebreaker.
-    let choices: Vec<Choice> = app
-        .items
+/// Item choices for password history. Name, account and website tell two
+/// same-named items apart; the ID is the tiebreaker.
+fn item_choices(app: &App) -> Vec<Choice> {
+    app.items
         .iter()
         .map(|item| {
             let mut parts = vec![item.name.clone()];
@@ -591,7 +587,14 @@ pub(super) fn view<'a>(state: &'a State, app: &'a App) -> Element<'a, AppMessage
                 label: parts.join(" · "),
             }
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn view<'a>(state: &'a State, app: &'a App) -> Element<'a, AppMessage> {
+    let enabled = !app.busy();
+    let unlocked = enabled && app.connection.running && app.connection.session.is_some();
+    let writes = unlocked && app.recovery.id().is_none();
+    let server_writes = enabled && app.connection.running && app.recovery.id().is_none();
     if state.section == Section::Overview {
         return overview(app);
     }
@@ -644,7 +647,7 @@ pub(super) fn view<'a>(state: &'a State, app: &'a App) -> Element<'a, AppMessage
     let mut form = column![].spacing(16);
     if state.section == Section::Recovery {
         form = form.push(text("Item for password history").size(14)).push(
-            pick_list(choices, state.selected.clone(), |value| {
+            pick_list(item_choices(app), state.selected.clone(), |value| {
                 event(Event::Select(value))
             })
             .placeholder("Item for password history")

@@ -1524,8 +1524,9 @@ open class MainActivity : ManagementActivity() {
                 profile?.optString(key)?.substringBefore(" (")?.ifBlank { null } ?: fallback
             val ownerLabel = shortLabel("owner", "Username")
             val secretLabel = shortLabel("secret", "Password")
+            // "password", "card number", but "API key or token" and "Wi-Fi password".
             val secretWord =
-                if (secretLabel.length > 1 && secretLabel[1].isUpperCase()) secretLabel
+                if (secretLabel.substringBefore(' ').drop(1).any { it.isUpperCase() }) secretLabel
                 else secretLabel.replaceFirstChar { it.lowercase() }
             pageBack = { items() }
             label(entry.getString("name"), 28f)

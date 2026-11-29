@@ -465,7 +465,15 @@ pub(super) fn lookup_vault_in(
                     let mut other_problem = None;
                     for name in many {
                         let mut candidate = key_pass.clone();
-                        match lookup_vault_in(directory, &mut candidate, Some(name)) {
+                        let opened = validate_vault_filename(name).and_then(|()| {
+                            open_vault_file(
+                                directory,
+                                name.clone(),
+                                &mut candidate,
+                                keyfile_master.as_deref(),
+                            )
+                        });
+                        match opened {
                             Ok(Some(found)) => {
                                 *key_pass = candidate;
                                 return Ok(Some(found));
@@ -492,6 +500,17 @@ pub(super) fn lookup_vault_in(
             }
         }
     };
+    open_vault_file(directory, filename, key_pass, keyfile_master.as_deref())
+}
+
+/// Open one named vault file. `keyfile_master` is the key file's derived key,
+/// read once by the caller so trying several vaults never rereads the file.
+fn open_vault_file(
+    directory: &Path,
+    filename: String,
+    key_pass: &mut VaultCredentials,
+    keyfile_master: Option<&[u8; 32]>,
+) -> Result<Option<(String, Vault)>, VaultError> {
     let path = directory.join(&filename);
     let metadata = fs::symlink_metadata(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -510,7 +529,6 @@ pub(super) fn lookup_vault_in(
     crate::encryption::validate_vault_header(&contents)
         .map_err(|e| VaultError::Validation(e.into()))?;
     let mut candidate = keyfile_master
-        .as_ref()
         .and_then(|master| crate::encryption::keyfile_session(&contents, master))
         .unwrap_or_else(|| key_pass.clone());
     let plaintext = decrypt_file(&mut candidate, &contents).ok_or(VaultError::WrongKey)?;

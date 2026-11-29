@@ -90,12 +90,7 @@ impl App {
         if self.generation.length == self.conf.genpass.length.to_string() {
             self.generation.length = conf.genpass.length.to_string();
         }
-        self.generation.stats =
-            if self.generation.options.stats_enabled(&conf) && !self.generation.value.is_empty() {
-                password_manager::password::password_strength_output(self.generation.value.expose())
-            } else {
-                String::new()
-            };
+        self.refresh_generator_stats(&conf);
         // A configured-port change is a preference, not permission to replace
         // the active connection or start a server on a different port.
         self.conf = conf;

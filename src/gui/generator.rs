@@ -274,6 +274,15 @@ impl App {
 }
 
 impl App {
+    /// Show or hide the current value's stats after the settings change.
+    pub(super) fn refresh_generator_stats(&mut self, conf: &Config) {
+        self.generation.stats = if self.generation.options.stats_enabled(conf) {
+            self.generation.value.report().to_owned()
+        } else {
+            String::new()
+        };
+    }
+
     /// Show a fresh value without copying it: when the Generator opens empty, or
     /// when an option changes so the displayed value always matches the options.
     pub(super) fn preview_generated(&mut self) {
@@ -291,7 +300,7 @@ impl App {
         self.generation.value = value.into();
         self.generation.value.set_visible(false);
         self.generation.stats = if policy.stats {
-            password_manager::password::password_strength_output(self.generation.value.expose())
+            self.generation.value.report().to_owned()
         } else {
             String::new()
         };
@@ -335,9 +344,7 @@ impl App {
                     self.ui.transfer_generated = false;
                     self.generation.value = value.into();
                     self.generation.stats = if policy.stats {
-                        password_manager::password::password_strength_output(
-                            self.generation.value.expose(),
-                        )
+                        self.generation.value.report().to_owned()
                     } else {
                         String::new()
                     };

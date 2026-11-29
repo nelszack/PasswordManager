@@ -641,7 +641,8 @@ abstract class ManagementActivity : VaultActivity() {
     }
 
     internal fun authenticator(id: Long) {
-        task({ Vault.commandJson(VaultCommands.item(id)) }) { item ->
+        // Only the authenticator mode is needed, so secrets stay in the vault.
+        task({ Vault.commandJson(VaultCommands.item(id, reveal = false)) }) { item ->
             val mode = VaultCommands.authenticatorMode(item)
             page("Authenticator")
             pageBack = { showDetail(id) }
