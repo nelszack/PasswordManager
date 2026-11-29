@@ -276,7 +276,12 @@ impl App {
 impl App {
     /// Show or hide the current value's stats after the settings change.
     pub(super) fn refresh_generator_stats(&mut self, conf: &Config) {
-        self.generation.stats = if self.generation.options.stats_enabled(conf) {
+        self.show_generator_stats(self.generation.options.stats_enabled(conf));
+    }
+
+    /// Show the current value's stats report, scored when the value was made.
+    fn show_generator_stats(&mut self, enabled: bool) {
+        self.generation.stats = if enabled {
             self.generation.value.report().to_owned()
         } else {
             String::new()
@@ -299,11 +304,7 @@ impl App {
         self.ui.transfer_generated = false;
         self.generation.value = value.into();
         self.generation.value.set_visible(false);
-        self.generation.stats = if policy.stats {
-            self.generation.value.report().to_owned()
-        } else {
-            String::new()
-        };
+        self.show_generator_stats(policy.stats);
     }
 
     fn refresh_preview(&mut self) {
@@ -343,11 +344,7 @@ impl App {
                 } else {
                     self.ui.transfer_generated = false;
                     self.generation.value = value.into();
-                    self.generation.stats = if policy.stats {
-                        self.generation.value.report().to_owned()
-                    } else {
-                        String::new()
-                    };
+                    self.show_generator_stats(policy.stats);
                     self.generation.value.set_visible(false);
                     self.notice = "New secret ready. Copy it or save it in an item; it clears \
                                    from this screen after 60 seconds."

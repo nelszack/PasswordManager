@@ -117,6 +117,7 @@ pub(super) async fn command(
     let host = DesktopHost { worker, stopping };
     let expected = expected_session.as_deref();
     let message = match action {
+        // Handled by the early return above, before the sync lock is taken.
         Action::List => unreachable!("listed above without the sync lock"),
         Action::Pull(id) | Action::PullCopy(id) if !crate::cloud::valid_id(&id) => {
             return Err("Invalid cloud vault ID".into());

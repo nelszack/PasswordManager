@@ -2403,7 +2403,10 @@ fn bulk_changes_applied_as_deltas_finish_without_reloading_the_list() {
     }
     assert!(app.ui.bulk.is_none());
     assert!(app.notice.contains("Added 2 items"), "{}", app.notice);
-    assert!(!app.busy(), "deltas updated the list, so no full reload was sent");
+    assert!(
+        !app.busy(),
+        "deltas updated the list, so no full reload was sent"
+    );
     assert!(app.items.iter().all(|item| item.favorite));
     assert_eq!(app.items_revision, Some(12));
 }

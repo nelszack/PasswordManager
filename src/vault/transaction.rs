@@ -27,11 +27,14 @@ impl Vault {
                 name_order: query::CachedNameOrder::default(),
                 list_results: list_cache::CachedResults::default(),
                 vault_id: self.data.vault_id,
-                items: selected
-                    .iter()
-                    .filter(|_| stage)
-                    .filter_map(|id| self.data.items.get(id).map(|item| (*id, item.clone())))
-                    .collect(),
+                items: if stage {
+                    selected
+                        .iter()
+                        .filter_map(|id| self.data.items.get(id).map(|item| (*id, item.clone())))
+                        .collect()
+                } else {
+                    Default::default()
+                },
                 next_item_id: self.data.next_item_id,
                 revision: self.data.revision,
             },

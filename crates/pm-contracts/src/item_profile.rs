@@ -148,6 +148,7 @@ pub fn profiles_json() -> Value {
                     "title": profile.title,
                     "owner": profile.owner,
                     "secret": profile.secret,
+                    "secret_phrase": profile.secret_phrase(),
                     "name_hint": profile.name_hint,
                     "guidance": profile.guidance,
                     "suggested": profile
@@ -167,13 +168,24 @@ mod tests {
 
     #[test]
     fn secret_phrases_keep_acronyms_and_lowercase_ordinary_names() {
-        let phrase = |kind| profile(kind).secret_phrase();
-        assert_eq!(phrase(ItemKind::Login), "password");
-        assert_eq!(phrase(ItemKind::PaymentCard), "card number");
-        assert_eq!(phrase(ItemKind::Identity), "identity number");
-        assert_eq!(phrase(ItemKind::Wifi), "Wi-Fi password");
-        assert_eq!(phrase(ItemKind::SshKey), "private key");
-        assert_eq!(phrase(ItemKind::ApiSecret), "API key or token");
+        let phrases: Vec<_> = KINDS
+            .iter()
+            .map(|&kind| profile(kind).secret_phrase())
+            .collect();
+        assert_eq!(
+            phrases,
+            [
+                "password",
+                "private content",
+                "card number",
+                "identity number",
+                "Wi-Fi password",
+                "license key",
+                "private key",
+                "API key or token",
+            ]
+        );
+        assert_eq!(profiles_json()[4]["secret_phrase"], "Wi-Fi password");
     }
 
     #[test]
