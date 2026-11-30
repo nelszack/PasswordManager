@@ -166,7 +166,7 @@ pub(crate) mod tests {
     pub(crate) fn test_key(passphrase: Option<&str>) -> (String, Vec<u8>) {
         let key = PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]));
         let key = match passphrase {
-            Some(pass) => key.encrypt(&mut rand_core_compat::Rng, pass).unwrap(),
+            Some(pass) => key.encrypt(&mut rand::rng(), pass).unwrap(),
             None => key,
         };
         let blob = key.public_key().to_bytes().unwrap();
@@ -174,29 +174,6 @@ pub(crate) mod tests {
             key.to_openssh(ssh_key::LineEnding::LF).unwrap().to_string(),
             blob,
         )
-    }
-
-    mod rand_core_compat {
-        /// ssh-key 0.6 uses rand_core 0.6; adapt the OS generator for key encryption.
-        pub struct Rng;
-        impl ssh_key::rand_core::RngCore for Rng {
-            fn next_u32(&mut self) -> u32 {
-                rand::random()
-            }
-            fn next_u64(&mut self) -> u64 {
-                rand::random()
-            }
-            fn fill_bytes(&mut self, dest: &mut [u8]) {
-                for byte in dest {
-                    *byte = rand::random();
-                }
-            }
-            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), ssh_key::rand_core::Error> {
-                self.fill_bytes(dest);
-                Ok(())
-            }
-        }
-        impl ssh_key::rand_core::CryptoRng for Rng {}
     }
 
     /// Adds an SSH-key item. `agent` is the item's "SSH agent" field value.
