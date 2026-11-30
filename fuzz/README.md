@@ -13,7 +13,11 @@ Clone the source repository before running these commands; release archives
 contain this guide but not the developer fuzz harness.
 
 Use a native C/C++ build toolchain, install the CI-pinned nightly Rust and
-`cargo-fuzz`, then run from the repository root. The pin avoids a
+`cargo-fuzz`, then run from the repository root. The harness is a member of the
+root workspace and shares its `Cargo.lock`, so it fuzzes the same dependency
+versions that ship. `cargo fuzz` builds in release mode, which would inherit the
+shipped release profile; the two exports below keep symbols for sanitizer stack
+traces and skip LTO, as the fuzz workflow does. The pin avoids a
 [compiler regression in async-drop analysis](https://github.com/rust-lang/rust/issues/165263)
 that prevents dependencies from compiling on nightly-2026-11-01. Keep the
 workflow and these commands aligned when updating the toolchain.
@@ -21,6 +25,7 @@ workflow and these commands aligned when updating the toolchain.
 ```bash
 rustup toolchain install nightly-2026-10-31 --profile minimal
 cargo install cargo-fuzz --locked
+export CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_LTO=off
 mkdir -p fuzz/corpus/encrypted_headers fuzz/corpus/native_messages fuzz/corpus/imports
 cp fuzz/seeds/encrypted_headers/* fuzz/corpus/encrypted_headers/
 cp fuzz/seeds/native_messages/* fuzz/corpus/native_messages/

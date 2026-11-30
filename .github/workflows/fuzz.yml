@@ -62,6 +62,11 @@ jobs:
       # The 2026-11-01 nightly fails to compile zbus (async-drop cycle).
       # https://github.com/rust-lang/rust/issues/165263
       RUSTUP_TOOLCHAIN: nightly-2026-10-31
+      # The harness is a root-workspace member, so `cargo fuzz` (a --release
+      # build) would inherit the shipped [profile.release]. Keep symbols for
+      # sanitizer stack traces and skip LTO, as the standalone harness did.
+      CARGO_PROFILE_RELEASE_STRIP: "none"
+      CARGO_PROFILE_RELEASE_LTO: "off"
     strategy:
       fail-fast: false
       matrix:
@@ -73,7 +78,7 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: fuzz -> target
+          workspaces: . -> target
           # All targets use the same instrumented dependencies. One main job
           # populates the cache; PRs and the other targets only restore it.
           shared-key: fuzz-dependencies
@@ -92,7 +97,8 @@ jobs:
         # target, which has no sanitizer support. rust-cache keeps ~/.cargo/bin,
         # so a cached copy of this version is reused instead of recompiled.
         run: cargo install cargo-fuzz --version 0.13.2 --locked
-      - name: Verify fuzz dependency lockfile
+      - name: Verify dependency lockfile
+        # The harness shares the root Cargo.lock.
         run: cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
       - name: Seed corpus
         env:

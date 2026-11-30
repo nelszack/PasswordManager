@@ -12,9 +12,6 @@ libfuzzer-sys = "0.4"
 password_manager = { path = "..", default-features = false, features = ["fuzzing"] }
 zeroize = "1"
 
-[workspace]
-members = ["."]
-
 [[bin]]
 name = "encrypted_headers"
 path = "fuzz_targets/encrypted_headers.rs"
