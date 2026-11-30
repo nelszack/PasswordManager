@@ -14,4 +14,14 @@ ignore = [
     # feature is ever enabled; prefer ssh-key 0.7, whose stack avoids both.
     "RUSTSEC-2023-0071",
     "RUSTSEC-2026-0387",
+    # curve25519-dalek 4.1.3 (via ssh-key 0.6 -> ed25519-dalek 2) has an
+    # AVX-512 scalar-multiplication bug. In 4.x that backend is compiled only
+    # under the `nightly` cfg its build script sets for nightly rustc
+    # (src/backend/mod.rs: `cfg(all(curve25519_dalek_backend = "simd",
+    # nightly))`); the advisory's workaround for 4.0.0-4.1.3 is "compile on
+    # stable". Every shipped build uses the stable pin in rust-toolchain.toml;
+    # only the fuzz harness uses nightly, and its targets do not sign. The fix
+    # is curve25519-dalek >= 5.1.0, reachable only through ssh-key 0.7 (still
+    # a release candidate). Remove when ssh-key 0.7 is adopted.
+    "RUSTSEC-2026-0620",
 ]
