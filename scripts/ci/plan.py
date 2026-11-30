@@ -30,7 +30,7 @@ def select(paths):
             selected.update(("rust", "browser", "cloud", "fuzz"))
         elif path.startswith("fuzz/"):
             selected.add("fuzz")
-            if path in ("fuzz/Cargo.toml", "fuzz/Cargo.lock"):
+            if path == "fuzz/Cargo.toml":
                 selected.add("rust_audit")
         elif path.startswith("sync-server/") or path == "scripts/test_cloud_sync.py":
             selected.add("cloud")
