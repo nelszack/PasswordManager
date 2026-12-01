@@ -206,6 +206,7 @@ pub(super) fn decode_document(bytes: &[u8]) -> Result<VaultData, VaultError> {
     let mut data = VaultData {
         name_order: query::CachedNameOrder::default(),
         list_results: list_cache::CachedResults::default(),
+        search_columns: query::CachedColumns::default(),
         items: BTreeMap::new(),
         vault_id: document.vault_id,
         next_item_id: document.next_item_id,
@@ -388,6 +389,7 @@ impl Vault {
         let staged = VaultData {
             name_order: query::CachedNameOrder::default(),
             list_results: list_cache::CachedResults::default(),
+            search_columns: query::CachedColumns::default(),
             items: BTreeMap::new(),
             vault_id: self.data.vault_id,
             next_item_id: self.data.next_item_id,

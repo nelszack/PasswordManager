@@ -3,7 +3,7 @@ use super::*;
 use crate::benchmarks::Config;
 use std::hint::black_box;
 
-pub(super) fn fixture(size: usize) -> Vault {
+fn fixture(size: usize) -> Vault {
     let entries = (1..=size)
         .map(|id| VaultEntry {
             id,
@@ -62,6 +62,7 @@ fn performance_benchmarks() {
         let mut staged = VaultData {
             name_order: query::CachedNameOrder::default(),
             list_results: list_cache::CachedResults::default(),
+            search_columns: query::CachedColumns::default(),
             items: BTreeMap::from([(id, vault.data.items[&id].clone())]),
             vault_id: vault.data.vault_id,
             next_item_id: vault.data.next_item_id,

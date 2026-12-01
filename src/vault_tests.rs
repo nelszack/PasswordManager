@@ -2567,3 +2567,103 @@ fn invalid_derived_caches_fall_back_without_panicking() {
             .is_none()
     );
 }
+
+#[test]
+fn search_columns_match_per_item_search_follow_edits_and_survive_stale_layouts() {
+    let mut vault = Vault::from_entries(
+        (1..=300)
+            .map(|id| {
+                let mut entry = entry(id, &format!("École account {id:03}"), "synthetic");
+                entry.username = (id % 3 != 0).then(|| format!("person-{id}@example.invalid"));
+                entry.notes = (id % 5 == 0).then(|| format!("private note {id}").into());
+                entry
+            })
+            .collect(),
+        None,
+    );
+    for id in (1..=300).step_by(7) {
+        let item = vault.item_mut(id).unwrap();
+        item.metadata.tags = vec!["Work".into()];
+        item.metadata.custom_fields = vec![
+            CustomField {
+                name: "Environment".into(),
+                value: format!("production {id}").into(),
+                secret: false,
+            },
+            CustomField {
+                name: "Token".into(),
+                value: "hidden-value".into(),
+                secret: true,
+            },
+        ];
+    }
+    let ids = |items: Vec<&Item>| items.iter().map(|item| item.entry.id).collect::<Vec<_>>();
+    let filters = |needle: &str| {
+        [
+            SearchFilter {
+                name: Some(needle.into()),
+                ..Default::default()
+            },
+            SearchFilter {
+                query: Some(needle.into()),
+                ..Default::default()
+            },
+            SearchFilter {
+                name: Some("account".into()),
+                query: Some(needle.into()),
+                ..Default::default()
+            },
+        ]
+    };
+    let compare = |vault: &Vault| {
+        for needle in [
+            "account 007",
+            "account",
+            "École",
+            "e",
+            "missing",
+            "person-1",
+            "production 14",
+            "work",
+            "private note 1",
+            "hidden-value",
+            "\u{ff}",
+            "",
+        ] {
+            for filter in filters(needle) {
+                assert_eq!(
+                    ids(vault.search_items(&filter)),
+                    ids(vault.search_items_finder_reference(&filter)),
+                    "{filter:?}"
+                );
+            }
+        }
+    };
+    compare(&vault);
+    assert!(vault.data.search_columns.0.get().is_some());
+    let name = |vault: &Vault, needle: &str| {
+        ids(vault.search_items(&SearchFilter {
+            name: Some(needle.into()),
+            ..Default::default()
+        }))
+    };
+    // Edits clear the columns; the next search rebuilds them.
+    vault.item_mut(5).unwrap().entry.name = "Renamed".into();
+    assert!(vault.data.search_columns.0.get().is_none());
+    assert_eq!(name(&vault, "renamed"), [5]);
+    // Columns that no longer describe the item list fall back to direct checks.
+    vault.data.items.remove(&ItemId::from_public(2).unwrap());
+    vault.data.items.insert(
+        ItemId::from_public(301).unwrap(),
+        Item::new(
+            entry(301, "Inserted", "synthetic"),
+            EntryMetadata::default(),
+        ),
+    );
+    assert!(vault.data.search_columns.0.get().is_some());
+    assert_eq!(name(&vault, "inserted"), [301]);
+    compare(&vault);
+    // Locking wipes the columns with the rest of the vault data.
+    vault.data.wipe_items();
+    assert!(vault.data.search_columns.0.get().is_none());
+}

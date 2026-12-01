@@ -5,8 +5,8 @@ in [simd-search.md](simd-search.md) and [notes-search.md](notes-search.md).
 
 ## Contiguous search columns
 
-The experiment code is in `src/vault/query_contiguous_experiment.rs`, which is
-compiled only for tests. Production search is unchanged.
+Adopted in `src/vault/query.rs` (`CachedColumns`); see "Production results"
+below. The standalone experiment that preceded it is in commit `8ad0050`.
 
 Production search runs one `memchr::memmem::Finder` over each item's short
 lowercased values, so the vector loop starts again for every value. The
@@ -87,6 +87,47 @@ kept for comparison.
 - **Not covered:** full `management_list` timing, desktop keystroke latency,
   and Android/ARM were not measured.
 
+### Production results
+
+The production version caches both columns per vault and clears them wherever
+the name-order cache is cleared: on item edits, transaction commits, and
+wipes. Each column also records the item ID at every position. If the item
+list ever changes without the cache being cleared, search checks those items
+directly instead of trusting the column.
+
+Two kinds of search skip the columns:
+- **Kind, favourite, tag and code filters:** these searches reject items first,
+  so they never index the items they skip.
+- **One-byte general queries:** these usually match early in each name, where a
+  direct check is already cheap.
+
+The column buffer is sized exactly before it is filled, so no reallocation
+leaves an unwiped copy of the text behind.
+
+`notes_search_paired_benchmarks` (ABBA against the 001c0eb finder reference),
+run on the same machine:
+
+| Case at 10,000 items | Reference full list | Now | Change |
+| --- | ---: | ---: | ---: |
+| Name hit / miss | 374 µs | 100 µs | −73% |
+| Name constraint plus general query | 1,706 µs | 273 µs | −84% |
+| General query hit | 1,930 µs | 1,138 µs | −41% |
+| General query miss | 1,742 µs | 851 µs | −51% |
+| Public custom field | 5,518 µs | 4,287 µs | −22% |
+| Explicit notes | 1,292 µs | 1,019 µs | −21% |
+| One-character query (`e`) | 3,897 µs | 3,856 µs | −1% |
+| Unicode name | 3,650 µs | 3,592 µs | −2% |
+
+- **1,000 and 100 items:** the same cases are 23–86% faster.
+- **One-character query:** within about 3 µs of the reference.
+
+The first production run used the column for one-byte queries and was 25%
+slower in the scan for `e`. A follow-up run then skipped the column for those
+queries. It was slower still, because the refactored fallback no longer
+stopped at the first matching value. Restoring early exit and keeping the
+one-byte rule produced the table above. All five runs are kept in
+`test-results/contiguous-search/` (ignored by git).
+
 ## Multi-lane Argon2
 
 The test is production memory and passes (64 MiB, t=3), with 1, 2, or 4 lanes.
@@ -108,5 +149,8 @@ Adopting it would:
 - add `rayon`, `rayon-core`, and the `crossbeam` crates to the audited
   dependency tree.
 
-The phone (Samsung A71, arm64, no Argon2 NEON path) was not measured. Its
-result should decide whether this is worth adopting.
+Adopted: new vaults and rekeys use four lanes with the `parallel` feature.
+Existing vaults keep the lane count recorded in their header until the next
+password change. Builds from before this change can still open four-lane
+vaults, because headers accept 1–16 lanes; they just take longer. The phone
+(Samsung A71, arm64, no Argon2 NEON path) has not been measured yet.
