@@ -3,7 +3,7 @@ use super::*;
 use crate::benchmarks::Config;
 use std::hint::black_box;
 
-fn fixture(size: usize) -> Vault {
+pub(super) fn fixture(size: usize) -> Vault {
     let entries = (1..=size)
         .map(|id| VaultEntry {
             id,

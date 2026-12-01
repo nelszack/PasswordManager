@@ -316,3 +316,7 @@ mod list_reference;
 #[cfg(test)]
 #[path = "query_dispatch_reference.rs"]
 mod dispatch_reference;
+
+#[cfg(test)]
+#[path = "query_contiguous_experiment.rs"]
+mod contiguous_experiment;
