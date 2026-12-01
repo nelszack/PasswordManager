@@ -34,7 +34,7 @@ export interface NativeRequests {
     verifyPasskeyUser: { domain: string; expectedSession: string; };
     copyLoginValue: { domain: string; entryId: number; field: string; expectedRevision: number; expectedSession: string; };
     copyGenerated: { password: string; };
-    searchItems: { query: string; };
+    searchItems: { query: string; logins?: boolean; };
     copyItem: { entryId: number; field: string; expectedRevision: number; expectedSession: string; };
     checkSavedLogin: { domain: string; password: string; username?: string; };
     statusEvents: { };

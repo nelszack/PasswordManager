@@ -292,7 +292,7 @@ const PasswordManagerBackgroundPrompts = {
             const pending = readyPrompt(request, sender);
             const query = typeof request.query === "string" ? request.query.trim() : "";
             if (query.length < 2 || query.length > 256) return { success: true, items: [] };
-            const response = await nativeRequest("searchItems", { query });
+            const response = await nativeRequest("searchItems", { query, logins: true });
             if (!response?.success) throw new Error(response?.error || "Search failed");
             // IDs and revisions are only meaningful in the session this prompt reviewed.
             if (response.sessionId !== undefined && response.sessionId !== pending.sessionId)

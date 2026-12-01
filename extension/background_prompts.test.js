@@ -221,7 +221,11 @@ test("a prompt can search the vault and update a login saved for another site", 
     assert.deepEqual(await search("e"), { success: true, items: [] }, "short queries do not reach the vault");
     const found = await search("exam");
     assert.deepEqual(found.items, [{ id: 9, name: "Example (old domain)", username: "alice", site: "https://old.example.org" }]);
-    assert.equal(env.calls.filter(call => call.action === "searchItems").length, 1);
+    assert.deepEqual(
+        env.calls.filter(call => call.action === "searchItems").map(call => call.fields),
+        [{ query: "exam", logins: true }],
+        "the vault filters to logins before limiting results"
+    );
     assert.throws(() => choose(10), /Search for the login again/, "only logins from the search can be chosen");
 
     const chosen = choose(9);

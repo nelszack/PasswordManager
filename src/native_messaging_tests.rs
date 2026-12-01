@@ -239,7 +239,16 @@ fn native_requests_are_whitelisted_and_use_stable_ids() {
         ..NativeRequest::default()
     };
     assert!(
-        matches!(command_for_request(&mut search).unwrap(), ServerCommand::List(filter) if filter.list.limit == Some(SEARCH_RESULT_LIMIT) && filter.query.as_deref() == Some("example"))
+        matches!(command_for_request(&mut search).unwrap(), ServerCommand::List(filter) if filter.list.limit == Some(SEARCH_RESULT_LIMIT) && filter.list.kind.is_none() && filter.query.as_deref() == Some("example"))
+    );
+    // The save prompt's login-only search filters before the result limit.
+    let mut logins = serde_json::from_value::<NativeRequest>(
+        json!({"id":1,"action":"searchItems","query":"example","logins":true}),
+    )
+    .unwrap();
+    logins.validate().unwrap();
+    assert!(
+        matches!(command_for_request(&mut logins).unwrap(), ServerCommand::List(filter) if filter.list.limit == Some(SEARCH_RESULT_LIMIT) && filter.list.kind == Some(crate::types::ItemKind::Login))
     );
 
     let mut request = NativeRequest {
