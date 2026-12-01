@@ -690,6 +690,10 @@ fn kill_exits_during_stalled_cloud_headers_and_body() {
                         let stop = mock_stop.clone();
                         let received = received.clone();
                         connections.push(thread::spawn(move || {
+                            // Windows and macOS sockets inherit the listener's
+                            // non-blocking mode; a read before the request bytes
+                            // arrive would fail with WouldBlock and drop them.
+                            stream.set_nonblocking(false).unwrap();
                             stream
                                 .set_read_timeout(Some(Duration::from_secs(5)))
                                 .unwrap();

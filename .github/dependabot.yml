@@ -44,15 +44,3 @@ updates:
           - "*"
     open-pull-requests-limit: 5
 
-  - package-ecosystem: cargo
-    directory: /fuzz
-    schedule:
-      interval: weekly
-      day: monday
-      time: "07:45"
-      timezone: Etc/UTC
-    groups:
-      fuzz-dependencies:
-        patterns:
-          - "*"
-    open-pull-requests-limit: 5

@@ -28,7 +28,7 @@ class SelectionTests(unittest.TestCase):
             "extension/command_contract.js": {"extension", "browser", "rust"},
             "sync-server/main.go": {"cloud"},
             "package-lock.json": {"extension", "browser", "npm_audit"},
-            "fuzz/Cargo.lock": {"fuzz", "rust_audit"},
+            "fuzz/Cargo.toml": {"fuzz", "rust_audit"},
             "Cargo.lock": set(plan.SUITES),
             "crates/pm-client/src/client.rs": {"rust", "browser", "cloud", "fuzz", "rust_audit"},
             ".github/workflows/ci.yml": set(plan.SUITES),

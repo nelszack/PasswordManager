@@ -56,9 +56,9 @@ async function checkScripts(files) {
 // ignored with only a warning, silently dropping the vendored fix. Cargo records
 // such entries as [[patch.unused]] in the lockfile.
 function checkPatchesApplied() {
-    for (const lockfile of ["Cargo.lock", "fuzz/Cargo.lock"]) {
-        const file = path.join(root, lockfile);
-        if (!fs.existsSync(file) || !fs.readFileSync(file, "utf8").includes("[[patch.unused]]")) continue;
+    const lockfile = "Cargo.lock";
+    const file = path.join(root, lockfile);
+    if (fs.existsSync(file) && fs.readFileSync(file, "utf8").includes("[[patch.unused]]")) {
         throw new Error(`${lockfile} lists [[patch.unused]]: a vendored crate under vendor/ no longer `
             + "matches the version the dependency graph resolves, so Cargo is building the unpatched "
             + "registry crate. Update the vendored copy (and its README) to the new version, or hold "

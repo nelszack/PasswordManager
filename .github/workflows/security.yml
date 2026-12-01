@@ -65,9 +65,7 @@ jobs:
           tool: cargo-audit@0.22.2
           fallback: none
       - name: Scan locked dependencies
-        run: |
-          cargo audit --deny warnings
-          cargo audit --deny warnings --file fuzz/Cargo.lock
+        run: cargo audit --deny warnings
 
   npm-audit:
     needs: plan
