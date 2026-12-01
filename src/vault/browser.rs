@@ -10,37 +10,22 @@ impl Vault {
         hostname_only: bool,
         otp_only: bool,
     ) -> Vec<(ItemSummary, String)> {
-        let Some(requested) = parse_site(origin, false).filter(|site| site.scheme == "https")
-        else {
+        let Some(requested) = mobile_request(origin) else {
             return vec![];
         };
         self.active_items()
-            .filter(|item| {
-                item.metadata.kind == ItemKind::Login
-                    && if otp_only {
-                        item.has_time_otp()
-                    } else {
-                        !item.entry.password.is_empty()
-                    }
-            })
+            .filter(|item| mobile_candidate(item, otp_only))
             .flat_map(|item| {
-                let origins: std::collections::BTreeSet<_> = item
-                    .urls()
-                    .filter_map(|value| parse_site(value, true))
-                    .filter(|saved| {
-                        saved.scheme == "https"
-                            && !saved.wildcard
-                            && saved.host == requested.host
-                            && (hostname_only || saved.port == requested.port)
-                    })
-                    .map(|saved| {
-                        if saved.port == 443 {
-                            format!("https://{}", saved.host)
-                        } else {
-                            format!("https://{}:{}", saved.host, saved.port)
-                        }
-                    })
-                    .collect();
+                let origins: std::collections::BTreeSet<_> =
+                    mobile_matches(item, &requested, hostname_only)
+                        .map(|saved| {
+                            if saved.port == 443 {
+                                format!("https://{}", saved.host)
+                            } else {
+                                format!("https://{}:{}", saved.host, saved.port)
+                            }
+                        })
+                        .collect();
                 origins.into_iter().map(move |origin| {
                     let mut summary = self.summary(item);
                     summary.has_totp = item.has_time_otp();
@@ -48,6 +33,48 @@ impl Vault {
                 })
             })
             .collect()
+    }
+
+    /// IDs of the items `mobile_browser_choices` would offer, without building
+    /// a summary or origin label for each.
+    pub(super) fn mobile_browser_ids(
+        &self,
+        origin: &str,
+        hostname_only: bool,
+        otp_only: bool,
+    ) -> Vec<usize> {
+        let Some(requested) = mobile_request(origin) else {
+            return vec![];
+        };
+        self.active_items()
+            .filter(|item| {
+                mobile_candidate(item, otp_only)
+                    && mobile_matches(item, &requested, hostname_only)
+                        .next()
+                        .is_some()
+            })
+            .map(|item| item.entry.id)
+            .collect()
+    }
+
+    /// Whether `mobile_browser_choices` would offer item `id` for this origin.
+    pub(super) fn mobile_browser_offers(
+        &self,
+        id: usize,
+        origin: &str,
+        hostname_only: bool,
+        otp_only: bool,
+    ) -> bool {
+        let Some(requested) = mobile_request(origin) else {
+            return false;
+        };
+        self.item(id).is_some_and(|item| {
+            item.active()
+                && mobile_candidate(item, otp_only)
+                && mobile_matches(item, &requested, hostname_only)
+                    .next()
+                    .is_some()
+        })
     }
 
     pub fn browser_duo_items(&self, origin: &str) -> Vec<ItemSummary> {
@@ -180,19 +207,45 @@ pub(super) fn login_holds(item: &Item, username: &str, password: &str) -> bool {
             password.as_bytes(),
         ))
 }
+/// The item's saved sites, parsed once and reset whenever the item changes.
+fn cached_sites(item: &Item) -> &[Site] {
+    item.sites.0.get_or_init(|| {
+        item.urls()
+            .filter_map(|value| parse_site(value, true))
+            .collect()
+    })
+}
 fn item_matches_site(item: &Item, requested: &Site) -> bool {
     item.metadata.kind == ItemKind::Login
         && !(item.entry.password.is_empty() && item.is_passkey())
-        && item
-            .sites
-            .0
-            .get_or_init(|| {
-                item.urls()
-                    .filter_map(|value| parse_site(value, true))
-                    .collect()
-            })
+        && cached_sites(item)
             .iter()
             .any(|saved| site_matches(saved, requested))
+}
+/// Android's legacy browser API: an exact HTTPS page host, port optional.
+fn mobile_request(origin: &str) -> Option<Site> {
+    parse_site(origin, false).filter(|site| site.scheme == "https")
+}
+fn mobile_candidate(item: &Item, otp_only: bool) -> bool {
+    item.metadata.kind == ItemKind::Login
+        && if otp_only {
+            item.has_time_otp()
+        } else {
+            !item.entry.password.is_empty()
+        }
+}
+/// Saved HTTPS sites naming exactly the requested host: never a wildcard.
+fn mobile_matches<'a>(
+    item: &'a Item,
+    requested: &'a Site,
+    hostname_only: bool,
+) -> impl Iterator<Item = &'a Site> {
+    cached_sites(item).iter().filter(move |saved| {
+        saved.scheme == "https"
+            && !saved.wildcard
+            && saved.host == requested.host
+            && (hostname_only || saved.port == requested.port)
+    })
 }
 
 #[derive(Debug, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]

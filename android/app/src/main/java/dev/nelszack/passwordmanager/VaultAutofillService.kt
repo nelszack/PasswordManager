@@ -106,51 +106,125 @@ object Forms {
     }
 
     /** One text field's identity, origin, and the text that describes its role. */
-    private data class Described(
+    internal data class Described(
         val id: AutofillId,
         val description: String,
         val origin: String?,
         val focused: Boolean,
     )
 
+    /** One sign-in field found by [scan]. */
+    internal data class LoginField(
+        val id: AutofillId,
+        val user: Boolean,
+        val code: Boolean,
+        val value: String?,
+        val origin: String?,
+    )
+
     /**
-     * Card and identity fields, used when the structure has no login fields. The shared vault
-     * library assigns roles so the rules match the browser extension's.
+     * Every candidate field of one fill request, from a single walk of the structure: the login
+     * fields for [Scan.login] and the card and identity fields for [Scan.typed]. Each keeps its
+     * own field limit and description; values stay within this request.
      */
-    fun readTyped(context: Context, structure: AssistStructure): TypedForm? {
+    class Scan
+    internal constructor(
+        private val packageName: String,
+        private val logins: List<LoginField>,
+        private val typedFields: List<Described>,
+        private val addresses: List<String>,
+    ) {
+        fun login(context: Context): LoginForm? = loginForm(context, packageName, logins, addresses)
+
+        fun typed(context: Context): TypedForm? =
+            typedForm(context, packageName, typedFields, addresses)
+    }
+
+    /** Null for the app's own windows, which are never autofilled. */
+    fun scan(context: Context, structure: AssistStructure): Scan? {
         val packageName = structure.activityComponent.packageName
         if (packageName == context.packageName) return null
-        val fields = mutableListOf<Described>()
+        val logins = mutableListOf<LoginField>()
+        val typed = mutableListOf<Described>()
         val addresses = mutableListOf<String>()
         fun walk(node: AssistStructure.ViewNode, depth: Int = 0, inheritedOrigin: String? = null) {
-            if (depth > 100 || fields.size > 200 || node.visibility != View.VISIBLE) return
+            if (depth > 100 || node.visibility != View.VISIBLE) return
+            val wantLogin = logins.size <= 1000
+            val wantTyped = typed.size <= 200
+            if (!wantLogin && !wantTyped) return
             val nodeOrigin = visitOrigin(node, packageName, inheritedOrigin, addresses)
             val html = node.htmlInfo?.attributes?.associate { it.first to it.second }.orEmpty()
-            val variation = node.inputType and InputType.TYPE_MASK_VARIATION
-            val password =
-                variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
             val id = node.autofillId
-            if (id != null && !password && node.autofillType == View.AUTOFILL_TYPE_TEXT) {
-                val description =
+            if (wantLogin) {
+                val hints =
                     listOfNotNull(
-                            html["autocomplete"],
                             node.idEntry,
                             node.hint,
+                            html["autocomplete"],
+                            html["type"],
                             html["name"],
                             html["id"],
                             html["label"],
-                            html["placeholder"],
+                            html["ua-autofill-hints"],
+                            html["computed-autofill-hints"],
                         )
                         .plus(node.autofillHints?.toList().orEmpty())
                         .joinToString(" ")
-                        .take(4096)
-                if (description.isNotBlank())
-                    fields.add(Described(id, description, nodeOrigin, node.isFocused))
+                        .lowercase()
+                val role = loginRole(hints, node.inputType)
+                if (role != null && id != null)
+                    logins.add(
+                        LoginField(
+                            id,
+                            role == LoginRole.USERNAME,
+                            role == LoginRole.CODE,
+                            node.autofillValue?.takeIf { it.isText }?.textValue?.toString(),
+                            nodeOrigin,
+                        )
+                    )
+            }
+            if (wantTyped) {
+                val variation = node.inputType and InputType.TYPE_MASK_VARIATION
+                val password =
+                    variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                        variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                if (id != null && !password && node.autofillType == View.AUTOFILL_TYPE_TEXT) {
+                    val description =
+                        listOfNotNull(
+                                html["autocomplete"],
+                                node.idEntry,
+                                node.hint,
+                                html["name"],
+                                html["id"],
+                                html["label"],
+                                html["placeholder"],
+                            )
+                            .plus(node.autofillHints?.toList().orEmpty())
+                            .joinToString(" ")
+                            .take(4096)
+                    if (description.isNotBlank())
+                        typed.add(Described(id, description, nodeOrigin, node.isFocused))
+                }
             }
             for (i in 0 until node.childCount) walk(node.getChildAt(i), depth + 1, nodeOrigin)
         }
         for (i in 0 until structure.windowNodeCount) walk(structure.getWindowNodeAt(i).rootViewNode)
+        return Scan(packageName, logins, typed, addresses)
+    }
+
+    /**
+     * Card and identity fields, used when the structure has no login fields. The shared vault
+     * library assigns roles so the rules match the browser extension's.
+     */
+    fun readTyped(context: Context, structure: AssistStructure): TypedForm? =
+        scan(context, structure)?.typed(context)
+
+    private fun typedForm(
+        context: Context,
+        packageName: String,
+        fields: List<Described>,
+        addresses: List<String>,
+    ): TypedForm? {
         if (fields.isEmpty()) return null
         val roles =
             Vault.request(
@@ -194,51 +268,15 @@ object Forms {
         return site.origin to site.hostnameOnly
     }
 
-    fun read(context: Context, structure: AssistStructure): LoginForm? {
-        val packageName = structure.activityComponent.packageName
-        if (packageName == context.packageName) return null
-        data class Field(
-            val id: AutofillId,
-            val user: Boolean,
-            val code: Boolean,
-            val value: String?,
-            val origin: String?,
-        )
-        val fields = mutableListOf<Field>()
-        val addresses = mutableListOf<String>()
-        fun walk(node: AssistStructure.ViewNode, depth: Int = 0, inheritedOrigin: String? = null) {
-            if (depth > 100 || fields.size > 1000 || node.visibility != View.VISIBLE) return
-            val nodeOrigin = visitOrigin(node, packageName, inheritedOrigin, addresses)
-            val html = node.htmlInfo?.attributes?.associate { it.first to it.second }.orEmpty()
-            val hints =
-                listOfNotNull(
-                        node.idEntry,
-                        node.hint,
-                        html["autocomplete"],
-                        html["type"],
-                        html["name"],
-                        html["id"],
-                        html["label"],
-                        html["ua-autofill-hints"],
-                        html["computed-autofill-hints"],
-                    )
-                    .plus(node.autofillHints?.toList().orEmpty())
-                    .joinToString(" ")
-                    .lowercase()
-            val role = loginRole(hints, node.inputType)
-            if (role != null && node.autofillId != null)
-                fields.add(
-                    Field(
-                        requireNotNull(node.autofillId),
-                        role == LoginRole.USERNAME,
-                        role == LoginRole.CODE,
-                        node.autofillValue?.takeIf { it.isText }?.textValue?.toString(),
-                        nodeOrigin,
-                    )
-                )
-            for (i in 0 until node.childCount) walk(node.getChildAt(i), depth + 1, nodeOrigin)
-        }
-        for (i in 0 until structure.windowNodeCount) walk(structure.getWindowNodeAt(i).rootViewNode)
+    fun read(context: Context, structure: AssistStructure): LoginForm? =
+        scan(context, structure)?.login(context)
+
+    private fun loginForm(
+        context: Context,
+        packageName: String,
+        fields: List<LoginField>,
+        addresses: List<String>,
+    ): LoginForm? {
         val domains = fields.mapNotNull { it.origin }.toSet()
         // Counts and fixed reason codes only: never log a structure, origin,
         // username, password, or field value.
@@ -309,9 +347,11 @@ class VaultAutofillService : AutofillService() {
             val response = runCatching {
                 val structure =
                     request.fillContexts.lastOrNull()?.structure ?: return@runCatching null
+                // One walk of the structure serves both the login and the card/identity form.
+                val scan = Forms.scan(this, structure) ?: return@runCatching null
                 val form =
-                    Forms.read(this, structure)
-                        ?: return@runCatching Forms.readTyped(this, structure)?.let { typed ->
+                    scan.login(this)
+                        ?: return@runCatching scan.typed(this)?.let { typed ->
                             FillResponse.Builder()
                                 .addDataset(AutofillSuggestions.typedSuggestion(this, request, typed))
                                 .build()

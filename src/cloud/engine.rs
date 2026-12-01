@@ -286,7 +286,8 @@ pub(crate) async fn sync_checked<H: SyncHost>(
     };
     // A comparison is required before declaring a conflict: independently
     // uploaded ciphertext may already be byte-for-byte equal to the local vault.
-    match compare_snapshot(local_changed, digest(&bytes) == local_digest) {
+    let remote_digest = digest(&bytes);
+    match compare_snapshot(local_changed, remote_digest == local_digest) {
         SyncDecision::UpToDate => {
             state.version = Some(version);
             state.digest = Some(local_digest.clone());
@@ -298,7 +299,7 @@ pub(crate) async fn sync_checked<H: SyncHost>(
     }
     // The version arrived with these bytes, so a concurrent upload cannot mismatch them.
     state.version = Some(version.clone());
-    state.digest = Some(digest(&bytes));
+    state.digest = Some(remote_digest);
     let path = snap.path;
     let unchanged = local_digest.clone();
     let applied = with_unlocked(host, snap.session, move |vault, key| {

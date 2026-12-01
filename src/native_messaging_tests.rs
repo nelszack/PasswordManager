@@ -233,6 +233,15 @@ fn native_requests_are_whitelisted_and_use_stable_ids() {
         ServerCommand::BrowserAutofillItem(9)
     ));
 
+    let mut search = NativeRequest {
+        action: NativeAction::SearchItems,
+        query: Some("example".into()),
+        ..NativeRequest::default()
+    };
+    assert!(
+        matches!(command_for_request(&mut search).unwrap(), ServerCommand::List(filter) if filter.list.limit == Some(SEARCH_RESULT_LIMIT) && filter.query.as_deref() == Some("example"))
+    );
+
     let mut request = NativeRequest {
         action: NativeAction::GetTotp,
         domain: Some("https://example.com".into()),
