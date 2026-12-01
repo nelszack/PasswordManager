@@ -37,6 +37,7 @@ function environment(children = [], { observeText = false } = {}) {
     const document = new Element(children);
     const frames = [];
     const controls = [];
+    const order = [];
     const observed = [];
     let notify, disconnects = 0, queued = [];
     const dispatched = [];
@@ -56,13 +57,13 @@ function environment(children = [], { observeText = false } = {}) {
         requestAnimationFrame: callback => frames.push(callback),
         typedAutofillKind: input => input.kind === "card" ? "payment-card" : null,
         isTotpInput: input => input.kind === "totp",
-        isCredentialInput: input => input.kind === "login",
+        isCredentialInput: input => { order.push("read"); return input.kind === "login"; },
         isUsableInput: input => input.isConnected && !input.disabled,
         isNewPasswordInput: () => false,
         isExtensionUi: node => ownUi.has(node),
         createSecureTotpButton: input => controls.push([input, "totp"]),
         createSecureTypedButton: input => controls.push([input, "card"]),
-        createSecureCredentialButton: input => controls.push([input, "login"]),
+        createSecureCredentialButton: input => { order.push("write"); controls.push([input, "login"]); },
         removeSecurePickerButton: input => controls.push([input, "remove"]),
         createGeneratorButton: () => assert.fail("unexpected generator"),
         removeGeneratorButton: () => {}
@@ -73,7 +74,7 @@ function environment(children = [], { observeText = false } = {}) {
         onMutations: mutations => dispatched.push(mutations), observeText }));
     context.observeInputs();
     return {
-        document, controls, observed, frames, registered, removed, dispose: context.dispose, disconnects: () => disconnects,
+        document, controls, order, observed, frames, registered, removed, dispose: context.dispose, disconnects: () => disconnects,
         notify: mutations => notify(mutations),
         queue: mutations => { queued.push(...mutations); },
         flushRecords: () => context.flush(),
@@ -103,6 +104,14 @@ test("initial discovery visits nested open shadow roots and preserves control cl
         assert.equal(item.options.subtree, true);
         assert.ok(item.options.attributeFilter.includes("readonly"));
     }
+});
+
+test("a scan classifies every control before changing the page", () => {
+    const first = new Input();
+    const second = new Input();
+    const env = environment([new Element([first]), new Element([second])]);
+    assert.deepEqual(env.order, ["read", "read", "write", "write"]);
+    assert.deepEqual(env.controls, [[first, "login"], [second, "login"]]);
 });
 
 test("one mutation frame coalesces overlapping roots across shadow boundaries in either order", () => {

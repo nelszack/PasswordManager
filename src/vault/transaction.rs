@@ -26,6 +26,7 @@ impl Vault {
             data: VaultData {
                 name_order: query::CachedNameOrder::default(),
                 list_results: list_cache::CachedResults::default(),
+                search_columns: query::CachedColumns::default(),
                 vault_id: self.data.vault_id,
                 items: if stage {
                     selected
@@ -92,6 +93,7 @@ impl Vault {
                 self.data.items.remove(&id);
             }
             self.data.name_order.0.take();
+            self.data.search_columns.0.take();
             self.data.items.append(&mut staged.data.items);
             self.data.next_item_id = staged.data.next_item_id;
             self.data.revision = staged.data.revision;

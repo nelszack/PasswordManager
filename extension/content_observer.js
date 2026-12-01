@@ -55,23 +55,25 @@ module.exports.create = function create({
             element instanceof HTMLTextAreaElement
         );
     }
-    function attachInput(input, formUsernames, typedContext) {
+    // Classify one control (style and layout reads only) and queue the matching
+    // control changes, so a scan never interleaves page writes with later reads.
+    function attachInput(input, formUsernames, typedContext, writes) {
         // Ignore extension UI elements
         if (!isFormControl(input) || isExtensionUi(input)) return;
         const typedKind = typedAutofillKind(input, typedContext);
         if (isTotpInput(input)) {
-            createSecureTotpButton(input);
+            writes.push(() => createSecureTotpButton(input));
         } else if (typedKind) {
-            createSecureTypedButton(input, typedKind);
+            writes.push(() => createSecureTypedButton(input, typedKind));
         } else if (isCredentialInput(input, formUsernames)) {
-            createSecureCredentialButton(input);
+            writes.push(() => createSecureCredentialButton(input));
         } else {
-            removeSecurePickerButton(input);
+            writes.push(() => removeSecurePickerButton(input));
         }
         if (isUsableInput(input) && input.type === "password" && isNewPasswordInput(input)) {
-            createGeneratorButton(input);
+            writes.push(() => createGeneratorButton(input));
         } else {
-            removeGeneratorButton(input);
+            writes.push(() => removeGeneratorButton(input));
         }
     }
 
@@ -84,22 +86,24 @@ module.exports.create = function create({
             // DOM changes and user interactions always inspect the current fields.
             const formUsernames = new WeakMap();
             const typedContext = new WeakMap();
+            const writes = [];
             for (let index = 0; index < roots.length; index++) {
                 const openRoot = roots[index];
                 observeRoot(openRoot);
-                if (isFormControl(openRoot)) attachInput(openRoot, formUsernames, typedContext);
+                if (isFormControl(openRoot)) attachInput(openRoot, formUsernames, typedContext, writes);
                 if (openRoot.shadowRoot) roots.push(openRoot.shadowRoot);
                 // Ordinary controls are leaves; unusual author-created descendants
                 // still receive full discovery.
                 if (isFormControl(openRoot) && !openRoot.children?.length && !openRoot.shadowRoot) continue;
                 const discovered = snapshot(openRoot);
-                for (const input of discovered.inputs) attachInput(input, formUsernames, typedContext);
+                for (const input of discovered.inputs) attachInput(input, formUsernames, typedContext, writes);
                 // Inspect existing elements even on cache hits: a page may attach an
                 // open shadow root without a child-list mutation on its host.
                 for (const candidate of discovered.elements) {
                     if (candidate.shadowRoot) roots.push(candidate.shadowRoot);
                 }
             }
+            for (const write of writes) write();
         });
     }
 

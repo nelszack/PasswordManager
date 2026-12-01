@@ -62,6 +62,7 @@ fn performance_benchmarks() {
         let mut staged = VaultData {
             name_order: query::CachedNameOrder::default(),
             list_results: list_cache::CachedResults::default(),
+            search_columns: query::CachedColumns::default(),
             items: BTreeMap::from([(id, vault.data.items[&id].clone())]),
             vault_id: vault.data.vault_id,
             next_item_id: vault.data.next_item_id,

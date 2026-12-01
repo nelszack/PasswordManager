@@ -189,8 +189,9 @@ impl NativeAction {
             ),
             Self::CopyGenerated => (&["password"], &[], "message"),
             // Metadata only (names, usernames, addresses); the popup searches
-            // the whole vault without receiving any secret.
-            Self::SearchItems => (&["query"], &[], "itemPage"),
+            // the whole vault without receiving any secret. `logins` keeps only
+            // logins, before the result limit, for the save prompt.
+            Self::SearchItems => (&["query"], &["logins"], "itemPage"),
             Self::CopyItem => (
                 &["entryId", "field", "expectedRevision", "expectedSession"],
                 &[],
@@ -313,7 +314,7 @@ pub fn browser_declarations() -> String {
 fn typescript_field(field: &str) -> &'static str {
     match field {
         "entryId" | "expectedRevision" => "number",
-        "approve" | "addDomain" => "boolean",
+        "approve" | "addDomain" | "logins" => "boolean",
         _ => "string",
     }
 }

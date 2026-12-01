@@ -1081,9 +1081,8 @@ impl MobileState {
                 let vault = self.vault()?;
                 let ids: std::collections::BTreeSet<usize> = if hostname_only {
                     vault
-                        .mobile_browser_choices(&origin, true, false)
+                        .mobile_browser_ids(&origin, true, false)
                         .into_iter()
-                        .map(|(summary, _)| summary.id)
                         .collect()
                 } else {
                     self.login_ids(&origin).into_iter().collect()
@@ -1424,10 +1423,7 @@ impl MobileState {
                     )
                 })
         } else {
-            vault
-                .mobile_browser_choices(origin, false, true)
-                .iter()
-                .any(|(item, _)| item.id == id)
+            vault.mobile_browser_offers(id, origin, false, true)
         };
         if !matches {
             return Err("No matching authenticator".into());

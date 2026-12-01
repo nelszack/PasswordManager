@@ -31,6 +31,8 @@ const HOST_BINARY_NAME: &str = "pm-native-host.exe";
 #[cfg(any(feature = "desktop", target_os = "windows", test))]
 const DESKTOP_EXECUTABLE_FILE: &str = "desktop-executable.json";
 const MAX_NATIVE_MESSAGE: usize = 1024 * 1024;
+/// Search results returned to the extension popup, which renders no more.
+const SEARCH_RESULT_LIMIT: usize = 50;
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +73,8 @@ struct NativeRequest {
     query: Option<String>,
     #[serde(default, rename = "addDomain")]
     add_domain: Option<bool>,
+    #[serde(default)]
+    logins: Option<bool>,
 }
 
 impl NativeRequest {
@@ -94,6 +98,7 @@ impl NativeRequest {
             ("field", self.field.is_some()),
             ("query", self.query.is_some()),
             ("addDomain", self.add_domain.is_some()),
+            ("logins", self.logins.is_some()),
         ];
         if self
             .expected_session
@@ -1009,6 +1014,11 @@ fn command_for_request(request: &mut NativeRequest) -> Result<ServerCommand, Str
             query: Some(required(request.query.take(), "query", 256)?),
             list: crate::types::ListOptions {
                 sort: crate::types::SortField::Name,
+                // The save prompt offers only logins; filter before the limit
+                // so other kinds sorting first cannot crowd them out.
+                kind: (request.logins == Some(true)).then_some(crate::types::ItemKind::Login),
+                // The popup shows at most this many; `total` still counts every match.
+                limit: Some(SEARCH_RESULT_LIMIT),
                 ..Default::default()
             },
             ..Default::default()

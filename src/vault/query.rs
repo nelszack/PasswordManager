@@ -84,12 +84,18 @@ impl Vault {
             return match name.as_ref() {
                 Some(needle) => {
                     let finder = memchr::memmem::Finder::new(needle.as_bytes());
+                    let columns = self.search_columns();
+                    let hits = columns.names.hits(&finder);
                     self.active_items()
-                        .filter(|item| {
-                            finder
-                                .find(item.search_metadata().name.as_bytes())
-                                .is_some()
+                        .enumerate()
+                        .filter(|&(position, item)| {
+                            columns.hit(&hits, position, item).unwrap_or_else(|| {
+                                finder
+                                    .find(item.search_metadata().name.as_bytes())
+                                    .is_some()
+                            })
                         })
+                        .map(|(_, item)| item)
                         .collect()
                 }
                 None => self.active_items().collect(),
@@ -110,11 +116,34 @@ impl Vault {
         // An unfiltered list needs neither an index nor copies of metadata.
         let metadata_needed =
             query.is_some() || name.is_some() || username.is_some() || url.is_some();
+        // Name and general-query metadata are each scanned once, over every
+        // item's values in one buffer; notes are still searched per item.
+        // Kind, favorite, tag, and code filters reject items first instead, so
+        // those searches never index the items they skip.
+        let columns = (!metadata_filter && (name.is_some() || query.is_some()))
+            .then(|| self.search_columns());
+        let column_hits = |column: fn(&SearchColumns) -> &Column, finder: &Option<_>| {
+            columns.zip(finder.as_ref()).map(|(c, f)| column(c).hits(f))
+        };
+        let name_hits = column_hits(|c| &c.names, &name);
+        // A one-byte query usually matches early in each item's name, where a
+        // direct check is already cheap; the column pays off for longer ones.
+        let query_hits = query
+            .as_ref()
+            .is_some_and(|q| q.needle().len() > 1)
+            .then(|| column_hits(|c| &c.metadata, &query))
+            .flatten();
         self.active_items()
-            .filter(|item| {
+            .enumerate()
+            .filter(|&(position, item)| {
                 if !item.matches_list_metadata(&filter.list) {
                     return false;
                 }
+                let column_hit = |hits: &Option<Vec<bool>>| {
+                    columns
+                        .zip(hits.as_ref())
+                        .and_then(|(c, hits)| c.hit(hits, position, item))
+                };
                 let metadata = metadata_needed.then(|| item.search_metadata());
                 let contains =
                     |value: Option<&str>, needle: &Option<memchr::memmem::Finder<'_>>| {
@@ -137,28 +166,18 @@ impl Vault {
                 };
                 metadata.is_none_or(|m| {
                     // Reject cheap field constraints before scanning notes.
-                    contains(Some(&m.name), &name)
+                    column_hit(&name_hits).unwrap_or_else(|| contains(Some(&m.name), &name))
                         && contains(m.username.as_deref().map(String::as_str), &username)
                         && url
                             .as_ref()
                             .is_none_or(|q| m.urls.iter().any(|v| q.find(v.as_bytes()).is_some()))
                         && query.as_ref().is_none_or(|q| {
-                            q.find(m.name.as_bytes()).is_some()
-                                || m.username
-                                    .as_ref()
-                                    .is_some_and(|v| q.find(v.as_bytes()).is_some())
-                                || m.urls.iter().any(|v| q.find(v.as_bytes()).is_some())
-                                || m.tags.iter().any(|v| q.find(v.as_bytes()).is_some())
-                                || m.fields.iter().any(|(name, value)| {
-                                    q.find(name.as_bytes()).is_some()
-                                        || value
-                                            .as_ref()
-                                            .is_some_and(|v| q.find(v.as_bytes()).is_some())
-                                })
+                            column_hit(&query_hits).unwrap_or_else(|| m.matches_public(q))
                                 || notes_match(q)
                         })
                 }) && notes.as_ref().is_none_or(notes_match)
             })
+            .map(|(_, item)| item)
             .collect()
     }
     pub fn get_secret(&self, target: &Target) -> Result<Zeroizing<String>, VaultError> {
@@ -238,6 +257,134 @@ impl SearchMetadata {
                 .map(|f| (lower(&f.name), (!f.secret).then(|| lower(&f.value))))
                 .collect(),
         }
+    }
+    /// Every public value a general query reads, in a fixed order. Notes and
+    /// secret custom-field values are not part of the cached metadata.
+    fn public_values(&self, mut each: impl FnMut(&[u8])) {
+        each(self.name.as_bytes());
+        if let Some(username) = &self.username {
+            each(username.as_bytes());
+        }
+        for value in self.urls.iter().chain(&self.tags) {
+            each(value.as_bytes());
+        }
+        for (name, value) in &self.fields {
+            each(name.as_bytes());
+            if let Some(value) = value {
+                each(value.as_bytes());
+            }
+        }
+    }
+    /// Whether any public value contains the needle, stopping at the first.
+    fn matches_public(&self, finder: &memchr::memmem::Finder<'_>) -> bool {
+        let q = |v: &str| finder.find(v.as_bytes()).is_some();
+        q(&self.name)
+            || self.username.as_deref().is_some_and(|v| q(v))
+            || self.urls.iter().chain(&self.tags).any(|v| q(v))
+            || self
+                .fields
+                .iter()
+                .any(|(name, value)| q(name) || value.as_deref().is_some_and(|v| q(v)))
+    }
+}
+
+/// The cached metadata of every active item, one buffer per searchable column,
+/// so a single SIMD search scans one long haystack instead of restarting for
+/// each short value. Holds the same normalized public metadata as each item's
+/// `CachedSearch`, never notes or secret values, and is wiped with the vault.
+#[derive(Default)]
+pub(super) struct CachedColumns(pub std::sync::OnceLock<SearchColumns>);
+// Staged mutations don't need copies of the columns they invalidate.
+impl Clone for CachedColumns {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl std::fmt::Debug for CachedColumns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CachedColumns(<redacted>)")
+    }
+}
+impl PartialEq for CachedColumns {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+pub(super) struct SearchColumns {
+    /// The active items, in `active_items` order, that each position describes.
+    ids: Vec<usize>,
+    names: Column,
+    metadata: Column,
+}
+/// Values separated by `0xFF`, which never occurs in UTF-8: a match cannot
+/// span two values or two items.
+pub(super) struct Column {
+    bytes: Zeroizing<Vec<u8>>,
+    /// End offset (exclusive) of each item's values, by position.
+    ends: Vec<usize>,
+}
+const COLUMN_SEPARATOR: u8 = 0xFF;
+impl Column {
+    fn new(items: &[&Item], values: impl Fn(&SearchMetadata, &mut dyn FnMut(&[u8]))) -> Self {
+        // Size exactly first: growing would free unwiped copies of the text.
+        let mut len = 0;
+        for item in items {
+            values(item.search_metadata(), &mut |value| len += value.len() + 1);
+        }
+        let mut bytes = Zeroizing::new(Vec::with_capacity(len));
+        let mut ends = Vec::with_capacity(items.len());
+        for item in items {
+            values(item.search_metadata(), &mut |value| {
+                bytes.extend_from_slice(value);
+                bytes.push(COLUMN_SEPARATOR);
+            });
+            ends.push(bytes.len());
+        }
+        debug_assert_eq!(bytes.len(), len);
+        Self { bytes, ends }
+    }
+    /// Whether each position holds a value containing `finder`'s needle.
+    fn hits(&self, finder: &memchr::memmem::Finder<'_>) -> Vec<bool> {
+        let mut hits = vec![false; self.ends.len()];
+        let mut start = 0;
+        let mut position = 0;
+        while start < self.bytes.len()
+            && let Some(offset) = finder.find(&self.bytes[start..])
+        {
+            let at = start + offset;
+            // Matches arrive in order: walk forward to the item holding this
+            // one (amortized constant time per item), then skip its rest.
+            while self.ends[position] <= at {
+                position += 1;
+            }
+            hits[position] = true;
+            start = self.ends[position];
+            position += 1;
+        }
+        hits
+    }
+}
+impl SearchColumns {
+    fn new(vault: &Vault) -> Self {
+        let items: Vec<&Item> = vault.active_items().collect();
+        Self {
+            ids: items.iter().map(|item| item.entry.id).collect(),
+            names: Column::new(&items, |m, push| push(m.name.as_bytes())),
+            metadata: Column::new(&items, |m, push| m.public_values(|value| push(value))),
+        }
+    }
+    /// The column result for `item` at `position`, or `None` when the columns
+    /// no longer describe that item and the caller must check it directly.
+    fn hit(&self, hits: &[bool], position: usize, item: &Item) -> Option<bool> {
+        (*self.ids.get(position)? == item.entry.id).then(|| hits[position])
+    }
+}
+impl Vault {
+    fn search_columns(&self) -> &SearchColumns {
+        self.data
+            .search_columns
+            .0
+            .get_or_init(|| SearchColumns::new(self))
     }
 }
 

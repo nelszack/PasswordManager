@@ -58,28 +58,37 @@ struct Probe {
     inode: u64,
 }
 async fn probe(worker: &VaultWorker, configured_server: String) -> Result<Probe, String> {
-    worker
-        .with_session(move |session| {
+    // Only the session snapshot needs the vault worker; the file reads run
+    // beside it so a periodic probe never delays a user or extension request.
+    let (session, revision, path) = worker
+        .with_session(|session| {
             let vault = session.vault().ok_or(crate::protocol::VAULT_LOCKED)?;
-            let path = vault.sync_path()?;
-            let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-            Ok(Probe {
-                session: session.session_id().ok_or(crate::protocol::VAULT_LOCKED)?,
-                revision: vault.vault_revision(),
-                binding: binding(&path)?,
-                configured_server,
-                path,
-                len: metadata.len(),
-                modified: metadata.modified().ok(),
-                created: metadata.created().ok(),
-                #[cfg(unix)]
-                inode: {
-                    use std::os::unix::fs::MetadataExt;
-                    metadata.ino()
-                },
-            })
+            Ok::<_, String>((
+                session.session_id().ok_or(crate::protocol::VAULT_LOCKED)?,
+                vault.vault_revision(),
+                vault.sync_path()?,
+            ))
         })
-        .await?
+        .await??;
+    blocking(move || {
+        let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+        Ok(Probe {
+            session,
+            revision,
+            binding: binding(&path)?,
+            configured_server,
+            path,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                metadata.ino()
+            },
+        })
+    })
+    .await
 }
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, String> + Send + 'static,

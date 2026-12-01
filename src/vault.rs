@@ -384,6 +384,7 @@ pub struct VaultData {
     revision: u64,
     name_order: query::CachedNameOrder,
     list_results: list_cache::CachedResults,
+    search_columns: query::CachedColumns,
 }
 impl VaultData {
     fn with_random_id() -> Self {
@@ -395,6 +396,7 @@ impl VaultData {
     /// usernames, URLs, custom-field names) before freeing the items.
     fn wipe_items(&mut self) {
         self.name_order.0.take();
+        self.search_columns.0.take();
         self.list_results.clear();
         for item in self.items.values_mut() {
             item.wipe();
@@ -417,6 +419,7 @@ impl Default for VaultData {
             revision: 0,
             name_order: query::CachedNameOrder::default(),
             list_results: list_cache::CachedResults::default(),
+            search_columns: query::CachedColumns::default(),
         }
     }
 }
@@ -496,6 +499,7 @@ impl Vault {
     }
     fn item_mut(&mut self, id: usize) -> Option<&mut Item> {
         self.data.name_order.0.take();
+        self.data.search_columns.0.take();
         self.data.list_results.clear();
         let item = self.data.items.get_mut(&ItemId::from_public(id).ok()?)?;
         item.strength = CachedStrength::default();

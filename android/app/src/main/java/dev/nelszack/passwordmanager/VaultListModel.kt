@@ -20,13 +20,22 @@ internal class VaultListModel {
     var facets: JSONObject? = null
         private set
 
+    /** IDs in [rows], kept alongside so each appended page checks only its own rows. */
+    private var ids: HashSet<Long> = HashSet()
+
     fun page(result: JSONObject, offset: Int): Boolean {
         if (offset != 0 && (result.getLong("revision") != revision || offset != rows.size))
             return false
         val next = result.getJSONArray("items").objects()
-        val merged = if (offset == 0) next else rows + next
-        if (merged.map { it.getLong("id") }.toSet().size != merged.size) return false
-        rows = merged
+        val known = if (offset == 0) emptySet() else ids
+        val added = HashSet<Long>(next.size * 2)
+        if (!next.all { val id = it.getLong("id"); id !in known && added.add(id) }) return false
+        if (offset == 0) ids = added else ids.addAll(added)
+        // Always a new list: the adapter may still be diffing the previous rows.
+        rows = if (offset == 0) next else ArrayList<JSONObject>(rows.size + next.size).apply {
+            addAll(rows)
+            addAll(next)
+        }
         total = result.getInt("total")
         revision = result.getLong("revision")
         cursor = result.opt("cursor") as? String
@@ -46,6 +55,7 @@ internal class VaultListModel {
             result.add(known[id] ?: return false)
         }
         rows = result
+        this.ids = ids
         total = delta.getInt("total")
         revision = delta.getLong("revision")
         cursor = delta.getString("cursor")
@@ -55,6 +65,7 @@ internal class VaultListModel {
 
     fun clear() {
         rows = emptyList()
+        ids = HashSet()
         total = 0
         revision = 0
         cursor = null
