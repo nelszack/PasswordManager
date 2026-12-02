@@ -2,6 +2,10 @@ use crate::clipboard::copy_with_timeout;
 use rand::prelude::*;
 use zxcvbn::{Score, zxcvbn};
 
+// One generator policy for every surface, defined beside the other shared
+// contracts so the browser extension and Android read the same values.
+pub use pm_contracts::generator::*;
+
 pub struct PasswordOptions<'a> {
     pub uppercase: bool,
     pub lowercase: bool,
@@ -16,8 +20,8 @@ impl Default for PasswordOptions<'_> {
             uppercase: true,
             lowercase: true,
             digits: true,
-            symbols: Some("!@#$%^&*-_=+"),
-            exclude_ambiguous: false,
+            symbols: Some(DEFAULT_SYMBOLS),
+            exclude_ambiguous: EXCLUDE_AMBIGUOUS,
         }
     }
 }
@@ -31,6 +35,9 @@ pub fn generate_password_with_options(
     len: u8,
     options: &PasswordOptions<'_>,
 ) -> Result<String, String> {
+    if !LENGTH_RANGE.contains(&len) {
+        return Err(length_error());
+    }
     generate_password_with_rng(len, options, &mut rand::rng())
 }
 
@@ -39,15 +46,16 @@ fn generate_password_with_rng<R: Rng + ?Sized>(
     options: &PasswordOptions<'_>,
     rng: &mut R,
 ) -> Result<String, String> {
-    const UPPERCASE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    const LOWERCASE: &str = "abcdefghijklmnopqrstuvwxyz";
-    const DIGITS: &str = "0123456789";
-    const AMBIGUOUS: &str = "Il1O0o|`'\"";
     if len == 0 {
-        return Err("password length must be at least one".to_string());
+        return Err(length_error());
     }
-    if options.symbols.is_some_and(|symbols| !symbols.is_ascii()) {
-        return Err("symbols must contain ASCII characters only".to_string());
+    if let Some(symbols) = options.symbols {
+        if !symbols.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err("Symbols must be printable ASCII characters.".to_string());
+        }
+        if symbols.len() > MAX_SYMBOL_BYTES {
+            return Err(format!("Use at most {MAX_SYMBOL_BYTES} symbols."));
+        }
     }
     let mut classes = Vec::new();
     for (enabled, characters) in [
@@ -87,37 +95,24 @@ fn generate_password_with_rng<R: Rng + ?Sized>(
 }
 
 pub fn generate_passphrase(words: u8, separator: &str) -> Result<String, String> {
-    const LEFT: &[&str] = &[
-        "amber", "ancient", "autumn", "bold", "bright", "calm", "cedar", "cinder", "clear",
-        "cloud", "cobalt", "coral", "crisp", "dawn", "deep", "ember", "fable", "fair", "fern",
-        "frost", "gentle", "gold", "grand", "green", "harbor", "hidden", "indigo", "iron", "ivory",
-        "jade", "keen", "lively", "lunar", "maple", "merry", "misty", "noble", "north", "ocean",
-        "olive", "opal", "quiet", "rapid", "red", "river", "royal", "sage", "silver", "solar",
-        "solid", "spring", "stone", "swift", "tender", "tidal", "true", "velvet", "vivid", "warm",
-        "wild", "winter", "wise", "young", "zenith",
-    ];
-    const RIGHT: &[&str] = &[
-        "acorn", "badger", "beacon", "birch", "brook", "canyon", "castle", "comet", "crane",
-        "creek", "dolphin", "eagle", "falcon", "field", "finch", "forest", "fox", "garden",
-        "glade", "grove", "heron", "hill", "island", "lake", "lantern", "lark", "leaf", "meadow",
-        "moon", "oak", "otter", "owl", "panda", "peak", "pine", "planet", "quartz", "raven",
-        "reef", "ridge", "robin", "sail", "shore", "sparrow", "star", "summit", "sun", "tiger",
-        "trail", "tree", "valley", "violet", "wave", "willow", "wind", "wolf", "wren", "yard",
-        "zephyr", "harvest", "isle", "orchard", "prairie", "rain",
-    ];
-    if words == 0 {
-        return Err("passphrases require at least one word".to_string());
+    if !WORDS_RANGE.contains(&words) {
+        return Err(words_error());
     }
-    if separator.contains(['\n', '\r']) {
-        return Err("the separator cannot contain a newline".to_string());
+    if separator.chars().any(char::is_control) {
+        return Err("The separator cannot contain control characters.".to_string());
+    }
+    if separator.len() > MAX_SEPARATOR_BYTES {
+        return Err(format!(
+            "Use a separator of at most {MAX_SEPARATOR_BYTES} bytes."
+        ));
     }
     let mut rng = rand::rng();
     Ok((0..words)
         .map(|_| {
             format!(
                 "{}{}",
-                LEFT[rng.random_range(0..LEFT.len())],
-                RIGHT[rng.random_range(0..RIGHT.len())]
+                PASSPHRASE_ADJECTIVES[rng.random_range(0..PASSPHRASE_ADJECTIVES.len())],
+                PASSPHRASE_NOUNS[rng.random_range(0..PASSPHRASE_NOUNS.len())]
             )
         })
         .collect::<Vec<_>>()

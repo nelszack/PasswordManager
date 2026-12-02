@@ -20,14 +20,17 @@ const PasswordManagerSecurity = (() => {
         return urlOrigin(origin);
     }
 
+    // Session-storage key prefix for a tab's remembered username step.
+    const PENDING_PREFIX = "pmPopupPending:";
     function pendingStorageKey(sender) {
-        return Number.isInteger(sender?.tab?.id) ? `pmPopupPending:${sender.tab.id}` : null;
+        return Number.isInteger(sender?.tab?.id) ? `${PENDING_PREFIX}${sender.tab.id}` : null;
     }
 
-    function securePickerSender(sender, extensionId, pickerUrl) {
+    // Whether a message came from this extension's own page at pageUrl.
+    function extensionPageSender(sender, extensionId, pageUrl) {
         try {
             const senderUrl = new URL(sender?.url || "");
-            const expected = new URL(pickerUrl);
+            const expected = new URL(pageUrl);
             return (
                 sender?.id === extensionId &&
                 // Extension URLs have an opaque ("null") WHATWG origin. Compare
@@ -41,7 +44,7 @@ const PasswordManagerSecurity = (() => {
         }
     }
 
-    return { senderOrigin, urlOrigin, pendingStorageKey, securePickerSender };
+    return { senderOrigin, urlOrigin, PENDING_PREFIX, pendingStorageKey, extensionPageSender };
 })();
 
 module.exports = PasswordManagerSecurity;

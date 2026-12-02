@@ -84,8 +84,7 @@ function nativeData(action) {
                 name: "Visa",
                 kind: "payment-card",
                 username: null,
-                primary_secret: "synthetic-card",
-                custom_fields: [],
+                values: { "cc-number": "synthetic-card" },
             };
         case "getTotp":
             return { mode: "totp", code: "123456", expires_in: 24, counter: null };

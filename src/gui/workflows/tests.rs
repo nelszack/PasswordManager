@@ -86,6 +86,7 @@ fn queued_current_vault_actions_cannot_dispatch_without_an_unlock_session() {
     app.workspace.files.path = absolute("synthetic-transfer.json").unwrap();
     app.workspace.credentials.password = "synthetic fixture password".into();
     app.workspace.credentials.confirmation = app.workspace.credentials.password.clone();
+    app.workspace.credentials.vault_name = "Synthetic vault".into();
     for action in [
         Action::History,
         Action::Trash,
@@ -107,9 +108,14 @@ fn queued_current_vault_actions_cannot_dispatch_without_an_unlock_session() {
         assert!(app.workspace.prepare(action, &app).is_ok(), "{action:?}");
     }
     app.workspace.files.import_new = true;
-    for action in [Action::Import, Action::PreviewImport] {
-        assert!(app.workspace.prepare(action, &app).is_ok(), "{action:?}");
-    }
+    assert!(app.workspace.prepare(Action::PreviewImport, &app).is_ok());
+    // Importing applies exactly what a preview showed, into a new vault too.
+    assert_eq!(
+        app.workspace.prepare(Action::Import, &app).err().as_deref(),
+        Some("Preview the import first.")
+    );
+    app.workspace.files.review = Some("synthetic-review".into());
+    assert!(app.workspace.prepare(Action::Import, &app).is_ok());
 }
 
 #[test]
@@ -1049,6 +1055,22 @@ fn duo_notifications_deduplicate_fingerprints_and_ignore_expired_requests() {
 }
 
 #[test]
+fn duo_notification_problems_are_shown_and_sent_alerts_stay_quiet() {
+    use crate::app::duo::notify::Delivery;
+    let mut app = app();
+    app.notice.clear();
+    let _ = app.workflow(Event::NotificationFinished(Delivery::Sent));
+    assert!(app.notice.is_empty());
+    let _ = app.workflow(Event::NotificationFinished(Delivery::Unavailable(
+        "Desktop notification command is unavailable.",
+    )));
+    assert_eq!(
+        app.notice,
+        "Desktop notification command is unavailable. Review Duo requests on the account."
+    );
+}
+
+#[test]
 fn trash_and_audit_use_readable_labels_and_preserve_finding_details() {
     let entry = password_manager::vault::TrashSummary {
         id: 9,
@@ -1060,7 +1082,8 @@ fn trash_and_audit_use_readable_labels_and_preserve_finding_details() {
     };
     let label = view::trash_label(&entry);
     assert!(label.contains("API secret"));
-    assert!(label.contains("Oct ") && label.contains("2026"));
+    // The same local-time form as the CLI (`YYYY-MM-DD HH:MM ZONE`).
+    assert!(label.contains("2026-10-1"));
     assert!(!label.starts_with("9 ·"));
     assert!(!label.contains("123456789") && !label.contains("+00:00"));
     let label = password_manager::vault::AuditLabel {
@@ -1359,7 +1382,7 @@ fn empty_health_assessment_has_no_numeric_score() {
         breach_error: None,
     };
     let rendered = view::report(&ResponsePayload::Audit(assessment.clone()));
-    assert!(rendered.contains("No login items to assess"));
+    assert!(rendered.contains("No passwords to assess"));
     assert!(!rendered.contains("100") && !rendered.contains("0 of 0"));
     assessment.total = 2;
     assessment.healthy = 1;

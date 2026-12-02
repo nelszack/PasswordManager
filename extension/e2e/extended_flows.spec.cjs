@@ -175,13 +175,15 @@ test.describe("extended credential flows", () => {
         origin = `http://127.0.0.1:${server.address().port}`;
         browser = await launchExtension({ env: {
             PM_E2E_NATIVE_AUTOFILL_ITEMS: JSON.stringify([
-                { id: 9, name: "Test Visa", kind: "payment-card", primary_secret: "4111111111111111", custom_fields: [] },
-                { id: 10, name: "Home identity", kind: "identity", username: "alice@example.com", primary_secret: "", custom_fields: [
-                    { name: "full name", value: "Alice Example", secret: false },
-                    { name: "first name", value: "Alice", secret: false },
-                    { name: "last name", value: "Example", secret: false },
-                    { name: "address line 1", value: "123 Example Street", secret: false }
-                ] }
+                // The native host sends values the vault computed for each field role.
+                { id: 9, name: "Test Visa", kind: "payment-card", values: { "cc-number": "4111111111111111" } },
+                { id: 10, name: "Home identity", kind: "identity", username: "Alice Example", values: {
+                    name: "Alice Example",
+                    "given-name": "Alice",
+                    "family-name": "Example",
+                    email: "alice@example.com",
+                    "address-line1": "123 Example Street"
+                } }
             ])
         }, accounts: [
             { id: 7, name: "Alice", username: "alice@example.com", password: "saved-password", has_totp: true, domain: origin },
@@ -549,7 +551,9 @@ test.describe("extended credential flows", () => {
         const crossFrame = page.frameLocator("#loginFrame");
         const crossPicker = await openPicker(browser.context,
             crossFrame.getByRole("button", { name: "Choose saved credentials" }).first());
-        await expect(crossPicker.locator("#status")).toHaveText("Not found.");
+        // The embedded origin has nothing saved: an empty list, not an error.
+        await expect(crossPicker.locator("#status")).toContainText("No saved login matches this site yet");
+        await expect(crossPicker.getByRole("option")).toHaveCount(0);
         await crossPicker.locator("#cancel").click();
     });
 
@@ -814,6 +818,18 @@ test.describe("native-host failures", () => {
             expect(prompts).toHaveLength(0);
         });
     }
+});
+
+const mismatchTest = test.extend({ extensionOptions: { mode: "protocol-mismatch" } });
+mismatchTest("a host from another release shows Update needed, not Not connected", async ({ isolatedExtension }) => {
+    const { browser } = isolatedExtension;
+    const popup = await browser.context.newPage();
+    await popup.goto(`chrome-extension://${browser.extensionId}/popup.html`);
+    await expect(popup.locator("#statusText")).toHaveText("Update needed");
+    await expect(popup.locator("#nativeHint")).toContainText("versions match");
+    // The setup steps are for a missing host; this one is installed.
+    await expect(popup.locator("#setupCard")).toBeHidden();
+    await expect(popup.locator("#lockBtn")).toBeDisabled();
 });
 
 const lostSaveTest = test.extend({ extensionOptions: { mode: "lost-save" } });

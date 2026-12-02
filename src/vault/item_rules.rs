@@ -12,6 +12,36 @@ pub const MAX_FIELD_VALUE_BYTES: usize = 1024 * 1024;
 pub const MAX_TAGS: usize = 32;
 pub const MAX_TAG_BYTES: usize = 64;
 
+/// What makes two active items duplicates: the same name, username and
+/// primary website. Create, edit, import and restoring from trash all use this
+/// one rule; a blank username or website counts as none.
+pub(super) type Identity = (String, Option<String>, Option<String>);
+
+pub(super) fn identity(entry: &VaultEntry) -> Identity {
+    identity_of(&entry.name, entry.username.as_deref(), entry.url.as_deref())
+}
+
+pub(super) fn identity_of(name: &str, username: Option<&str>, url: Option<&str>) -> Identity {
+    let present = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    (name.to_owned(), present(username), present(url))
+}
+
+impl Vault {
+    /// Another active item with this identity, ignoring item `except`.
+    pub(super) fn duplicate_of(&self, wanted: &Identity, except: Option<usize>) -> Option<usize> {
+        self.active_entries()
+            .find(|other| Some(other.id) != except && identity(other) == *wanted)
+            .map(|other| other.id)
+    }
+}
+
+pub(super) const DUPLICATE: &str = "Another item has the same name, username and website";
+
 /// Trims tags, drops case-insensitive duplicates (keeping the first spelling),
 /// and rejects empty, oversized, or comma/control-containing labels. Commas are
 /// reserved so every client can accept a comma-separated tag list.
@@ -84,25 +114,73 @@ pub(super) fn check_url(url: &str) -> Result<(), VaultError> {
 /// Trims names and rejects empty, oversized, or reserved fields supplied by a
 /// user. Uniqueness is checked against the resulting item.
 pub(super) fn normalize_new_fields(fields: &mut [CustomField]) -> Result<(), VaultError> {
-    for field in fields {
-        let trimmed = field.name.trim();
-        if trimmed.len() != field.name.len() {
-            field.name = trimmed.to_owned();
+    fields.iter_mut().try_for_each(normalize_field)
+}
+
+fn normalize_field(field: &mut CustomField) -> Result<(), VaultError> {
+    let trimmed = field.name.trim();
+    if trimmed.len() != field.name.len() {
+        field.name = trimmed.to_owned();
+    }
+    if field.name.is_empty() || field.name.len() > MAX_FIELD_NAME_BYTES {
+        return Err(invalid(format!(
+            "Custom field names must be 1 to {MAX_FIELD_NAME_BYTES} bytes"
+        )));
+    }
+    if field.value.len() > MAX_FIELD_VALUE_BYTES {
+        return Err(invalid("Custom field values are limited to 1 MiB"));
+    }
+    if is_reserved_field(&field.name) {
+        return Err(invalid(format!(
+            "`{}` is reserved for passkeys",
+            crate::passkey::FIELD
+        )));
+    }
+    Ok(())
+}
+
+/// Where imported records came from. Only this application's portable JSON
+/// may carry passkey records, under the exact reserved field name; another
+/// manager's export cannot create one.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ImportSource {
+    #[default]
+    External,
+    Portable,
+}
+
+/// The same item rules as create and edit, applied to imported data so an
+/// import cannot produce an item no client could have saved. Items already
+/// in a vault are not re-checked: older records stay editable as before.
+pub(super) fn check_imported(
+    item: &mut ImportedItem,
+    source: ImportSource,
+) -> Result<(), VaultError> {
+    check_name(&item.entry.name)?;
+    let urls = item.entry.url.iter().chain(&item.additional_urls);
+    urls.clone().try_for_each(|url| check_url(url))?;
+    if urls.count() > MAX_URLS {
+        return Err(invalid(format!("Items are limited to {MAX_URLS} websites")));
+    }
+    let mut names = HashSet::new();
+    for field in &mut item.custom_fields {
+        if source == ImportSource::Portable && field.name == crate::passkey::FIELD {
+            // A passkey record exported by this application.
+        } else {
+            normalize_field(field)?;
         }
-        if field.name.is_empty() || field.name.len() > MAX_FIELD_NAME_BYTES {
-            return Err(invalid(format!(
-                "Custom field names must be 1 to {MAX_FIELD_NAME_BYTES} bytes"
-            )));
+        if !names.insert(field.name.to_lowercase()) {
+            return Err(invalid("Custom field names must be unique"));
         }
-        if field.value.len() > MAX_FIELD_VALUE_BYTES {
-            return Err(invalid("Custom field values are limited to 1 MiB"));
-        }
-        if is_reserved_field(&field.name) {
-            return Err(invalid(format!(
-                "`{}` is reserved for passkeys",
-                crate::passkey::FIELD
-            )));
-        }
+    }
+    if item.custom_fields.len() > MAX_CUSTOM_FIELDS {
+        return Err(invalid(format!(
+            "Items are limited to {MAX_CUSTOM_FIELDS} custom fields"
+        )));
+    }
+    normalize_tags(&mut item.tags)?;
+    if item.tags.len() > MAX_TAGS {
+        return Err(invalid(format!("Items are limited to {MAX_TAGS} tags")));
     }
     Ok(())
 }
@@ -329,7 +407,7 @@ mod tests {
                 .add_typed_entry(entry("Imported", vec![]), &mut key)
                 .unwrap()
         );
-        // Imports bypass item rules, so simulate one carrying a variant name.
+        // Imports before the shared rules could carry a variant name.
         let variant = format!(" {} ", crate::passkey::FIELD.to_uppercase());
         vault.item_mut(1).unwrap().metadata.custom_fields = vec![field(&variant, "key")];
         assert!(vault.management_item(1, true).unwrap().fields.is_empty());
@@ -342,6 +420,60 @@ mod tests {
             "a hidden field must not be dropped by an edit"
         );
         assert_eq!(vault.item(1).unwrap().metadata.custom_fields.len(), 1);
+    }
+
+    #[test]
+    fn imports_follow_the_same_item_rules_as_edits() {
+        let imported = |name: &str, fields: Vec<CustomField>| {
+            let mut item = ImportedItem::login(VaultEntry {
+                id: 0,
+                name: name.into(),
+                username: Some("synthetic-user".into()),
+                password: "".into(),
+                url: Some("https://example.com".into()),
+                notes: None,
+                created: Timestamp::now(),
+                modified: Timestamp::now(),
+            });
+            item.custom_fields = fields;
+            item
+        };
+        use ImportSource::*;
+        let reserved = crate::passkey::FIELD;
+        let mut ok = imported("Item", vec![field(" Token ", "v")]);
+        check_imported(&mut ok, External).unwrap();
+        assert_eq!(ok.custom_fields[0].name, "Token");
+        for (label, mut item, source) in [
+            ("blank name", imported(" ", vec![]), Portable),
+            (
+                "oversized name",
+                imported(&"x".repeat(MAX_NAME_BYTES + 1), vec![]),
+                External,
+            ),
+            (
+                "external passkey",
+                imported("Item", vec![field(reserved, "k")]),
+                External,
+            ),
+            (
+                "variant passkey spelling",
+                imported("Item", vec![field(&reserved.to_uppercase(), "k")]),
+                Portable,
+            ),
+            (
+                "duplicate fields",
+                imported("Item", vec![field("a", "1"), field("A", "2")]),
+                Portable,
+            ),
+        ] {
+            assert!(check_imported(&mut item, source).is_err(), "{label}");
+        }
+        let mut long_url = imported("Item", vec![]);
+        long_url.entry.url = Some("x".repeat(MAX_URL_BYTES + 1));
+        assert!(check_imported(&mut long_url, Portable).is_err());
+        // This application's own portable export may carry passkey records.
+        let mut passkey = imported("Passkey", vec![field(reserved, "k")]);
+        check_imported(&mut passkey, Portable).unwrap();
     }
 
     #[test]

@@ -1,4 +1,5 @@
 // Own state per worker instance; browser services are supplied by background.js.
+const pages = require("./background_windows.js");
 const PasswordManagerBackgroundRouter = {
     create({
         chrome,
@@ -10,6 +11,7 @@ const PasswordManagerBackgroundRouter = {
         acknowledgeUnknown,
         startup = Promise.resolve(),
         refreshStatus,
+        invalidateAll,
         pickers,
         prompts,
         pendingCredentials,
@@ -17,6 +19,17 @@ const PasswordManagerBackgroundRouter = {
         passkeys,
         popup,
     }) {
+        // Pages that ask for a native action directly must hold a role the
+        // command contract allows for it (allowedSenders); the page-to-role map is
+        // background_windows.js. Content scripts and unknown pages hold none.
+        function roleOf(sender) {
+            return pages.roleOf(sender, { chrome, security });
+        }
+        function allowed(action, sender) {
+            const role = roleOf(sender);
+            return role !== null && contract.operations[action].allowedSenders.includes(role);
+        }
+
         function sendAction(action, fields, sendResponse, refreshAfter = false) {
             nativeRequest(action, fields)
                 .then(response => {
@@ -99,11 +112,8 @@ const PasswordManagerBackgroundRouter = {
                 return false;
             }
             if (request.action === "acknowledgeUnknownOperation") {
-                const trusted = security.securePickerSender(
-                    sender,
-                    chrome.runtime.id,
-                    chrome.runtime.getURL("popup.html")
-                );
+                // Worker-local: only the popup lists unknown operations to acknowledge.
+                const trusted = roleOf(sender) === "popup";
                 if (!trusted || request.inspected !== true || typeof request.operationId !== "string") {
                     sendResponse({ success: false, error: "Invalid operation acknowledgement" });
                     return false;
@@ -116,10 +126,7 @@ const PasswordManagerBackgroundRouter = {
                 return false;
             }
             if (request.action === "reconcileOperation") {
-                const trusted = ["popup.html", "credential_prompt.html"].some(path =>
-                    security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL(path))
-                );
-                if (!trusted || typeof request.operationId !== "string") {
+                if (!allowed("operationStatus", sender) || typeof request.operationId !== "string") {
                     sendResponse({ success: false, error: "Invalid operation review" });
                     return false;
                 }
@@ -160,18 +167,11 @@ const PasswordManagerBackgroundRouter = {
                 return true;
             }
             if (request.action === "openDesktop") {
-                const trusted = ["popup.html", "picker.html", "passkey_prompt.html"].some(path =>
-                    security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL(path))
-                );
                 // Only the popup may name an item to open ("Open in desktop app").
                 const item = request.id;
-                const fromPopup = security.securePickerSender(
-                    sender,
-                    chrome.runtime.id,
-                    chrome.runtime.getURL("popup.html")
-                );
+                const fromPopup = roleOf(sender) === "popup";
                 const validItem = item === undefined || (fromPopup && Number.isSafeInteger(item) && item > 0);
-                if (!trusted || !validItem) {
+                if (!allowed("openDesktop", sender) || !validItem) {
                     sendResponse({ success: false, error: "Invalid desktop launch request" });
                     return false;
                 }
@@ -179,18 +179,11 @@ const PasswordManagerBackgroundRouter = {
                 return true;
             }
             if (request.action === "lockVault") {
-                const trusted = ["popup.html"].some(path =>
-                    security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL(path))
-                );
-                if (!trusted || !contract.operations.lock.allowedSenders.some(role => ["popup"].includes(role))) {
+                if (!allowed("lock", sender)) {
                     sendResponse({ success: false, error: "Invalid lock request" });
                     return false;
                 }
-                pickers.invalidate();
-                prompts.invalidate();
-                duo.invalidate();
-                passkeys.invalidate();
-                popup?.invalidate();
+                invalidateAll();
                 sendAction("lock", {}, sendResponse, true);
                 return true;
             }

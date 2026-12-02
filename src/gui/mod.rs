@@ -175,6 +175,8 @@ enum Job {
     Attachment(usize),
     Workflow(workflows::Action),
     Local,
+    /// Connecting this device to a sync server.
+    CloudConnect,
     Cloud,
     CloudList,
     CloudConflicts,
@@ -248,7 +250,8 @@ enum Message {
     CloudChoice(u64, String, password_manager::cloud::Side),
     CloudChooseAll(password_manager::cloud::Side),
     ResolveCloud,
-    SaveCloudToken,
+    /// Verify the server address and credential, then save both.
+    ConnectCloud,
     Finished(u64, Job, Arc<Result<Reply, Failure>>),
     Connect,
     RefreshVaults,
@@ -415,8 +418,10 @@ impl std::fmt::Debug for Message {
     }
 }
 
+/// A vault being created, named and opened in one flow: the name to save
+/// and the credentials that unlock it once the server reports its file.
 struct Creation {
-    password: SecretString,
+    key: password_manager::types::PasswordType,
     name: String,
 }
 
@@ -488,7 +493,7 @@ impl App {
             generation: generator::State {
                 length: conf.genpass.length.to_string(),
                 passphrase: false,
-                words: "6".into(),
+                words: password_manager::password::DEFAULT_WORDS.to_string(),
                 value: GeneratedSecret::default(),
                 stats: String::new(),
                 options: generator::Options::default(),
@@ -728,6 +733,7 @@ impl App {
                 Job::Create => "Creating encrypted vault…".into(),
                 Job::ConflictReview => "Loading the latest version for comparison…".into(),
                 Job::Settings => "Saving settings…".into(),
+                Job::CloudConnect => "Checking the sync server and credential…".into(),
                 Job::Reload(Then::Generate) => "Loading generation preferences…".into(),
                 Job::Copy
                 | Job::CopyGenerated
@@ -933,7 +939,7 @@ impl App {
             | Message::ResolveCloud
             | Message::CloudToken(..)
             | Message::CloudVault(..)
-            | Message::SaveCloudToken) => return self.update_cloud(message),
+            | Message::ConnectCloud) => return self.update_cloud(message),
             Message::Finished(serial, job, result) => return self.finish(serial, job, result),
             Message::StatusPushed(true) => return self.status_pushed(),
             Message::StatusPushed(false) => self.connection.subscribed = false,
@@ -1337,6 +1343,9 @@ impl App {
                 if matches!(job, Job::Workflow(_)) {
                     self.stop_tool_watches();
                 }
+                if job == Job::Workflow(workflows::Action::NewVault) {
+                    self.connection.creation = None;
+                }
                 if let Some(id) = error.uncertain_operation {
                     self.recovery = Recovery::AwaitingOutcome(id);
 
@@ -1534,9 +1543,7 @@ impl App {
                     restart_required,
                 } => {
                     let restart_required = restart_required
-                        || self.connection.running
-                            && (conf.recovery != self.conf.recovery
-                                || conf.server.ssh_agent != self.conf.server.ssh_agent);
+                        || self.connection.running && self.conf.restart_required_by(&conf);
                     if !self.connection.running
                         && conf.server.port != self.conf.server.port
                         && self.connection.client.port == self.conf.server.port
@@ -1569,6 +1576,12 @@ impl App {
                         self.connection.connect_after_discovery = false;
                         return self.connect();
                     }
+                }
+                Reply::Configuration(conf) if job == Job::CloudConnect => {
+                    self.apply_configuration(conf);
+                    self.notice = "Connected to the sync server. Turn on sync for a vault or \
+                                   download one."
+                        .into();
                 }
                 Reply::Configuration(conf) => {
                     self.apply_configuration(conf);
@@ -1652,7 +1665,10 @@ impl App {
             if job == Job::SavedList {
                 self.ui.saved_item = None;
             }
-            if matches!(job, Job::Create | Job::Unlock) {
+            if matches!(
+                job,
+                Job::Create | Job::Unlock | Job::Workflow(workflows::Action::NewVault)
+            ) {
                 self.connection.creation = None;
             }
             self.report_error(response.error_message());
@@ -1824,7 +1840,7 @@ impl App {
                 let id = self.ui.close_after_lock.take().expect("checked above");
                 return self.close_and_remember(id);
             }
-            (Job::Create | Job::Unlock | Job::Lock, _) => {
+            (Job::Create | Job::Unlock | Job::Lock, payload) => {
                 self.ui.unlock_error = None;
                 let known = if job == Job::Unlock {
                     self.connection
@@ -1844,8 +1860,29 @@ impl App {
                 self.ui.active_vault = known;
                 self.connection.creating = false;
                 if job == Job::Create {
-                    self.connection.vault = None;
-                    self.connection.select_created_vault = true;
+                    // The server names the file it created: name and open
+                    // exactly that vault, as `pm vaults create` does.
+                    if let ResponsePayload::Vault(reference) = &payload {
+                        let id = reference.vault_file.clone();
+                        self.connection.vault = Some(id.clone());
+                        if let Some(creation) = self.connection.creation.take() {
+                            self.notice = "Opening your new vault…".into();
+                            let client = self.connection.client.clone();
+                            let timeout = self.conf.unlock.timeout;
+                            return self.launch(Job::Unlock, move || {
+                                backend::open_created(
+                                    &client,
+                                    id,
+                                    creation.name,
+                                    creation.key,
+                                    timeout,
+                                )
+                            });
+                        }
+                    } else {
+                        self.connection.vault = None;
+                        self.connection.select_created_vault = true;
+                    }
                 }
                 self.notice = if job == Job::Create {
                     if self.connection.creation.is_some() {

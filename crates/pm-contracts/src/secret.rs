@@ -7,6 +7,20 @@ use std::{
 };
 use zeroize::Zeroize;
 
+/// Erases every string in a JSON tree, then leaves `Null`. JSON holding
+/// secrets (protocol payloads, imports, Duo replies, mobile and browser
+/// responses) is wiped with this one function.
+pub fn wipe_json(value: &mut serde_json::Value) {
+    use zeroize::Zeroize;
+    match value {
+        serde_json::Value::String(text) => text.zeroize(),
+        serde_json::Value::Array(values) => values.iter_mut().for_each(wipe_json),
+        serde_json::Value::Object(values) => values.values_mut().for_each(wipe_json),
+        _ => {}
+    }
+    *value = serde_json::Value::Null;
+}
+
 #[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SecretString(String);
 

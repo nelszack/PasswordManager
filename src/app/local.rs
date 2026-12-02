@@ -3,7 +3,7 @@ use clap::CommandFactory;
 use clap_complete::generate;
 use password_manager::{
     cli::{Cli, CliCommands, NativeHostCommands},
-    client, clipboard,
+    client,
     config::{self, try_update},
     docs, native_messaging,
     password::{
@@ -76,6 +76,10 @@ pub(super) async fn run(
                     "command_contract.d.ts",
                     password_manager::protocol::native_contract::browser_declarations(),
                 ),
+                (
+                    "shared_rules.js",
+                    password_manager::protocol::native_contract::browser_shared_rules(),
+                ),
             ] {
                 let path = root.join(name);
                 if check {
@@ -93,11 +97,8 @@ pub(super) async fn run(
                 }
             }
         }
-        CliCommands::ClipboardHelper { timeout } => {
-            if let Err(error) = clipboard::run_helper(timeout) {
-                console.exit_error(&error, 1);
-            }
-        }
+        // Run by `main` before any configuration is read.
+        CliCommands::ClipboardHelper { .. } => unreachable!("handled in main"),
         CliCommands::GenerateCommandReference { check } => {
             if let Err(error) = docs::generate_command_reference(check) {
                 console.exit_error(&error, 1);
@@ -115,7 +116,8 @@ pub(super) async fn run(
             no_digits,
             no_symbols,
             symbols,
-            exclude_ambiguous,
+            exclude_ambiguous: _,
+            include_ambiguous,
             passphrase,
             words,
             separator,
@@ -136,7 +138,11 @@ pub(super) async fn run(
                 let symbol_set = if no_symbols {
                     None
                 } else {
-                    Some(symbols.as_deref().unwrap_or("!@#$%^&*-_=+"))
+                    Some(
+                        symbols
+                            .as_deref()
+                            .unwrap_or(password_manager::password::DEFAULT_SYMBOLS),
+                    )
                 };
                 generate_password_with_options(
                     length.unwrap_or(conf.genpass.length),
@@ -145,7 +151,7 @@ pub(super) async fn run(
                         lowercase: !no_lowercase,
                         digits: !no_digits,
                         symbols: symbol_set,
-                        exclude_ambiguous,
+                        exclude_ambiguous: !include_ambiguous,
                     },
                 )
             };
@@ -260,11 +266,6 @@ pub(super) async fn run(
                     1,
                 );
             }
-            let restart_required = (command.reset
-                || command.password_history_limit.is_some()
-                || command.trash_retention_days.is_some()
-                || command.ssh_agent.is_some())
-                && configured_server_running();
             let effective = if command.has_updates() {
                 try_update(conf.clone(), command, config_file)
                     .unwrap_or_else(|error| console.exit_error(&error, 1))
@@ -283,7 +284,7 @@ pub(super) async fn run(
             if !changed.is_empty() {
                 console.print_note(&format!("Saved: {}.", changed.join(", ")));
             }
-            if restart_required {
+            if conf.restart_required_by(&effective) && configured_server_running() {
                 console.print_warning(
                     "restart the server before the updated recovery or SSH agent settings take \
                      effect",

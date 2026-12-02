@@ -71,17 +71,16 @@ impl Vault {
             favorite,
         } = request;
         let mut info = Zeroizing::new(info);
-        if self
-            .active_entries()
-            .any(|entry| entry.name == info.name && entry.username == info.username)
-        {
-            return Ok(false);
-        }
         info.url = info
             .url
             .take()
             .map(|u| u.trim().to_owned())
             .filter(|u| !u.is_empty());
+        let wanted =
+            item_rules::identity_of(&info.name, info.username.as_deref(), info.url.as_deref());
+        if self.duplicate_of(&wanted, None).is_some() {
+            return Ok(false);
+        }
         let mut urls = Vec::new();
         for url in additional_urls {
             let url = url.trim();
@@ -189,9 +188,17 @@ impl Vault {
             change.zeroize();
             return Err(error);
         }
+        let identity = item_rules::identity(&before.entry);
         let before = item_rules::Shape::of(before);
         let changed = self.apply_validated_update(id, change, limit);
-        item_rules::check_item_limits(self.item(id).expect("updated item"), Some(before))?;
+        let after = self.item(id).expect("updated item");
+        item_rules::check_item_limits(after, Some(before))?;
+        // Only a change of identity is checked, so duplicates saved before
+        // this rule stay editable.
+        let now = item_rules::identity(&after.entry);
+        if after.active() && now != identity && self.duplicate_of(&now, Some(id)).is_some() {
+            return Err(VaultError::Conflict(item_rules::DUPLICATE.into()));
+        }
         Ok(changed)
     }
     fn apply_validated_update(&mut self, id: usize, change: TypedUpdate, limit: usize) -> bool {

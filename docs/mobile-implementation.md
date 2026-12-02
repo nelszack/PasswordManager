@@ -1,19 +1,13 @@
-# Mobile and passkey implementation checklist
+# Mobile implementation status
 
-This is the acceptance checklist for `feature/android-passkeys`. Checked boxes
-mean software is implemented with source/build/test evidence recorded below.
-They do not imply physical-phone acceptance: device checks remain separate from host tests. Never use a personal vault in tests.
+This checklist tracks the Android client against the desktop and CLI. A checked
+box means the feature is implemented and covered by source, build or synthetic
+tests. It does not mean the feature has been accepted on real hardware: device
+checks are listed separately in the
+[remaining device acceptance sequence](#remaining-device-acceptance-sequence).
+Never use a personal vault in tests.
 
-Current delivery, **2026-11-16**: Android **0.3.0 (12)** is installed on the
-physical test phone (Android 13, ARM64). Eight isolated phone runs passed for management,
-the redesign, autofill and noninteractive biometric regressions. Light/dark and
-1.7 font-scale checks passed on the isolated API 36 emulator. The
-[0.3.0 verification record](#version-030-usability-verification-2026-11-16)
-lists exact scope and evidence. Older version records below are historical;
-their test counts and installation status describe those builds only.
-
-Current delivery is an Android development APK. Release acceptance is incomplete
-until the physical-phone checks below pass. Legacy Chrome autofill can use an
+Release acceptance needs those device checks. Legacy Chrome autofill can use an
 explicit exact-hostname account/address picker when Android omits the page port;
 that mode cannot verify the current port. Other browsers require a full native
 origin. Do not assume every browser is compatible before testing it.
@@ -22,8 +16,9 @@ origin. Do not assume every browser is compatible before testing it.
 
 Android first; iPhone later. A native vault app and website autofill are required.
 There is no hosted web vault. Existing desktop vaults and the encrypted snapshot
-sync server remain the source of interoperable vault data. Distribution is a
-privately signed APK, installable by USB/ADB or Android's package installer.
+sync server remain the source of interoperable vault data. The app is distributed as
+an APK signed with your own key, installable by USB/ADB or Android's package
+installer; it is not published to an app store.
 
 The requested mobile target is near parity with the CLI and desktop GUI for
 user-facing vault operations. Android should be usable independently for daily
@@ -48,7 +43,11 @@ Linux shortcuts are platform-specific and do not need mobile equivalents.
 - [x] Native Android project packages the Rust library and has reproducible build instructions.
 - [x] All vault files live in app-private storage; cloud backups and screenshots are disabled.
 - [x] Unlock, vault selection, search, editing, generator, OTP and explicit lock UI.
-- [x] Backgrounding, screen lock, and inactivity clear the unlocked session, except the bounded same-site grant after a completed autofill handoff described below.
+- [x] Management locks after the configured `leave_lock_seconds` delay when backgrounded
+  (default 30 seconds; zero locks immediately). Returning before the delay expires preserves
+  the session and drafts. Screen lock and the configured inactivity timeout clear the session
+  immediately. Leaving an incomplete Autofill handoff locks immediately; a completed handoff
+  may retain the bounded same-site grant described below.
 - [x] Long-running encryption and network operations run off the main thread.
 - [x] Vault state has its own Rust mutex, held only for local steps. Sync, Duo push and
   breach-check network transfers run between a snapshot/prepare step and an apply step that
@@ -102,6 +101,7 @@ Linux shortcuts are platform-specific and do not need mobile equivalents.
 - [x] When release-signed Chrome supplies only a hostname, require vault unlock (or the bounded same-site grant above) and explicit exact-hostname login/address selection; display saved ports and reject wildcard/parent/sibling matches. This user-approved mode cannot verify the current page's port and does not change desktop origin checks.
 - [x] Native-app matching binds saved approval to package name and signing certificate.
 - [x] Offer save/update after submission with an explicit confirmation and duplicate handling.
+- [x] On sign-up and change-password forms, offer **Use a strong password**, filling the new and confirmation fields from the saved generator settings like the browser extension; it needs no unlock.
 - [ ] Verify Chrome multi-step logins, iframes, cancellation, wrong origins and offline filling on a device.
 
 ## Passkeys
@@ -141,13 +141,13 @@ Linux shortcuts are platform-specific and do not need mobile equivalents.
 - [x] Provide conflict review/recovery without silently overwriting either copy.
 - [x] Google CSV import uses the existing preview and conflict policies; document reviewing other password managers for unique items.
 
-## Private distribution
+## Distribution
 
-- [x] Provide debug/release APK build paths, with release signing supplied by the owner.
+- [x] Provide debug/release APK build paths, with release signing keys supplied by whoever builds the app.
 - [x] No production signing keys, vaults, or device tokens are committed.
 - [x] Document ADB installation/update, same-key upgrades, signing-key backup, and Android verification constraints.
-- [x] Successful host Rust tests and Android compile/package check recorded below.
-- [ ] Install and upgrade a privately signed release build on a physical phone, preserving the encrypted local vault (debug upgrades have been exercised).
+- [x] Host Rust tests and the Android compile/package check run in CI.
+- [ ] Install and upgrade a release-signed build on a physical phone, preserving the encrypted local vault (debug upgrades have been exercised).
 
 ## Extended mobile management
 
@@ -182,12 +182,12 @@ Linux shortcuts are platform-specific and do not need mobile equivalents.
 ## Mobile feature parity roadmap
 
 Source comparison: `src/cli.rs`, `src/gui/model.rs`, `src/gui/workflows/`,
-`src/gui/generator.rs`, `src/vault/mobile.rs`, and Android `MainActivity.kt`,
-reviewed 2026-11-16. "Available" below describes implementation, not complete
+`src/gui/generator.rs`, `src/vault/mobile.rs`, and Android `MainActivity.kt`.
+"Available" below describes implementation, not complete
 hardware acceptance. Missing features are now part of the requested parity
 target; they are not completed by preserving their data in the encrypted vault.
 
-| Capability | Mobile 0.3.0 implementation | Acceptance still required |
+| Capability | Android implementation | Acceptance still required |
 | --- | --- | --- |
 | Basic logins | Create/edit, reveal/copy, notes, search, delete | Complete Chrome sign-in/save and Google MFA flows |
 | All eight item types | Native create/edit for logins, notes, cards, identities, Wi-Fi, licenses, SSH keys and API secrets | Physical editing/desktop round trips across representative types |
@@ -205,7 +205,7 @@ target; they are not completed by preserving their data in the encrypted vault.
 | Vault credentials | External-key generation/save/create, original-credential-gated rekey/deletion, encrypted pre-rekey recovery copy | Interrupted rekey, original-key recovery, biometric invalidation, two-device rekey recovery |
 | Sync | Connect/list/download/sync/conflict review plus status/check, enable/disable and disabled comparison downloads | Full two-device/offline acceptance and credential-rotation recovery |
 | Preferences | Grouped readable summaries and validated explanatory dialogs for generator defaults, auto-lock, clipboard expiry, history and explicitly applied trash retention | Persistence across restart; scoped autofill grant remains at most five minutes |
-| Passkeys | Android 14+ provider; private fields protected from ordinary editing | Real relying-party provider use on Android 14+; Android 13 storage tests are not provider tests |
+| Passkeys | Android 14+ provider; private fields protected from ordinary editing | Real relying-party provider use on Android 14+; passkey storage tests on older Android versions do not exercise the provider |
 
 These native workflows expose shared Rust operations through the mobile API. Reuse existing validation, encryption, history, import,
 audit, and conflict policies. Android file operations must use the system picker
@@ -240,228 +240,11 @@ whole mobile app accepted merely because an APK builds or a shared Rust test pas
 - [ ] Keychain biometric key protection with Face ID/Touch ID enrollment invalidation.
 - [ ] Password AutoFill credential provider extension, including passkeys.
 - [ ] App/extension sharing, locking and encrypted sync verified on hardware.
-- [ ] Private signed installation and provisioning renewal instructions; no App Store publication.
-
-## Verification evidence
-
-### Initial adapter verification (2026-11-15)
-
-Validated on Linux and an isolated Android 16/API 36 x86_64 emulator on
-2026-11-15. No personal vaults were used.
-
-- `npm run validate`: passed, including extension coverage, shared Rust tests,
-  desktop/application tests, 32 CLI integration tests, generated contracts/docs,
-  formatting, and strict Clippy. Two opt-in performance workloads were ignored.
-- After final mobile hardening, `cargo test --locked --all-features --lib`:
-  225 passed, zero failures, one opt-in performance workload ignored.
-- `cargo check --locked --no-default-features --all-targets`: passed.
-- Strict Clippy for `password_manager` and `pm-mobile`, all features/targets: passed.
-- `python3 scripts/build_android.py`: built both ARM64 and x86_64 JNI libraries
-  and a debug APK; three Android unit tests and lint passed. Lint advisories remain;
-  they are not treated as physical-device evidence.
-- APK v2 signing and 16 KiB native-library/package alignment verified.
-- APK installation and launch on the emulator succeeded. Both final packaged JNI
-  instrumentation tests passed (zero failures), including browser-supplied hashes
-  and rejection of authentication work scheduled after an activity stops.
-- `actionlint .github/workflows/android.yml`: passed. Remote GitHub CI has not
-  run because this branch has not been pushed.
-
-Evidence is reproducible from the commands above and the tests in
-`src/passkey.rs`, `src/vault/mobile.rs`, `src/vault/mobile_sync_tests.rs`, and
-`android/app/src/{test,androidTest}/java/dev/nelszack/passwordmanager/`.
-The Android tests cover independent JCA verification of the emitted COSE public
-key and assertion signature, including the browser-supplied client-data hash.
-The lifecycle test rejects late work scheduled after an activity has stopped.
-They do not simulate a fingerprint sensor or prove real-browser autofill.
-
-### Physical-phone acceptance (record device, OS, browser, date, and result)
-
-Partial connectivity evidence, 2026-11-15: physical test phone, Android 13/API 33,
-ARM64. Debug update installation preserved app
-data. The isolated `SyncConnectivityTest` reproduced the pre-fix TLS failure
-(`invalid peer certificate: Revoked`) and passed both tests with version 0.1.2:
-the merged policy denies general HTTP while allowing CA revocation-list hosts,
-and the real HTTPS sync endpoint returns the expected unauthorized response for
-a dummy credential. No personal vault or saved device credential was opened.
-This verifies transport only; downloading/unlocking a synced vault, browser
-autofill, biometric invalidation, and complete two-device sync remain separate
-acceptance work below.
-
-Biometric regression evidence on the same phone, version 0.1.3: all four
-`BiometricUnlockTest` cases passed, including two real fingerprint prompts for
-enrolling a synthetic vault key, decrypting it, and unlocking that synthetic
-Rust vault. The other cases verified that callback/provider exceptions do not
-crash the activity, results from before a background/resume cycle are discarded,
-and rejected enrollment clears its key material. Storage was isolated under a
-temporary cache directory; the synthetic biometric key was removed afterward.
-The original crash was an auth-per-use Keystore operation receiving AAD before
-authentication, then throwing `IllegalBlockSizeException` from an unguarded
-success callback. Both enrollment and unlock now defer AAD until authentication.
-
-Hostname-picker regression evidence on the same phone, version 0.1.6:
-`AutofillHostnameTest` passed against a synthetic cache-only vault. It checks
-locked access, password-free candidate metadata, rejection of a lookalike
-hostname, and exact-port secret checks after selecting a saved address. Host
-validation also passed 226 Rust library tests (one opt-in benchmark ignored),
-strict mobile Clippy, four Android unit tests, and Android lint. The approved
-hostname-only policy is limited to release-signed Chrome; full-origin flows
-and desktop matching retain their existing port checks.
-On Chrome 157.0.8103.78, the public `accounts.google.com` email step reproduced
-the old missing-address rejection with no native address metadata. Version
-0.1.6 ignores its hidden field and successfully prepares an authenticated
-hostname-only response for the visible email field. This confirms request
-acceptance; complete multi-step filling and the remaining browser acceptance
-cases below require separate verification.
-
-Version 0.1.7 session/TOTP evidence on the same phone:
-`AutofillSessionLifecycleTest` passed using a cache-only synthetic vault. A
-completed handoff retained the native unlock, while cancelled/backgrounded
-pickers, opening management, and explicit lock revoked both the grant and
-native session. `AutofillHostnameTest` also passed in a separate process.
-Six Android unit tests cover grant expiry/caller/site isolation and explicit
-verification-code hints, and 227 Rust tests (one opt-in benchmark ignored)
-include site/port checks for TOTP-only entries and rejection of HOTP. Android
-lint and strict mobile Clippy passed. Clipboard actions use Android's sensitive
-metadata and ownership-checked expiry; a complete Google MFA flow and clipboard
-behavior under OS process suspension remain separate hardware acceptance.
-
-Version 0.1.8 interaction evidence, 2026-11-16: the SHA-256-verified
-ARM64 debug update installed on the same test phone as version code 9, preserving
-app data and the selected autofill provider. `AutofillHostnameTest` passed in an
-isolated cache-only process. The test APK was removed afterward and the manager
-was force-stopped/reopened to reset JNI's temporary storage binding.
-Earlier phone presentation and lifecycle attempts with the keyguard still showing
-failed their layout/handoff assertions; those attempts are not acceptance passes.
-After unlocking the phone, `AutofillPresentationTest` passed, verifying inline
-style negotiation, compact bottom placement, bounded height, and screenshot
-protection. These UI tests now explicitly require an unlocked device. Chrome
-keyboard presentation and the automatic fingerprint flow remain pending on this
-phone.
-
-The unlocked phone also passed `AutofillDirectFillTest` and
-`AutofillSessionLifecycleTest` in separate instrumentation processes, with the phone's
-vendor keyboard selected. Tapping the synthetic account suggestion filled both username
-and password without another picker. The session check verified completed-handoff
-retention and cancellation, management, and explicit-lock revocation. The direct
-fill test searches all interactive accessibility windows because the initial
-active-window-only lookup missed the suggestion window. The test APK was removed,
-the temporary screen-awake setting restored, and the manager reopened afterward.
-These native-form checks do not establish Chrome/Google MFA acceptance.
-
-On an isolated Android 16/API 36 x86_64 emulator, three separately run tests passed:
-`AutofillPresentationTest` verified inline style negotiation, unsupported-style
-and capacity fallback, bottom placement, bounded height, and screenshot protection;
-`AutofillDirectFillTest` tapped a real Android account suggestion and verified both
-synthetic username and password values without another picker; and
-`AutofillSessionLifecycleTest` verified handoff retention and cancellation,
-management, and explicit-lock revocation. The separate synthetic client uses only
-framework Java classes and returns assertion bits, never field values, to the
-test. APK builds, seven JVM tests, and Android lint passed. These synthetic checks
-do not prove Chrome or vendor keyboards' inline rendering or a complete Google
-MFA flow; the device scenarios below remain required.
-
-
-Version 0.2.0 parity evidence, 2026-11-16: version code 10, ARM64
-development debug APK, SHA-256 verified before updating the same test phone
-without uninstalling the main app. Installed APK SHA-256:
-`f01224e32f514ed5fe3f7b2c040f7fab13fe615204a43b9fabc7fc9ca3f46138`.
-Eight separately isolated on-phone checks passed:
-
-- `MobileParityNativeTest`: external-key vault creation/unlock, typed metadata,
-  password history/restore, trash/restore/purge, TOTP/HOTP configuration and counters,
-  encrypted backup/import/export, original-credential rekey enforcement, actual
-  password rekey, independent backup restore, search/audit, and passkey-data preservation.
-- `MobileParityTest`: native typed Wi-Fi editing with multiple URLs and a secret
-  custom field, trash restore, HOTP screen without automatic counter consumption,
-  configurable generation, and complete backup/restore with history preservation.
-  Document I/O used a private debug provider and intercepted picker; it did not
-  browse personal files or establish real system-picker acceptance.
-- `AutofillPresentationTest`, `AutofillDirectFillTest`, and
-  `AutofillSessionLifecycleTest`: compact secure sheet, both filled credentials,
-  scoped handoff reuse, and cancellation/management/lock revocation.
-- The three explicitly selected noninteractive `BiometricUnlockTest` methods:
-  callback errors/stale results, asynchronous UI errors, and rejected-enrollment
-  material clearing. The interactive fingerprint test was not requested or run.
-
-The final shared library passed 234 tests (one opt-in benchmark ignored), strict
-Clippy including `pm-mobile`, and CLI-only compatibility checks. `npm run validate`
-also passed on this implementation before the final mobile cancellation hardening,
-including extension coverage, CLI/GUI tests, CLI integration and generated contracts;
-the final library and Clippy runs include that hardening. Seven Android JVM tests,
-Android lint, fresh ARM64 JNI/APK builds and test-APK packaging passed. The release
-manifest excludes the debug fixtures/provider and keeps Android backups disabled.
-Native lock signaling bypasses the vault mutex, wakes pending network futures through a
-notification (no polling) and checks cancellation between audit entries; host tests exercise interruption and
-session clearing. Remote changes may already have completed when interrupted,
-so uncertain operations must be inspected before retrying.
-
-All phone fixtures used UUID cache-only vault storage. The UI fixture overrides
-post-mutation sync so no test records reach the saved server. No real vault,
-saved device credential, personal document or clipboard value was read for these
-tests. The test APK was removed and the manager restarted after each queue. The
-original USB-awake setting was restored and read back successfully at the end
-of verification; the selected autofill service remains Password Manager.
-
-Still unverified on this build: full Chrome/Google MFA and save/update flows,
-real system document-picker handling, live Duo enrollment/push, new interactive
-fingerprint/invalidation scenarios, real two-device/offline/rekey recovery, and
-privately signed release upgrades. The Android 13 phone cannot verify Android 14+
-passkey-provider operation; its passkey checks above cover shared storage and
-backup behavior only. iPhone remains unimplemented in this Android phase.
-
-Version 0.2.1 settings clarification: every numeric preference has a persistent
-label, units, default, valid range and plain-language explanation; history/trash
-zero values and explicit trash purging are explained. Numeric keyboards and
-field-specific validation reject invalid values before saving. This is a UI
-clarification; stored values and Rust settings semantics are unchanged. Android
-APK assembly and lint passed; no additional personal-vault testing was needed.
-The 0.2.1 installation attempt was blocked because the host computer did not
-detect the phone over USB; at that time, 0.2.0 remained installed. The 0.3.0 installation
-below supersedes this historical status.
-
-### Version 0.3.0 usability verification (2026-11-16)
-
-This update supersedes the pending 0.2.1 installation above. Version **0.3.0 (12)**
-was installed with `adb install -r` on the test phone (Android 13, ARM64), retaining
-the existing app data. APK SHA-256:
-`53eb95a5b86b5904b78d6307db404edbb799ab65cda11e6c7841ab0177dcc5fb`.
-
-- Debug APK and instrumentation APK assembly, all eight JVM tests, and Android
-  lint passed (zero errors; 31 warnings). No Rust source changed for this redesign.
-- The isolated API 36 x86_64 emulator passed `MobileRedesignTest` in light mode
-  and in dark mode at 1.7 font scale. Synthetic screenshots of the vault,
-  details, tools, settings and editor were inspected; no personal screen was
-  captured. Phone windows retained screenshot protection.
-- Eight isolated phone runs passed: `MobileRedesignTest`, `MobileParityTest`,
-  `AutofillPresentationTest`, `AutofillDirectFillTest`,
-  `AutofillSessionLifecycleTest`, and the three noninteractive biometric methods
-  listed in the 0.2.0 evidence above. These exercise actual redesigned management
-  screens, typed editing/recovery/backup, autofill presentation/direct filling,
-  session revocation and biometric error handling with cache-only synthetic vaults.
-- The release manifest was generated and checked: debug fixtures/providers are
-  absent and Android backups remain disabled. Release signing/upgrade acceptance
-  still requires the dedicated private signing key.
-- Test storage was isolated from the real vault and post-edit sync was disabled
-  by the UI fixtures. The test APK was removed, the USB stay-awake preference
-  restored, and the manager force-stopped/reopened to restore normal JNI storage.
-
-The outstanding real-provider/device acceptance checks listed above still apply;
-this update does not establish live Google MFA, fingerprint enrollment, Duo,
-two-device recovery or Android 14+ passkey-provider acceptance.
-
-Test maintenance, 2026-11-16: eight cache-only instrumentation classes now share
-`SyntheticVaultRule`, and the management UI suites share `SyntheticScreen`.
-All 11 existing methods remain, including the opt-in real-fingerprint method.
-The same ten noninteractive runs passed before and after consolidation on the
-isolated API 36 emulator; all eight JVM tests, test-APK packaging and lint also
-passed. A baseline System UI ANR was dismissed before completing the comparison;
-the failed-save error assertion was retained. Android has no configured numerical
-coverage gate, so no line/branch coverage comparison is claimed. Production code
-and the installed phone APK were unchanged by this test maintenance.
+- [ ] Self-signed installation and provisioning renewal instructions; no App Store publication.
 
 ## Remaining device acceptance sequence
 
-1. Install a privately signed release APK, then upgrade it with the same key;
+1. Install a release-signed APK, then upgrade it with the same key;
    confirm the encrypted vault and biometric enrollment remain usable.
 2. Download a synthetic synced vault, unlock by password and by external key,
    enable biometrics, kill/reopen the app, and unlock again without the key file.
@@ -479,9 +262,12 @@ and the installed phone APK were unchanged by this test maintenance.
 7. Edit on two devices offline, reconnect, review conflicting fields, and verify
    both encrypted recovery copies. Confirm synced passkeys work on another Android
    device with the same vault, without copying an unencrypted private key.
-8. Background the app or turn off the screen while viewing a secret, during an
-   unlock, and during sync. Verify the UI clears, late callbacks stay invalid, and
-   authentication is required on return. Check the five-minute idle timeout.
+8. Background management while viewing a secret, during an unlock, and during sync.
+   Return before the configured leave-lock delay expires and verify the session/draft is
+   retained; leave beyond it and verify the UI clears and authentication is required.
+   Repeat with a zero-second delay, screen-off, and an incomplete Autofill handoff to
+   check immediate locking. Verify stale authentication callbacks stay invalid and check
+   the configured idle timeout (five minutes by default).
 9. Export/import an encrypted vault, restore its passkeys/history/trash, and check
    that screenshots, Android backups, and device transfer cannot capture app data.
 10. With a synthetic multi-step login, check the locked **Unlock** suggestion,

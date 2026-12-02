@@ -1,0 +1,90 @@
+{
+  "priority": [
+    "card-code",
+    "one-time-code",
+    "new-password",
+    "current-password",
+    "search",
+    "username"
+  ],
+  "cardTokens": [
+    "cc-name",
+    "cc-given-name",
+    "cc-additional-name",
+    "cc-family-name",
+    "cc-number",
+    "cc-exp",
+    "cc-exp-month",
+    "cc-exp-year",
+    "cc-csc",
+    "cc-type"
+  ],
+  "cardCodeWords": [
+    "cvv",
+    "cvv2",
+    "cvc",
+    "cvc2",
+    "csc"
+  ],
+  "cardCodeHints": [
+    "cardsecurity",
+    "cardverification"
+  ],
+  "otpWords": [
+    "otp",
+    "totp",
+    "2fa",
+    "mfa"
+  ],
+  "otpHints": [
+    "onetime",
+    "verificationcode",
+    "verificationtoken",
+    "verificationpin",
+    "securitycode",
+    "securitypin",
+    "authenticatorcode",
+    "authenticatorpin",
+    "authenticationcode",
+    "authenticationpin",
+    "totppin",
+    "totpcode",
+    "smsotp",
+    "otpcode",
+    "otppin",
+    "2facode",
+    "2fapin",
+    "mfacode",
+    "mfapin"
+  ],
+  "newPasswordHints": [
+    "confirm",
+    "repeat",
+    "retype",
+    "newpass",
+    "createpass"
+  ],
+  "passwordHints": [
+    "password"
+  ],
+  "searchHints": [
+    "search",
+    "query",
+    "lookup",
+    "find"
+  ],
+  "usernameHints": [
+    "user",
+    "login",
+    "email",
+    "account",
+    "signin",
+    "auth",
+    "identif"
+  ],
+  "confirmationHints": [
+    "confirm",
+    "repeat",
+    "retype"
+  ]
+}

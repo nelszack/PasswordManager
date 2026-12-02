@@ -167,15 +167,24 @@ pub(super) async fn command(
                     status.local_changed,
                 ),
                 None if !crate::cloud::device_connected() => crate::cloud::NOT_CONNECTED.into(),
-                None => "This vault is not connected to sync. Run pm sync enable.".into(),
+                None => NOT_BOUND_HINT.into(),
             }
         }
         Action::Check => check(&host).await?,
         Action::Enable => engine::sync(&host, expected, Bind::Enable).await?,
-        Action::Now => engine::sync(&host, expected, Bind::Existing).await?,
+        Action::Now => engine::sync(&host, expected, Bind::Existing)
+            .await
+            .map_err(|error| match error.as_str() {
+                engine::NOT_BOUND => NOT_BOUND_HINT.to_owned(),
+                _ => error,
+            })?,
     };
     Ok(ResponsePayload::Message(message))
 }
+
+/// The engine's refusal for an unconnected vault, with the desktop's way to connect it.
+const NOT_BOUND_HINT: &str =
+    "This vault is not connected to sync; turn it on in Settings > Sync or run pm sync enable";
 
 fn downloaded(filename: String) -> String {
     format!(
@@ -187,7 +196,7 @@ fn downloaded(filename: String) -> String {
 async fn check(host: &DesktopHost<'_>) -> Result<String, String> {
     let status = engine::status(host, true).await?;
     let state = status.binding.ok_or(if crate::cloud::device_connected() {
-        "This vault is not connected to sync; run pm sync enable"
+        NOT_BOUND_HINT
     } else {
         crate::cloud::NOT_CONNECTED
     })?;

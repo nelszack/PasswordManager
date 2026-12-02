@@ -303,18 +303,7 @@ internal object MobileUi {
     }
         .getOrDefault(value)
 
-    fun kindLabel(kind: String) =
-        when (kind) {
-            "login" -> "Login"
-            "secure-note" -> "Secure note"
-            "payment-card" -> "Payment card"
-            "identity" -> "Identity"
-            "wifi" -> "Wi-Fi"
-            "software-license" -> "Software license"
-            "ssh-key" -> "SSH key"
-            "api-secret" -> "API secret"
-            else -> kind
-        }
+    fun kindLabel(kind: String) = MobileItemProfiles.title(kind)
 
     /** Named badges drawn as icons; any other badge text is drawn as a letter. */
     private val ICONS =

@@ -165,3 +165,35 @@ test("an unlabelled change form's new password is the value typed twice", t => {
     env.field(login, "password", { name: "pw" }, "only-secret");
     assert.equal(env.credentials.findLoginCredentials(login).newPassword, false);
 });
+
+test("capture excludes masked card and OTP fields even with conflicting password hints", t => {
+    const env = credentialsEnvironment(t);
+    const form = env.dom.document.body.appendChild(env.dom.document.createElement("form"));
+    env.field(form, "text", { autocomplete: "username" }, "alice");
+    for (const attributes of [
+        { name: "cvv", autocomplete: "one-time-code" },
+        { name: "card-security-code", autocomplete: "new-password" },
+        { name: "mfa", autocomplete: "current-password" },
+        { name: "totpPin" },
+        { placeholder: "Verification code" },
+    ]) env.field(form, "password", attributes, "123456");
+    assert.deepEqual(env.credentials.findLoginCredentials(form), { username: "", password: "", scope: form });
+    assert.deepEqual(env.credentials.findLoginCredentials(), { username: "", password: "", scope: null });
+    const password = env.field(form, "password", { autocomplete: "current-password" }, "saved-secret");
+    const captured = env.credentials.findLoginCredentials(form);
+    assert.equal(captured.passwordField, password);
+    assert.equal(captured.password, "saved-secret");
+    assert.equal(captured.newPassword, false);
+});
+
+test("capture prefers the new password over confirmation wording from the Rust rules", t => {
+    const env = credentialsEnvironment(t);
+    for (const placeholder of ["Confirm password", "Repeat password", "Re-type password"]) {
+        const form = env.dom.document.body.appendChild(env.dom.document.createElement("form"));
+        env.field(form, "password", { placeholder }, "new-secret");
+        const fresh = env.field(form, "password", { placeholder: "Create password" }, "new-secret");
+        const captured = env.credentials.findLoginCredentials(form);
+        assert.equal(captured.passwordField, fresh, placeholder);
+        assert.equal(captured.newPassword, true, placeholder);
+    }
+});

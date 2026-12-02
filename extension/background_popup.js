@@ -1,6 +1,8 @@
 // Popup vault access for the active tab: list logins saved for the tab's
 // origin, fill one into the page, and copy values through the desktop service's
 // timed clipboard so secrets never reach the browser for a copy.
+const vaultItems = require("./vault_items.js");
+const credentialFields = require("./credential_fields.js");
 const PasswordManagerBackgroundPopup = {
     create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, rememberFilled = () => {} }) {
         const FILL_LIFETIME = 15_000;
@@ -12,7 +14,7 @@ const PasswordManagerBackgroundPopup = {
         let generation = 0;
 
         function popupSender(sender) {
-            return security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL("popup.html"));
+            return security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL("popup.html"));
         }
 
         async function activeTab() {
@@ -39,18 +41,13 @@ const PasswordManagerBackgroundPopup = {
             }
             const response = await nativeRequest("getLoginItems", { domain: site.origin });
             if (epoch !== generation) throw new Error("The vault locked; try again");
-            const items = protocol
-                .parseItems(response)
-                .filter(item => Number.isSafeInteger(item?.id) && item.id > 0)
-                .map(item => ({
-                    id: item.id,
-                    revision: item.revision,
-                    name: String(item.name || ""),
-                    username: String(item.username || ""),
-                    hasTotp: item.has_totp === true,
-                }));
+            const items = vaultItems.list(response);
             listing = { tabId: tab.id, origin: site.origin, items, sessionId: protocol.sessionId(response) };
-            return { success: true, site: site.origin, items: items.map(({ revision, ...item }) => item) };
+            return {
+                success: true,
+                site: site.origin,
+                items: items.map(({ id, name, username, hasTotp }) => ({ id, name, username, hasTotp })),
+            };
         }
 
         // The selection must come from the latest listing for the same tab and origin.
@@ -84,30 +81,22 @@ const PasswordManagerBackgroundPopup = {
         // Vault-wide search over names, usernames, and addresses; no secrets.
         async function search(request, sender) {
             if (!popupSender(sender)) throw new Error("Invalid popup request");
-            const query = typeof request?.query === "string" ? request.query.trim() : "";
-            if (query.length < 2 || query.length > 256) return { success: true, items: [], total: 0 };
             const epoch = generation;
-            const response = await nativeRequest("searchItems", { query });
-            if (!response.success) throw new Error(response.error || "Search failed");
+            const result = await vaultItems.search(nativeRequest, request?.query, { limit: 50 });
             if (epoch !== generation) throw new Error("The vault locked; try again");
-            const page = response.data || {};
-            const items = (Array.isArray(page.items) ? page.items : [])
-                .filter(item => Number.isSafeInteger(item?.id) && item.id > 0)
-                .slice(0, 50)
-                .map(item => ({
-                    id: item.id,
-                    revision: item.revision,
-                    name: String(item.name || ""),
-                    username: String(item.username || ""),
-                    kind: String(item.kind || "login"),
-                    site: String(item.urls?.[0] || ""),
-                    hasTotp: item.has_totp === true,
-                }));
-            found = { items, sessionId: protocol.sessionId(response) };
+            if (!result) return { success: true, items: [], total: 0 };
+            found = { items: result.items, sessionId: protocol.sessionId(result) };
             return {
                 success: true,
-                total: Number.isSafeInteger(page.total) ? page.total : items.length,
-                items: items.map(({ revision, ...item }) => item),
+                total: result.total,
+                items: result.items.map(({ id, name, username, kind, site, hasTotp }) => ({
+                    id,
+                    name,
+                    username,
+                    kind,
+                    site,
+                    hasTotp,
+                })),
             };
         }
 
@@ -131,7 +120,8 @@ const PasswordManagerBackgroundPopup = {
         async function copyGenerated(request, sender) {
             if (!popupSender(sender)) throw new Error("Invalid popup request");
             const value = request?.value;
-            if (typeof value !== "string" || !value || value.length > 4096) throw new Error("Invalid copy request");
+            // The command contract bounds the value.
+            if (typeof value !== "string" || !value) throw new Error("Invalid copy request");
             const response = await nativeRequest("copyGenerated", { password: value });
             if (!response.success) throw new Error(response.error || "Could not copy");
             return { success: true, data: response.data };
@@ -143,9 +133,11 @@ const PasswordManagerBackgroundPopup = {
             const name = typeof request?.name === "string" ? request.name.trim() : "";
             const username = typeof request?.username === "string" ? request.username.trim() : "";
             const password = request?.password;
-            if (!name || name.length > 200 || username.length > 400) throw new Error("Enter a name for the login");
-            if (typeof password !== "string" || !password || password.length > 4096)
-                throw new Error("Generate a password first");
+            if (!name) throw new Error("Enter a name for the login");
+            if (typeof password !== "string" || !password) throw new Error("Enter or generate a password");
+            // Limits are the command contract's; say which field breaks them.
+            const problem = credentialFields.problem({ name, username, password });
+            if (problem) throw new Error(problem);
             if (!listing) throw new Error("Reopen the popup to add a login for this site");
             const tab = await chrome.tabs.get(listing.tabId).catch(() => null);
             if (!tab || security.urlOrigin(tab.url) !== listing.origin) {

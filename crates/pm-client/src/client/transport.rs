@@ -54,7 +54,8 @@ impl AuthenticatedClient {
             token_path: data_dir().join(TOKEN_FILE),
             connect_timeout: Duration::from_secs(5),
             io_timeout: Duration::from_secs(5),
-            max_response: 128 * 1024 * 1024,
+            // A reply can carry at most one whole vault-sized document.
+            max_response: pm_contracts::vault::MAX_VAULT_BYTES as usize,
             breach_timeout: Duration::from_secs(5 * 60),
         }
     }

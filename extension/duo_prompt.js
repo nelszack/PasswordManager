@@ -1,15 +1,15 @@
 "use strict";
 // Page entry; scripts/build_extension.cjs bundles it into duo_prompt_runtime.js.
-const PasswordManagerUiTransport = require("./ui_transport.js");
-require("./ui_session.js");
-const token = new URLSearchParams(location.search).get("token");
+const page = require("./decision_page.js").create({
+    fallback: "Duo window unavailable",
+    missing: "Missing Duo window token",
+});
 const requests = document.getElementById("requests"),
     status = document.getElementById("status");
 let timer,
     busy = false,
     rendered = "",
     stopped = false;
-const send = message => PasswordManagerUiTransport.request(message, "Duo window unavailable");
 function clearCodes() {
     for (const input of requests.querySelectorAll("input")) input.value = "";
 }
@@ -18,7 +18,7 @@ function stop(error) {
     clearTimeout(timer);
     clearCodes();
     requests.replaceChildren();
-    status.textContent = error?.message || "Duo window unavailable";
+    page.showError(error);
 }
 async function decide(r, approve, code) {
     if (busy || stopped) return;
@@ -39,9 +39,8 @@ async function decide(r, approve, code) {
     for (const control of requests.querySelectorAll("button,input")) control.disabled = true;
     status.textContent = approve ? "Approving…" : "Denying…";
     try {
-        const result = await send({
+        const result = await page.request({
             action: "completeDuoPrompt",
-            token,
             entryId: r.entryId,
             requestId: r.id,
             fingerprint: r.fingerprint,
@@ -63,6 +62,7 @@ async function decide(r, approve, code) {
 }
 function card(r) {
     const row = document.createElement("article");
+    row.className = "card";
     const title = document.createElement("h2");
     title.textContent = r.entryName || "Duo login";
     row.append(title);
@@ -114,8 +114,7 @@ async function load() {
     clearTimeout(timer);
     if (stopped || busy) return;
     try {
-        if (!token) throw new Error("Missing Duo window token");
-        const response = await send({ action: "getDuoPromptData", token });
+        const response = await page.request({ action: "getDuoPromptData" });
         if (stopped || busy) return;
         document.getElementById("destination").textContent =
             `Login page: ${response.sourceOrigin}` +
@@ -140,20 +139,18 @@ document.getElementById("cancel").addEventListener("click", async event => {
     clearTimeout(timer);
     clearCodes();
     try {
-        await send({ action: "completeDuoPrompt", token, cancel: true });
+        await page.request({ action: "completeDuoPrompt", cancel: true });
         window.close();
     } catch (error) {
         stop(error);
     }
 });
-chrome.runtime.onMessage.addListener(message => {
-    if (
-        message.action === "statusChanged" &&
-        (!message.status?.native || !message.status?.running || message.status?.locked)
-    ) {
+// Approving needs an unlocked vault; the window closes when it locks.
+page.followStatus({
+    onUnavailable: () => {
         stop(new Error("Vault locked or disconnected"));
         window.close();
-    }
+    },
 });
 window.addEventListener("pagehide", () => {
     stopped = true;

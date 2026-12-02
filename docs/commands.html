@@ -63,10 +63,11 @@
         <dt><code>--no-digits</code></dt><dd>Exclude decimal digits</dd>
         <dt><code>--no-symbols</code></dt><dd>Exclude symbols</dd>
         <dt><code>--symbols &lt;SYMBOLS&gt;</code></dt><dd>Use this exact symbol set instead of the built-in set</dd>
-        <dt><code>--exclude-ambiguous</code></dt><dd>Exclude visually ambiguous characters such as 0, O, 1, and l</dd>
+        <dt><code>--exclude-ambiguous</code></dt><dd>Exclude visually ambiguous characters such as 0, O, 1, and l (the default in every app; accepted for compatibility)</dd>
+        <dt><code>--include-ambiguous</code></dt><dd>Allow visually ambiguous characters such as 0, O, 1, and l</dd>
         <dt><code>--passphrase</code></dt><dd>Generate a word-based passphrase instead of a character password</dd>
-        <dt><code>--words &lt;WORDS&gt;</code></dt><dd>Number of words in a passphrase, 3–64 Default: <code>6</code>.</dd>
-        <dt><code>--separator &lt;SEPARATOR&gt;</code></dt><dd>Text placed between passphrase words Default: <code>-</code>.</dd>
+        <dt><code>--words &lt;WORDS&gt;</code></dt><dd>Number of words in a passphrase, 3–64 (the same range in every app) Default: <code>6</code>.</dd>
+        <dt><code>--separator &lt;SEPARATOR&gt;</code></dt><dd>Text placed between passphrase words (at most 32 bytes) Default: <code>-</code>.</dd>
       </dl>
     </section>
     <section class="command" id="pm-passcheck">
@@ -366,7 +367,9 @@ Preserves browser manifests and approved extension IDs. On Windows, fully close 
     </section>
     <section class="command" id="pm-audit">
       <h2><code>pm audit</code></h2>
-      <p>Report weak, reused, duplicate, stale, breached, or under-protected logins</p>
+      <p>Report weak, reused, duplicate, stale, breached, or under-protected passwords.
+
+Checks logins, API secrets and Wi-Fi passwords; payment cards are not scored.</p>
       <pre><code>Usage: pm audit [OPTIONS]</code></pre>
       <dl class="flags">
         <dt><code>--stale-days &lt;DAYS&gt;</code></dt><dd>Report passwords at least this many days old</dd>
@@ -454,7 +457,7 @@ Requires an unlocked vault. Push decisions do not advance the HOTP passcode coun
         <dt><code>ITEM &lt;NAME&gt;</code></dt><dd>Item name. Matches exactly, or ignoring case when only one item matches</dd>
         <dt><code>--id &lt;ID&gt;</code></dt><dd>Select an item by its numeric ID (shown by `pm list`)</dd>
         <dt><code>--interval &lt;INTERVAL&gt;</code></dt><dd>Seconds between polls. Polling does not extend the vault unlock timeout Default: <code>5</code>.</dd>
-        <dt><code>--notify</code></dt><dd>Show passive desktop alerts via notify-send if installed</dd>
+        <dt><code>--notify</code></dt><dd>Show passive desktop alerts for new requests</dd>
         <dt><code>--interactive</code></dt><dd>Review and approve/deny in this terminal with a/d, Enter to skip, or q to quit</dd>
       </dl>
     </section>
@@ -564,7 +567,7 @@ Atomically replaces ciphertext at the same vault filename. Existing external key
         <dt><code>--type &lt;KIND&gt;</code></dt><dd>Include only items of this category</dd>
         <dt><code>--totp</code></dt><dd>Include only items with a configured authenticator</dd>
         <dt><code>--no-totp</code></dt><dd>Include only items without a configured authenticator</dd>
-        <dt><code>--weak</code></dt><dd>Include only items whose password is weak (strength score 0–2 of 4)</dd>
+        <dt><code>--weak</code></dt><dd>Include only items whose password is weak (strength score 0–2 of 4). Without --type, checks logins, API secrets and Wi-Fi networks</dd>
         <dt><code>--stale-days &lt;DAYS&gt;</code></dt><dd>Show passwords at least this many days old</dd>
         <dt><code>--sort &lt;SORT&gt;</code></dt><dd>Field used to order results. (Defaults to name, like the desktop and mobile apps.) Default: <code>name</code>.</dd>
         <dt><code>--descending</code></dt><dd>Reverse the selected sort order</dd>
@@ -585,7 +588,7 @@ Atomically replaces ciphertext at the same vault filename. Existing external key
         <dt><code>--type &lt;KIND&gt;</code></dt><dd>Include only items of this category</dd>
         <dt><code>--totp</code></dt><dd>Include only items with a configured authenticator</dd>
         <dt><code>--no-totp</code></dt><dd>Include only items without a configured authenticator</dd>
-        <dt><code>--weak</code></dt><dd>Include only items whose password is weak (strength score 0–2 of 4)</dd>
+        <dt><code>--weak</code></dt><dd>Include only items whose password is weak (strength score 0–2 of 4). Without --type, checks logins, API secrets and Wi-Fi networks</dd>
         <dt><code>--stale-days &lt;DAYS&gt;</code></dt><dd>Show passwords at least this many days old</dd>
         <dt><code>--sort &lt;SORT&gt;</code></dt><dd>Field used to order results. (Defaults to name, like the desktop and mobile apps.) Default: <code>name</code>.</dd>
         <dt><code>--descending</code></dt><dd>Reverse the selected sort order</dd>

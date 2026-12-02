@@ -1,4 +1,5 @@
-// pm-sync stores opaque encrypted vault snapshots. Run behind Tailscale Serve.
+// pm-sync stores opaque encrypted vault snapshots. Run it behind an HTTPS reverse
+// proxy, such as Caddy, nginx or Tailscale Serve.
 package main
 
 import (
@@ -444,6 +445,8 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 	generation, changed := s.generation, s.changed
 	s.mu.Unlock()
 	if r.URL.Query().Get("since") == generation {
+		// Clients give up after 35 s (REQUEST_TIMEOUT in src/cloud.rs); keep
+		// this wait shorter so an idle long-poll ends normally.
 		timer := time.NewTimer(25 * time.Second)
 		defer timer.Stop()
 		select {

@@ -20,6 +20,7 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
         summary()
     ] };
     const requests = [], deliveries = [], removed = [], removedTabs = [], created = [], badge = [], responses = new Map();
+    const installed = [], storageRemoved = [];
     const sessionData = {};
     const event = capture => ({ addListener(fn) { capture?.(fn); } });
     const origin = "https://shop.example";
@@ -31,7 +32,7 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
             id: "abcdefghijklmnopabcdefghijklmnop", lastError: null,
             getManifest: () => ({ version: "1.6", version_name: "0.1.0" }),
             getURL: value => `chrome-extension://abcdefghijklmnopabcdefghijklmnop/${value}`,
-            onInstalled: event(), onStartup: event(), onMessage: event(fn => listener = fn),
+            onInstalled: event(fn => installed.push(fn)), onStartup: event(), onMessage: event(fn => listener = fn),
             sendMessage(_message, callback) { callback?.(); },
             connectNative() {
                 let portListener;
@@ -55,7 +56,7 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
                 };
             }
         },
-        storage: { local: { set() {} }, session: {
+        storage: { local: { set() {}, remove(key) { storageRemoved.push(key); } }, session: {
             get(key, callback) { callback(key === null ? { ...sessionData } : { [key]: sessionData[key] }); },
             set(value, callback) { Object.assign(sessionData, value); callback(); },
             remove(key, callback) { delete sessionData[key]; callback(); }
@@ -86,6 +87,7 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
     const message = (request, source = sender) => new Promise(resolve => listener(request, source, resolve));
     return {
         context, requests, deliveries, removed, removedTabs, created, badge, sender, pickerSender, message,
+        installed, storageRemoved,
         advanceTime(milliseconds) { now += milliseconds; },
         failDelivery(error) { deliveryError = error; },
         setCredentialResponse(response) { credentialResponse = response; },
@@ -273,7 +275,7 @@ test("embedded card autofill requires confirmation of the browser-derived origin
     assert.equal(env.requests.some(request => request.action === "getAutofillItem"), false);
     const accepted = await env.message({ action: "completeSecurePicker", token, id: 2, confirmCrossOrigin: true }, env.pickerSender);
     assert.equal(accepted.success, true, accepted.error);
-    assert.equal(env.deliveries[0].message.payload.primary_secret, "synthetic-card");
+    assert.equal(env.deliveries[0].message.payload.values["cc-number"], "synthetic-card");
 });
 
 test("locking cancels an in-flight selection and duplicate clicks cannot deliver twice", async () => {
@@ -340,7 +342,8 @@ test("automatic prompts use summaries and never compare unselected vault passwor
         assert.equal(JSON.stringify(data).includes(password), false);
         assert.deepEqual(JSON.parse(JSON.stringify(data.data.updateTarget)), { id: 1, revision: 1, name: "Personal", username: "alice" });
     }
-    for (const response of [{ success: false, error: "Not found." }, { success: true, data: [] }]) {
+    // A site with nothing saved answers with an empty list, as the native host does.
+    for (const response of [{ success: true, data: [] }]) {
         const env = securityEnvironment(); env.setCredentialResponse(response);
         const result = await env.message({ action: "openCredentialPrompt", username: "alice", password: "new-secret" });
         assert.ok(result.token); assert.equal(env.created.length, 1);
@@ -424,6 +427,42 @@ test("only the extension popup and picker can launch the desktop app", async () 
     ])
         assert.equal((await env.message(request, sender)).success, false);
     assert.equal(env.requests.length, sent);
+});
+
+test("pages reach native actions only with a role the command contract allows", async () => {
+    const { PAGES } = require("./background_windows.js");
+    const contract = require("./command_contract.js");
+    // The passkey chooser is a picker: it may offer "Open desktop app" to unlock.
+    assert.deepEqual(contract.operations.openDesktop.allowedSenders, ["popup", "picker", "background"]);
+    for (const [page, { role }] of Object.entries(PAGES)) {
+        const env = securityEnvironment();
+        await new Promise(resolve => setImmediate(resolve));
+        const sender = { id: env.context.chrome.runtime.id, url: env.context.chrome.runtime.getURL(`${page}?token=x`) };
+        for (const [request, operation] of [
+            [{ action: "openDesktop" }, "openDesktop"],
+            [{ action: "reconcileOperation", operationId: "op-1" }, "operationStatus"],
+            [{ action: "lockVault" }, "lock"],
+        ]) {
+            const before = env.requests.length;
+            const response = await env.message(request, sender);
+            const allowed = contract.operations[operation].allowedSenders.includes(role);
+            assert.equal(env.requests.length > before, allowed, `${page} ${operation}`);
+            if (!allowed) assert.equal(response.success, false, `${page} ${operation}`);
+        }
+    }
+    // Content scripts hold no role.
+    const env = securityEnvironment();
+    await new Promise(resolve => setImmediate(resolve));
+    for (const action of ["openDesktop", "lockVault"]) assert.equal((await env.message({ action })).success, false);
+    assert.equal((await env.message({ action: "reconcileOperation", operationId: "op-1" })).success, false);
+});
+
+test("an update removes the retired per-site generator settings once", async () => {
+    const env = securityEnvironment();
+    for (const listener of env.installed) listener({ reason: "install" });
+    assert.deepEqual(env.storageRemoved, []);
+    for (const listener of env.installed) listener({ reason: "update" });
+    assert.deepEqual(env.storageRemoved, ["pmGeneratorsByOrigin"]);
 });
 
 test("the extension cannot unlock or switch vaults", async () => {

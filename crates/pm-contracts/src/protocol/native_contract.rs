@@ -95,8 +95,14 @@ impl NativeAction {
             Self::StatusEvents => "events",
             _ => "work",
         };
+        // Extension pages that ask for an action directly; the browser router
+        // enforces these, and extension/background_windows.js maps pages to roles
+        // ("picker" covers the login/card picker and the passkey chooser).
         let allowed_senders: &[&str] = match self {
-            Self::Lock | Self::OpenDesktop => &["popup", "background"],
+            Self::Lock => &["popup", "background"],
+            // Pickers offer "Open desktop app" to unlock and continue.
+            Self::OpenDesktop => &["popup", "picker", "background"],
+            // The popup and the save prompt review uncertain saves.
             Self::OperationStatus => &["popup", "prompt", "background"],
             _ => &["background"],
         };
@@ -311,6 +317,23 @@ pub fn browser_declarations() -> String {
         .replace("__REQUESTS__", &requests)
         .replace("__RESULTS__", &results)
 }
+/// Generator and autofill field rules that run inside web pages, where
+/// loading the whole command contract would slow every page. Generated from
+/// the same Rust tables the CLI, desktop app and Android use.
+pub fn browser_shared_rules() -> String {
+    let rules = serde_json::json!({
+        "generator": crate::generator::policy_json(),
+        "autofill": crate::autofill::rules_json(),
+    });
+    format!(
+        "// Generated from Rust shared rules (pm-contracts generator.rs and autofill.rs); do not edit by hand.\n\
+         // Run `pm generate-command-contract` after changing them.\n\
+         \"use strict\";\n\
+         function freeze(value) {{\n    if (value && typeof value === \"object\") Object.values(Object.freeze(value)).forEach(freeze);\n    return value;\n}}\n\
+         module.exports = freeze({});\n",
+        serde_json::to_string(&rules).expect("rules serialize")
+    )
+}
 fn typescript_field(field: &str) -> &'static str {
     match field {
         "entryId" | "expectedRevision" => "number",
@@ -326,6 +349,14 @@ mod tests {
         assert_eq!(
             super::browser_declarations(),
             include_str!("../../../../extension/command_contract.d.ts")
+        );
+    }
+    #[test]
+    fn checked_in_shared_rules_match_rust_tables() {
+        assert_eq!(
+            super::browser_shared_rules(),
+            include_str!("../../../../extension/shared_rules.js"),
+            "Regenerate extension/shared_rules.js using generate-command-contract"
         );
     }
     #[test]

@@ -33,6 +33,10 @@ cli_values!(crate::types::ConflictPolicy,
     crate::types::ConflictPolicy::Replace => ("replace", "Replace the existing item"),
     crate::types::ConflictPolicy::KeepBoth => ("keep-both", "Import a separate item with a distinct name"),
 );
+cli_values!(crate::types::ExportFormat,
+    crate::types::ExportFormat::Json => ("json", "This application's portable JSON, with every detail"),
+    crate::types::ExportFormat::Csv => ("csv", "Interoperable CSV for other password managers"),
+);
 cli_values!(crate::types::OtpMode,
     crate::types::OtpMode::Hotp => ("hotp", "Counter-based code"),
     crate::types::OtpMode::Totp => ("totp", "Time-based code"),

@@ -76,17 +76,10 @@ struct SignedHttp<'a> {
 /// credentials; each prepared request carries its own signature and deadline.
 fn push_client() -> Result<reqwest::Client, VaultError> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|_| invalid("could not initialize Duo push client"))?;
-    Ok(CLIENT.get_or_init(|| client).clone())
+    crate::http::pooled(&CLIENT, || {
+        crate::http::client(true).timeout(Duration::from_secs(15))
+    })
+    .map_err(|_| invalid("could not initialize Duo push client"))
 }
 impl<'a> SignedHttp<'a> {
     fn new(c: &'a DuoCredentials) -> Result<Self, VaultError> {
@@ -183,20 +176,18 @@ impl PreparedRequest {
             })
         })?;
         let status = response.status();
-        let mut body = Zeroizing::new(Vec::new());
-        while let Some(chunk) = response.chunk().await.map_err(|_| {
-            invalid(if self.decision {
-                "could not read Duo decision response; its outcome is unknown. Check the login \
-                 before retrying"
-            } else {
-                "could not read Duo push response"
-            })
-        })? {
-            if body.len().saturating_add(chunk.len()) as u64 > MAX_RESPONSE_BYTES {
-                return Err(invalid("Duo push response exceeded the size limit"));
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = crate::http::read_limited(&mut response, MAX_RESPONSE_BYTES, None)
+            .await
+            .map_err(|error| {
+                invalid(match error {
+                    crate::http::BodyError::TooLarge => "Duo push response exceeded the size limit",
+                    _ if self.decision => {
+                        "could not read Duo decision response; its outcome is unknown. Check \
+                         the login before retrying"
+                    }
+                    _ => "could not read Duo push response",
+                })
+            })?;
         if !status.is_success() {
             return Err(rejection_error(RequestPhase::Push, Some(status), &body));
         }
@@ -216,16 +207,7 @@ impl std::ops::Deref for SensitiveJson {
 }
 impl Zeroize for SensitiveJson {
     fn zeroize(&mut self) {
-        fn clear(value: &mut Value) {
-            match value {
-                Value::String(s) => s.zeroize(),
-                Value::Array(a) => a.iter_mut().for_each(clear),
-                Value::Object(o) => o.values_mut().for_each(clear),
-                _ => {}
-            }
-            *value = Value::Null;
-        }
-        clear(&mut self.0);
+        crate::secret::wipe_json(&mut self.0);
     }
 }
 fn envelope(body: &[u8]) -> Result<Zeroizing<SensitiveJson>, VaultError> {

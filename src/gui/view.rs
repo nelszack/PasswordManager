@@ -1349,11 +1349,7 @@ fn item_pager<'a>(
 fn attachments_section<'a>(app: &'a App, item: &'a ItemDetail) -> Element<'a, Message> {
     let mut section = column![label("Attachments")].spacing(6);
     for (index, attachment) in item.attachments.iter().enumerate() {
-        let size = match attachment.size {
-            0..1024 => format!("{} B", attachment.size),
-            1024..1_048_576 => format!("{:.1} KiB", attachment.size as f64 / 1024.0),
-            _ => format!("{:.1} MiB", attachment.size as f64 / 1_048_576.0),
-        };
+        let size = password_manager::client::presentation::byte_size(attachment.size);
         let mut controls = row![action(
             "Save as…",
             Message::SaveAttachment(index),
@@ -1772,8 +1768,8 @@ fn details<'a>(app: &'a App, item: &'a ItemDetail) -> Element<'a, Message> {
     content = content.push(
         text(format!(
             "Created {}\nModified {}",
-            presentation::display_date(&item.created),
-            presentation::display_date(&item.modified)
+            password_manager::client::presentation::timestamp(&item.created),
+            password_manager::client::presentation::timestamp(&item.modified)
         ))
         .size(13),
     );
@@ -3058,46 +3054,48 @@ fn cloud_settings(app: &App) -> Element<'_, Message> {
     let open = ready && app.connection.session.is_some();
     let has_server = !app.conf.sync.server_url.is_empty();
     let mut form = column![
-        text("Cloud sync").size(22),
-        text(
-            "Keep vaults the same on your devices through a sync server you run yourself. \
+            text("Cloud sync").size(22),
+            text(
+                "Keep vaults the same on your devices through a sync server you run yourself. \
              Connect to the server first, then turn sync on for a vault or download one you \
              already sync elsewhere.",
-        )
-        .size(14),
-        text("1. Connect to your server").size(18),
-        label("Server URL"),
-        text_input(
-            "https://server.your-tailnet.ts.net:8443",
-            &app.settings.sync_server,
-        )
-        .accessibility_label("Sync server URL")
-        .padding(12)
-        .on_input_maybe(
-            (!app.busy())
-                .then_some(|value| Message::SettingChanged(SettingsField::SyncServer, value)),
-        ),
-        text("Choose Save settings to keep a new address.").size(13),
-        label("Device credential"),
-        text_input(
-            "Paste a server-generated credential",
-            app.cloud.token.expose(),
-        )
-        .secure(true)
-        .padding(12)
-        .on_input_maybe(
-            (!app.busy()).then_some(|value: String| Message::CloudToken(value.into())),
-        ),
-        action(
-            "Save device credential",
-            Message::SaveCloudToken,
-            !app.busy() && !app.cloud.token.is_empty(),
-        ),
-        checkbox(app.settings.sync_automatic)
-            .label("Automatically synchronize enabled vaults")
-            .on_toggle(|value| Message::SettingToggled(SettingsToggle::SyncAutomatic, value)),
-        text("2. Sync the open vault").size(18),
-    ]
+            )
+            .size(14),
+            text("1. Connect to your server").size(18),
+            label("Server URL"),
+            text_input(
+                "https://sync.example.com:8443",
+                &app.settings.sync_server,
+            )
+            .accessibility_label("Sync server URL")
+            .padding(12)
+            .on_input_maybe(
+                (!app.busy())
+                    .then_some(|value| Message::SettingChanged(SettingsField::SyncServer, value)),
+            ),
+            label("Device credential"),
+            text_input(
+                "Paste a server-generated credential",
+                app.cloud.token.expose(),
+            )
+            .secure(true)
+            .padding(12)
+            .on_input_maybe(
+                (!app.busy()).then_some(|value: String| Message::CloudToken(value.into())),
+            ),
+            text("Connect checks the address and credential together before saving them.").size(13),
+            action(
+                "Connect",
+                Message::ConnectCloud,
+                !app.busy()
+                    && !app.cloud.token.is_empty()
+                    && !app.settings.sync_server.trim().is_empty(),
+            ),
+            checkbox(app.settings.sync_automatic)
+                .label("Automatically synchronize enabled vaults")
+                .on_toggle(|value| Message::SettingToggled(SettingsToggle::SyncAutomatic, value)),
+            text("2. Sync the open vault").size(18),
+        ]
     .spacing(12);
     if has_server {
         form = form.push(text(format!("Server: {}", app.conf.sync.server_url)).size(14));

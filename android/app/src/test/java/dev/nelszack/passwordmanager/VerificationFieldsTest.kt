@@ -14,8 +14,13 @@ class VerificationFieldsTest {
                 "smsOTP",
                 "otp",
                 "authenticator code",
+                "mfa",
+                "2fa",
+                "security code",
+                "verification PIN",
+                "smsOTPCode",
             )) {
-            assertTrue(hint, VerificationFields.isCode(hint))
+            assertTrue(hint, VerificationFields.isCode(hint, AutofillRulesFixture.login))
         }
         for (hint in
             listOf(
@@ -27,8 +32,12 @@ class VerificationFieldsTest {
                 "pin",
                 "cvv",
                 "account number",
+                "one-time-code CVV",
+                "mfa cc-csc",
+                "card verification code",
+                "adoption",
             )) {
-            assertFalse(hint, VerificationFields.isCode(hint))
+            assertFalse(hint, VerificationFields.isCode(hint, AutofillRulesFixture.login))
         }
     }
 }

@@ -134,7 +134,8 @@ test("copies go through the desktop service, bound to the listed revision and se
 
 test("generated passwords and new logins are validated before reaching the host", async () => {
     const env = environment();
-    for (const value of ["", 5, "x".repeat(4097)]) {
+    // Lengths are the command contract's, enforced on every native request.
+    for (const value of ["", 5]) {
         await assert.rejects(env.service.copyGenerated({ value }, env.popup), /Invalid copy request/);
     }
     assert.equal((await env.service.copyGenerated({ value: "generated" }, env.popup)).data, "copyGenerated done");
@@ -143,7 +144,17 @@ test("generated passwords and new logins are validated before reaching the host"
     await assert.rejects(env.service.save({ name: "A", password: "p" }, env.popup), /Reopen the popup/);
     await env.service.logins({}, env.popup);
     await assert.rejects(env.service.save({ name: " ", password: "p" }, env.popup), /Enter a name/);
-    await assert.rejects(env.service.save({ name: "A", password: "" }, env.popup), /Generate a password/);
+    await assert.rejects(env.service.save({ name: "A", password: "" }, env.popup), /Enter or generate a password/);
+    // Each limit names its own field (credential_fields.js asks the contract).
+    for (const [fields, message] of [
+        [{ name: "A", username: "u".repeat(4097), password: "p" }, /username is too long/],
+        [{ name: "é".repeat(2049), password: "p" }, /name is too long/],
+        [{ name: "A", password: "p".repeat(65537) }, /password is too long/],
+        [{ name: "A", password: "line\nbreak" }, /password is too long or has a line break/],
+    ]) {
+        await assert.rejects(env.service.save(fields, env.popup), message);
+    }
+    assert.equal(env.requests.some(request => request.action === "saveCredentials"), false);
     const saved = await env.service.save({ name: " New ", username: " me ", password: "p" }, env.popup);
     assert.equal(saved.data, "Saved");
     assert.deepEqual(env.requests.at(-1), {
@@ -234,7 +245,7 @@ test("vault-wide search returns metadata only and copies only listed results", a
     const env = environment();
     const original = env.service;
     void original;
-    assert.deepEqual(JSON.parse(JSON.stringify(await env.service.search({ query: " b " }, env.popup))), {
+    assert.deepEqual(JSON.parse(JSON.stringify(await env.service.search({ query: "   " }, env.popup))), {
         success: true,
         items: [],
         total: 0,

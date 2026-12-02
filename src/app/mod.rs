@@ -2,7 +2,7 @@ use password_manager::{cli::CliCommands, client, config, server::is_running};
 
 pub(crate) mod output;
 use output::Output;
-mod duo;
+pub(crate) mod duo;
 mod local;
 mod remote;
 mod session;

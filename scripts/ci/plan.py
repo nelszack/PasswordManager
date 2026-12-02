@@ -15,8 +15,8 @@ SUITES = ("rust", "extension", "browser", "cloud", "fuzz", "rust_audit", "npm_au
 def select(paths):
     selected = set()
     for path in paths:
-        if (path in ("README.md", "SECURITY.md", "LICENSE", "bugs.txt")
-                or path.endswith(".md") and path.startswith(("docs/", "vendor/", "fuzz/", "sync-server/"))):
+        if (path in ("README.md", "SECURITY.md", "LICENSE")
+                or path.endswith(".md") and path.startswith(("docs/", "vendor/", "fuzz/", "sync-server/", "android/"))):
             continue
         if path.startswith(".github/") or path.startswith("scripts/ci/"):
             return set(SUITES)
@@ -34,9 +34,18 @@ def select(paths):
                 selected.add("rust_audit")
         elif path.startswith("sync-server/") or path == "scripts/test_cloud_sync.py":
             selected.add("cloud")
+            if path == "sync-server/main.go":
+                # A Rust test checks its vault size limit against the shared one.
+                selected.add("rust")
+        elif path.startswith("android/"):
+            # The Android workflow selects itself by path. Kotlin sources also
+            # feed a Rust test that checks every app request is a known operation.
+            if path.endswith(".kt"):
+                selected.add("rust")
         elif path.startswith("extension/"):
             selected.update(("extension", "browser"))
-            if path in ("extension/command_contract.js", "extension/command_contract.d.ts"):
+            if path in ("extension/command_contract.js", "extension/command_contract.d.ts",
+                        "extension/shared_rules.js"):
                 selected.add("rust")
         elif path in ("package.json", "package-lock.json"):
             selected.update(("extension", "browser", "npm_audit"))

@@ -1,14 +1,13 @@
-# Private Android application
+# Android app
 
 The Android client embeds `pm-mobile` and calls the existing Rust vault library
 in process. It does not connect to the desktop's local socket. Password, card, and
 identity autofill requires 64-bit Android 9+, and the password/passkey credential provider requires Android
 14+. No Google Play services dependency or store publication is required.
 
-Current development build: **0.3.0 (version code 12)**. It has been tested with
-synthetic data on a physical Android 13 phone and an Android 16 emulator; Android
-14+ passkey-provider operation has not yet been verified on hardware. See the
-[verification record and outstanding acceptance checks](../docs/mobile-implementation.md)
+The app version lives in `android/app/build.gradle.kts`, independent of the
+desktop/CLI version. Automated tests use synthetic data on emulators; see the
+[implementation status and device acceptance checks](../docs/mobile-implementation.md)
 and the [daily-use guide](../docs/user-guide.md#android-app).
 
 ## Build
@@ -24,8 +23,8 @@ rustup target add aarch64-linux-android x86_64-linux-android
 python3 scripts/build_android.py
 ```
 
-The result is `android/app/build/outputs/apk/debug/app-debug.apk`. For one physical
-ARM64 phone, use `--abi arm64-v8a`. The script builds JNI libraries first, then
+The result is `android/app/build/outputs/apk/debug/app-debug.apk`. To build only
+the ABI your device uses (most phones are ARM64), use `--abi arm64-v8a`. The script builds JNI libraries first, then
 assembles the APK and runs Android unit tests and lint. Signing-key environment
 values are consumed by Gradle and never passed as command-line arguments.
 
@@ -41,8 +40,7 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 `python3 scripts/build_android.py --install` combines the steps. The phone's
 package installer can also open a downloaded/copied APK after you enable
-installation from that source. USB/ADB is the verified development installation
-path for this project.
+installation from that source. USB/ADB is the tested installation path.
 
 ### Wireless updates (no cable)
 
@@ -77,8 +75,8 @@ Update by installing a higher-version APK with the same package identity and
 signing key. Do not uninstall to update: uninstalling removes the local vault and
 device keys. Export an encrypted vault or verify sync before changing signing keys.
 
-For long-term personal use, generate and back up a dedicated release signing key
-outside this repository. Keep its passwords in your existing password manager.
+For long-term use, generate and back up a dedicated release signing key outside
+the repository, and store its passwords somewhere safe.
 
 ```sh
 keytool -genkeypair -keystore /absolute/private/path/pm-android.jks \
@@ -170,9 +168,15 @@ default, 1–300 seconds), sooner when a TOTP code expires. It never clears a ne
 clipboard value. HOTP is available only through its explicit counter-consuming
 management action, never through automatic filling.
 
+On sign-up and change-password forms, focusing a new-password field also offers
+**Use a strong password**. It fills the new and confirmation fields with one
+password from the generator settings, as the browser extension's generator button
+does, without unlocking or reading the vault. Android's save prompt then offers to
+keep the password when the form is submitted.
+
 ## Vault management and recovery
 
-Version 0.3.0 reorganizes the app around **Vault**, **Tools**, and **Settings**.
+The app is organized around **Vault**, **Tools**, and **Settings**.
 The vault has live search, horizontally scrollable item-type filters, and rows
 showing the account and item type. Item details group secrets with explicit
 show/hide and copy controls. Light and dark appearances follow Android.
@@ -182,8 +186,7 @@ discarding a changed draft, and preserves inputs when saving fails. Management
 screens have a consistent Back action and show progress for background work.
 Results from screens you have left cannot replace the current screen.
 
-**Tools & recovery**, introduced in 0.2.0 and available from the **Tools** tab,
-includes:
+**Tools & recovery**, on the **Tools** tab, includes:
 
 - All eight item types, multiple websites, notes, ordinary/secret custom fields,
   revision-checked editing, and copy actions. Passkey private fields stay hidden
@@ -223,8 +226,9 @@ then asks you to choose that saved file to create a vault. **Vault credentials**
 requires an original password/key-file unlock for rekeying or local vault deletion.
 Rekeying preserves a private encrypted recovery snapshot before atomic replacement,
 then locks the vault. Biometric enrollment is disabled and must be set up again.
-Recovery/comparison copies require explicitly enabling sync before synchronizing;
-old encrypted recovery copies still need their original credentials.
+Sync is opt-in for every vault, including recovery and comparison copies: turn
+it on under **Tools → Sync controls**. Old encrypted recovery copies still need
+their original credentials.
 
 **Mobile settings** groups preferences and displays readable current values such
 as **5 minutes** or **24 characters**. Tap a row for its units, default, valid
@@ -236,8 +240,10 @@ remain scoped to one caller/site and at most five minutes between completed fill
 and can end sooner when the configured vault timeout expires.
 
 **Sync controls** shows local checkpoint state, checks the server without applying
-changes, and enables/disables sync per vault. Cloud download also offers a separate
-comparison copy with sync disabled. Use Review sync conflicts to resolve concurrent
+changes, and turns sync on or off per vault. Turning it on connects the vault and
+synchronizes at once, as `pm sync enable` does on the desktop; until then, opening
+the vault and saving changes never contact the server. A downloaded vault stays
+connected; Cloud download also offers a separate comparison copy with sync off. Use Review sync conflicts to resolve concurrent
 changes; full two-device acceptance remains a separate test.
 
 ## Keyboard autofill interaction
@@ -337,7 +343,7 @@ adb shell am instrument -w \
 Run `BiometricUnlockTest` alone in a fresh instrumentation process to check
 callback errors, cancellation of stale callbacks, and clearing rejected setup
 material. It primes Rust storage into a temporary cache directory and never
-opens personal vaults. Add `-e interactiveBiometrics true` and keep the phone
+opens personal vaults. Add `-e interactiveBiometrics true` and keep the device
 unlocked to exercise enrollment and unlock with two real fingerprint prompts
 against a synthetic vault. The test removes only its temporary biometric key.
 
@@ -366,10 +372,11 @@ lock revoke it. JVM tests cover caller/site isolation, expiry, and verification
 field recognition. No fingerprint or personal vault is needed for these tests.
 
 Run `AutofillPresentationTest` and `AutofillDirectFillTest` separately, each in
-a fresh instrumentation process with the phone unlocked. The first checks inline
-style negotiation and the secure sheet's size. The second opens a test-only
-synthetic login form in the test APK and taps a named suggestion through Android's
-autofill framework, checking that it fills without another picker. Both bind Rust
+a fresh instrumentation process with the device unlocked. The first checks inline
+style negotiation and the secure sheet's size. The second opens test-only
+synthetic login and sign-up forms in the test APK and taps suggestions through
+Android's autofill framework: a named account must fill without another picker,
+and **Use a strong password** must fill matching new and confirmation fields. Both bind Rust
 to temporary cache storage before launching UI. They do not exercise a personal
 vault or prove that a particular browser/keyboard renders inline suggestions.
 On a fresh emulator, first select this app as the autofill service

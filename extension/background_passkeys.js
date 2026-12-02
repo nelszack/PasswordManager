@@ -3,22 +3,20 @@
 // origin of the top-level document, never a value the page supplied, and the
 // vault checks the relying party against it again. Requests this vault cannot
 // serve are returned to the browser's own WebAuthn.
+const { lockedError } = require("./native_protocol.js");
 const PasswordManagerBackgroundPasskeys = {
     create({ chrome, security, nativeRequest, crypto, setTimeout, lifetimeMs = 180_000 }) {
         const decisions = require("./background_windows.js").create({
             chrome,
+            security,
             page: "passkey_prompt.html",
-            width: 400,
-            height: 440,
             setTimeout,
             unavailable: "Could not open passkey prompt",
         });
         const pending = new Map();
         const FALLBACK = Object.freeze({ fallback: true });
 
-        function promptSender(sender) {
-            return security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL("passkey_prompt.html"));
-        }
+        const promptSender = decisions.owns;
 
         function finish(token, result) {
             const record = pending.get(token);
@@ -95,7 +93,7 @@ const PasswordManagerBackgroundPasskeys = {
                     ? await nativeRequest("getPasskeys", { domain: origin, passkeyRequest: message.options })
                     : await nativeRequest("status");
             if (!lookup.success) {
-                locked = /locked/i.test(lookup.error || "");
+                locked = lockedError(lookup.error);
                 if (!locked) return FALLBACK;
             } else if (message.kind === "get") {
                 choices = lookup.data;

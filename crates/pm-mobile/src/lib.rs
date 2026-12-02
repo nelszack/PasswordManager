@@ -43,11 +43,9 @@ mod android {
             .ok_or_else(|| "Mobile initialization failed".into())
     }
 
+    /// Adds the error code and current session (see `mobile::envelope`).
     fn envelope(result: Result<serde_json::Value, String>) -> serde_json::Value {
-        match result {
-            Ok(data) => serde_json::json!({"ok":true,"data":data}),
-            Err(error) => serde_json::json!({"ok":false,"error":error}),
-        }
+        password_manager::mobile::envelope(VAULT.get(), result)
     }
 
     /// Like `call`, with file content as raw bytes in both directions:

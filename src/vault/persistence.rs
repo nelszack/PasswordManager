@@ -333,7 +333,7 @@ impl VaultStore {
         }
     }
 }
-fn active_vault_limit() -> u64 {
+pub(super) fn active_vault_limit() -> u64 {
     #[cfg(test)]
     {
         TEST_MAX_VAULT_BYTES.get()
@@ -584,11 +584,13 @@ pub(crate) fn with_write_fault<T>(fault: u8, operation: impl FnOnce() -> T) -> T
     operation()
 }
 
+/// Creates a vault file and returns its name, so every client can name and
+/// open exactly the vault it created.
 pub(crate) fn create_vault(
     vault: &mut Option<Vault>,
     credentials: &mut VaultCredentials,
     lock: bool,
-) -> Result<(), VaultError> {
+) -> Result<String, VaultError> {
     if credentials.is_locked() {
         return Err(VaultError::Locked);
     }
@@ -613,7 +615,7 @@ pub(crate) fn create_vault(
         }
         data.vault_id = rand::random();
     };
-    let created = Vault::file(data, data_dir(), filename);
+    let created = Vault::file(data, data_dir(), filename.clone());
     let result = write_vault(&created, credentials);
     if let Err(error) = result {
         if !error.committed()
@@ -629,7 +631,7 @@ pub(crate) fn create_vault(
     } else {
         *vault = Some(created);
     }
-    Ok(())
+    Ok(filename)
 }
 pub(super) fn write_vault(
     vault: &Vault,
@@ -863,18 +865,31 @@ pub(crate) fn delete_vault(
     let (filename, mut vault) = lookup_vault(&mut key.into(), selected)?
         .ok_or_else(|| "could not delete vault (is the key correct?)".to_string())?;
     vault.zeroize();
-    fs::remove_file(data.join(filename)).map_err(|e| {
+    let path = data.join(filename);
+    fs::remove_file(&path).map_err(|e| {
         VaultError::Persistence(format!("could not delete vault (is the key correct?): {e}"))
     })?;
-    if let Some(mut key) = key_to_remove {
-        fs::remove_file(key_file_path(&key)?).map_err(|e| {
-            VaultError::Persistence(format!(
-                "vault deleted, but could not delete its key file: {e}"
-            ))
-        })?;
+    remove_deleted_vault_files(&path, key_to_remove)
+}
+
+/// The vault at `path` is gone: clean up its sync checkpoint and key file even
+/// if one of them fails, then report what is left behind.
+fn remove_deleted_vault_files(path: &Path, key: Option<String>) -> Result<(), VaultError> {
+    let binding = crate::cloud::remove_binding(path);
+    if let Some(mut key) = key {
+        let removed = key_file_path(&key)
+            .map_err(VaultError::from)
+            .and_then(|key_path| {
+                fs::remove_file(key_path).map_err(|e| {
+                    VaultError::Persistence(format!(
+                        "vault deleted, but could not delete its key file: {e}"
+                    ))
+                })
+            });
         key.zeroize();
+        removed?;
     }
-    Ok(())
+    binding.map_err(VaultError::Persistence)
 }
 
 #[cfg(test)]
@@ -973,6 +988,28 @@ mod tests {
             ),
             "vault.enc",
         )
+    }
+    #[test]
+    fn deleted_vault_cleanup_removes_the_sync_checkpoint_even_when_the_key_file_stays() {
+        let directory = tempfile::tempdir().unwrap();
+        let vault = directory.path().join("vault.enc");
+        let checkpoint = vault.with_extension("sync.json");
+        // A directory cannot be removed as a file on any platform.
+        let key = directory.path().join("vault.key");
+        fs::create_dir(&key).unwrap();
+        fs::write(&checkpoint, b"{}").unwrap();
+        let error = remove_deleted_vault_files(&vault, Some(key.to_str().unwrap().into()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("could not delete its key file"), "{error}");
+        assert!(!checkpoint.exists());
+        assert!(key.is_dir());
+        // With nothing left to fail, cleanup removes the key file too.
+        fs::remove_dir(&key).unwrap();
+        fs::write(&key, b"synthetic key").unwrap();
+        fs::write(&checkpoint, b"{}").unwrap();
+        remove_deleted_vault_files(&vault, Some(key.to_str().unwrap().into())).unwrap();
+        assert!(!checkpoint.exists() && !key.exists());
     }
     #[test]
     fn size_limits_include_authenticated_encryption_and_backup_overhead() {

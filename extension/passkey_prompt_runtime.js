@@ -5,26 +5,19 @@ const modules = {
 "passkey_prompt.js": (module, exports, require) => {
 "use strict";
 // Page entry; scripts/build_extension.cjs bundles it into passkey_prompt_runtime.js.
-const PasswordManagerUiTransport = require("ui_transport.js");
-require("ui_session.js");
+const { hostOf } = require("site_names.js");
 // The decision window for one browser passkey request. It shows the site from
 // the browser (never from the page) and needs an explicit choice.
-const token = new URLSearchParams(location.search).get("token");
+const page = require("decision_page.js").create({
+    fallback: "Passkey window unavailable",
+    missing: "Missing passkey window token",
+});
 const element = id => document.getElementById(id);
-const send = message => PasswordManagerUiTransport.request(message, "Passkey window unavailable");
 let selected = null;
 let busy = false;
 
-function host(origin) {
-    try {
-        return new URL(origin).host;
-    } catch (_) {
-        return origin;
-    }
-}
-
 function render(data) {
-    const site = host(data.origin);
+    const site = hostOf(data.origin, data.origin);
     const create = data.kind === "create";
     element("title").textContent = create ? "Save a passkey" : "Sign in with a passkey";
     element("destination").textContent = create
@@ -92,11 +85,10 @@ async function finish(selection) {
     for (const id of controls) element(id).disabled = true;
     if (waiting) element("status").textContent = "Confirm it's you in the desktop app…";
     try {
-        const result = await send({ action: "completePasskeyPrompt", token, selection });
-        if (result?.success === false) throw new Error(result.error || "Passkey request failed");
+        await page.request({ action: "completePasskeyPrompt", selection });
         window.close();
     } catch (error) {
-        element("status").textContent = error.message || "Passkey request failed";
+        page.showError(error);
         // The request may still be open (for example after a refusal).
         for (const id of controls) element(id).disabled = false;
     } finally {
@@ -113,27 +105,106 @@ element("fallback").addEventListener("click", () => finish({ action: "fallback" 
 element("cancel").addEventListener("click", () => {
     if (!busy) return finish({ action: "cancel" });
     // Cancelling while the desktop app is asked ends the request at once.
-    send({ action: "completePasskeyPrompt", token, selection: { action: "cancel" } }).finally(() => window.close());
+    page.request({ action: "completePasskeyPrompt", selection: { action: "cancel" } })
+        .catch(() => {})
+        .finally(() => window.close());
 });
 
 function load(refresh = false) {
-    return send({ action: "getPasskeyPromptData", token, ...(refresh ? { refresh: true } : {}) }).then(render, error => {
-        element("status").textContent = error.message || "Passkey request expired";
+    return page.request({ action: "getPasskeyPromptData", ...(refresh ? { refresh: true } : {}) }).then(render, error => {
+        page.showError(error);
         element("confirm").disabled = true;
     });
 }
-element("openDesktop").addEventListener("click", event => {
-    if (event.isTrusted === false) return;
-    PasswordManagerUiTransport.send({ action: "openDesktop" }).then(response => {
-        if (!response?.success) element("status").textContent = response?.error || "Could not open the desktop app";
-    });
-});
+page.openDesktopButton(element("openDesktop"));
 // Continue once the vault is unlocked in the desktop app.
-chrome.runtime.onMessage?.addListener?.(message => {
-    const unlocked = message?.action === "statusChanged" && message.status?.running && !message.status.locked;
-    if (unlocked && !element("openDesktop").hidden && !busy) load(true);
+page.followStatus({
+    onUnlocked: () => {
+        if (!element("openDesktop").hidden && !busy) load(true);
+    },
 });
 load();
+
+},
+"site_names.js": (module, exports, require) => {
+// How extension pages name a site, and the one "Never for this site" list that
+// the save prompt writes and the popup edits.
+
+// "https://example.com:8443" → "example.com:8443"; anything unparsable → fallback.
+function hostOf(origin, fallback = "this site") {
+    try {
+        return new URL(origin).host || fallback;
+    } catch (_) {
+        return fallback;
+    }
+}
+
+// Origins where saving is off, stored under NEVER_SAVE_KEY in local storage.
+const NEVER_SAVE_KEY = "pmNeverSave";
+const NEVER_SAVE_LIMIT = 500;
+function neverSaveSites(value) {
+    return Array.isArray(value) ? value.filter(site => typeof site === "string" && site) : [];
+}
+function withNeverSave(sites, origin) {
+    return sites.includes(origin) ? sites : [...sites, origin].slice(-NEVER_SAVE_LIMIT);
+}
+
+module.exports = { hostOf, NEVER_SAVE_KEY, neverSaveSites, withNeverSave };
+
+},
+"decision_page.js": (module, exports, require) => {
+"use strict";
+// What every decision window (picker, save prompt, Duo, passkey) shares: its
+// decision token, one request and error style, following vault status changes
+// made elsewhere, and the "Open desktop app" button. Each page keeps only its
+// own decision. The worker lease comes from ui_session.js.
+const PasswordManagerUiTransport = require("ui_transport.js");
+require("ui_session.js");
+
+// `fallback` is the error shown when the worker gives no message; `missing`
+// when the window was opened without a token.
+function create({ fallback, missing }) {
+    const token = new URLSearchParams(location.search).get("token");
+
+    // Every request names this window's decision. A failure throws an Error with
+    // the worker's message; its response stays available as error.response.
+    function request(message) {
+        if (!token) return Promise.reject(new Error(missing));
+        return PasswordManagerUiTransport.request({ ...message, token }, fallback);
+    }
+
+    // Errors always appear in the page's #status line.
+    function showError(error) {
+        document.getElementById("status").textContent = error?.message || fallback;
+    }
+
+    // React to the worker's statusChanged broadcasts: `onUnlocked` once the vault
+    // is usable again, `onUnavailable` when it locks or the service goes away.
+    function followStatus({ onUnlocked, onUnavailable }) {
+        chrome.runtime.onMessage?.addListener?.(message => {
+            if (message?.action !== "statusChanged") return;
+            const status = message.status;
+            if (status?.native && status.running && !status.locked) onUnlocked?.();
+            else onUnavailable?.();
+        });
+    }
+
+    // The "Open desktop app" button, offered where unlocking there lets this
+    // window continue. `onOpened` runs after a successful launch request.
+    function openDesktopButton(button, { onOpened } = {}) {
+        button?.addEventListener("click", event => {
+            if (!event.isTrusted) return;
+            PasswordManagerUiTransport.request({ action: "openDesktop" }, "Could not open the desktop app").then(
+                () => onOpened?.(),
+                showError
+            );
+        });
+    }
+
+    return { token, request, showError, followStatus, openDesktopButton };
+}
+
+module.exports = { create };
 
 },
 "ui_transport.js": (module, exports, require) => {
@@ -157,9 +228,11 @@ var PasswordManagerUiTransport = (() => {
             }
         });
     }
+    // The throwing form: a failure becomes an Error with the worker's message,
+    // keeping the response (for example `uncertain`) as error.response.
     async function request(message, fallback) {
         const response = await send(message);
-        if (!response.success) throw new Error(response.error || fallback);
+        if (!response.success) throw Object.assign(new Error(response.error || fallback), { response });
         return response;
     }
     return { send, request };

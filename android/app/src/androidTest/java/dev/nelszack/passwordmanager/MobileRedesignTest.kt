@@ -103,7 +103,7 @@ class MobileRedesignTest {
         screen.waitFor("1 item found")
         screen.input("Search your vault", "")
         screen.waitFor("3 items in your vault")
-        screen.click("Notes")
+        screen.click("Secure note")
         screen.waitFor("1 item found")
         screen.waitFor("Recovery note")
         screen.click("All")

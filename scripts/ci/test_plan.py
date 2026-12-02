@@ -26,7 +26,12 @@ class SelectionTests(unittest.TestCase):
             "vendor/iced_core/src/lib.rs": {"rust", "browser", "cloud", "fuzz"},
             "extension/background.js": {"extension", "browser"},
             "extension/command_contract.js": {"extension", "browser", "rust"},
-            "sync-server/main.go": {"cloud"},
+            "sync-server/main.go": {"cloud", "rust"},
+            "sync-server/main_test.go": {"cloud"},
+            "extension/shared_rules.js": {"extension", "browser", "rust"},
+            "android/app/src/main/java/dev/nelszack/passwordmanager/MainActivity.kt": {"rust"},
+            "android/app/build.gradle.kts": set(),
+            "android/README.md": set(),
             "package-lock.json": {"extension", "browser", "npm_audit"},
             "fuzz/Cargo.toml": {"fuzz", "rust_audit"},
             "Cargo.lock": set(plan.SUITES),
@@ -44,7 +49,7 @@ class SelectionTests(unittest.TestCase):
         for path, expected in cases.items():
             with self.subTest(path=path):
                 self.assertEqual(plan.select([path]), expected)
-        self.assertEqual(plan.select(["src/gui/view.rs", "sync-server/main.go"]), {"rust", "cloud"})
+        self.assertEqual(plan.select(["src/gui/view.rs", "sync-server/main_test.go"]), {"rust", "cloud"})
 
     def test_real_git_ranges_include_renames_deletions_and_entire_pr(self):
         with tempfile.TemporaryDirectory() as directory:

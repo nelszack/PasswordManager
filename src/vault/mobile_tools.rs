@@ -3,9 +3,7 @@
 use super::*;
 
 const SETTINGS_FILE: &str = "mobile-settings.json";
-/// Largest plaintext export, import, or backup exchanged with the app.
-const MAX_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_SYMBOLS: &str = "!@#$%^&*-_=+";
+const MAX_TRANSFER_BYTES: usize = MAX_MOBILE_TRANSFER_BYTES;
 /// Encrypted backups start with a 9-byte container header.
 const BACKUP_HEADER_BYTES: usize = 9;
 /// Recovery copies saved by a credential change; the sync engine treats this
@@ -26,18 +24,56 @@ pub(super) struct MobileSettings {
     pub leave_lock_seconds: u64,
 }
 
+/// Each numeric mobile setting with its allowed range and default. Loading,
+/// saving and the app's settings screen (through `mobile_policy`) all read
+/// this one table; generator settings use the shared generator policy.
+const SETTINGS: [(&str, std::ops::RangeInclusive<u64>, u64); 5] = [
+    ("unlock_seconds", 15..=86400, 300),
+    ("leave_lock_seconds", 0..=300, 30),
+    // Zero turns copying off, as the desktop clipboard timeout does.
+    ("clipboard_seconds", 0..=300, 30),
+    ("history_limit", 0..=1000, 10),
+    ("trash_days", 0..=36500, 0),
+];
+
+fn default_of(key: &str) -> u64 {
+    SETTINGS
+        .iter()
+        .find(|(name, ..)| *name == key)
+        .map(|(.., default)| *default)
+        .expect("a listed setting")
+}
+
 impl Default for MobileSettings {
     fn default() -> Self {
         Self {
-            unlock_seconds: 300,
-            clipboard_seconds: 30,
-            history_limit: 10,
-            trash_days: 0,
-            generator_length: 24,
-            passphrase_words: 6,
-            leave_lock_seconds: 30,
+            unlock_seconds: default_of("unlock_seconds"),
+            clipboard_seconds: default_of("clipboard_seconds"),
+            history_limit: default_of("history_limit") as usize,
+            trash_days: default_of("trash_days"),
+            generator_length: crate::password::DEFAULT_LENGTH,
+            passphrase_words: crate::password::DEFAULT_WORDS,
+            leave_lock_seconds: default_of("leave_lock_seconds"),
         }
     }
+}
+
+/// Setting ranges, defaults and file limits for the app's own checks.
+pub(super) fn policy_json() -> Value {
+    let settings: serde_json::Map<_, _> = SETTINGS
+        .iter()
+        .map(|(name, range, default)| {
+            (
+                (*name).to_owned(),
+                json!({ "min": range.start(), "max": range.end(), "default": default }),
+            )
+        })
+        .collect();
+    json!({
+        "settings": settings,
+        "transfer_bytes": MAX_TRANSFER_BYTES,
+        "attachment_bytes": super::attachments::MAX_ATTACHMENT_BYTES,
+    })
 }
 
 impl MobileSettings {
@@ -48,8 +84,17 @@ impl MobileSettings {
         }
         let bytes = crate::file::read_bounded_file(&path, 4096)
             .map_err(|_| "Could not read mobile settings")?;
-        let settings: Self =
+        let mut settings: Self =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid mobile settings")?;
+        // Older releases accepted shorter generator defaults; keep the rest of
+        // the settings readable and lift these into the shared ranges.
+        let (length, words) = (crate::password::LENGTH_RANGE, crate::password::WORDS_RANGE);
+        settings.generator_length = settings
+            .generator_length
+            .clamp(*length.start(), *length.end());
+        settings.passphrase_words = settings
+            .passphrase_words
+            .clamp(*words.start(), *words.end());
         settings.validate()?;
         Ok(settings)
     }
@@ -57,18 +102,23 @@ impl MobileSettings {
     pub fn save(&self, directory: &Path) -> Result<(), String> {
         self.validate()?;
         let bytes = serde_json::to_vec(self).map_err(|_| "Could not encode settings")?;
-        crate::cloud::write_private(&directory.join(SETTINGS_FILE), &bytes, true)
+        crate::file::write_private(&directory.join(SETTINGS_FILE), &bytes, true)
     }
 
     fn validate(&self) -> Result<(), String> {
-        if !(15..=86400).contains(&self.unlock_seconds)
-            // Zero turns copying off, as the desktop clipboard timeout does.
-            || self.clipboard_seconds > 300
-            || self.history_limit > 1000
-            || self.trash_days > 36500
-            || self.generator_length == 0
-            || !(1..=64).contains(&self.passphrase_words)
-            || self.leave_lock_seconds > 300
+        let value = |key: &str| match key {
+            "unlock_seconds" => self.unlock_seconds,
+            "leave_lock_seconds" => self.leave_lock_seconds,
+            "clipboard_seconds" => self.clipboard_seconds,
+            "history_limit" => self.history_limit as u64,
+            "trash_days" => self.trash_days,
+            _ => unreachable!("every listed setting has a field"),
+        };
+        if !SETTINGS
+            .iter()
+            .all(|(key, range, _)| range.contains(&value(key)))
+            || !crate::password::LENGTH_RANGE.contains(&self.generator_length)
+            || !crate::password::WORDS_RANGE.contains(&self.passphrase_words)
         {
             return Err("Settings outside supported limits".into());
         }
@@ -104,7 +154,7 @@ impl Default for GeneratorOptions {
             digits: true,
             symbols_enabled: true,
             symbols: None,
-            exclude_ambiguous: false,
+            exclude_ambiguous: crate::password::EXCLUDE_AMBIGUOUS,
         }
     }
 }
@@ -119,21 +169,16 @@ impl GeneratorOptions {
     }
 
     fn value(&self, defaults: &MobileSettings) -> Result<String, String> {
+        use crate::password::{DEFAULT_SEPARATOR, DEFAULT_SYMBOLS, length_error, words_error};
+        // Limits are the shared generator's; this only narrows JSON numbers.
         if self.passphrase {
             let words = self.words.unwrap_or(defaults.passphrase_words.into());
-            if !(1..=64).contains(&words) {
-                return Err("Use 1 to 64 words".into());
-            }
-            let separator = self.separator.as_deref().unwrap_or("-");
-            if separator.len() > 32 {
-                return Err("Separator too long".into());
-            }
-            return crate::password::generate_passphrase(words as u8, separator);
+            let words = u8::try_from(words).map_err(|_| words_error())?;
+            let separator = self.separator.as_deref().unwrap_or(DEFAULT_SEPARATOR);
+            return crate::password::generate_passphrase(words, separator);
         }
         let length = self.length.unwrap_or(defaults.generator_length.into());
-        if !(1..=255).contains(&length) {
-            return Err("Use a length from 1 to 255".into());
-        }
+        let length = u8::try_from(length).map_err(|_| length_error())?;
         let options = crate::password::PasswordOptions {
             uppercase: self.uppercase,
             lowercase: self.lowercase,
@@ -143,7 +188,7 @@ impl GeneratorOptions {
                 .then(|| self.symbols.as_deref().unwrap_or(DEFAULT_SYMBOLS)),
             exclude_ambiguous: self.exclude_ambiguous,
         };
-        crate::password::generate_password_with_options(length as u8, &options)
+        crate::password::generate_password_with_options(length, &options)
     }
 }
 
@@ -230,42 +275,36 @@ impl MobileState {
             return Err("Import exceeds the 16 MiB mobile transfer limit".into());
         }
         let contents = std::str::from_utf8(bytes).map_err(|_| "Import must be UTF-8")?;
-        let digest = crate::cloud::digest(bytes);
         let history_limit = self.settings.history_limit;
         let review = if preview {
             None
         } else {
-            Some(
-                self.import_review
-                    .take()
-                    .ok_or("Preview this import first")?,
-            )
-        };
-        let (report, revision) = self.with_unlocked(|vault, credentials| {
-            if let Some(review) = review
-                && (review_token.as_deref() != Some(review.token.as_str())
-                    || review.revision != vault.data.revision
-                    || review.digest != digest
-                    || review.conflicts != conflicts)
-            {
-                return Err(VaultError::Validation(
-                    "Import or vault changed; preview again".into(),
-                ));
+            let previewed = self
+                .import_review
+                .take()
+                .ok_or("Preview this import first")?;
+            if review_token.as_deref() != Some(previewed.as_str()) {
+                return Err(crate::vault::import::REVIEW_CHANGED.into());
             }
-            let report =
-                vault.import_contents(contents, conflicts, preview, history_limit, credentials)?;
-            Ok((report, vault.data.revision))
+            Some(previewed)
+        };
+        // The vault checks the file, duplicate policy and its own state
+        // against the preview, exactly as for desktop imports.
+        let mut report = self.with_unlocked(|vault, credentials| {
+            vault.import_contents(
+                contents,
+                conflicts,
+                preview,
+                review.as_deref(),
+                history_limit,
+                credentials,
+            )
         })?;
         if !preview {
             return Ok(json!({ "report": report }));
         }
-        let token = hex::encode(rand::random::<[u8; 32]>());
-        self.import_review = Some(ImportReview {
-            token: token.clone(),
-            revision,
-            digest,
-            conflicts,
-        });
+        let token = report.review.take();
+        self.import_review.clone_from(&token);
         Ok(json!({ "report": report, "review_token": token }))
     }
 
@@ -295,7 +334,7 @@ impl MobileState {
             hex::encode(rand::random::<[u8; 8]>())
         ));
         let original = fs::read(&path).map_err(|_| "Could not read recovery snapshot")?;
-        crate::cloud::write_private(&recovery, &original, false)?;
+        crate::file::write_private(&recovery, &original, false)?;
         let result = self
             .with_unlocked(|vault, credentials| vault.rekey_credentials(credentials, candidate));
         self.lock();
@@ -333,7 +372,7 @@ impl MobileState {
         let mut deleted = 0;
         for path in self.rekey_recovery_paths()? {
             fs::remove_file(&path).map_err(|_| "Could not remove recovery copy")?;
-            remove_sync_checkpoint(&path)?;
+            crate::cloud::remove_binding(&path)?;
             deleted += 1;
         }
         Ok(json!({ "deleted": deleted }))
@@ -347,17 +386,8 @@ impl MobileState {
         let path = self.vault()?.sync_path()?;
         fs::remove_file(&path).map_err(|_| "Could not remove vault")?;
         self.lock();
-        remove_sync_checkpoint(&path)?;
+        crate::cloud::remove_binding(&path)?;
         Ok(json!({ "deleted": true }))
-    }
-}
-
-/// Deletes the `<name>.sync.json` checkpoint beside a vault file, if any.
-fn remove_sync_checkpoint(vault: &Path) -> Result<(), String> {
-    match fs::remove_file(vault.with_extension("sync.json")) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err("Vault removed, but its sync settings could not be removed".into()),
     }
 }
 
@@ -565,6 +595,46 @@ mod tests {
         request(&mut api, json!({"op":"delete_vault","confirmed":true}));
     }
     #[test]
+    fn commands_from_an_earlier_session_are_refused_with_a_stable_code() {
+        let (_directory, mut api, name) = fixture();
+        add(&mut api, "Item", ItemKind::Login);
+        let reply = crate::vault::mobile::envelope(Some(&api), Ok(json!({})));
+        let earlier = reply["session"].as_str().unwrap().to_owned();
+        let trash = |api: &mut MobileVault, session: &str| {
+            api.call(
+                &json!({"op":"vault","command":ServerCommand::Delete(Target::Id(1)),
+                        "expected_session":session})
+                .to_string(),
+            )
+        };
+        request(&mut api, json!({"op":"lock"}));
+        request(
+            &mut api,
+            json!({"op":"unlock","vault":name,"password":PASSWORD}),
+        );
+        let refused = trash(&mut api, &earlier).unwrap_err();
+        let reply = crate::vault::mobile::envelope(Some(&api), Err(refused));
+        assert_eq!(reply["code"], "changed");
+        assert!(item(&mut api, 1).is_ok(), "the item was not trashed");
+        let current = reply["session"].as_str().unwrap().to_owned();
+        assert_ne!(current, earlier);
+        trash(&mut api, &current).unwrap();
+        request(&mut api, json!({"op":"lock"}));
+        let locked = api.call(&json!({"op":"vault","command":ServerCommand::Trash}).to_string());
+        let reply = crate::vault::mobile::envelope(Some(&api), locked);
+        assert_eq!(
+            (&reply["code"], &reply["session"]),
+            (&json!("locked"), &Value::Null)
+        );
+        let wrong = api
+            .call(&json!({"op":"unlock","vault":name,"password":"not-the-password"}).to_string());
+        assert_eq!(
+            crate::vault::mobile::envelope(Some(&api), wrong)["code"],
+            "wrong_key"
+        );
+    }
+
+    #[test]
     fn typed_edit_history_trash_and_desktop_roundtrip_preserve_unrelated_data() {
         let (directory, mut api, name) = fixture();
         for kind in [
@@ -740,6 +810,16 @@ mod tests {
             import(false, "keep-both", &preview["review_token"]),
         );
         assert_eq!(list(&mut api).unwrap()["total"], 2);
+        // History retention decides which imported revisions are kept, so
+        // changing it after the preview needs a new preview.
+        let preview = request(&mut api, import(true, "keep-both", &Value::Null));
+        api.state().settings.history_limit = 0;
+        assert_eq!(
+            api.call(&import(false, "keep-both", &preview["review_token"]).to_string())
+                .unwrap_err(),
+            crate::vault::import::REVIEW_CHANGED
+        );
+        api.state().settings.history_limit = MobileSettings::default().history_limit;
         let preview = request(&mut api, import(true, "replace", &Value::Null));
         add(&mut api, "Another", ItemKind::Login);
         assert!(

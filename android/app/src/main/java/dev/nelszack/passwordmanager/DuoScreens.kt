@@ -146,12 +146,5 @@ internal class DuoScreens(private val host: ManagementActivity) {
     companion object {
         /** Approve/Deny stay disabled this long after a Duo page appears. */
         private const val DUO_INPUT_GUARD_MS = 600L
-
-        /** Duo-enrolled items, by name, from an item list response. */
-        fun enrolledAccounts(entries: JSONArray): List<Pair<Long, String>> =
-            (0 until entries.length())
-                .map(entries::getJSONObject)
-                .filter { it.optBoolean("has_duo") }
-                .map { it.getLong("id") to it.getString("name") }
     }
 }

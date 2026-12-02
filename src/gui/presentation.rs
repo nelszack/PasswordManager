@@ -552,17 +552,6 @@ pub(super) fn blend(background: Color, foreground: Color, amount: f32) -> Color 
     )
 }
 
-pub(super) fn display_date(value: &str) -> String {
-    value
-        .parse::<jiff::Timestamp>()
-        .map(|date| {
-            date.to_zoned(jiff::tz::TimeZone::system())
-                .strftime("%b %d, %Y · %H:%M")
-                .to_string()
-        })
-        .unwrap_or_else(|_| value.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

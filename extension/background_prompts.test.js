@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const prompts = require("./background_prompts.js");
 const security = require("./background_security.js");
 const promptState = require("./credential_prompt_state.js");
+const records = require("./pending_credentials.js");
 
 function environment(stored) {
     const calls = [], deliveries = [], destinations = [], removed = [], timers = [];
@@ -21,7 +22,11 @@ function environment(stored) {
         } } } : {})
     };
     const service = prompts.create({ chrome, security, promptState,
-        pendingCredentials: { takeRemembered() { const value = remembered; remembered = null; return value; } },
+        // As background_pending.js: only a usable record (pending_credentials.js) comes back.
+        pendingCredentials: { takeRemembered(sender) {
+            const value = remembered; remembered = null;
+            return records.usable(value, security.senderOrigin(sender)) ? value : null;
+        } },
         matchesFilledLogin: async () => holdMatch ? new Promise(resolve => { resolveMatch = resolve; }) : matched,
         refreshStatus() {}, crypto: require("node:crypto").webcrypto,
         setTimeout(fn) { timers.push(fn); }, onLoginContext() {},
@@ -218,7 +223,7 @@ test("a prompt can search the vault and update a login saved for another site", 
     ] } });
 
     await assert.rejects(env.service.search({ token, query: "exam" }, env.sender), /Invalid credential prompt sender/);
-    assert.deepEqual(await search("e"), { success: true, items: [] }, "short queries do not reach the vault");
+    assert.deepEqual(await search("  "), { success: true, items: [] }, "empty queries do not reach the vault");
     const found = await search("exam");
     assert.deepEqual(found.items, [{ id: 9, name: "Example (old domain)", username: "alice", site: "https://old.example.org" }]);
     assert.deepEqual(

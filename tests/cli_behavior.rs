@@ -2036,7 +2036,7 @@ fn operation_inspection_and_empty_audits_have_clear_outcomes() {
     let report = run(root.path(), port, &["audit"]);
     assert!(report.status.success());
     let text = String::from_utf8(report.stdout).unwrap();
-    assert!(text.contains("No login items to assess"));
+    assert!(text.contains("No passwords to assess"));
     assert!(!text.contains("100/100"));
     let outcome = run(root.path(), port, &["operation", "--id", &"a".repeat(32)]);
     assert!(outcome.status.success(), "{outcome:?}");

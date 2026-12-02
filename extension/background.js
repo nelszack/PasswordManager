@@ -17,6 +17,7 @@ const PasswordManagerDuoDetection = require("./duo_detection.js");
 const PasswordManagerBackgroundDuo = require("./background_duo.js");
 const PasswordManagerBackgroundPasskeys = require("./background_passkeys.js");
 const PasswordManagerBackgroundPopup = require("./background_popup.js");
+const PasswordManagerPages = require("./background_windows.js");
 
 // Wire dependencies once; each service owns its maps and lifecycle rules.
 const native = PasswordManagerBackgroundNative.create({
@@ -26,14 +27,17 @@ const native = PasswordManagerBackgroundNative.create({
     crypto,
     setTimeout,
     clearTimeout,
-    onDisconnect: () => {
-        pickers.invalidate();
-        prompts.invalidate();
-        duo.invalidate();
-        passkeys.invalidate();
-        popup.invalidate();
-    },
+    onDisconnect: () => invalidateAll(),
 });
+// The one way to end every pending decision: on lock, disconnect, a lost
+// session or an unavailable vault.
+function invalidateAll() {
+    pickers.invalidate();
+    prompts.invalidate();
+    duo.invalidate();
+    passkeys.invalidate();
+    popup.invalidate();
+}
 const pendingCredentials = PasswordManagerBackgroundPending.create({
     chrome,
     security: PasswordManagerSecurity,
@@ -100,13 +104,7 @@ const status = PasswordManagerBackgroundStatus.create({
     setInterval,
     clearInterval,
     closeIdle: native.closeIdle,
-    invalidate: () => {
-        pickers.invalidate();
-        prompts.invalidate();
-        duo.invalidate();
-        passkeys.invalidate();
-        popup.invalidate();
-    },
+    invalidate: invalidateAll,
     cleanupExpired: () => {
         pendingCredentials.cleanup().catch(() => {});
     },
@@ -119,9 +117,7 @@ const startup = new Promise(resolve => {
         return;
     }
     chrome.windows.getAll({ populate: true }, windows => {
-        const promptPaths = ["picker.html", "credential_prompt.html", "duo_prompt.html", "passkey_prompt.html"].map(path =>
-            chrome.runtime.getURL(path)
-        );
+        const promptPaths = PasswordManagerPages.DECISION_PAGES.map(path => chrome.runtime.getURL(path));
         for (const window of windows || []) {
             for (const tab of window.tabs || []) {
                 if (promptPaths.some(path => tab.url?.split(/[?#]/)[0] === path)) {
@@ -144,6 +140,7 @@ const router = PasswordManagerBackgroundRouter.create({
     acknowledgeUnknown: native.acknowledgeUnknown,
     startup,
     refreshStatus: status.refresh,
+    invalidateAll,
     pickers,
     prompts,
     pendingCredentials,
@@ -156,6 +153,11 @@ chrome.windows.onRemoved.addListener(windowId => {
         pickers.windowRemoved(windowId);
 });
 status.start();
+// Per-site generator settings were retired; every site uses pmGenerator. Remove
+// the stale key once, when an older version is updated.
+chrome.runtime.onInstalled.addListener(details => {
+    if (details?.reason === "update") chrome.storage.local.remove?.("pmGeneratorsByOrigin");
+});
 
 // Browser tests reach these services from the worker console, as they did when
 // the worker ran as separate scripts. Only extension code shares this global.

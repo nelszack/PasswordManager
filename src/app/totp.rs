@@ -5,7 +5,7 @@ use password_manager::{
     protocol::AuthenticatorResponse,
     types::{ServerCommand, Target, TotpCommand},
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
 fn fetch(
@@ -59,10 +59,8 @@ pub(super) async fn watch(
         }
         // Align each tick with the wall clock instead of accumulating request
         // latency in a relative one-second sleep. Generation uses the same clock.
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "system clock is before the Unix epoch")?;
-        let delay = Duration::from_secs(1) - Duration::from_nanos(now.subsec_nanos().into());
+        let nanos = password_manager::clock::now().subsec_nanosecond().max(0);
+        let delay = Duration::from_secs(1) - Duration::from_nanos(nanos as u64);
         tokio::select! {
             result = &mut stop => {
                 return result.map_err(|error| format!("could not listen for Ctrl+C: {error}"));

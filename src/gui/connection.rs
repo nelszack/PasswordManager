@@ -70,7 +70,7 @@ impl App {
     }
 
     pub(super) fn apply_configuration(&mut self, conf: Config) {
-        let recovery_changed = self.connection.running && conf.recovery != self.conf.recovery;
+        let restart_required = self.connection.running && self.conf.restart_required_by(&conf);
         self.settings.reload(&conf);
 
         // Adopt operation defaults without replacing an in-progress unlock or
@@ -95,7 +95,8 @@ impl App {
         // the active connection or start a server on a different port.
         self.conf = conf;
         self.confirm_reset_settings = false;
-        self.notice = if recovery_changed {
+        self.ui.restart_needed |= restart_required;
+        self.notice = if restart_required {
             "Settings reloaded. Restart the server to apply recovery and SSH agent settings."
         } else {
             "Settings reloaded."
@@ -167,7 +168,10 @@ impl App {
                 self.connection.master = password;
             }
             Message::SuggestMaster if self.connection.creating => {
-                if let Ok(phrase) = password_manager::password::generate_passphrase(6, "-") {
+                if let Ok(phrase) = password_manager::password::generate_passphrase(
+                    password_manager::password::DEFAULT_WORDS,
+                    password_manager::password::DEFAULT_SEPARATOR,
+                ) {
                     let phrase = SecretString::from(phrase);
                     self.connection.confirmation = phrase.clone();
                     self.ui.suggested_master = Some(phrase.clone());
@@ -297,7 +301,9 @@ impl App {
                     std::mem::take(&mut self.connection.master).expose_owned(),
                 );
                 self.connection.creation = Some(Creation {
-                    password: std::mem::take(&mut self.connection.confirmation),
+                    key: PasswordType::Password(
+                        std::mem::take(&mut self.connection.confirmation).expose_owned(),
+                    ),
                     name: self.ui.vault_name.trim().to_owned(),
                 });
                 return self.request(Job::Create, ServerCommand::New(key), None);
@@ -379,13 +385,7 @@ impl App {
                         let client = self.connection.client.clone();
                         let timeout = self.conf.unlock.timeout;
                         return self.launch(Job::Unlock, move || {
-                            backend::open_created(
-                                &client,
-                                id,
-                                creation.name,
-                                creation.password,
-                                timeout,
-                            )
+                            backend::open_created(&client, id, creation.name, creation.key, timeout)
                         });
                     }
                     self.connection.creation = None;

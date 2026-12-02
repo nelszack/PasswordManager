@@ -324,8 +324,8 @@ explicit consent; no plaintext staging files are written in app storage. File
 picker returns reauthenticate before unlocked exports. Import approval binds the
 file digest, duplicate policy and local revision and is invalidated by locking.
 Rekey/deletion require an original-credential unlock, and rekey saves an
-encrypted recovery copy before replacement. Recovery/comparison copies have
-sync disabled until explicitly enabled.
+encrypted recovery copy before replacement. Sync is opt-in for every vault on
+every client, including recovery and comparison copies.
 
 See [the mobile acceptance checklist](docs/mobile-implementation.md) for tested
 behavior and the physical-phone checks still required before a release claim.

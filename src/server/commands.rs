@@ -238,7 +238,11 @@ fn handle_command(
             }
             let mut credentials = VaultCredentials::from(key);
             match create_vault(&mut None, &mut credentials, true) {
-                Ok(()) => respond("Vault created.", reply),
+                // The created file, so the client names and opens exactly it.
+                Ok(vault_file) => respond_ok(
+                    ResponsePayload::Vault(crate::protocol::VaultReference { vault_file }),
+                    reply,
+                ),
                 Err(error) => respond_domain_error(&error, reply),
             }
         }
@@ -288,6 +292,7 @@ fn handle_command(
                     args.path,
                     args.conflicts,
                     true,
+                    None,
                     args.password_history_limit,
                     &mut ServerInfo::default(),
                 )
@@ -307,7 +312,7 @@ fn handle_command(
                 };
                 let mut credentials = VaultCredentials::from(key);
                 let mut vault = None;
-                create_vault(&mut vault, &mut credentials, false).and_then(|()| {
+                create_vault(&mut vault, &mut credentials, false).and_then(|_| {
                     vault
                         .as_mut()
                         .ok_or(crate::vault::VaultError::Locked)?
@@ -315,6 +320,7 @@ fn handle_command(
                             args.path,
                             args.conflicts,
                             false,
+                            args.review.as_deref(),
                             args.password_history_limit,
                             &mut credentials,
                         )

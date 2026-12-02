@@ -9,7 +9,10 @@ import org.json.JSONObject
 internal class PreferenceScreens(private val host: ManagementActivity) {
     fun show(back: (() -> Unit)? = null) {
         with(host) {
-            task({ Vault.json("settings_get") }) { current ->
+            task({
+                Vault.json("settings_get") to
+                    MobilePreferences.fields(Vault.generatorPolicy(), Vault.mobilePolicy())
+            }) { (current, fields) ->
                 page("Mobile settings")
                 pageBack = back ?: { navigate("Settings") }
                 label("Tap a preference to see what it means and change its value.")
@@ -21,7 +24,7 @@ internal class PreferenceScreens(private val host: ManagementActivity) {
                         "Password generation" to setOf("generator_length", "passphrase_words"),
                     )) {
                     section(title)
-                    for (field in MobilePreferences.fields.filter { it.key in keys }) actionRow(
+                    for (field in fields.filter { it.key in keys }) actionRow(
                         field.title,
                         MobilePreferences.summary(field.key, current.getLong(field.key)),
                     ) {
@@ -158,7 +161,7 @@ internal class PreferenceScreens(private val host: ManagementActivity) {
                                 },
                                 { error ->
                                     save.isEnabled = true
-                                    MobileUi.layoutOf(input)?.error = friendlyError(error.message)
+                                    MobileUi.layoutOf(input)?.error = friendlyError(error)
                                 },
                             )
                         }

@@ -1,7 +1,4 @@
-use crate::{
-    secret::SecretString,
-    types::{CustomField, ItemKind},
-};
+use crate::{secret::SecretString, types::ItemKind};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemSummary {
@@ -136,8 +133,9 @@ pub struct AutofillItem {
     pub name: String,
     pub kind: ItemKind,
     pub username: Option<String>,
-    pub primary_secret: SecretString,
-    pub custom_fields: Vec<CustomField>,
+    /// Values by autofill role (`cc-number`, `given-name`, ...), computed by
+    /// the vault as for Android; other custom fields never leave it.
+    pub values: std::collections::BTreeMap<String, SecretString>,
 }
 /// Public audit findings contain labels and counts, never password hashes or secrets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,7 +171,20 @@ pub struct ImportReport {
     pub loss_count: usize,
     /// Bounded, secret-free descriptions indexed by source row/item.
     pub losses: Vec<String>,
+    /// From a preview: pass it back as the import's `review` to apply exactly
+    /// what was previewed (same file, duplicate policy and vault state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
 }
+
+/// The largest encrypted vault any client stores, backs up, or syncs. The
+/// sync server (`sync-server/main.go`, `maxVault`) enforces the same value;
+/// a test checks they agree.
+pub const MAX_VAULT_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The largest file the Android app exchanges with the vault in one transfer
+/// (imports, exports, backups, vault files and snapshots).
+pub const MAX_MOBILE_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
 
 /// Bounded mutation delta, valid only against the stated vault revision/session.
 #[derive(Debug, Clone, Serialize, Deserialize)]

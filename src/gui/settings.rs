@@ -130,8 +130,8 @@ impl SettingsDraft {
             .trim()
             .parse::<u8>()
             .ok()
-            .filter(|length| *length > 0)
-            .ok_or("Password length must be between 1 and 255.")?;
+            .filter(|length| password_manager::password::LENGTH_RANGE.contains(length))
+            .ok_or_else(password_manager::password::length_error)?;
         let clipboard = self
             .clipboard_timeout
             .trim()
@@ -189,8 +189,9 @@ impl SettingsDraft {
             desktop_scale: (self.scale != base.desktop.scale).then_some(self.scale),
             desktop_close_action: (self.close_action != base.desktop.close_action)
                 .then_some(self.close_action),
-            sync_server_url: (self.sync_server != base.sync.server_url)
-                .then(|| self.sync_server.clone()),
+            // The address is saved only by Connect, together with a verified
+            // credential (see `cloud::connect_with_token`).
+            sync_server_url: None,
             sync_automatic: (self.sync_automatic != base.sync.automatic)
                 .then_some(self.sync_automatic),
             ssh_agent: (self.ssh_agent != base.server.ssh_agent).then_some(self.ssh_agent),
@@ -212,7 +213,6 @@ impl SettingsDraft {
             || self.appearance != previous.appearance
             || self.scale != previous.scale
             || self.close_action != previous.close_action
-            || self.sync_server != previous.sync_server
             || self.sync_automatic != previous.sync_automatic
             || self.ssh_agent != previous.ssh_agent
     }

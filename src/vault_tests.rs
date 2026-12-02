@@ -614,6 +614,7 @@ fn portable_round_trip_remaps_ids_and_keeps_typed_item_metadata_history_and_hotp
             path.display().to_string(),
             ConflictPolicy::Skip,
             false,
+            None,
             10,
             &mut key,
         )
@@ -644,6 +645,7 @@ fn import_preview_conflicts_and_same_batch_replacements_share_a_plan() {
             path.display().to_string(),
             ConflictPolicy::Replace,
             true,
+            None,
             10,
             &mut key,
         )
@@ -654,6 +656,7 @@ fn import_preview_conflicts_and_same_batch_replacements_share_a_plan() {
             path.display().to_string(),
             ConflictPolicy::Replace,
             false,
+            None,
             10,
             &mut key,
         )
@@ -688,6 +691,7 @@ fn keep_both_imports_fill_suffix_gaps_and_keep_username_namespaces_independent()
                 path.display().to_string(),
                 ConflictPolicy::KeepBoth,
                 preview,
+                None,
                 10,
                 &mut VaultCredentials::default(),
             )
@@ -810,6 +814,7 @@ fn invalid_import_and_validation_errors_leave_live_state_unchanged() {
                 path.display().to_string(),
                 ConflictPolicy::Skip,
                 false,
+                None,
                 10,
                 &mut VaultCredentials::default()
             )
@@ -838,6 +843,7 @@ fn json_and_csv_exports_refuse_clobber_and_round_trip_exact_credentials() {
                 path.display().to_string(),
                 ConflictPolicy::Skip,
                 false,
+                None,
                 10,
                 &mut VaultCredentials::default(),
             )
@@ -879,9 +885,13 @@ fn browser_login_selection_and_typed_autofill_are_separate_and_secret_scoped() {
     );
     assert_eq!(vault.browser_autofill().len(), 1);
     assert!(vault.browser_autofill_item(1).is_none());
-    assert_eq!(
-        vault.browser_autofill_item(2).unwrap().primary_secret,
-        "other-secret"
+    let card = vault.browser_autofill_item(2).unwrap();
+    assert_eq!(card.values["cc-number"], "other-secret");
+    // Only computed fill values cross to the browser, never raw custom fields.
+    assert!(
+        card.values
+            .keys()
+            .all(|role| { pm_contracts::autofill::CARD_ROLES.contains(&role.as_str()) })
     );
 }
 #[test]
@@ -1293,6 +1303,7 @@ fn malformed_external_dates_report_loss_while_portable_and_native_dates_are_stri
             input.display().to_string(),
             ConflictPolicy::Skip,
             false,
+            None,
             10,
             &mut VaultCredentials::default(),
         )
@@ -1388,6 +1399,7 @@ fn oversize_import_is_rejected_before_parsing_or_mutation() {
                 path.display().to_string(),
                 ConflictPolicy::Skip,
                 false,
+                None,
                 10,
                 &mut VaultCredentials::default()
             )

@@ -7,7 +7,7 @@ export interface ItemSummary { id: number; revision: number; name: string; usern
 export interface ItemPage { items: ItemSummary[]; total: number; }
 export interface CustomField { name: string; value: string; secret: boolean; }
 export interface BrowserLogin { id: number; revision: number; name: string; username: string | null; password: string; has_totp: boolean; }
-export interface AutofillItem { id: number; revision: number; name: string; kind: ItemKind; username: string | null; primary_secret: string; custom_fields: CustomField[]; }
+export interface AutofillItem { id: number; revision: number; name: string; kind: ItemKind; username: string | null; values: Readonly<Record<string, string>>; }
 export interface ServerStatus { locked: boolean; version: string; warning: string | null; vault_revision: number | null; cloud_warning: string | null; password_check?: boolean; }
 export interface PasskeyChoice { id: number; revision: number; rp_id: string; user_name: string; display_name: string; }
 export interface PasskeyCredentialJSON { id: string; rawId: string; type: "public-key"; authenticatorAttachment: string; clientExtensionResults: Record<string, unknown>; response: Record<string, unknown>; }
@@ -67,7 +67,7 @@ export interface NativeResults {
 }
 export type NativeAction = keyof NativeRequests;
 export interface NativePolicy { readonly mutates: boolean; readonly lane: "control" | "work" | "duo" | "approval"; readonly timeoutMs: number; readonly allowedSenders: readonly SenderRole[]; readonly requiredFields: readonly string[]; readonly optionalFields: readonly string[]; readonly resultShape: string; }
-export const protocolVersion: 6;
+export const protocolVersion: 7;
 export const operations: Readonly<Record<NativeAction, NativePolicy>>;
 export interface ItemProfile { title: string; owner: string; secret: string; }
 export const itemProfiles: Readonly<Record<ItemKind, ItemProfile>>;

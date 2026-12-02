@@ -169,13 +169,14 @@ pub fn render(style: Style, payload: &ResponsePayload) -> String {
 pub fn audit(style: Style, findings: &crate::vault::AuditReport) -> String {
     use std::fmt::Write;
     if findings.total == 0 {
-        return "No login items to assess. Add or import a login before checking vault health.\n"
+        return "No passwords to assess. Add or import a login, API secret or Wi-Fi \
+                network before checking vault health.\n"
             .into();
     }
     fn plural(count: usize, one: &str, many: &str) -> String {
         format!("{count} {}", if count == 1 { one } else { many })
     }
-    // One row per login, with ID, name and username in aligned columns across
+    // One row per item, with ID, name and username in aligned columns across
     // the whole report, so every section reads as the same table.
     let everyone: Vec<&crate::vault::AuditLabel> = findings
         .weak
@@ -227,7 +228,7 @@ pub fn audit(style: Style, findings: &crate::vault::AuditReport) -> String {
         findings.score,
         dot(style),
         findings.healthy,
-        plural(findings.total, "login", "logins"),
+        plural(findings.total, "password", "passwords"),
     );
     let mut section = |title: String, lines: Vec<String>| {
         if !lines.is_empty() {
@@ -250,7 +251,7 @@ pub fn audit(style: Style, findings: &crate::vault::AuditReport) -> String {
     );
     section(
         format!(
-            "Duplicate logins ({})",
+            "Duplicate accounts ({})",
             plural(findings.duplicates.len(), "group", "groups")
         ),
         groups(&findings.duplicates),
@@ -293,7 +294,7 @@ pub fn audit(style: Style, findings: &crate::vault::AuditReport) -> String {
             report,
             "\nBreach checks incomplete: {} of {} checked.\n",
             findings.total - findings.unchecked.len(),
-            plural(findings.total, "login", "logins")
+            plural(findings.total, "password", "passwords")
         );
         for entry in &findings.unchecked {
             let _ = writeln!(report, "  Not checked: {}", label(entry));
@@ -341,7 +342,8 @@ fn import_report(report: &crate::vault::ImportReport) -> String {
     output
 }
 
-fn byte_size(bytes: u64) -> String {
+/// A short file size (`512 B`, `1.5 KiB`, `2.0 MiB`) shared by every client.
+pub fn byte_size(bytes: u64) -> String {
     match bytes {
         0..1024 => format!("{bytes} B"),
         1024..1_048_576 => format!("{:.1} KiB", bytes as f64 / 1024.0),
@@ -370,19 +372,35 @@ fn urls(style: Style, values: &[String]) -> String {
 }
 
 /// Show RFC 3339 instants in the local time zone as `YYYY-MM-DD HH:MM ZONE`;
-/// leave anything that is not a timestamp unchanged.
-fn timestamp(value: &str) -> String {
+/// leave anything that is not a timestamp unchanged. Every client displays
+/// times in this one form.
+pub fn timestamp(value: &str) -> String {
     timestamp_in(value, &jiff::tz::TimeZone::system())
+}
+
+/// [`timestamp`] for whole seconds since the Unix epoch, such as an expiry.
+pub fn unix_timestamp(seconds: u64) -> String {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+        .map_or_else(
+            || "unknown".into(),
+            |instant| local(instant, &jiff::tz::TimeZone::system()),
+        )
 }
 
 fn timestamp_in(value: &str, zone: &jiff::tz::TimeZone) -> String {
     match value.parse::<jiff::Timestamp>() {
-        Ok(instant) => instant
-            .to_zoned(zone.clone())
-            .strftime("%Y-%m-%d %H:%M %Z")
-            .to_string(),
+        Ok(instant) => local(instant, zone),
         Err(_) => value.to_owned(),
     }
+}
+
+fn local(instant: jiff::Timestamp, zone: &jiff::tz::TimeZone) -> String {
+    instant
+        .to_zoned(zone.clone())
+        .strftime("%Y-%m-%d %H:%M %Z")
+        .to_string()
 }
 
 /// Item list: one aligned line per item so long vaults stay scannable.
@@ -673,6 +691,14 @@ mod tests {
             super::timestamp_in("2026-11-19T04:11:18Z", &plus_one).starts_with("2026-11-19 05:11")
         );
         assert_eq!(super::timestamp_in("yesterday", &utc), "yesterday");
+        assert_eq!(super::unix_timestamp(u64::MAX), "unknown");
+    }
+
+    #[test]
+    fn byte_sizes_use_binary_units() {
+        assert_eq!(super::byte_size(1023), "1023 B");
+        assert_eq!(super::byte_size(1536), "1.5 KiB");
+        assert_eq!(super::byte_size(2 * 1_048_576), "2.0 MiB");
     }
 
     #[test]

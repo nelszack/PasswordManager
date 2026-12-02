@@ -87,9 +87,9 @@ impl Default for Options {
             lowercase: true,
             digits: true,
             symbols: true,
-            symbol_set: "!@#$%^&*-_=+".into(),
-            ambiguous: true,
-            separator: "-".into(),
+            symbol_set: password_manager::password::DEFAULT_SYMBOLS.into(),
+            ambiguous: password_manager::password::EXCLUDE_AMBIGUOUS,
+            separator: password_manager::password::DEFAULT_SEPARATOR.into(),
             stats: Policy::Default,
             copy: Policy::Default,
             copy_timeout: String::new(),
@@ -99,31 +99,32 @@ impl Default for Options {
     }
 }
 impl Options {
-    pub fn input_error(&self, passphrase: bool, length: &str, words: &str) -> Option<&'static str> {
+    pub fn input_error(&self, passphrase: bool, length: &str, words: &str) -> Option<String> {
+        use password_manager::password::{LENGTH_RANGE, WORDS_RANGE, length_error, words_error};
+        // The same ranges on every surface (desktop, CLI, Android, extension).
         if passphrase {
             if words
                 .trim()
                 .parse::<u8>()
                 .ok()
-                .is_none_or(|value| !(3..=64).contains(&value))
+                .is_none_or(|value| !WORDS_RANGE.contains(&value))
             {
-                // The same range on every surface (desktop, CLI, Android, extension).
-                return Some("Choose between 3 and 64 words.");
+                return Some(words_error());
             }
         } else {
             if length
                 .trim()
                 .parse::<u8>()
                 .ok()
-                .is_none_or(|value| value < 8)
+                .is_none_or(|value| !LENGTH_RANGE.contains(&value))
             {
-                return Some("Choose a length between 8 and 255.");
+                return Some(length_error());
             }
             if !self.uppercase && !self.lowercase && !self.digits && !self.symbols {
-                return Some("Select at least one character group.");
+                return Some("Select at least one character group.".into());
             }
             if self.symbols && self.symbol_set.is_empty() {
-                return Some("Enter allowed symbols or turn off Symbols.");
+                return Some("Enter allowed symbols or turn off Symbols.".into());
             }
         }
         None
@@ -159,17 +160,13 @@ impl Options {
             let words = words
                 .trim()
                 .parse::<u8>()
-                .ok()
-                .filter(|words| (3..=64).contains(words))
-                .ok_or("Choose between 3 and 64 words.")?;
+                .map_err(|_| password_manager::password::words_error())?;
             password_manager::password::generate_passphrase(words, &self.separator)
         } else {
             let length = length
                 .trim()
                 .parse::<u8>()
-                .ok()
-                .filter(|length| *length >= 8)
-                .ok_or("Choose a length between 8 and 255.")?;
+                .map_err(|_| password_manager::password::length_error())?;
             password_manager::password::generate_password_with_options(
                 length,
                 &password_manager::password::PasswordOptions {

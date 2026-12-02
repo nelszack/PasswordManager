@@ -8,22 +8,22 @@ module.exports.create = function create({ controls, bridge, credentials }) {
     let pageGeneratorSettings = PasswordManagerGenerator.defaults;
     let pageGeneratorStorage = null;
     let disposed = false;
+    // The popup's generator setting (pmGenerator) applies on every site.
     const storageChanged = (changes, area) => {
-        if (area !== "local" || !pageGeneratorStorage) return;
-        for (const key of ["pmGenerator", "pmGeneratorsByOrigin"])
-            if (changes[key]) pageGeneratorStorage[key] = changes[key].newValue;
-        pageGeneratorSettings = PasswordManagerGenerator.settingsForSite(pageGeneratorStorage, location.href);
+        if (area !== "local" || !pageGeneratorStorage || !changes.pmGenerator) return;
+        pageGeneratorStorage.pmGenerator = changes.pmGenerator.newValue;
+        pageGeneratorSettings = PasswordManagerGenerator.stored(pageGeneratorStorage.pmGenerator);
     };
-    // Most frames never show a generator. Read site settings only once one does.
+    // Most frames never show a generator. Read the setting only once one does.
     function loadSettings() {
         if (pageGeneratorStorage || disposed) return;
         pageGeneratorStorage = {};
         chrome.storage.onChanged.addListener(storageChanged);
-        chrome.storage.local.get(["pmGenerator", "pmGeneratorsByOrigin"], result => {
+        chrome.storage.local.get(["pmGenerator"], result => {
             if (disposed) return;
             // Changes reported while the read was pending are newer than its result.
             pageGeneratorStorage = { ...result, ...pageGeneratorStorage };
-            pageGeneratorSettings = PasswordManagerGenerator.settingsForSite(pageGeneratorStorage, location.href);
+            pageGeneratorSettings = PasswordManagerGenerator.stored(pageGeneratorStorage.pmGenerator);
         });
     }
     function generatePagePassword(length) {

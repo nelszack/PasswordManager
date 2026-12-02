@@ -5,12 +5,12 @@
 //! ordered as text, and older clients read them.
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 
-pub(crate) fn now() -> Timestamp {
+pub fn now() -> Timestamp {
     Timestamp::now()
 }
 
 /// Whole seconds since the Unix epoch, clamped at zero.
-pub(crate) fn unix_seconds() -> u64 {
+pub fn unix_seconds() -> u64 {
     u64::try_from(now().as_second()).unwrap_or(0)
 }
 

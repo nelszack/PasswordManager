@@ -205,23 +205,13 @@ impl Zeroize for NativeResponse {
         self.id.zeroize();
         self.native_version.zeroize();
         if let Some(data) = self.data.as_mut() {
-            zeroize_json(data);
+            crate::secret::wipe_json(data);
         }
         self.data = None;
         self.error.zeroize();
         self.success.zeroize();
         self.uncertain.zeroize();
     }
-}
-
-fn zeroize_json(value: &mut Value) {
-    match value {
-        Value::String(string) => string.zeroize(),
-        Value::Array(values) => values.iter_mut().for_each(zeroize_json),
-        Value::Object(values) => values.values_mut().for_each(zeroize_json),
-        _ => {}
-    }
-    *value = Value::Null;
 }
 
 impl NativeResponse {

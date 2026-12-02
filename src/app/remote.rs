@@ -204,14 +204,6 @@ pub(super) async fn run(
     }
 }
 
-/// Weak-password checks cover logins, like `pm audit`: a card number is not a password.
-fn weak_logins(mut options: types::ListOptions) -> types::ListOptions {
-    if options.weak && options.kind.is_none() {
-        options.kind = Some(types::ItemKind::Login);
-    }
-    options
-}
-
 /// "Did you mean" for a name that matched nothing.
 fn suggest_names(client: &client::AuthenticatedClient, name: &str, console: &Output) {
     let needle = name.trim().to_lowercase();
@@ -464,7 +456,7 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
             ..
         } => delete_vault(vault, key, keep_key, yes, conf, console),
         CliCommands::View(options) => ServerCommand::List(SearchFilter {
-            list: weak_logins(options.into()),
+            list: options.into(),
             ..Default::default()
         }),
         CliCommands::Search(args) => ServerCommand::List(SearchFilter {
@@ -473,7 +465,7 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
             username: args.username,
             url: args.url,
             notes: args.notes.map(Into::into),
-            list: weak_logins(args.list.into()),
+            list: args.list.into(),
         }),
         CliCommands::History { target } => ServerCommand::History(target_type(target)),
         CliCommands::Attachment { command } => ServerCommand::Attachment(match command {
@@ -676,41 +668,9 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
             force,
             yes,
         } => {
-            // The extension decides the format, so a typo such as `.jsn` must not
-            // silently produce a lossy CSV file.
-            use password_manager::cli::ExportFormat;
-            let named = std::path::Path::new(&path)
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .map(str::to_ascii_lowercase);
-            let detected = match named.as_deref() {
-                Some("json") => Some(ExportFormat::Json),
-                Some("csv") => Some(ExportFormat::Csv),
-                _ => None,
-            };
-            match (format, detected) {
-                (_, None) => console.exit_error(
-                    "Choose a file name ending in .json (portable, keeps every detail) or .csv \
-                     (for other password managers).",
-                    2,
-                ),
-                (Some(wanted), Some(found)) if wanted != found => console.exit_error(
-                    &format!(
-                        "--format {} does not match the file name; use a .{} file name.",
-                        if wanted == ExportFormat::Json {
-                            "json"
-                        } else {
-                            "csv"
-                        },
-                        if wanted == ExportFormat::Json {
-                            "json"
-                        } else {
-                            "csv"
-                        },
-                    ),
-                    2,
-                ),
-                _ => {}
+            // The same file-name rule as the desktop picker and the vault itself.
+            if let Err(error) = password_manager::types::ExportFormat::of_path(&path, format) {
+                console.exit_error(&error, 2);
             }
             let path = resolved_file(path, console);
             confirm_export(yes, &path, console);
@@ -744,6 +704,8 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
                 preview,
                 conflicts,
                 password_history_limit: conf.recovery.password_history_limit,
+                // The CLI imports the file as found; `--preview` only reports.
+                review: None,
             })
         }
         _ => unreachable!("local commands are handled before remote dispatch"),

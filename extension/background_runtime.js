@@ -22,6 +22,7 @@ const PasswordManagerDuoDetection = require("duo_detection.js");
 const PasswordManagerBackgroundDuo = require("background_duo.js");
 const PasswordManagerBackgroundPasskeys = require("background_passkeys.js");
 const PasswordManagerBackgroundPopup = require("background_popup.js");
+const PasswordManagerPages = require("background_windows.js");
 
 // Wire dependencies once; each service owns its maps and lifecycle rules.
 const native = PasswordManagerBackgroundNative.create({
@@ -31,14 +32,17 @@ const native = PasswordManagerBackgroundNative.create({
     crypto,
     setTimeout,
     clearTimeout,
-    onDisconnect: () => {
-        pickers.invalidate();
-        prompts.invalidate();
-        duo.invalidate();
-        passkeys.invalidate();
-        popup.invalidate();
-    },
+    onDisconnect: () => invalidateAll(),
 });
+// The one way to end every pending decision: on lock, disconnect, a lost
+// session or an unavailable vault.
+function invalidateAll() {
+    pickers.invalidate();
+    prompts.invalidate();
+    duo.invalidate();
+    passkeys.invalidate();
+    popup.invalidate();
+}
 const pendingCredentials = PasswordManagerBackgroundPending.create({
     chrome,
     security: PasswordManagerSecurity,
@@ -105,13 +109,7 @@ const status = PasswordManagerBackgroundStatus.create({
     setInterval,
     clearInterval,
     closeIdle: native.closeIdle,
-    invalidate: () => {
-        pickers.invalidate();
-        prompts.invalidate();
-        duo.invalidate();
-        passkeys.invalidate();
-        popup.invalidate();
-    },
+    invalidate: invalidateAll,
     cleanupExpired: () => {
         pendingCredentials.cleanup().catch(() => {});
     },
@@ -124,9 +122,7 @@ const startup = new Promise(resolve => {
         return;
     }
     chrome.windows.getAll({ populate: true }, windows => {
-        const promptPaths = ["picker.html", "credential_prompt.html", "duo_prompt.html", "passkey_prompt.html"].map(path =>
-            chrome.runtime.getURL(path)
-        );
+        const promptPaths = PasswordManagerPages.DECISION_PAGES.map(path => chrome.runtime.getURL(path));
         for (const window of windows || []) {
             for (const tab of window.tabs || []) {
                 if (promptPaths.some(path => tab.url?.split(/[?#]/)[0] === path)) {
@@ -149,6 +145,7 @@ const router = PasswordManagerBackgroundRouter.create({
     acknowledgeUnknown: native.acknowledgeUnknown,
     startup,
     refreshStatus: status.refresh,
+    invalidateAll,
     pickers,
     prompts,
     pendingCredentials,
@@ -161,6 +158,11 @@ chrome.windows.onRemoved.addListener(windowId => {
         pickers.windowRemoved(windowId);
 });
 status.start();
+// Per-site generator settings were retired; every site uses pmGenerator. Remove
+// the stale key once, when an older version is updated.
+chrome.runtime.onInstalled.addListener(details => {
+    if (details?.reason === "update") chrome.storage.local.remove?.("pmGeneratorsByOrigin");
+});
 
 // Browser tests reach these services from the worker console, as they did when
 // the worker ran as separate scripts. Only extension code shares this global.
@@ -171,7 +173,7 @@ globalThis.passwordManagerWorker = { prompts, status };
 // Generated from Rust native-operation policy; do not edit by hand.
 module.exports = (function () {
     "use strict";
-    const protocolVersion = 6;
+    const protocolVersion = 7;
     const operations = Object.freeze({
   "checkSavedLogin": {
     "mutates": false,
@@ -420,6 +422,7 @@ module.exports = (function () {
     "timeoutMs": 15000,
     "allowedSenders": [
       "popup",
+      "picker",
       "background"
     ],
     "requiredFields": [],
@@ -589,11 +592,6 @@ module.exports = (function () {
         return text(value) && new TextEncoder().encode(value).length <= limit && (!singleLine || !/[\0\r\n]/.test(value));
     }
     function fail(message) { throw new Error(message); }
-    function validField(field) {
-        return object(field) && bounded(field.name, 4096) && field.name.trim().length > 0
-            && bounded(field.value, 65536) && typeof field.secret === "boolean"
-            && Object.keys(field).every(key => ["name", "value", "secret"].includes(key));
-    }
     function validateRequest(action, fields = {}) {
         const policy = operations[action];
         if (!policy || !object(fields)) fail("Unsupported native operation");
@@ -658,7 +656,7 @@ module.exports = (function () {
             case "status": valid = object(data) && typeof data.locked === "boolean" && text(data.version) && nullableText(data.warning); break;
             case "summaryArray": valid = Array.isArray(data) && data.every(summary); break;
             case "login": valid = object(data) && positive(data.id) && integer(data.revision) && text(data.name) && nullableText(data.username) && text(data.password) && typeof data.has_totp === "boolean"; break;
-            case "autofill": valid = object(data) && positive(data.id) && integer(data.revision) && text(data.name) && kinds.has(data.kind) && nullableText(data.username) && text(data.primary_secret) && Array.isArray(data.custom_fields) && data.custom_fields.every(validField); break;
+            case "autofill": valid = object(data) && positive(data.id) && integer(data.revision) && text(data.name) && kinds.has(data.kind) && nullableText(data.username) && object(data.values) && Object.entries(data.values).every(([role, value]) => bounded(role, 64, true) && bounded(value, 65536)); break;
             case "authenticator": valid = authenticator(data); break;
             case "duoArray": valid = Array.isArray(data) && data.every(duoRequest); break;
             case "receipt": valid = receipt(data); break;
@@ -696,14 +694,17 @@ const PasswordManagerSecurity = (() => {
         return urlOrigin(origin);
     }
 
+    // Session-storage key prefix for a tab's remembered username step.
+    const PENDING_PREFIX = "pmPopupPending:";
     function pendingStorageKey(sender) {
-        return Number.isInteger(sender?.tab?.id) ? `pmPopupPending:${sender.tab.id}` : null;
+        return Number.isInteger(sender?.tab?.id) ? `${PENDING_PREFIX}${sender.tab.id}` : null;
     }
 
-    function securePickerSender(sender, extensionId, pickerUrl) {
+    // Whether a message came from this extension's own page at pageUrl.
+    function extensionPageSender(sender, extensionId, pageUrl) {
         try {
             const senderUrl = new URL(sender?.url || "");
-            const expected = new URL(pickerUrl);
+            const expected = new URL(pageUrl);
             return (
                 sender?.id === extensionId &&
                 // Extension URLs have an opaque ("null") WHATWG origin. Compare
@@ -717,7 +718,7 @@ const PasswordManagerSecurity = (() => {
         }
     }
 
-    return { senderOrigin, urlOrigin, pendingStorageKey, securePickerSender };
+    return { senderOrigin, urlOrigin, PENDING_PREFIX, pendingStorageKey, extensionPageSender };
 })();
 
 module.exports = PasswordManagerSecurity;
@@ -795,6 +796,8 @@ module.exports = PasswordManagerBackgroundState;
 
 },
 "credential_prompt_state.js": (module, exports, require) => {
+const vaultItems = require("vault_items.js");
+const credentialFields = require("credential_fields.js");
 module.exports = (function () {
     "use strict";
 
@@ -802,17 +805,9 @@ module.exports = (function () {
         return account?.username ? String(account.username) : "";
     }
 
+    // The logins saved for the site; an empty list is the new-site state.
     function accountsFromLookup(response) {
-        if (!response?.success) {
-            const error = String(response?.error || "Credentials unavailable").trim();
-            // The server uses NotFound when a URL has no credentials. For a
-            // save prompt that is the expected new-site state, not a failure.
-            if (/^not found\.?$/i.test(error)) return [];
-            throw new Error(error);
-        }
-        const accounts = response.data;
-        if (!Array.isArray(accounts)) throw new Error("Invalid credential response");
-        return accounts;
+        return vaultItems.list(response);
     }
 
     function describe(accounts, username, domain) {
@@ -919,15 +914,12 @@ module.exports = (function () {
         // The person may correct the captured password after revealing it.
         let password = pending.password;
         if (request.password !== undefined) {
-            if (
-                typeof request.password !== "string" ||
-                !request.password ||
-                request.password.length > 64 * 1024 ||
-                /[\0\r\n]/.test(request.password)
-            )
-                throw new Error("Enter the password to save");
+            if (typeof request.password !== "string" || !request.password) throw new Error("Enter the password to save");
             password = request.password;
         }
+        // Limits are the command contract's; say which field breaks them.
+        const problem = credentialFields.problem({ name, username, password });
+        if (problem) throw new Error(problem);
         const fields = {
             domain: pending.domain,
             expectedSession: pending.sessionId,
@@ -958,15 +950,79 @@ module.exports = (function () {
 })();
 
 },
+"vault_items.js": (module, exports, require) => {
+// Vault item summaries as the worker hands them to extension pages. This is the
+// one mapping from the native summary shape (ItemSummary in command_contract.d.ts)
+// and the one vault search, so the popup, pickers, save prompt and Duo name,
+// filter and limit items alike. Summaries never carry secrets.
+const protocol = require("native_protocol.js");
+
+function summary(item) {
+    return {
+        id: item.id,
+        revision: item.revision,
+        name: String(item.name || ""),
+        username: String(item.username || ""),
+        kind: String(item.kind || "login"),
+        site: String(item.urls?.[0] || ""),
+        hasTotp: item.has_totp === true,
+        hasDuo: item.has_duo === true,
+    };
+}
+
+function valid(item) {
+    return Number.isSafeInteger(item?.id) && item.id > 0;
+}
+
+// Summaries from a getLoginItems/getDuoItems/getAutofillItems response. An empty
+// list is the normal answer for a site with nothing saved.
+function list(response) {
+    return protocol.parseItems(response).filter(valid).map(summary);
+}
+
+// What a page may see: revisions bind later requests and stay in the worker.
+function forPage({ revision, ...item }) {
+    return item;
+}
+
+// Vault-wide search over names, usernames and addresses. The command contract
+// bounds the query; an empty one asks nothing and resolves null.
+async function search(nativeRequest, query, { logins = false, limit } = {}) {
+    const text = typeof query === "string" ? query.trim() : "";
+    if (!text) return null;
+    const response = await nativeRequest("searchItems", logins ? { query: text, logins: true } : { query: text });
+    if (!response?.success) throw new Error(response?.error || "Search failed");
+    const page = response.data || {};
+    const items = (Array.isArray(page.items) ? page.items : [])
+        .filter(valid)
+        .map(summary)
+        .filter(item => !logins || item.kind === "login")
+        .slice(0, limit);
+    return {
+        items,
+        total: Number.isSafeInteger(page.total) ? page.total : items.length,
+        sessionId: response.sessionId,
+    };
+}
+
+module.exports = { summary, list, forPage, search };
+
+},
 "native_protocol.js": (module, exports, require) => {
 module.exports = (function () {
     "use strict";
 
     function validateResponse(response, expectedProtocolVersion, expectedOperationId) {
         if (expectedProtocolVersion !== undefined && response?.protocolVersion !== expectedProtocolVersion) {
-            const error = new Error("Incompatible native protocol. Update the native host and extension together.");
-            error.code = "protocol_mismatch";
-            throw error;
+            // A reachable host of another version: status reports "Update needed".
+            throw Object.assign(
+                new Error("Incompatible native protocol. Update the native host and extension together."),
+                {
+                    code: "protocol_mismatch",
+                    protocolVersion: response?.protocolVersion,
+                    nativeVersion: response?.nativeVersion,
+                }
+            );
         }
         if (
             !response ||
@@ -1011,24 +1067,75 @@ module.exports = (function () {
         }
         return response.sessionId;
     }
-    return { validateResponse, parseItems, sessionId };
+    // The one test for a failure that means "unlock the vault first", whether the
+    // native host or the worker reported it.
+    function lockedError(message) {
+        return /locked/i.test(String(message || ""));
+    }
+    return { validateResponse, parseItems, sessionId, lockedError };
 })();
 
 },
+"credential_fields.js": (module, exports, require) => {
+// Credential field limits have one home: the generated command contract
+// (name and username at most 4096 single-line bytes, password at most 65536
+// bytes), which background_native.js enforces on every request. This only asks
+// the contract which field breaks them, so forms can say which one to fix.
+const contract = require("command_contract.js");
+
+// Valid values for every other saveCredentials field, so one field is judged alone.
+const VALID = Object.freeze({
+    domain: "https://example.invalid",
+    name: "name",
+    password: "password",
+    expectedSession: "0".repeat(64),
+    operationId: "field-check",
+});
+const MESSAGES = Object.freeze({
+    name: "The name is too long or has a line break",
+    username: "The username is too long or has a line break",
+    password: "The password is too long or has a line break",
+});
+
+// A plain-language problem with these fields, or "" when they are acceptable.
+function problem(fields) {
+    for (const key of ["name", "username", "password"]) {
+        const value = fields[key];
+        if (value === undefined) continue;
+        // Browser password inputs are single-line; a line break did not come from one.
+        if (key === "password" && /[\0\r\n]/.test(value)) return MESSAGES.password;
+        try {
+            contract.validateRequest("saveCredentials", { ...VALID, [key]: value });
+        } catch (_) {
+            return MESSAGES[key];
+        }
+    }
+    return "";
+}
+
+module.exports = { problem };
+
+},
 "pending_credentials.js": (module, exports, require) => {
+// A username remembered between the steps of a multi-page sign-in. This is the
+// one validation and the one age limit for those records.
+const credentialFields = require("credential_fields.js");
 module.exports = (function () {
     "use strict";
 
     const MAX_AGE_MS = 60_000;
+
+    // Username limits are the command contract's (credential_fields.js).
+    function validUsername(value) {
+        return typeof value === "string" && value.length > 0 && !credentialFields.problem({ username: value });
+    }
 
     function create(pending, domain, now = Date.now()) {
         if (
             !pending ||
             typeof pending !== "object" ||
             Array.isArray(pending) ||
-            typeof pending.username !== "string" ||
-            !pending.username ||
-            pending.username.length > 4096 ||
+            !validUsername(pending.username) ||
             "password" in pending ||
             typeof domain !== "string"
         ) {
@@ -1047,9 +1154,7 @@ module.exports = (function () {
             typeof record === "object" &&
             !Array.isArray(record) &&
             record.domain === domain &&
-            typeof record.username === "string" &&
-            record.username.length > 0 &&
-            record.username.length <= 4096 &&
+            validUsername(record.username) &&
             !("password" in record) &&
             Number.isFinite(record.time) &&
             now >= record.time &&
@@ -1063,6 +1168,7 @@ module.exports = (function () {
 },
 "background_native.js": (module, exports, require) => {
 // The daemon owns mutation identity. Timeouts never replay a sent operation.
+const outcome = require("operation_outcome.js");
 const PasswordManagerBackgroundNative = {
     create({
         chrome,
@@ -1222,12 +1328,14 @@ const PasswordManagerBackgroundNative = {
                             : {}),
                     });
                 } catch (error) {
-                    pending.reject(
-                        failure(
-                            pending,
-                            error.code === "protocol_mismatch" ? error.message : "Invalid native host response"
-                        )
-                    );
+                    const mismatch = error.code === "protocol_mismatch";
+                    const rejected = failure(pending, mismatch ? error.message : "Invalid native host response");
+                    // Keep the versions so status can say "Update needed", not "not installed".
+                    if (mismatch) {
+                        const { code, protocolVersion, nativeVersion } = error;
+                        Object.assign(rejected, { code, protocolVersion, nativeVersion });
+                    }
+                    pending.reject(rejected);
                 }
                 release(channel, pending);
                 pump(channel);
@@ -1349,8 +1457,7 @@ const PasswordManagerBackgroundNative = {
             if (response.success) {
                 if (response.data.operationId !== operationId)
                     throw new Error("Operation review returned a different identity");
-                if (["committed", "committed_durability_unknown", "failed"].includes(response.data.state))
-                    forget(operationId);
+                if (outcome.settled(response.data.state)) forget(operationId);
                 else if (response.data.state === "unknown") observedUnknown.add(operationId);
                 else observedUnknown.delete(operationId);
             }
@@ -1425,6 +1532,42 @@ const PasswordManagerBackgroundNative = {
     },
 };
 module.exports = PasswordManagerBackgroundNative;
+
+},
+"operation_outcome.js": (module, exports, require) => {
+// The one reading of a native operation receipt's state (OperationState in
+// command_contract.d.ts), shared by the worker's reconciliation and the pages
+// that show an outcome, so each state means the same thing everywhere.
+const STATES = Object.freeze(["pending", "committed", "committed_durability_unknown", "failed", "unknown"]);
+
+// The operation reached a final state: nothing is left to reconcile.
+function settled(state) {
+    return state === "committed" || state === "committed_durability_unknown" || state === "failed";
+}
+
+// The change is in the vault (perhaps not yet durably stored).
+function committed(state) {
+    return state === "committed" || state === "committed_durability_unknown";
+}
+
+// One plain-language sentence for a state. `noun` names the change ("save");
+// `acknowledge` says where an unknown outcome is acknowledged.
+function describe(state, { noun = "change", acknowledge = "in the extension popup" } = {}) {
+    switch (state) {
+        case "pending":
+            return `The ${noun} is still running. Check again shortly.`;
+        case "committed":
+            return `The ${noun} finished.`;
+        case "committed_durability_unknown":
+            return `The ${noun} finished, but storage durability is uncertain. Inspect your storage before closing the vault.`;
+        case "failed":
+            return `The ${noun} did not happen; nothing changed.`;
+        default:
+            return `The ${noun} outcome is unknown. Inspect the vault in the desktop app, then acknowledge it ${acknowledge}.`;
+    }
+}
+
+module.exports = { STATES, settled, committed, describe };
 
 },
 "background_status.js": (module, exports, require) => {
@@ -1626,6 +1769,20 @@ const PasswordManagerBackgroundStatus = {
                 }
                 return statusFrom(response);
             } catch (error) {
+                // The host answered with another protocol version: it is installed
+                // and reachable but unusable until both sides are updated.
+                if (error.code === "protocol_mismatch") {
+                    const status = {
+                        native: true,
+                        running: false,
+                        locked: false,
+                        extensionVersion: version,
+                        nativeVersion: error.nativeVersion,
+                        protocolVersion: error.protocolVersion,
+                        extensionProtocolVersion: protocolVersion,
+                    };
+                    return { ...status, versionError: state.versionError(status) };
+                }
                 return {
                     native: false,
                     running: false,
@@ -1674,7 +1831,7 @@ const PasswordManagerBackgroundPending = {
     create({ chrome, security, records, setTimeout }) {
         const memory = new Map(),
             operations = new Map();
-        const prefix = "pmPopupPending:";
+        const prefix = security.PENDING_PREFIX;
         // This context bridges top-level login steps. An embedded document must
         // never replace or consume the containing page's username.
         const keyFor = sender =>
@@ -1712,22 +1869,15 @@ const PasswordManagerBackgroundPending = {
         function set(request, sender, sendResponse) {
             const key = keyFor(sender),
                 domain = security.senderOrigin(sender);
-            const pending = request?.pending;
-            if (
-                !key ||
-                !domain ||
-                !pending ||
-                typeof pending !== "object" ||
-                Array.isArray(pending) ||
-                "password" in pending ||
-                typeof pending.username !== "string" ||
-                !pending.username ||
-                pending.username.length > 4096
-            ) {
-                sendResponse({ success: false, error: "Invalid pending credentials" });
+            let record;
+            try {
+                if (!key || !domain) throw new Error("Invalid pending credentials");
+                // pending_credentials.js owns what a valid record is.
+                record = records.create(request?.pending, domain);
+            } catch (error) {
+                sendResponse({ success: false, error: error.message });
                 return;
             }
-            const record = records.create(pending, domain);
             respond(
                 ordered(key, async () => {
                     await storage("set", { [key]: record });
@@ -1793,14 +1943,14 @@ module.exports = PasswordManagerBackgroundPending;
 },
 "background_pickers.js": (module, exports, require) => {
 // Own state per worker instance; browser services are supplied by background.js.
+const vaultItems = require("vault_items.js");
 const PasswordManagerBackgroundPickers = {
     create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, onLoginSelected }) {
         const pendingPickers = new Map();
         const pickerWindows = require("background_windows.js").create({
             chrome,
+            security,
             page: "picker.html",
-            width: 380,
-            height: 480,
             setTimeout,
             unavailable: "Could not open secure picker",
         });
@@ -1847,32 +1997,19 @@ const PasswordManagerBackgroundPickers = {
             }, filledLoginLifetime);
         }
 
-        function pickerSenderAllowed(sender) {
-            return security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL("picker.html"));
-        }
+        const pickerSenderAllowed = pickerWindows.owns;
 
         async function loadSecurePickerItems(kind, domain) {
             let items, response;
             if (kind === "login" || kind === "totp") {
                 response = await nativeRequest("getLoginItems", { domain });
-                items = protocol.parseItems(response);
-                if (kind === "totp") items = items.filter(item => item?.has_totp === true);
+                items = vaultItems.list(response);
+                if (kind === "totp") items = items.filter(item => item.hasTotp);
             } else {
                 response = await nativeRequest("getAutofillItems");
-                items = protocol.parseItems(response);
-                items = items.filter(item => item?.kind === kind);
+                items = vaultItems.list(response).filter(item => item.kind === kind);
             }
-            const summaries = items
-                .map(item => ({
-                    id: item.id,
-                    revision: item.revision,
-                    name: String(item.name || ""),
-                    username: String(item.username || ""),
-                    kind,
-                    has_duo: item.has_duo === true,
-                }))
-                .filter(item => Number.isSafeInteger(item.id) && item.id > 0);
-            return { items: summaries, sessionId: protocol.sessionId(response) };
+            return { items, sessionId: protocol.sessionId(response) };
         }
 
         // Fetch account metadata into the pending picker. The returned promise
@@ -2116,7 +2253,7 @@ const PasswordManagerBackgroundPickers = {
                       origin: pending.domain,
                       topOrigin: pending.topOrigin,
                       crossOrigin: pending.crossOrigin,
-                      items: pending.items,
+                      items: pending.items.map(vaultItems.forPage),
                       loading: pending.loading,
                       error: pending.error,
                   }
@@ -2153,66 +2290,104 @@ module.exports = PasswordManagerBackgroundPickers;
 
 },
 "background_windows.js": (module, exports, require) => {
-// Extension-owned decision windows (pickers, save prompts, Duo): each shows one
-// pending decision identified by a token. This owns opening the window, the
-// window-to-decision registry and the expiry timer; services own their state.
-const PasswordManagerDecisionWindows = {
-    create({ chrome, page, width, height, setTimeout, unavailable = "Could not open window" }) {
-        const registry = new Map();
+// Extension-owned pages, registered once: the command-contract sender role each
+// page has (command_contract.js allowedSenders) and, for decision windows
+// (pickers, save prompts, Duo, passkeys), the window size. The router, the
+// worker's startup cleanup, the services and scripts/build_extension.cjs all
+// read this table instead of naming pages themselves.
+const PAGES = Object.freeze({
+    "popup.html": { role: "popup" },
+    "picker.html": { role: "picker", window: { width: 380, height: 480 } },
+    // Choosing a saved passkey is a picker decision for the contract.
+    "passkey_prompt.html": { role: "picker", window: { width: 400, height: 440 } },
+    "credential_prompt.html": { role: "prompt", window: { width: 400, height: 500 } },
+    "duo_prompt.html": { role: "duoPrompt", window: { width: 440, height: 590 } },
+});
+const DECISION_PAGES = Object.freeze(Object.keys(PAGES).filter(page => PAGES[page].window));
 
-        function close(windowId) {
-            if (Number.isInteger(windowId)) chrome.windows.remove(windowId, () => void chrome.runtime.lastError);
-        }
+// The registered extension page that sent a message, or null (content scripts,
+// other extensions, unknown pages).
+function pageOf(sender, { chrome, security }) {
+    return (
+        Object.keys(PAGES).find(page =>
+            security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL(page))
+        ) || null
+    );
+}
 
-        // Resolves with the new window's ID once it is registered for `value`, or
-        // with null when isCurrent() reports that the decision ended while the
-        // browser opened it (that window is closed). Rejects when no window opened.
-        // onExpire runs at expiresAt.
-        function open(token, value, { isCurrent, expiresAt, onExpire }) {
-            return new Promise((resolve, reject) => {
-                chrome.windows.create(
-                    {
-                        url: chrome.runtime.getURL(`${page}?token=${encodeURIComponent(token)}`),
-                        type: "popup",
-                        width,
-                        height,
-                        focused: true,
-                    },
-                    window => {
-                        const error = chrome.runtime.lastError?.message;
-                        if (error || !Number.isInteger(window?.id)) {
-                            reject(new Error(error || unavailable));
-                            return;
-                        }
-                        if (!isCurrent()) {
-                            close(window.id);
-                            resolve(null);
-                            return;
-                        }
-                        registry.set(window.id, value);
-                        if (onExpire) setTimeout(onExpire, Math.max(0, expiresAt - Date.now()));
-                        resolve(window.id);
+// The sender's contract role, compared with command_contract.js allowedSenders.
+function roleOf(sender, deps) {
+    return PAGES[pageOf(sender, deps)]?.role || null;
+}
+
+// Each decision window shows one pending decision identified by a token. This
+// owns opening the window, the window-to-decision registry and the expiry
+// timer; services own their state.
+function create({ chrome, security, page, setTimeout, unavailable = "Could not open window" }) {
+    const { width, height } = PAGES[page].window;
+    const registry = new Map();
+
+    function close(windowId) {
+        if (Number.isInteger(windowId)) chrome.windows.remove(windowId, () => void chrome.runtime.lastError);
+    }
+
+    // Resolves with the new window's ID once it is registered for `value`, or
+    // with null when isCurrent() reports that the decision ended while the
+    // browser opened it (that window is closed). Rejects when no window opened.
+    // onExpire runs at expiresAt.
+    function open(token, value, { isCurrent, expiresAt, onExpire }) {
+        return new Promise((resolve, reject) => {
+            chrome.windows.create(
+                {
+                    url: chrome.runtime.getURL(`${page}?token=${encodeURIComponent(token)}`),
+                    type: "popup",
+                    width,
+                    height,
+                    focused: true,
+                },
+                window => {
+                    const error = chrome.runtime.lastError?.message;
+                    if (error || !Number.isInteger(window?.id)) {
+                        reject(new Error(error || unavailable));
+                        return;
                     }
-                );
-            });
-        }
+                    if (!isCurrent()) {
+                        close(window.id);
+                        resolve(null);
+                        return;
+                    }
+                    registry.set(window.id, value);
+                    if (onExpire) setTimeout(onExpire, Math.max(0, expiresAt - Date.now()));
+                    resolve(window.id);
+                }
+            );
+        });
+    }
 
-        // Stop tracking a window; returns the decision it showed, if any.
-        function release(windowId) {
-            const value = registry.get(windowId);
-            registry.delete(windowId);
-            return value;
-        }
+    // Stop tracking a window; returns the decision it showed, if any.
+    function release(windowId) {
+        const value = registry.get(windowId);
+        registry.delete(windowId);
+        return value;
+    }
 
-        return { open, close, release, has: windowId => registry.has(windowId) };
-    },
-};
+    // Whether a message came from this decision page (any of its windows).
+    function owns(sender) {
+        return security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL(page));
+    }
 
-module.exports = PasswordManagerDecisionWindows;
+    return { open, close, release, owns, has: windowId => registry.has(windowId) };
+}
+
+module.exports = { PAGES, DECISION_PAGES, pageOf, roleOf, create };
 
 },
 "background_prompts.js": (module, exports, require) => {
 // Own state per worker instance; browser services are supplied by background.js.
+const vaultItems = require("vault_items.js");
+const credentialFields = require("credential_fields.js");
+const outcome = require("operation_outcome.js");
+const siteNames = require("site_names.js");
 const PasswordManagerBackgroundPrompts = {
     create({
         chrome,
@@ -2230,20 +2405,13 @@ const PasswordManagerBackgroundPrompts = {
         const pendingCredentialPrompts = new Map();
         const credentialPromptWindows = require("background_windows.js").create({
             chrome,
+            security,
             page: "credential_prompt.html",
-            width: 400,
-            height: 500,
             setTimeout,
             unavailable: "Could not open credential prompt",
         });
         let generation = 0;
-        function credentialPromptSenderAllowed(sender) {
-            return security.securePickerSender(
-                sender,
-                chrome.runtime.id,
-                chrome.runtime.getURL("credential_prompt.html")
-            );
-        }
+        const credentialPromptSenderAllowed = credentialPromptWindows.owns;
 
         function notifyCredentialPrompt(token, pending, action) {
             chrome.tabs.sendMessage(
@@ -2271,10 +2439,9 @@ const PasswordManagerBackgroundPrompts = {
             return new Promise(resolve => {
                 const local = chrome.storage?.local;
                 if (typeof local?.get !== "function") return resolve([]);
-                local.get("pmNeverSave", result => {
-                    const sites = result?.pmNeverSave;
-                    resolve(Array.isArray(sites) ? sites.filter(site => typeof site === "string") : []);
-                });
+                local.get(siteNames.NEVER_SAVE_KEY, result =>
+                    resolve(siteNames.neverSaveSites(result?.[siteNames.NEVER_SAVE_KEY]))
+                );
             });
         }
 
@@ -2315,25 +2482,23 @@ const PasswordManagerBackgroundPrompts = {
                 typeof documentId !== "string" ||
                 !documentId ||
                 typeof username !== "string" ||
-                username.length > 4096 ||
                 typeof password !== "string" ||
                 !password ||
-                password.length > 64 * 1024 ||
-                /[\0\r\n]/.test(username) ||
-                /[\0\r\n]/.test(password)
+                // Limits are the command contract's (credential_fields.js).
+                credentialFields.problem({ username, password })
             ) {
                 throw new Error("Invalid credential prompt request");
             }
             if ((await neverSaveSites()).includes(domain)) return { success: true, skipped: true };
+            // Only a record for this origin within pending_credentials.js's age
+            // limit is returned.
             const remembered = await pendingCredentials.takeRemembered(sender);
             if (epoch !== generation) return { success: true, skipped: true };
-            if (!username && remembered?.domain === domain && Date.now() - remembered.time < 60_000) {
-                username = remembered.username;
-            }
+            if (!username && remembered) username = remembered.username;
 
             // The background owns this request across page navigation. Only open an
             // automatic prompt after an authenticated lookup confirms that the vault
-            // is available, including the expected NotFound result for a new site.
+            // is available; a new site answers with an empty list.
             let accounts, sessionId;
             try {
                 const response = await nativeRequest("getLoginItems", { domain });
@@ -2415,7 +2580,7 @@ const PasswordManagerBackgroundPrompts = {
             if (request.selection?.action === "never") {
                 const sites = await neverSaveSites();
                 if (!sites.includes(pending.domain) && typeof chrome.storage?.local?.set === "function")
-                    chrome.storage.local.set({ pmNeverSave: [...sites, pending.domain].slice(-500) });
+                    chrome.storage.local.set({ [siteNames.NEVER_SAVE_KEY]: siteNames.withNeverSave(sites, pending.domain) });
                 discardCredentialPrompt(request.token, "cancel", false);
                 return { success: true };
             }
@@ -2466,10 +2631,10 @@ const PasswordManagerBackgroundPrompts = {
             const response = await reconcile(pending.state.operationId);
             if (!response.success) return response;
             const state = response.data.state;
-            if (["committed", "committed_durability_unknown", "failed"].includes(state)) {
+            if (outcome.settled(state)) {
                 discardCredentialPrompt(
                     request.token,
-                    state === "failed" ? "skipped" : pending.state.operationAction,
+                    outcome.committed(state) ? pending.state.operationAction : "skipped",
                     false
                 );
                 refreshStatus();
@@ -2504,25 +2669,15 @@ const PasswordManagerBackgroundPrompts = {
         // service returns names, usernames and addresses only, never a secret.
         async function search(request, sender) {
             const pending = readyPrompt(request, sender);
-            const query = typeof request.query === "string" ? request.query.trim() : "";
-            if (query.length < 2 || query.length > 256) return { success: true, items: [] };
-            const response = await nativeRequest("searchItems", { query, logins: true });
-            if (!response?.success) throw new Error(response?.error || "Search failed");
+            const result = await vaultItems.search(nativeRequest, request.query, { logins: true, limit: 20 });
+            if (!result) return { success: true, items: [] };
             // IDs and revisions are only meaningful in the session this prompt reviewed.
-            if (response.sessionId !== undefined && response.sessionId !== pending.sessionId)
+            if (result.sessionId !== undefined && result.sessionId !== pending.sessionId)
                 throw new Error("The vault was locked or switched; sign in on the page again to save");
-            const items = (Array.isArray(response.data?.items) ? response.data.items : [])
-                .filter(item => Number.isSafeInteger(item?.id) && item.id > 0 && (item.kind ?? "login") === "login")
-                .slice(0, 20);
-            pending.searchResults = new Map(items.map(item => [item.id, item]));
+            pending.searchResults = new Map(result.items.map(item => [item.id, item]));
             return {
                 success: true,
-                items: items.map(item => ({
-                    id: item.id,
-                    name: String(item.name || ""),
-                    username: String(item.username || ""),
-                    site: String(item.urls?.[0] || ""),
-                })),
+                items: result.items.map(({ id, name, username, site }) => ({ id, name, username, site })),
             };
         }
 
@@ -2572,8 +2727,35 @@ const PasswordManagerBackgroundPrompts = {
 module.exports = PasswordManagerBackgroundPrompts;
 
 },
+"site_names.js": (module, exports, require) => {
+// How extension pages name a site, and the one "Never for this site" list that
+// the save prompt writes and the popup edits.
+
+// "https://example.com:8443" → "example.com:8443"; anything unparsable → fallback.
+function hostOf(origin, fallback = "this site") {
+    try {
+        return new URL(origin).host || fallback;
+    } catch (_) {
+        return fallback;
+    }
+}
+
+// Origins where saving is off, stored under NEVER_SAVE_KEY in local storage.
+const NEVER_SAVE_KEY = "pmNeverSave";
+const NEVER_SAVE_LIMIT = 500;
+function neverSaveSites(value) {
+    return Array.isArray(value) ? value.filter(site => typeof site === "string" && site) : [];
+}
+function withNeverSave(sites, origin) {
+    return sites.includes(origin) ? sites : [...sites, origin].slice(-NEVER_SAVE_LIMIT);
+}
+
+module.exports = { hostOf, NEVER_SAVE_KEY, neverSaveSites, withNeverSave };
+
+},
 "background_router.js": (module, exports, require) => {
 // Own state per worker instance; browser services are supplied by background.js.
+const pages = require("background_windows.js");
 const PasswordManagerBackgroundRouter = {
     create({
         chrome,
@@ -2585,6 +2767,7 @@ const PasswordManagerBackgroundRouter = {
         acknowledgeUnknown,
         startup = Promise.resolve(),
         refreshStatus,
+        invalidateAll,
         pickers,
         prompts,
         pendingCredentials,
@@ -2592,6 +2775,17 @@ const PasswordManagerBackgroundRouter = {
         passkeys,
         popup,
     }) {
+        // Pages that ask for a native action directly must hold a role the
+        // command contract allows for it (allowedSenders); the page-to-role map is
+        // background_windows.js. Content scripts and unknown pages hold none.
+        function roleOf(sender) {
+            return pages.roleOf(sender, { chrome, security });
+        }
+        function allowed(action, sender) {
+            const role = roleOf(sender);
+            return role !== null && contract.operations[action].allowedSenders.includes(role);
+        }
+
         function sendAction(action, fields, sendResponse, refreshAfter = false) {
             nativeRequest(action, fields)
                 .then(response => {
@@ -2674,11 +2868,8 @@ const PasswordManagerBackgroundRouter = {
                 return false;
             }
             if (request.action === "acknowledgeUnknownOperation") {
-                const trusted = security.securePickerSender(
-                    sender,
-                    chrome.runtime.id,
-                    chrome.runtime.getURL("popup.html")
-                );
+                // Worker-local: only the popup lists unknown operations to acknowledge.
+                const trusted = roleOf(sender) === "popup";
                 if (!trusted || request.inspected !== true || typeof request.operationId !== "string") {
                     sendResponse({ success: false, error: "Invalid operation acknowledgement" });
                     return false;
@@ -2691,10 +2882,7 @@ const PasswordManagerBackgroundRouter = {
                 return false;
             }
             if (request.action === "reconcileOperation") {
-                const trusted = ["popup.html", "credential_prompt.html"].some(path =>
-                    security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL(path))
-                );
-                if (!trusted || typeof request.operationId !== "string") {
+                if (!allowed("operationStatus", sender) || typeof request.operationId !== "string") {
                     sendResponse({ success: false, error: "Invalid operation review" });
                     return false;
                 }
@@ -2735,18 +2923,11 @@ const PasswordManagerBackgroundRouter = {
                 return true;
             }
             if (request.action === "openDesktop") {
-                const trusted = ["popup.html", "picker.html", "passkey_prompt.html"].some(path =>
-                    security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL(path))
-                );
                 // Only the popup may name an item to open ("Open in desktop app").
                 const item = request.id;
-                const fromPopup = security.securePickerSender(
-                    sender,
-                    chrome.runtime.id,
-                    chrome.runtime.getURL("popup.html")
-                );
+                const fromPopup = roleOf(sender) === "popup";
                 const validItem = item === undefined || (fromPopup && Number.isSafeInteger(item) && item > 0);
-                if (!trusted || !validItem) {
+                if (!allowed("openDesktop", sender) || !validItem) {
                     sendResponse({ success: false, error: "Invalid desktop launch request" });
                     return false;
                 }
@@ -2754,18 +2935,11 @@ const PasswordManagerBackgroundRouter = {
                 return true;
             }
             if (request.action === "lockVault") {
-                const trusted = ["popup.html"].some(path =>
-                    security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL(path))
-                );
-                if (!trusted || !contract.operations.lock.allowedSenders.some(role => ["popup"].includes(role))) {
+                if (!allowed("lock", sender)) {
                     sendResponse({ success: false, error: "Invalid lock request" });
                     return false;
                 }
-                pickers.invalidate();
-                prompts.invalidate();
-                duo.invalidate();
-                passkeys.invalidate();
-                popup?.invalidate();
+                invalidateAll();
                 sendAction("lock", {}, sendResponse, true);
                 return true;
             }
@@ -2817,15 +2991,15 @@ module.exports = (function () {
 
 },
 "background_duo.js": (module, exports, require) => {
+const vaultItems = require("vault_items.js");
 const PasswordManagerBackgroundDuo = {
     create({ chrome, security, protocol, detection, nativeRequest, refreshStatus, crypto, setTimeout }) {
         const sessions = new Map(),
             tokens = new Map(),
             windows = require("background_windows.js").create({
                 chrome,
+                security,
                 page: "duo_prompt.html",
-                width: 440,
-                height: 590,
                 setTimeout,
                 unavailable: "Could not open Duo window",
             }),
@@ -2840,13 +3014,13 @@ const PasswordManagerBackgroundDuo = {
         const lifetime = 5 * 60_000;
         const keyFor = sender => JSON.stringify([sender.tab.id, sender.frameId, sender.documentId]);
         const requestKey = r => JSON.stringify([r.entryId, r.id, r.fingerprint]);
-        const trusted = sender =>
-            security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL("duo_prompt.html"));
+        const trusted = windows.owns;
 
+        // Accounts are vault_items.js summaries with the session that listed them.
         function rememberLogin({ sender, accounts }) {
             const items = accounts
-                .filter(item => item.has_duo === true && Number.isSafeInteger(item.id) && item.id > 0)
-                .map(({ id, name, sessionId }) => ({ id, name: String(name || ""), sessionId }));
+                .filter(item => item.hasDuo === true)
+                .map(({ id, name, sessionId }) => ({ id, name, sessionId }));
             if (!Number.isInteger(sender?.tab?.id)) return;
             // A new login context can enroll a Duo-hosted page in this tab.
             for (const key of unenrolled.keys()) if (JSON.parse(key)[0] === sender.tab.id) unenrolled.delete(key);
@@ -2903,11 +3077,8 @@ const PasswordManagerBackgroundDuo = {
         }
         async function lookup(origin, action = "getLoginItems") {
             const response = await nativeRequest(action, { domain: origin });
-            if (!response.success && /not found/i.test(response.error)) return [];
-            return protocol
-                .parseItems(response)
-                .filter(item => item.has_duo === true && Number.isSafeInteger(item.id) && item.id > 0)
-                .map(({ id, name }) => ({ id, name: String(name || ""), sessionId: protocol.sessionId(response) }));
+            const items = vaultItems.list(response).filter(item => item.hasDuo);
+            return items.map(({ id, name }) => ({ id, name, sessionId: protocol.sessionId(response) }));
         }
         async function poll(session) {
             if (session.decision.phase === "failed") throw new Error(session.decision.error);
@@ -3161,22 +3332,20 @@ module.exports = PasswordManagerBackgroundDuo;
 // origin of the top-level document, never a value the page supplied, and the
 // vault checks the relying party against it again. Requests this vault cannot
 // serve are returned to the browser's own WebAuthn.
+const { lockedError } = require("native_protocol.js");
 const PasswordManagerBackgroundPasskeys = {
     create({ chrome, security, nativeRequest, crypto, setTimeout, lifetimeMs = 180_000 }) {
         const decisions = require("background_windows.js").create({
             chrome,
+            security,
             page: "passkey_prompt.html",
-            width: 400,
-            height: 440,
             setTimeout,
             unavailable: "Could not open passkey prompt",
         });
         const pending = new Map();
         const FALLBACK = Object.freeze({ fallback: true });
 
-        function promptSender(sender) {
-            return security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL("passkey_prompt.html"));
-        }
+        const promptSender = decisions.owns;
 
         function finish(token, result) {
             const record = pending.get(token);
@@ -3253,7 +3422,7 @@ const PasswordManagerBackgroundPasskeys = {
                     ? await nativeRequest("getPasskeys", { domain: origin, passkeyRequest: message.options })
                     : await nativeRequest("status");
             if (!lookup.success) {
-                locked = /locked/i.test(lookup.error || "");
+                locked = lockedError(lookup.error);
                 if (!locked) return FALLBACK;
             } else if (message.kind === "get") {
                 choices = lookup.data;
@@ -3479,6 +3648,8 @@ module.exports = PasswordManagerBackgroundPasskeys;
 // Popup vault access for the active tab: list logins saved for the tab's
 // origin, fill one into the page, and copy values through the desktop service's
 // timed clipboard so secrets never reach the browser for a copy.
+const vaultItems = require("vault_items.js");
+const credentialFields = require("credential_fields.js");
 const PasswordManagerBackgroundPopup = {
     create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, rememberFilled = () => {} }) {
         const FILL_LIFETIME = 15_000;
@@ -3490,7 +3661,7 @@ const PasswordManagerBackgroundPopup = {
         let generation = 0;
 
         function popupSender(sender) {
-            return security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL("popup.html"));
+            return security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL("popup.html"));
         }
 
         async function activeTab() {
@@ -3517,18 +3688,13 @@ const PasswordManagerBackgroundPopup = {
             }
             const response = await nativeRequest("getLoginItems", { domain: site.origin });
             if (epoch !== generation) throw new Error("The vault locked; try again");
-            const items = protocol
-                .parseItems(response)
-                .filter(item => Number.isSafeInteger(item?.id) && item.id > 0)
-                .map(item => ({
-                    id: item.id,
-                    revision: item.revision,
-                    name: String(item.name || ""),
-                    username: String(item.username || ""),
-                    hasTotp: item.has_totp === true,
-                }));
+            const items = vaultItems.list(response);
             listing = { tabId: tab.id, origin: site.origin, items, sessionId: protocol.sessionId(response) };
-            return { success: true, site: site.origin, items: items.map(({ revision, ...item }) => item) };
+            return {
+                success: true,
+                site: site.origin,
+                items: items.map(({ id, name, username, hasTotp }) => ({ id, name, username, hasTotp })),
+            };
         }
 
         // The selection must come from the latest listing for the same tab and origin.
@@ -3562,30 +3728,22 @@ const PasswordManagerBackgroundPopup = {
         // Vault-wide search over names, usernames, and addresses; no secrets.
         async function search(request, sender) {
             if (!popupSender(sender)) throw new Error("Invalid popup request");
-            const query = typeof request?.query === "string" ? request.query.trim() : "";
-            if (query.length < 2 || query.length > 256) return { success: true, items: [], total: 0 };
             const epoch = generation;
-            const response = await nativeRequest("searchItems", { query });
-            if (!response.success) throw new Error(response.error || "Search failed");
+            const result = await vaultItems.search(nativeRequest, request?.query, { limit: 50 });
             if (epoch !== generation) throw new Error("The vault locked; try again");
-            const page = response.data || {};
-            const items = (Array.isArray(page.items) ? page.items : [])
-                .filter(item => Number.isSafeInteger(item?.id) && item.id > 0)
-                .slice(0, 50)
-                .map(item => ({
-                    id: item.id,
-                    revision: item.revision,
-                    name: String(item.name || ""),
-                    username: String(item.username || ""),
-                    kind: String(item.kind || "login"),
-                    site: String(item.urls?.[0] || ""),
-                    hasTotp: item.has_totp === true,
-                }));
-            found = { items, sessionId: protocol.sessionId(response) };
+            if (!result) return { success: true, items: [], total: 0 };
+            found = { items: result.items, sessionId: protocol.sessionId(result) };
             return {
                 success: true,
-                total: Number.isSafeInteger(page.total) ? page.total : items.length,
-                items: items.map(({ revision, ...item }) => item),
+                total: result.total,
+                items: result.items.map(({ id, name, username, kind, site, hasTotp }) => ({
+                    id,
+                    name,
+                    username,
+                    kind,
+                    site,
+                    hasTotp,
+                })),
             };
         }
 
@@ -3609,7 +3767,8 @@ const PasswordManagerBackgroundPopup = {
         async function copyGenerated(request, sender) {
             if (!popupSender(sender)) throw new Error("Invalid popup request");
             const value = request?.value;
-            if (typeof value !== "string" || !value || value.length > 4096) throw new Error("Invalid copy request");
+            // The command contract bounds the value.
+            if (typeof value !== "string" || !value) throw new Error("Invalid copy request");
             const response = await nativeRequest("copyGenerated", { password: value });
             if (!response.success) throw new Error(response.error || "Could not copy");
             return { success: true, data: response.data };
@@ -3621,9 +3780,11 @@ const PasswordManagerBackgroundPopup = {
             const name = typeof request?.name === "string" ? request.name.trim() : "";
             const username = typeof request?.username === "string" ? request.username.trim() : "";
             const password = request?.password;
-            if (!name || name.length > 200 || username.length > 400) throw new Error("Enter a name for the login");
-            if (typeof password !== "string" || !password || password.length > 4096)
-                throw new Error("Generate a password first");
+            if (!name) throw new Error("Enter a name for the login");
+            if (typeof password !== "string" || !password) throw new Error("Enter or generate a password");
+            // Limits are the command contract's; say which field breaks them.
+            const problem = credentialFields.problem({ name, username, password });
+            if (problem) throw new Error(problem);
             if (!listing) throw new Error("Reopen the popup to add a login for this site");
             const tab = await chrome.tabs.get(listing.tabId).catch(() => null);
             if (!tab || security.urlOrigin(tab.url) !== listing.origin) {

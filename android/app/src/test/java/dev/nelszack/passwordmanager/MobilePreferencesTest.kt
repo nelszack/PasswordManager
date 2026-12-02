@@ -16,6 +16,9 @@ class MobilePreferencesTest {
         assertEquals("6 words", MobilePreferences.summary("passphrase_words", 6))
         assertEquals("Immediately", MobilePreferences.summary("leave_lock_seconds", 0))
         assertEquals("After 30 seconds", MobilePreferences.summary("leave_lock_seconds", 30))
-        assertTrue(MobilePreferences.fields.any { it.key == "leave_lock_seconds" && 300L in it.range })
+        // Ranges come from the Rust policies (MobilePreferences.fields(generator, mobile)), so the
+        // Kotlin table only names the settings and must not carry bounds of its own.
+        assertTrue(MobilePreferences.fields.any { it.key == "leave_lock_seconds" })
+        assertTrue(MobilePreferences.fields.all { it.range.isEmpty() })
     }
 }

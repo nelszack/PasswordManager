@@ -51,9 +51,8 @@ async fn breached_hashes<'a>(password_hashes: impl Iterator<Item = &'a str>) -> 
         .iter()
         .map(|hash| hash[..5].to_string())
         .collect::<HashSet<_>>();
-    let client = match reqwest::Client::builder()
+    let client = match crate::http::client(true)
         .timeout(std::time::Duration::from_secs(15))
-        .user_agent("password-manager/0.1 breach-audit")
         .build()
     {
         Ok(client) => client,
@@ -147,35 +146,20 @@ async fn fetch_breached_prefix(
         .map_err(|error| format!("Pwned Passwords request failed: {error}"))?
         .error_for_status()
         .map_err(|error| format!("Pwned Passwords returned an error: {error}"))?;
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_RANGE_RESPONSE_BYTES)
-    {
-        return Err("Pwned Passwords returned an oversized response".to_string());
-    }
     let mut response = response;
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    let body = crate::http::read_limited(&mut response, MAX_RANGE_RESPONSE_BYTES, None)
         .await
-        .map_err(|error| format!("could not read Pwned Passwords response: {error}"))?
-    {
-        if body.len().saturating_add(chunk.len()) > MAX_RANGE_RESPONSE_BYTES as usize {
-            body.zeroize();
-            return Err("Pwned Passwords returned an oversized response".to_string());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    let text = match std::str::from_utf8(&body) {
-        Ok(text) => text,
-        Err(error) => {
-            body.zeroize();
-            return Err(format!("Pwned Passwords returned invalid UTF-8: {error}"));
-        }
-    };
-    let matches = parse_pwned_range_matching(text, &prefix, |hash| targets.0.contains(hash));
-    body.zeroize();
-    Ok(matches)
+        .map_err(|error| match error {
+            crate::http::BodyError::Read(error) => {
+                format!("could not read Pwned Passwords response: {error}")
+            }
+            _ => "Pwned Passwords returned an oversized response".to_string(),
+        })?;
+    let text = std::str::from_utf8(&body)
+        .map_err(|error| format!("Pwned Passwords returned invalid UTF-8: {error}"))?;
+    Ok(parse_pwned_range_matching(text, &prefix, |hash| {
+        targets.0.contains(hash)
+    }))
 }
 
 impl Vault {
@@ -190,9 +174,17 @@ impl Vault {
         let now = crate::clock::now();
         let entries = self
             .active_items()
-            .filter(|item| item.metadata.kind == ItemKind::Login)
+            // Every item whose secret is a password the user chose (not cards,
+            // whose numbers and PINs would skew the score); an empty API
+            // secret or open Wi-Fi network has no password to assess.
+            .filter(|item| {
+                let kind = item.metadata.kind;
+                ItemKind::PASSWORD_KINDS.contains(&kind)
+                    && (kind == ItemKind::Login || !item.entry.password.is_empty())
+            })
             .map(|item| {
                 let entry = &item.entry;
+                let kind = item.metadata.kind;
                 let changed = item.password_changed();
                 AuditEntrySnapshot {
                     id: entry.id,
@@ -216,13 +208,20 @@ impl Vault {
                         .stale_days
                         .is_some_and(|days| password_is_stale_at(changed, days, now)),
                     password_changed: changed.to_string(),
-                    missing_totp: options.require_totp && item.authenticator.is_none(),
+                    // Authenticator codes belong to website accounts.
+                    missing_totp: options.require_totp
+                        && kind == ItemKind::Login
+                        && item.authenticator.is_none(),
+                    // Only items of the same type can duplicate each other.
                     identity: (
-                        entry
-                            .url
-                            .as_deref()
-                            .and_then(hostname)
-                            .unwrap_or_else(|| entry.name.to_ascii_lowercase()),
+                        format!(
+                            "{kind}:{}",
+                            entry
+                                .url
+                                .as_deref()
+                                .and_then(hostname)
+                                .unwrap_or_else(|| entry.name.to_ascii_lowercase())
+                        ),
                         entry.username.as_deref().unwrap_or("").to_ascii_lowercase(),
                     ),
                 }
@@ -625,6 +624,49 @@ mod tests {
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn audits_every_chosen_password_but_not_cards_or_empty_secrets() {
+        let kinds = [
+            ItemKind::Login,
+            ItemKind::ApiSecret,
+            ItemKind::Wifi,
+            ItemKind::PaymentCard,
+            ItemKind::Wifi,
+        ];
+        let mut vault = Vault::from_entries(
+            kinds
+                .iter()
+                .enumerate()
+                .map(|(index, _)| VaultEntry {
+                    id: index + 1,
+                    name: "Synthetic".into(),
+                    // The last Wi-Fi network is open: it has no password.
+                    password: if index == 4 { "" } else { "1234" }.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            None,
+        );
+        for item in vault.data.items.values_mut() {
+            item.metadata.kind = kinds[item.entry.id - 1];
+        }
+        let options = AuditOptions {
+            require_totp: true,
+            ..Default::default()
+        };
+        let report = vault.audit_snapshot(&options).findings(None, None);
+        let ids = |labels: &[AuditLabel]| labels.iter().map(|l| l.id).collect::<Vec<_>>();
+        // The card shares the password but neither counts nor reuses it.
+        assert_eq!(report.total, 3);
+        assert_eq!(ids(&report.weak), [1, 2, 3]);
+        assert_eq!(report.reused.len(), 1);
+        assert_eq!(ids(&report.reused[0]), [1, 2, 3]);
+        // The same name is not a duplicate account across item types, and
+        // only website logins are expected to have an authenticator.
+        assert!(report.duplicates.is_empty());
+        assert_eq!(ids(&report.missing_totp), [1]);
+    }
+
     #[tokio::test]
     async fn partial_report_marks_unchecked_entries_without_exposing_passwords() {
         let passwords = [
@@ -666,7 +708,7 @@ mod tests {
             rendered.contains("Not checked: #2  Account 2"),
             "{rendered}"
         );
-        assert!(rendered.contains("1 of 2 logins checked"), "{rendered}");
+        assert!(rendered.contains("1 of 2 passwords checked"), "{rendered}");
         for password in passwords {
             assert!(!rendered.contains(password));
         }

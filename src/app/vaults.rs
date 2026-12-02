@@ -4,6 +4,7 @@ use password_manager::{
     client::{AuthenticatedClient, terminal_metadata},
     config::Config,
     file::resolve_new_key_path,
+    protocol::{ResponseCode, ResponsePayload},
     types::{PasswordType, ServerCommand, UnlockInfo},
     vault::list_vaults,
     vault_names::{self, Names},
@@ -110,12 +111,17 @@ pub(super) fn create(
                 ))
             }
         };
-    let before = vaults(console);
-    if let Err(error) = client.request(ServerCommand::New(credential.clone())) {
-        console.exit_error(&error, 1);
-    }
+    // The server names the file it created, so the name and unlock below
+    // apply to exactly that vault.
+    let created = match client.request_response(ServerCommand::New(credential.clone())) {
+        Ok(response) if response.code == ResponseCode::Success as i32 => match response.payload {
+            ResponsePayload::Vault(reference) => Some(reference.vault_file),
+            _ => None,
+        },
+        Ok(response) => console.exit_error(&response.error_message(), 1),
+        Err(error) => console.exit_error(&error, 1),
+    };
     let after = vaults(console);
-    let created = after.iter().find(|id| !before.contains(id)).cloned();
     let label = match (&created, name) {
         (Some(id), Some(name)) => match Names::save(&vault_names::path(), id, &name) {
             Ok(_) => name,

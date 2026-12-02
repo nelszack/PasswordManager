@@ -502,6 +502,24 @@ impl std::error::Error for AtomicWriteError {
     }
 }
 
+/// [`atomic_write_private`], creating a missing parent directory with
+/// owner-only permissions first. Settings, credentials, sync checkpoints and
+/// downloaded or recovered vault files all go through this one writer.
+pub fn write_private(path: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
+    let parent = path.parent().ok_or("Missing parent directory")?;
+    if !parent.as_os_str().is_empty() && !parent.is_dir() {
+        fs::create_dir_all(parent)
+            .and_then(|()| set_private_dir_perms(parent))
+            .map_err(|e| e.to_string())?;
+    }
+    let mode = if replace {
+        AtomicWriteMode::Replace
+    } else {
+        AtomicWriteMode::CreateNew
+    };
+    atomic_write_private(path, bytes, mode).map_err(|e| e.to_string())
+}
+
 /// Install private bytes atomically. The caller owns parent creation and path policy.
 /// A directory-sync failure is reported as committed so callers never retry blindly.
 pub fn atomic_write_private(

@@ -8,11 +8,12 @@ use password_manager::{
     types::{DuoCommand, DuoPushRequest, ServerCommand, Target},
 };
 use std::{
-    collections::HashSet,
     io::{self, IsTerminal},
     time::Duration,
 };
 use zeroize::Zeroizing;
+
+pub(crate) mod notify;
 
 fn fetch(client: &mut SessionClient<'_>, target: &Target) -> Result<Vec<DuoPushRequest>, String> {
     let response = client.request(ServerCommand::Duo(DuoCommand::Requests {
@@ -32,7 +33,7 @@ fn review(r: &DuoPushRequest) -> String {
         r.username,
         r.location,
         r.summary,
-        r.expires_at,
+        password_manager::client::presentation::unix_timestamp(r.expires_at),
         r.unsupported
             .as_ref()
             .map(|s| format!("Approval unavailable: {s}\n"))
@@ -96,7 +97,13 @@ fn execute(
             }
             let target = target_type(target);
             let mut client = SessionClient::new(client);
-            let mut seen = HashSet::new();
+            let mut announced = notify::Announced::default();
+            let review_in = if interactive {
+                notify::ReviewIn::WatchingTerminal
+            } else {
+                notify::ReviewIn::RequestsCommand
+            };
+            let mut reported = false;
             console.print_success(if interactive {
                 "Watching Duo requests. After review: a to approve, d to deny, Enter to skip, q to quit. Polling does not extend auto-lock. Ctrl+C to stop."
             } else {
@@ -104,47 +111,32 @@ fn execute(
             });
             loop {
                 let requests = fetch(&mut client, &target)?;
-                let pending: HashSet<_> = requests.iter().map(|r| r.fingerprint.clone()).collect();
-                seen.retain(|fingerprint| pending.contains(fingerprint));
-                for r in requests {
-                    if seen.insert(r.fingerprint.clone()) {
-                        console.print_success(&review(&r));
-                        if notify {
-                            // Passive alert only. No action callback can approve a request.
-                            if std::process::Command::new("notify-send")
-                                .args([
-                                    "--app-name=Password Manager",
-                                    "--",
-                                    "Duo login request",
-                                    if interactive {
-                                        "Review this request in your watching terminal."
-                                    } else {
-                                        "Open pm duo requests to review the request."
-                                    },
-                                ])
-                                .status()
-                                .is_err()
-                            {
-                                console.print_warning(
-                                    "notify-send is unavailable; requests will still be printed.",
-                                );
-                            }
+                let fresh: Vec<_> = announced
+                    .fresh(&requests, password_manager::clock::unix_seconds())
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                for r in fresh {
+                    console.print_success(&review(&r));
+                    if notify {
+                        // Passive alert only. No action callback can approve a request.
+                        // A delivery problem is reported once per watch.
+                        if let Some(problem) = notify::send(review_in).problem()
+                            && !reported
+                        {
+                            reported = true;
+                            console.print_warning(&format!(
+                                "{problem} Requests will still be printed here."
+                            ));
                         }
-                        if interactive {
-                            match interactive_decision(&r, console, prompt)? {
-                                WatchDecision::Respond { approve, code } => {
-                                    respond(
-                                        &mut client,
-                                        target.clone(),
-                                        r,
-                                        approve,
-                                        code,
-                                        console,
-                                    )?;
-                                }
-                                WatchDecision::Skip => {}
-                                WatchDecision::Quit => return Ok(()),
+                    }
+                    if interactive {
+                        match interactive_decision(&r, console, prompt)? {
+                            WatchDecision::Respond { approve, code } => {
+                                respond(&mut client, target.clone(), r, approve, code, console)?;
                             }
+                            WatchDecision::Skip => {}
+                            WatchDecision::Quit => return Ok(()),
                         }
                     }
                 }

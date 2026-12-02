@@ -1,6 +1,6 @@
 # Contributor guide
 
-[Back to README](../README.md) · [User guide](user-guide.md) · [Architecture review](architecture-review.md)
+[Back to README](../README.md) · [User guide](user-guide.md) · [Documentation index](README.md)
 
 - [Architecture](#architecture)
 - [Testing and coverage](#testing)
@@ -33,7 +33,12 @@
 - `src/cloud.rs` - Encrypted cloud transport, device credentials, and local sync checkpoints
 - `src/server/cloud.rs` - Automatic sync and change notifications outside the vault owner queue
 - `src/vault/sync.rs` - Authenticated application of downloaded snapshots on the vault owner
+- `src/cloud/engine.rs` - The one sync engine every client runs (desktop service and Android): opt-in binding, conditional upload/download, and conflict review
+- `src/vault/conflicts.rs` - Field-level comparison and merging of a local and cloud vault for conflict resolution
+- `src/vault/item_rules.rs` - Item rules shared by create, edit, import and restore: shape limits, the reserved passkey field, and duplicate identity (name, username, primary website)
 - `sync-server/` - Independent Go snapshot server, device enrollment, quotas, and Linux service unit
+- `src/http.rs` - The one outbound HTTP policy (no redirects, bounded connects, product user agent) and size-bounded body reader used by cloud sync, Duo, and breach checks
+- `crates/pm-contracts/src/generator.rs` and `autofill.rs` - Password generator limits/defaults and login, one-time-code, card/identity field rules shared by the CLI, desktop, Android, and (through the generated `extension/shared_rules.js`) the browser extension
 - `src/clipboard.rs` - Clipboard operations
 - `crates/pm-platform/src/file.rs` - Paths, vault discovery, private permissions, and atomic file writes
 - `crates/pm-contracts/src/protocol.rs` and `crates/pm-contracts/src/protocol/` - Versioned typed requests, responses, receipts, and shared browser command policies
@@ -42,8 +47,8 @@
 - `docs/commands.template.html` - Static layout used by the command-reference generator
 - `extension/` - Browser extension (Chrome/Chromium, plus a generated Firefox build from `scripts/package_extension.cjs --browser firefox`); `ui_transport.js` shares window messaging and reports failures without retrying mutations
 
-See the [architecture review](architecture-review.md) for the reasoning behind
-the domain, protocol, and session refactor.
+[Simplified boundaries](#simplified-boundaries) summarizes how the domain,
+protocol, and session layers divide responsibilities.
 
 For cloud-sync changes, run `go test -race ./...` and `go vet ./...` in
 `sync-server/`. After building `pm`, run `python3 scripts/test_cloud_sync.py`
@@ -276,8 +281,9 @@ maintained registry dependencies checked by the dependency audit.
 On Linux with Orca, GTK3, PyGObject, AT-SPI, and DBus installed, run
 `python scripts/test_gui_accessibility.py` after building. The smoke check uses
 private profiles and buses, a GTK reference control, and the real desktop app.
-It checks named controls, a button action, protected input focus, and, on Hyprland
-with `wtype`, typing and Tab navigation. `--output DIR` retains diagnostic
+It checks named controls, a button action, protected input focus, and, on Wayland
+with `wtype`, typing and Tab navigation (the script finds the focused window
+through `hyprctl`, so this part currently needs Hyprland). `--output DIR` retains diagnostic
 evidence; `--orca-runtime DIR` accepts an extracted user-local Orca installation.
 For repeatable native X11 checks without desktop focus changes, supply
 `--xvfb /path/to/Xvfb`; this also needs `xdotool`. The extended check requires
@@ -469,14 +475,15 @@ alone only packages existing `jniLibs` and does not rebuild Rust:
 
 ```bash
 python3 scripts/build_android.py
-# Physical ARM64 phone only:
+# Build only the ABI your device uses (most phones are arm64-v8a):
 python3 scripts/build_android.py --abi arm64-v8a
 ```
 
 The helper runs Android JVM tests and lint. Shared Rust changes still need the
 normal root validation and `pm-mobile` checks; Kotlin/resource changes need the
 Android build and the relevant isolated instrumentation tests. A host build of
-`pm-mobile` does not compile its Android-only JNI module. The Android CI workflow
+`pm-mobile` does not compile its Android-only JNI module, so the helper also runs
+Clippy on it for the first Android target. The Android CI workflow
 builds both supported ABIs, runs JVM tests/lint, and uploads a debug APK. A second
 job installs the app and test APKs on an API 34 emulator and runs
 `scripts/android_instrumentation.sh`: every unattended instrumentation class in
@@ -493,7 +500,16 @@ holds both APKs from the same build.
 
 `AutofillFieldCorpusTest` (JVM) lists real-world field descriptions from apps
 and Chrome pages with the sign-in role each should get. Add a row whenever
-autofill misreads a field.
+autofill misreads a field. Login/OTP hints and their priority come from
+`crates/pm-contracts/src/autofill.rs`, consumed through generated
+`extension/shared_rules.js` and Android's cached `autofill_rules` request.
+Rust tests require `android/app/src/test/resources/login_field_rules.json` to
+match the live tables for JVM tests without JNI; update the fixture when changing
+the policy. Card-code exclusions run before OTP hints on both
+surfaces; bare "security code" means OTP unless explicitly identified as a card
+code. New/confirm passwords are separate from current-password fill targets.
+The same confirmation hints select the primary new password for browser saves;
+masked card and verification codes are excluded from login capture.
 
 Management widgets live in `MobileUi.kt` and `MobileScaffold.kt`, workflows in
 `ManagementActivity.kt` and its screen controllers (`DuoScreens.kt`,
@@ -625,6 +641,16 @@ storage; secret decision windows are invalidated on worker restart. Idle status
 uses a one-minute alarm, with two-second polling while extension UI is open.
 Native lanes close when idle and reconnect after a bounded silent-port deadline.
 
+Each extension rule has one home. `background_windows.js` registers every
+extension page with its command-contract sender role (the router enforces the
+contract's `allowedSenders`, and the build bundles each registered page) and
+each decision window's size. `decision_page.js` gives the picker, save, Duo and
+passkey windows their token, request/error style, status follow-up and "Open
+desktop app" button. `vault_items.js` maps item summaries and runs vault search;
+`credential_fields.js` asks the contract which credential field is too long;
+`operation_outcome.js` reads operation receipt states for the worker and pages;
+`site_names.js` names sites and normalizes the "Never for this site" list.
+
 Every extension script is a CommonJS module with explicit `require`s; nothing
 depends on load order or shared globals. The content script, service worker
 (`background.js`), and each page (`popup.js`, `picker.js`, and the three
@@ -644,7 +670,10 @@ manifest and pages load; Firefox's event page loads the same worker bundle.
 Unit tests run the authored modules (`loadModule` in `extension/test_harness.cjs`);
 unit tests, browser tests and shared validation check that the bundles are current.
 Browser operation policies, runtime validators and TypeScript declarations come
-from `crates/pm-contracts/src/protocol/native_contract.rs` and its template. Regenerate them with:
+from `crates/pm-contracts/src/protocol/native_contract.rs` and its template. The
+same command writes `extension/shared_rules.js`, the generator policy and
+autofill field rules that content scripts and the popup use, kept separate
+so pages do not load the whole contract. Regenerate them with:
 
 ```bash
 cargo run -- generate-command-contract
@@ -663,7 +692,7 @@ an unknown operation plus explicit inspection; it never replays the original wri
 retired editor operations remain reviewable after an extension upgrade.
 
 CLI `list` and `search` and desktop search translate into one `List(SearchFilter)`
-RPC. The current local protocol version is **6**, defined by
+RPC. The current local protocol version is **7**, defined by
 `crates/pm-contracts/src/protocol.rs`; older contracts are rejected. Stop the
 daemon with the previous build before replacing it, then update the native host (`pm native-host update`),
 reload the extension, and start the new daemon. An older daemon cannot accept a
@@ -748,6 +777,19 @@ query counts and control counts help identify skipped work or lost detection.
 The largest fixture deliberately exceeds the observer snapshot cache capacity;
 attribute-only updates can therefore expose cache churn rather than always giving
 cache hits. These workloads do not measure the entire browser extension or native desktop UI.
+
+Ignored Rust tests in `src/vault/benchmarks.rs` hold narrower opt-in comparisons
+(search strategies, list pipelines, cursors and bulk edits). Run one by name with
+release optimizations; `PM_BENCH_OUTPUT` appends JSON lines, so use a fresh file:
+
+```bash
+PM_BENCH_SIZES=100,1000,10000 PM_BENCH_SAMPLES=15 PM_BENCH_SAMPLE_MS=20 \
+PM_BENCH_OUTPUT=test-results/simd-search.jsonl \
+cargo test --locked --release --no-default-features --lib \
+  simd_search_benchmarks -- --ignored --nocapture --test-threads=1
+```
+
+Compare results only from the same machine and toolchain.
 
 Concurrent sync commits have a separate opt-in Go benchmark:
 

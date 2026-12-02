@@ -145,7 +145,7 @@ pub fn decrypt_record_stream(
     Ok(plaintext)
 }
 
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 /// Failure text for commands that need an unlocked vault. Clients may append
 /// their own next step (the CLI names `pm unlock`).
 pub const VAULT_LOCKED: &str = "The vault is locked. Unlock it, then try again.";
@@ -291,16 +291,7 @@ impl std::fmt::Debug for SecretJson {
 }
 impl Zeroize for SecretJson {
     fn zeroize(&mut self) {
-        fn wipe(value: &mut serde_json::Value) {
-            match value {
-                serde_json::Value::String(s) => s.zeroize(),
-                serde_json::Value::Array(v) => v.iter_mut().for_each(wipe),
-                serde_json::Value::Object(v) => v.values_mut().for_each(wipe),
-                _ => {}
-            }
-        }
-        wipe(&mut self.0);
-        self.0 = serde_json::Value::Null;
+        crate::secret::wipe_json(&mut self.0);
     }
 }
 impl Drop for SecretJson {

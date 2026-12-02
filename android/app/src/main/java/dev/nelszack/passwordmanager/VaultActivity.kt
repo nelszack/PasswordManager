@@ -271,7 +271,7 @@ abstract class VaultActivity : SecureActivity() {
     }
 
     internal fun pickFile(maxBytes: Int = 1024 * 1024, done: (ByteArray) -> Unit) {
-        require(maxBytes in 1..(16 * 1024 * 1024))
+        require(maxBytes in 1..Vault.transferLimit)
         pickedLimit = maxBytes
         picked = done
         startActivityForResult(

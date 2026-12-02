@@ -77,12 +77,11 @@ impl App {
             }
             Message::CloudToken(token) => self.cloud.token = token,
             Message::CloudVault(id) => self.cloud.vault = Some(id),
-            Message::SaveCloudToken => {
+            Message::ConnectCloud => {
                 let token = std::mem::take(&mut self.cloud.token);
-                return self.launch(Job::Local, move || {
-                    password_manager::cloud::install_token(token.expose())
-                        .map_err(Failure::from)?;
-                    Ok(Reply::Local("Device credential saved".into()))
+                let url = self.settings.sync_server.trim().to_owned();
+                return self.launch(Job::CloudConnect, move || {
+                    backend::connect_cloud(&url, &token)
                 });
             }
             _ => {}

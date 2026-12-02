@@ -7,6 +7,9 @@ pub struct FilesForm {
     pub force: bool,
     pub import_new: bool,
     pub policy: Policy,
+    pub export_format: password_manager::types::ExportFormat,
+    /// The last preview's review token; Import applies exactly that preview.
+    pub review: Option<String>,
 }
 impl Default for FilesForm {
     fn default() -> Self {
@@ -16,6 +19,8 @@ impl Default for FilesForm {
             force: false,
             import_new: false,
             policy: Policy::Skip,
+            export_format: password_manager::types::ExportFormat::Json,
+            review: None,
         }
     }
 }
@@ -27,6 +32,8 @@ pub struct CredentialsForm {
     pub confirmation: SecretString,
     pub use_key: bool,
     pub keep_key: bool,
+    /// The name a new vault is saved under before it opens.
+    pub vault_name: String,
 }
 impl Default for CredentialsForm {
     fn default() -> Self {
@@ -37,6 +44,7 @@ impl Default for CredentialsForm {
             confirmation: SecretString::default(),
             use_key: false,
             keep_key: true,
+            vault_name: String::new(),
         }
     }
 }

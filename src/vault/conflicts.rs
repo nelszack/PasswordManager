@@ -387,12 +387,17 @@ impl Vault {
             choices,
         )?;
         let mut plaintext = persistence::encode_document(&data, None).map_err(|e| e.to_string())?;
+        // The same encrypted-size limit as every local save.
+        persistence::validate_encrypted_size(
+            plaintext.len(),
+            0,
+            persistence::active_vault_limit(),
+            "merged vault",
+        )
+        .map_err(|e| e.to_string())?;
         let mut key = credentials.clone();
         let encrypted = try_encrypt_file_in_place(&mut key, std::mem::take(&mut *plaintext))
             .map_err(|e| e.to_string())?;
-        if encrypted.len() as u64 > crate::cloud::MAX_BYTES {
-            return Err("Merged vault exceeds size limit".into());
-        }
         Ok(sync::PreparedCloud {
             data,
             bytes: encrypted,

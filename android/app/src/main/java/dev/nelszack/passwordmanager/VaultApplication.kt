@@ -34,6 +34,12 @@ object NativeBridge {
 }
 
 /**
+ * A vault error with Rust's stable [code] (`locked`, `changed`, `wrong_key`, `unreachable` or
+ * `error`), so wording is chosen by code rather than by matching message text.
+ */
+class VaultException(val code: String, message: String) : IllegalStateException(message)
+
+/**
  * A reply with file content, kept in the native reply buffer so it is never copied into a string.
  * Call [wipe] once the content has been written.
  */
@@ -95,6 +101,24 @@ object Vault {
         )
     private val primaryUnlocks = setOf("unlock", "create", "create_key")
 
+    /** The unlock session named by the latest reply; null while locked. */
+    @Volatile
+    var session: String? = null
+        private set
+
+    /** The session a screen task started in; its commands are refused in any other. */
+    private val taskSession = ThreadLocal<String?>()
+
+    /** Runs [action] so that its [command]s apply only within [expected]. */
+    internal fun <T> inSession(expected: String?, action: () -> T): T {
+        taskSession.set(expected)
+        try {
+            return action()
+        } finally {
+            taskSession.remove()
+        }
+    }
+
     private val settings
         get() = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
@@ -132,20 +156,26 @@ object Vault {
     }
 
     private fun handle(op: String, reply: JSONObject): Any {
-        check(reply.getBoolean("ok")) { reply.optString("error", "Vault operation failed") }
+        session = reply.optString("session").takeUnless { reply.isNull("session") || it.isEmpty() }
+        if (!reply.getBoolean("ok"))
+            throw VaultException(
+                reply.optString("code", "error"),
+                reply.optString("error", "Vault operation failed"),
+            )
         if (op in primaryUnlocks) primaryUnlock = true
         if (op == "biometric_unlock" || op == "lock") primaryUnlock = false
         val data = reply.get("data")
         if (data is JSONObject && data.has("unlock_seconds") && data.has("clipboard_seconds")) {
-            val seconds = data.getLong("unlock_seconds").coerceIn(15, 86400)
+            // Rust validated these against its settings table.
+            val seconds = data.getLong("unlock_seconds")
             if (nativeUnlockSeconds != seconds) {
                 nativeUnlockSeconds = seconds
                 main.removeCallbacks(expire)
                 main.postDelayed(expire, seconds * 1000L)
             }
-            nativeClipboardSeconds = data.getInt("clipboard_seconds").coerceIn(0, 300)
+            nativeClipboardSeconds = data.getInt("clipboard_seconds")
             if (data.has("leave_lock_seconds"))
-                nativeLeaveSeconds = data.getLong("leave_lock_seconds").coerceIn(0, 300)
+                nativeLeaveSeconds = data.getLong("leave_lock_seconds")
         }
         return data
     }
@@ -167,10 +197,37 @@ object Vault {
                     .also { profiles = it }
             }
 
+    @Volatile private var generator: JSONObject? = null
+
+    /**
+     * Password generator limits, defaults and character sets from the same Rust policy as the
+     * desktop app, CLI and browser extension. They never change while the app runs.
+     */
+    fun generatorPolicy(): JSONObject =
+        generator ?: json("generator_policy").also { generator = it }
+
+    @Volatile private var mobile: JSONObject? = null
+
+    /**
+     * Mobile setting ranges and defaults and file-size limits, from the same Rust table that
+     * validates them. They never change while the app runs.
+     */
+    fun mobilePolicy(): JSONObject = mobile ?: json("mobile_policy").also { mobile = it }
+
+    /** The largest file exchanged with the vault in one transfer. */
+    val transferLimit
+        get() = mobilePolicy().getInt("transfer_bytes")
+
+    /** The largest single attachment. */
+    val attachmentLimit
+        get() = mobilePolicy().getInt("attachment_bytes")
+
     /**
      * Runs a shared vault command built by [VaultCommands]. With [expectedRevision], the command is
-     * refused if the item changed since it was read. Irreversible commands (purging trash,
-     * advancing an HOTP counter) also need [confirmed], set only after the user confirms.
+     * refused if the item changed since it was read; from a screen task, it is also refused if the
+     * vault was locked and unlocked since the task started, as on the desktop. Irreversible
+     * commands (purging trash, advancing an HOTP counter) also need [confirmed], set only after the
+     * user confirms.
      */
     fun command(
         command: JSONObject,
@@ -181,6 +238,7 @@ object Vault {
             "vault",
             "command" to command,
             "expected_revision" to expectedRevision,
+            "expected_session" to taskSession.get(),
             "confirmed" to confirmed.takeIf { it },
         )
 
@@ -256,7 +314,8 @@ object Vault {
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - lastNativeTouch > minOf(30000L, seconds * 500L)) {
             lastNativeTouch = now
-            worker.execute { runCatching { request("status") } }
+            // Real use extends the idle timeout; status reads elsewhere never do.
+            worker.execute { runCatching { request("touch") } }
         }
     }
 }
@@ -265,6 +324,8 @@ class VaultApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         Vault.context = applicationContext
+        // Load the fixed Rust policy off the main thread, so screens read it from memory.
+        Vault.worker.execute { runCatching { Vault.mobilePolicy() } }
         val receiver =
             object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) {
@@ -367,7 +428,7 @@ abstract class SecureActivity : FragmentActivity() {
 
     /** Failures appear as a snackbar with the reason; they never block the screen. */
     protected open fun showFailure(error: Throwable) {
-        val message = friendlyError(error.message)
+        val message = friendlyError(error)
         val root = findViewById<android.view.View>(android.R.id.content)
         if (root == null) {
             android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
@@ -383,19 +444,21 @@ abstract class SecureActivity : FragmentActivity() {
             .show()
     }
 
-    /** Plain-language wording for common vault errors, with the original text kept otherwise. */
-    internal fun friendlyError(message: String?): String {
-        val text = message?.trim().orEmpty()
-        return when {
-            text.isEmpty() -> "Something went wrong. Try again."
-            text.contains("incorrect password", ignoreCase = true) ->
-                "That password or key file doesn't open this vault. Check it and try again."
-            text.contains("locked", ignoreCase = true) ->
-                "Your vault locked. Unlock it, then try again."
-            text.contains("Unable to resolve host", ignoreCase = true) ||
-                text.contains("timeout", ignoreCase = true) ->
+    /**
+     * Plain-language wording for common vault errors, chosen by Rust's error code; other errors
+     * keep their own text.
+     */
+    internal fun friendlyError(error: Throwable?): String {
+        val text = error?.message?.trim().orEmpty()
+        return when ((error as? VaultException)?.code) {
+            "wrong_key" -> "That password or key file doesn't open this vault. Check it and try again."
+            "locked" -> "Your vault locked. Unlock it, then try again."
+            "changed" -> "This changed since you opened it. Go back, review it, then try again."
+            "unreachable" ->
                 "The sync server couldn't be reached. Check your connection; your local vault still works."
-            else -> text.replaceFirstChar { it.uppercase() }
+            else ->
+                if (text.isEmpty()) "Something went wrong. Try again."
+                else text.replaceFirstChar { it.uppercase() }
         }
     }
 
@@ -451,13 +514,15 @@ abstract class SecureActivity : FragmentActivity() {
     ) {
         val ticket = generation
         val screen = uiRevision()
+        // The session the user acted in: commands from this task run only within it.
+        val session = Vault.session
         onWorkStarted()
         executor.execute {
             if (!active || ticket != generation || screen != uiRevision()) {
                 ui.post { if (ticket == generation) onWorkFinished() }
                 return@execute
             }
-            val result = runCatching(action)
+            val result = runCatching { Vault.inSession(session, action) }
             if (!active || ticket != generation) {
                 result.getOrNull()?.let(onDiscard)
                 runCatching { Vault.request("lock") }

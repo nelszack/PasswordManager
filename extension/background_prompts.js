@@ -1,4 +1,8 @@
 // Own state per worker instance; browser services are supplied by background.js.
+const vaultItems = require("./vault_items.js");
+const credentialFields = require("./credential_fields.js");
+const outcome = require("./operation_outcome.js");
+const siteNames = require("./site_names.js");
 const PasswordManagerBackgroundPrompts = {
     create({
         chrome,
@@ -16,20 +20,13 @@ const PasswordManagerBackgroundPrompts = {
         const pendingCredentialPrompts = new Map();
         const credentialPromptWindows = require("./background_windows.js").create({
             chrome,
+            security,
             page: "credential_prompt.html",
-            width: 400,
-            height: 500,
             setTimeout,
             unavailable: "Could not open credential prompt",
         });
         let generation = 0;
-        function credentialPromptSenderAllowed(sender) {
-            return security.securePickerSender(
-                sender,
-                chrome.runtime.id,
-                chrome.runtime.getURL("credential_prompt.html")
-            );
-        }
+        const credentialPromptSenderAllowed = credentialPromptWindows.owns;
 
         function notifyCredentialPrompt(token, pending, action) {
             chrome.tabs.sendMessage(
@@ -57,10 +54,9 @@ const PasswordManagerBackgroundPrompts = {
             return new Promise(resolve => {
                 const local = chrome.storage?.local;
                 if (typeof local?.get !== "function") return resolve([]);
-                local.get("pmNeverSave", result => {
-                    const sites = result?.pmNeverSave;
-                    resolve(Array.isArray(sites) ? sites.filter(site => typeof site === "string") : []);
-                });
+                local.get(siteNames.NEVER_SAVE_KEY, result =>
+                    resolve(siteNames.neverSaveSites(result?.[siteNames.NEVER_SAVE_KEY]))
+                );
             });
         }
 
@@ -101,25 +97,23 @@ const PasswordManagerBackgroundPrompts = {
                 typeof documentId !== "string" ||
                 !documentId ||
                 typeof username !== "string" ||
-                username.length > 4096 ||
                 typeof password !== "string" ||
                 !password ||
-                password.length > 64 * 1024 ||
-                /[\0\r\n]/.test(username) ||
-                /[\0\r\n]/.test(password)
+                // Limits are the command contract's (credential_fields.js).
+                credentialFields.problem({ username, password })
             ) {
                 throw new Error("Invalid credential prompt request");
             }
             if ((await neverSaveSites()).includes(domain)) return { success: true, skipped: true };
+            // Only a record for this origin within pending_credentials.js's age
+            // limit is returned.
             const remembered = await pendingCredentials.takeRemembered(sender);
             if (epoch !== generation) return { success: true, skipped: true };
-            if (!username && remembered?.domain === domain && Date.now() - remembered.time < 60_000) {
-                username = remembered.username;
-            }
+            if (!username && remembered) username = remembered.username;
 
             // The background owns this request across page navigation. Only open an
             // automatic prompt after an authenticated lookup confirms that the vault
-            // is available, including the expected NotFound result for a new site.
+            // is available; a new site answers with an empty list.
             let accounts, sessionId;
             try {
                 const response = await nativeRequest("getLoginItems", { domain });
@@ -201,7 +195,7 @@ const PasswordManagerBackgroundPrompts = {
             if (request.selection?.action === "never") {
                 const sites = await neverSaveSites();
                 if (!sites.includes(pending.domain) && typeof chrome.storage?.local?.set === "function")
-                    chrome.storage.local.set({ pmNeverSave: [...sites, pending.domain].slice(-500) });
+                    chrome.storage.local.set({ [siteNames.NEVER_SAVE_KEY]: siteNames.withNeverSave(sites, pending.domain) });
                 discardCredentialPrompt(request.token, "cancel", false);
                 return { success: true };
             }
@@ -252,10 +246,10 @@ const PasswordManagerBackgroundPrompts = {
             const response = await reconcile(pending.state.operationId);
             if (!response.success) return response;
             const state = response.data.state;
-            if (["committed", "committed_durability_unknown", "failed"].includes(state)) {
+            if (outcome.settled(state)) {
                 discardCredentialPrompt(
                     request.token,
-                    state === "failed" ? "skipped" : pending.state.operationAction,
+                    outcome.committed(state) ? pending.state.operationAction : "skipped",
                     false
                 );
                 refreshStatus();
@@ -290,25 +284,15 @@ const PasswordManagerBackgroundPrompts = {
         // service returns names, usernames and addresses only, never a secret.
         async function search(request, sender) {
             const pending = readyPrompt(request, sender);
-            const query = typeof request.query === "string" ? request.query.trim() : "";
-            if (query.length < 2 || query.length > 256) return { success: true, items: [] };
-            const response = await nativeRequest("searchItems", { query, logins: true });
-            if (!response?.success) throw new Error(response?.error || "Search failed");
+            const result = await vaultItems.search(nativeRequest, request.query, { logins: true, limit: 20 });
+            if (!result) return { success: true, items: [] };
             // IDs and revisions are only meaningful in the session this prompt reviewed.
-            if (response.sessionId !== undefined && response.sessionId !== pending.sessionId)
+            if (result.sessionId !== undefined && result.sessionId !== pending.sessionId)
                 throw new Error("The vault was locked or switched; sign in on the page again to save");
-            const items = (Array.isArray(response.data?.items) ? response.data.items : [])
-                .filter(item => Number.isSafeInteger(item?.id) && item.id > 0 && (item.kind ?? "login") === "login")
-                .slice(0, 20);
-            pending.searchResults = new Map(items.map(item => [item.id, item]));
+            pending.searchResults = new Map(result.items.map(item => [item.id, item]));
             return {
                 success: true,
-                items: items.map(item => ({
-                    id: item.id,
-                    name: String(item.name || ""),
-                    username: String(item.username || ""),
-                    site: String(item.urls?.[0] || ""),
-                })),
+                items: result.items.map(({ id, name, username, site }) => ({ id, name, username, site })),
             };
         }
 
