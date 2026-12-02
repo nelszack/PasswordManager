@@ -941,7 +941,7 @@ abstract class ManagementActivity : VaultActivity() {
                         when (key) {
                             "weak" -> "Weak passwords"
                             "reused" -> "Reused passwords"
-                            "duplicates" -> "Duplicate logins"
+                            "duplicates" -> "Duplicate accounts"
                             "stale" -> "Old passwords"
                             "missing_totp" -> "No one-time code set up"
                             "breached" -> "Found in known breaches"

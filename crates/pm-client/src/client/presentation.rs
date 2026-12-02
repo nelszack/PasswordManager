@@ -169,13 +169,14 @@ pub fn render(style: Style, payload: &ResponsePayload) -> String {
 pub fn audit(style: Style, findings: &crate::vault::AuditReport) -> String {
     use std::fmt::Write;
     if findings.total == 0 {
-        return "No login items to assess. Add or import a login before checking vault health.\n"
+        return "No passwords to assess. Add or import a login, API secret or Wi-Fi \
+                network before checking vault health.\n"
             .into();
     }
     fn plural(count: usize, one: &str, many: &str) -> String {
         format!("{count} {}", if count == 1 { one } else { many })
     }
-    // One row per login, with ID, name and username in aligned columns across
+    // One row per item, with ID, name and username in aligned columns across
     // the whole report, so every section reads as the same table.
     let everyone: Vec<&crate::vault::AuditLabel> = findings
         .weak
@@ -227,7 +228,7 @@ pub fn audit(style: Style, findings: &crate::vault::AuditReport) -> String {
         findings.score,
         dot(style),
         findings.healthy,
-        plural(findings.total, "login", "logins"),
+        plural(findings.total, "password", "passwords"),
     );
     let mut section = |title: String, lines: Vec<String>| {
         if !lines.is_empty() {
@@ -250,7 +251,7 @@ pub fn audit(style: Style, findings: &crate::vault::AuditReport) -> String {
     );
     section(
         format!(
-            "Duplicate logins ({})",
+            "Duplicate accounts ({})",
             plural(findings.duplicates.len(), "group", "groups")
         ),
         groups(&findings.duplicates),
@@ -293,7 +294,7 @@ pub fn audit(style: Style, findings: &crate::vault::AuditReport) -> String {
             report,
             "\nBreach checks incomplete: {} of {} checked.\n",
             findings.total - findings.unchecked.len(),
-            plural(findings.total, "login", "logins")
+            plural(findings.total, "password", "passwords")
         );
         for entry in &findings.unchecked {
             let _ = writeln!(report, "  Not checked: {}", label(entry));

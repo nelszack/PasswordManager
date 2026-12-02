@@ -84,6 +84,29 @@ internal object AutofillSuggestions {
         return authenticated(context, request, form.ids, index, pending, title, subtitle)
     }
 
+    /**
+     * On sign-up and change-password forms: fills every new-password field (new and confirm) with
+     * one strong password, as the browser extension's in-page generator does.
+     */
+    fun generatedSuggestion(
+        context: Context,
+        request: FillRequest,
+        form: LoginForm,
+        index: Int,
+    ): Dataset =
+        authenticated(
+            context,
+            request,
+            form.newPasswords.toTypedArray(),
+            index,
+            Forms.pending(context, "generate"),
+            GENERATED_TITLE,
+            "Password Manager",
+        )
+
+    const val GENERATED_TITLE = "Use a strong password"
+    const val GENERATED_NOTICE = "Strong password filled. You’ll be asked to save it after signing up."
+
     /** One suggestion that opens the card or identity chooser; it carries no values. */
     fun typedSuggestion(context: Context, request: FillRequest, form: TypedForm): Dataset {
         val pending = Forms.pending(context, "typed")

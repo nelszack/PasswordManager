@@ -98,9 +98,25 @@ impl App {
             } else {
                 None
             };
+            let creation = if action == workflows::Action::NewVault {
+                self.connection.creation.take()
+            } else {
+                None
+            };
             self.clear_vault();
             if let Some(filename) = &restored {
                 self.connection.vault = Some(filename.clone());
+            }
+            // Name the created vault and open it, as onboarding does.
+            if let (Some(id), Some(creation)) = (restored.clone(), creation) {
+                self.workspace.credentials.vault_name.clear();
+                self.workspace.receive(payload);
+                self.notice = "Opening your new vault…".into();
+                let client = self.connection.client.clone();
+                let timeout = self.conf.unlock.timeout;
+                return self.launch(Job::Unlock, move || {
+                    super::backend::open_created(&client, id, creation.name, creation.key, timeout)
+                });
             }
             // A created vault is named by the reply; an import into a new
             // vault is found as the one vault that appeared.

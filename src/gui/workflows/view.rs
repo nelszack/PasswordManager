@@ -916,6 +916,19 @@ fn security_form<'a>(
             .placeholder("Vault operation")
             .padding(10),
         )
+        .push(
+            if state.credentials.vault_operation == VaultOperation::Create {
+                field(
+                    "Vault name",
+                    &state.credentials.vault_name,
+                    Field::VaultName,
+                    false,
+                    enabled,
+                )
+            } else {
+                column![].into()
+            },
+        )
         .push(credentials(
             state,
             state.credentials.vault_operation != VaultOperation::Delete,
@@ -1425,7 +1438,7 @@ fn audit_rows(
     .chain(
         [
             ("Reused passwords", &report.reused),
-            ("Duplicate logins", &report.duplicates),
+            ("Duplicate accounts", &report.duplicates),
         ]
         .into_iter()
         .flat_map(|(title, groups)| {
@@ -1681,14 +1694,16 @@ pub(super) fn report(payload: &ResponsePayload) -> String {
 pub(super) fn audit_summary(report: &password_manager::vault::AuditReport) -> (String, String) {
     if report.total == 0 {
         (
-            "No login items to assess".into(),
-            "Vault health checks login passwords. Add a login item to get an assessment.".into(),
+            "No passwords to assess".into(),
+            "Vault health checks the passwords of logins, API secrets and Wi-Fi networks. \
+             Add one to get an assessment."
+                .into(),
         )
     } else {
         (
             format!("Vault health · {}/100", report.score),
             format!(
-                "{} of {} login items have no detected issues.",
+                "{} of {} passwords have no detected issues.",
                 report.healthy, report.total
             ),
         )

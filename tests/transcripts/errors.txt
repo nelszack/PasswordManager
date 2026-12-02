@@ -29,7 +29,7 @@ $ pm operation --id not-an-operation
 Operation not-an-operation: Unknown. The server has no retained outcome. Inspect the vault; do not assume the change failed.
 $ pm audit
 ? 0
-No login items to assess. Add or import a login before checking vault health.
+No passwords to assess. Add or import a login, API secret or Wi-Fi network before checking vault health.
 $ pm frobnicate
 ? 2
 ! error: unrecognized subcommand 'frobnicate'

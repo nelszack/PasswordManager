@@ -58,6 +58,9 @@ class AutofillFieldCorpusTest {
             // Native apps: resource ID entry, hint and android:autofillHints.
             case("app email field", email, LoginRole.USERNAME, "et_email", "Email address"),
             case("app username hint only", text, LoginRole.USERNAME, "username"),
+            // androidx HintConstants.AUTOFILL_HINT_NEW_PASSWORD on sign-up and confirm fields.
+            case("app new password hint", password, LoginRole.NEW_PASSWORD, "Choose a password", "newPassword"),
+            case("app confirm new password", password, LoginRole.NEW_PASSWORD, "Confirm password", "newPassword"),
             case("app password field", password, LoginRole.PASSWORD, "et_password", "Password"),
             case("app numeric PIN", numberPassword, LoginRole.PASSWORD, "pin_entry", "PIN"),
             case("app SMS one-time password", number, LoginRole.CODE, "sms_otp", "Code we texted you"),

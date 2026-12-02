@@ -132,7 +132,7 @@ pub fn open_created(
     client: &AuthenticatedClient,
     id: String,
     name: String,
-    password: SecretString,
+    key: password_manager::types::PasswordType,
     timeout: u64,
 ) -> Result<Reply, Failure> {
     let names = super::vault_names::Names::save(&super::vault_names::path(), &id, &name).map_err(
@@ -146,7 +146,7 @@ pub fn open_created(
         client,
         RequestEnvelope::new(password_manager::types::ServerCommand::Unlock(
             password_manager::types::UnlockInfo {
-                key: password_manager::types::PasswordType::Password(password.expose_owned()),
+                key,
                 timeout,
                 vault_file: Some(id),
             },

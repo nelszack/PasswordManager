@@ -200,6 +200,7 @@ pub enum Field {
     ExtensionId,
     OperationId,
     Tags,
+    VaultName,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Toggle {
@@ -509,6 +510,7 @@ impl State {
                     Field::Tags => &mut self.search.tags,
                     Field::ExtensionId => &mut self.browser.extension_id,
                     Field::OperationId => &mut self.utilities.operation_id,
+                    Field::VaultName => &mut self.credentials.vault_name,
                     _ => unreachable!(),
                 } = value.expose_owned()
             }
@@ -1082,14 +1084,20 @@ impl State {
     ) -> Result<ServerCommand, String> {
         Ok(match action {
             Action::Rekey | Action::NewVault => {
+                if action == Action::NewVault {
+                    // Created, named and opened in one flow, like onboarding.
+                    password_manager::vault_names::validate_name(&self.credentials.vault_name)?;
+                }
                 *confirmation = Some(if action == Action::Rekey {
                     "Re-encrypt the unlocked vault with these new credentials? Keep a verified \
                          backup of the current vault and retain existing external keys."
                         .into()
                 } else {
-                    "Create a new vault using these credentials? A new key path must be outside \
-                         application data and must not already exist."
-                        .into()
+                    format!(
+                        "Create \u{201c}{}\u{201d} using these credentials and open it? A new key \
+                         path must be outside application data and must not already exist.",
+                        self.credentials.vault_name.trim()
+                    )
                 });
                 let credentials = self.credentials.value(true)?;
                 if action == Action::Rekey {
@@ -1734,6 +1742,19 @@ impl App {
                 | Action::NewVault
                 | Action::DeleteVault
         ) {
+            if prepared.action == Action::NewVault {
+                // Kept until the server names the file, then used to name and
+                // open exactly that vault (see the workflow completion).
+                self.connection.creation =
+                    self.workspace
+                        .credentials
+                        .value(true)
+                        .ok()
+                        .map(|key| super::Creation {
+                            key,
+                            name: self.workspace.credentials.vault_name.trim().to_owned(),
+                        });
+            }
             self.workspace.clear_inputs();
         }
         let context = match (

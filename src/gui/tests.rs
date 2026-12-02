@@ -2495,3 +2495,62 @@ fn search_preserves_unicode_boundaries_and_refreshes_normalized_text() {
     app.query = "changed".into();
     assert_eq!(*app.matching_items(), vec![0]);
 }
+
+#[test]
+fn tools_new_vault_is_named_and_opened_like_onboarding() {
+    use workflows::{Action, Event, VaultOperation};
+    let mut app = app();
+    app.connection.running = true;
+    let credentials = &mut app.workspace.credentials;
+    credentials.vault_operation = VaultOperation::Create;
+    credentials.password = "cobalt-raindrop-otter-galaxy-742".into();
+    credentials.confirmation = credentials.password.clone();
+    assert_eq!(
+        app.workspace
+            .prepare(Action::NewVault, &app)
+            .err()
+            .as_deref(),
+        Some("Choose a vault name with 1–80 characters and no line breaks.")
+    );
+    app.workspace.credentials.vault_name = " Travel ".into();
+    let _ = app.update(Message::Workflow(Event::Run(Action::NewVault)));
+    assert!(app.workspace.prepared.is_some(), "creating asks first");
+    let _ = app.update(Message::Workflow(Event::Confirm));
+    assert!(app.workspace.credentials.password.is_empty());
+    assert_eq!(app.connection.creation.as_ref().unwrap().name, "Travel");
+    let _ = app.update(Message::Finished(
+        app.serial,
+        Job::Workflow(Action::NewVault),
+        Arc::new(Ok(reply(
+            ResponsePayload::Vault(password_manager::protocol::VaultReference {
+                vault_file: "travel.enc".into(),
+            }),
+            None,
+        ))),
+    ));
+    // The vault the server named is saved under its name and unlocked.
+    assert_eq!(app.connection.vault.as_deref(), Some("travel.enc"));
+    assert!(app.connection.creation.is_none());
+    assert!(app.workspace.credentials.vault_name.is_empty());
+    assert_eq!(app.notice, "Opening your new vault…");
+    assert!(app.busy());
+}
+
+#[test]
+fn a_failed_tools_vault_creation_forgets_its_credentials() {
+    use workflows::Action;
+    let mut app = app();
+    app.connection.running = true;
+    app.connection.creation = Some(Creation {
+        key: password_manager::types::PasswordType::Password("synthetic".into()),
+        name: "Travel".into(),
+    });
+    let mut response = RpcResponse::success(ResponsePayload::Message(String::new()));
+    response.code = ResponseCode::Failure as i32;
+    let _ = app.update(Message::Finished(
+        app.serial,
+        Job::Workflow(Action::NewVault),
+        Arc::new(Ok(server_reply(response))),
+    ));
+    assert!(app.connection.creation.is_none());
+}

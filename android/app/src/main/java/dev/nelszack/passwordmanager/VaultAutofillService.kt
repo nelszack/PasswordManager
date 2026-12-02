@@ -379,6 +379,7 @@ class VaultAutofillService : AutofillService() {
                         Vault.json("status").getBoolean("unlocked")
                 val builder = FillResponse.Builder()
                 val entries = if (reusable && form.ids.isNotEmpty()) AutofillSuggestions.entries(form) else null
+                var suggestions = 0
                 if (form.ids.isEmpty()) {
                     // A password-only signup can still request Android's save prompt.
                 } else if (entries == null || entries.length() == 0) {
@@ -397,6 +398,7 @@ class VaultAutofillService : AutofillService() {
                             "Password Manager",
                         )
                     )
+                    suggestions = 1
                 } else {
                     val capacity =
                         if (android.os.Build.VERSION.SDK_INT >= 30)
@@ -438,7 +440,12 @@ class VaultAutofillService : AutofillService() {
                                 "Password Manager",
                             )
                         )
+                    suggestions = count + (if (more) 1 else 0)
                 }
+                if (form.newPasswords.isNotEmpty())
+                    builder.addDataset(
+                        AutofillSuggestions.generatedSuggestion(this, request, form, suggestions)
+                    )
                 form.savePassword?.let { password ->
                     builder.setSaveInfo(
                         SaveInfo.Builder(SaveInfo.SAVE_DATA_TYPE_PASSWORD, arrayOf(password))

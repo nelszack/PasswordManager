@@ -51,7 +51,11 @@ class FillActivity : VaultActivity() {
     }
 
     override fun showFailure(error: Throwable) {
-        if (window.decorView.alpha == 0f) {
+        if (window.decorView.alpha == 0f && intent.getStringExtra("mode") == "generate") {
+            showSheet()
+            page("Strong password")
+            button("Cancel") { finish() }
+        } else if (window.decorView.alpha == 0f) {
             showSheet()
             page("Autofill")
             button("Choose account") {
@@ -66,7 +70,8 @@ class FillActivity : VaultActivity() {
     private var completedScope: AutofillScope? = null
 
     override fun retainVaultOnStop(): Boolean =
-        isFinishing && completedScope?.let(Vault.autofillSession::allows) == true
+        isFinishing &&
+            (generated || completedScope?.let(Vault.autofillSession::allows) == true)
 
     override fun delayLockOnLeave(): Boolean = false
 
@@ -82,9 +87,47 @@ class FillActivity : VaultActivity() {
         when (intent.getStringExtra("mode")) {
             "save" -> unlock({ save() }, fresh = true)
             "typed" -> prepareTyped()
+            "generate" -> fillGenerated()
             else -> prepareFill()
         }
     }
+
+    /**
+     * Fills every new-password field with one password from the saved generator settings, like
+     * the extension's in-page generator. It needs no unlock and reads nothing from the vault;
+     * Android's save prompt offers to keep the password once the form is submitted.
+     */
+    private fun fillGenerated() {
+        val structure =
+            intent.getParcelableExtra<AssistStructure>(AutofillManager.EXTRA_ASSIST_STRUCTURE)
+                ?: return finish()
+        window.decorView.alpha = 0f
+        window.attributes = window.attributes.apply { dimAmount = 0f }
+        task({
+            val form = Forms.read(this, structure) ?: error("Unsupported login form")
+            check(form.newPasswords.isNotEmpty()) { "This form has no new-password field" }
+            form to Vault.json("generate").getString("password")
+        }) { (form, password) ->
+            val dataset =
+                Dataset.Builder(Forms.presentation(this, AutofillSuggestions.GENERATED_TITLE))
+            form.newPasswords.forEach { dataset.setValue(it, AutofillValue.forText(password)) }
+            generated = true
+            android.widget.Toast.makeText(
+                    applicationContext,
+                    AutofillSuggestions.GENERATED_NOTICE,
+                    android.widget.Toast.LENGTH_LONG,
+                )
+                .show()
+            setResult(
+                RESULT_OK,
+                Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, dataset.build()),
+            )
+            finish()
+        }
+    }
+
+    /** Generating used no vault data, so finishing it leaves the vault as it was. */
+    private var generated = false
 
     /** Cards and identities: the person always chooses the item in this sheet. */
     private fun prepareTyped() {

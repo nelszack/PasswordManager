@@ -500,7 +500,9 @@ pub enum CliCommands {
     },
     /// Permanently erase one or all trashed items.
     Purge(PurgeArgs),
-    /// Report weak, reused, duplicate, stale, breached, or under-protected logins.
+    /// Report weak, reused, duplicate, stale, breached, or under-protected passwords.
+    ///
+    /// Checks logins, API secrets and Wi-Fi passwords; payment cards are not scored.
     #[command(
         after_help = "Examples:\n  pm audit\n  pm audit --stale-days 180 --require-totp\n  pm \
                       audit --breaches"

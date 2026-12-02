@@ -8,6 +8,32 @@ for reproducible measurements and the [mobile verification record](mobile-implem
 for Android evidence. Mobile build and device checks are separate from the
 desktop/browser benchmark suite.
 
+## Status of the opportunities, 2026-12-02
+
+Checked against the code while consolidating shared logic. Every prioritized
+opportunity below is implemented; the numbered sections keep their original
+findings for reference.
+
+| # | Opportunity | Status | Where |
+|---|---|---|---|
+| 1 | Unchanged vault snapshots during automatic sync | Done: the sync loop waits for session and revision changes | `src/server/cloud.rs` |
+| 2 | Sync-server lock scope during transfers | Done: per-vault locks, uploads stream outside the global lock with reserved quota | `sync-server/main.go` |
+| 3 | Duplicate-suffix searches during import | Done: one next-suffix cursor per name and username | `src/vault/import.rs` |
+| 4 | GUI search results across unrelated updates | Done: matching items and normalized search text are cached and updated per item | `src/gui/presentation.rs` |
+| 5 | Server search filter normalization | Done: queries are normalized once per request | `src/vault/query.rs` |
+| 6 | Password-strength scores within a session | Done: scores are cached per item and reset when its password changes | `src/vault/audit.rs` |
+| 7 | Two browser test workers | Done: two workers, still without full parallelism | `playwright.config.cjs` |
+| 8 | Debug-symbol and linking overhead | Done: line-tables-only debug info; hot crypto crates optimized | `Cargo.toml` |
+| 9 | Vendor test invocations | Done: desktop vendor crates share one `cargo test` | `scripts/validate.cjs` |
+| 10 | Documented fast path for targeted tests | Done | [development guide](development.md) |
+| 11 | HTTP connection pools for sync | Done: one pooled client, tokens reread per request | `src/cloud.rs` |
+| 12 | Ordered persistence overlay | Done: live and staged items are merged while serializing | `src/vault/persistence.rs` |
+
+Of the secondary opportunities, retained-storage accounting (`used` and
+`reserved` bytes in the sync server) and the parsed-site cache for browser
+matching are done. Extension mutation scanning and GUI status-poll directory
+listing remain unmeasured and unchanged.
+
 ## Follow-up implementation, 2026-11-14
 
 The current pass removes repeated extension discovery/layout work, caches idle

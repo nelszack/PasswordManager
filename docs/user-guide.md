@@ -256,7 +256,7 @@ in **Tools**:
 
 | Tools section | Available operations |
 | --- | --- |
-| History, trash & audit | Select an item and restore a saved password revision; restore or permanently purge trash; audit weak, reused, duplicate, stale, breached, or under-protected logins. |
+| History, trash & audit | Select an item and restore a saved password revision; restore or permanently purge trash; audit weak, reused, duplicate, stale, breached, or under-protected passwords of logins, API secrets, and Wi-Fi networks. |
 | Import, export & backups | Preview CSV/JSON/Bitwarden imports, choose conflict handling, import into the current or a new vault, export plaintext CSV or portable JSON, and create/restore complete encrypted backups. |
 | Vault security | Create key-file vaults, rekey, or delete a vault. |
 | Advanced search | Combine text/name/username/URL/notes, type, authenticator, weak/stale, and sorting filters; open a matching item in Vault. |
@@ -471,10 +471,13 @@ uses the app's package and signing certificate.
 Login, new-password and one-time-code fields use the same hint rules as the
 browser extension. Explicit card codes (CVV/CVC or card security code) are never
 filled with a sign-in code, even if the page also labels them as OTP fields.
-On signup and password-change forms, Android can save a manually entered or
-pasted new password; confirmation values must agree. Saved current passwords
-are filled only into current-password fields. Generating and filling a new
-password directly from Android's autofill suggestion is not yet supported.
+On signup and password-change forms, the autofill suggestions include **Use a
+strong password**, which fills the new and confirmation fields with one password
+from your generator settings, as the extension's generator button does. It needs
+no unlock and reads nothing from the vault. Android then offers to save the
+password, or a manually entered or pasted one, when the form is submitted;
+confirmation values must agree. Saved current passwords are filled only into
+current-password fields.
 
 Payment-card and identity forms (checkout, address, and contact forms) offer
 **Fill a saved card** or **Fill a saved identity** when the screen has no login
@@ -939,10 +942,12 @@ pm audit --stale-days 365 --require-totp
 pm audit --breaches
 ```
 
-The audit assigns a health score and checks active logins for weak passwords,
-reused-password groups, and duplicate site/username combinations. Optional
-checks report passwords older than a chosen number of days and accounts without
-TOTP. Reports identify affected entries but never print their passwords.
+The audit assigns a health score and checks the passwords of active logins, API
+secrets, and Wi-Fi networks for weak passwords, reused-password groups, and
+duplicate site/username combinations of the same item type. Payment cards are
+not scored, and API secrets or open networks without a password are skipped.
+Optional checks report passwords older than a chosen number of days and logins
+without TOTP. Reports identify affected entries but never print their passwords.
 
 `--breaches` performs an opt-in Pwned Passwords range check. It sends only the
 first five characters of each password's SHA-1 hash, requests padded responses,

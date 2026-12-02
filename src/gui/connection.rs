@@ -301,7 +301,9 @@ impl App {
                     std::mem::take(&mut self.connection.master).expose_owned(),
                 );
                 self.connection.creation = Some(Creation {
-                    password: std::mem::take(&mut self.connection.confirmation),
+                    key: PasswordType::Password(
+                        std::mem::take(&mut self.connection.confirmation).expose_owned(),
+                    ),
                     name: self.ui.vault_name.trim().to_owned(),
                 });
                 return self.request(Job::Create, ServerCommand::New(key), None);
@@ -383,13 +385,7 @@ impl App {
                         let client = self.connection.client.clone();
                         let timeout = self.conf.unlock.timeout;
                         return self.launch(Job::Unlock, move || {
-                            backend::open_created(
-                                &client,
-                                id,
-                                creation.name,
-                                creation.password,
-                                timeout,
-                            )
+                            backend::open_created(&client, id, creation.name, creation.key, timeout)
                         });
                     }
                     self.connection.creation = None;

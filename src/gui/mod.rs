@@ -418,8 +418,10 @@ impl std::fmt::Debug for Message {
     }
 }
 
+/// A vault being created, named and opened in one flow: the name to save
+/// and the credentials that unlock it once the server reports its file.
 struct Creation {
-    password: SecretString,
+    key: password_manager::types::PasswordType,
     name: String,
 }
 
@@ -1341,6 +1343,9 @@ impl App {
                 if matches!(job, Job::Workflow(_)) {
                     self.stop_tool_watches();
                 }
+                if job == Job::Workflow(workflows::Action::NewVault) {
+                    self.connection.creation = None;
+                }
                 if let Some(id) = error.uncertain_operation {
                     self.recovery = Recovery::AwaitingOutcome(id);
 
@@ -1660,7 +1665,10 @@ impl App {
             if job == Job::SavedList {
                 self.ui.saved_item = None;
             }
-            if matches!(job, Job::Create | Job::Unlock) {
+            if matches!(
+                job,
+                Job::Create | Job::Unlock | Job::Workflow(workflows::Action::NewVault)
+            ) {
                 self.connection.creation = None;
             }
             self.report_error(response.error_message());
@@ -1866,7 +1874,7 @@ impl App {
                                     &client,
                                     id,
                                     creation.name,
-                                    creation.password,
+                                    creation.key,
                                     timeout,
                                 )
                             });

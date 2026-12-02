@@ -86,6 +86,7 @@ fn queued_current_vault_actions_cannot_dispatch_without_an_unlock_session() {
     app.workspace.files.path = absolute("synthetic-transfer.json").unwrap();
     app.workspace.credentials.password = "synthetic fixture password".into();
     app.workspace.credentials.confirmation = app.workspace.credentials.password.clone();
+    app.workspace.credentials.vault_name = "Synthetic vault".into();
     for action in [
         Action::History,
         Action::Trash,
@@ -1381,7 +1382,7 @@ fn empty_health_assessment_has_no_numeric_score() {
         breach_error: None,
     };
     let rendered = view::report(&ResponsePayload::Audit(assessment.clone()));
-    assert!(rendered.contains("No login items to assess"));
+    assert!(rendered.contains("No passwords to assess"));
     assert!(!rendered.contains("100") && !rendered.contains("0 of 0"));
     assessment.total = 2;
     assessment.healthy = 1;

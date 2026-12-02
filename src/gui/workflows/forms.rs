@@ -32,6 +32,8 @@ pub struct CredentialsForm {
     pub confirmation: SecretString,
     pub use_key: bool,
     pub keep_key: bool,
+    /// The name a new vault is saved under before it opens.
+    pub vault_name: String,
 }
 impl Default for CredentialsForm {
     fn default() -> Self {
@@ -42,6 +44,7 @@ impl Default for CredentialsForm {
             confirmation: SecretString::default(),
             use_key: false,
             keep_key: true,
+            vault_name: String::new(),
         }
     }
 }

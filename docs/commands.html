@@ -367,7 +367,9 @@ Preserves browser manifests and approved extension IDs. On Windows, fully close 
     </section>
     <section class="command" id="pm-audit">
       <h2><code>pm audit</code></h2>
-      <p>Report weak, reused, duplicate, stale, breached, or under-protected logins</p>
+      <p>Report weak, reused, duplicate, stale, breached, or under-protected passwords.
+
+Checks logins, API secrets and Wi-Fi passwords; payment cards are not scored.</p>
       <pre><code>Usage: pm audit [OPTIONS]</code></pre>
       <dl class="flags">
         <dt><code>--stale-days &lt;DAYS&gt;</code></dt><dd>Report passwords at least this many days old</dd>
