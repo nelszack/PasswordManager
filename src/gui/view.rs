@@ -3064,7 +3064,7 @@ fn cloud_settings(app: &App) -> Element<'_, Message> {
             text("1. Connect to your server").size(18),
             label("Server URL"),
             text_input(
-                "https://server.your-tailnet.ts.net:8443",
+                "https://sync.example.com:8443",
                 &app.settings.sync_server,
             )
             .accessibility_label("Sync server URL")

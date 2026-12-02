@@ -297,7 +297,7 @@ fn search_cases() -> [(&'static str, SearchFilter); 7] {
 /// Search-only workloads keep unrelated strength scoring and disk I/O out of
 /// this experiment. Each call still runs the real management-list path.
 #[test]
-#[ignore = "opt-in SIMD experiment; see docs/experiments/simd-search.md"]
+#[ignore = "opt-in SIMD experiment; see docs/development.md#performance-benchmarks"]
 fn simd_search_benchmarks() {
     let config = Config::read();
     for &size in &config.sizes {
@@ -393,7 +393,7 @@ fn simd_search_benchmarks() {
 /// Alternate the original and candidate on the same allocations. The reference
 /// is test-only; no runtime benchmark switch is shipped in the application.
 #[test]
-#[ignore = "opt-in paired SIMD experiment; see docs/experiments/simd-search.md"]
+#[ignore = "opt-in paired SIMD experiment; see docs/development.md#performance-benchmarks"]
 fn simd_search_paired_benchmarks() {
     let config = Config::read();
     for &size in &config.sizes {
@@ -456,7 +456,7 @@ fn simd_search_paired_benchmarks() {
 /// Compare against SIMD search from 001c0eb on the same allocations. The reference
 /// is test-only; no runtime benchmark switch is shipped in the application.
 #[test]
-#[ignore = "opt-in paired SIMD experiment; see docs/experiments/simd-search.md"]
+#[ignore = "opt-in paired SIMD experiment; see docs/development.md#performance-benchmarks"]
 fn notes_search_paired_benchmarks() {
     let config = Config::read();
     for &size in &config.sizes {

@@ -75,7 +75,9 @@ The list's tag picker and **Favorites only** checkbox narrow the items shown.
 Open **Custom fields & advanced options** and enable **Edit as a multiline secret** when entering private keys or other multiline values;
 that editor displays the text while editing. The desktop creation form accepts a
 friendly vault name and opens the new vault using the password just entered.
-CLI-created vaults still remain locked. If another client creates a vault at
+**Tools → Vault security → Create vault** does the same with a password or a new
+key file, and `pm new` names and opens its vault unless you pass `--locked`.
+If another client creates a vault at
 the same time and the new file cannot be identified unambiguously, select and
 unlock it explicitly. Moving an item to trash requires confirmation; the feedback
 bar offers **Undo deletion** until you navigate elsewhere. **Tools → Deleted
@@ -258,7 +260,7 @@ in **Tools**:
 | --- | --- |
 | History, trash & audit | Select an item and restore a saved password revision; restore or permanently purge trash; audit weak, reused, duplicate, stale, breached, or under-protected passwords of logins, API secrets, and Wi-Fi networks. |
 | Import, export & backups | Preview CSV/JSON/Bitwarden imports, choose conflict handling, import into the current or a new vault, export plaintext CSV or portable JSON, and create/restore complete encrypted backups. |
-| Vault security | Create key-file vaults, rekey, or delete a vault. |
+| Vault security | Create a named vault with a password or key file and open it, rekey, or delete a vault. |
 | Advanced search | Combine text/name/username/URL/notes, type, authenticator, weak/stale, and sorting filters; open a matching item in Vault. |
 | Browser integration | Register or update the native browser bridge and install the Linux application-menu shortcut. |
 | CLI utilities | Check any reported operation ID without retrying it; save Bash, Elvish, Fish, PowerShell, or Zsh completions to a new file. |
@@ -374,7 +376,7 @@ still needs to be stopped with `pm kill` before rebuilding that executable.
 ## Android app
 
 The native Android app manages its own encrypted local vault using the shared
-Rust core. It works without a running desktop. Install or update the private APK
+Rust core. It works without a running desktop. Build, install, or update the APK
 using the [Android build and installation guide](../android/README.md). Updates
 must use the same signing key; install over the existing app to retain its data.
 Android 9+ on ARM64/x86_64 supports the app and password autofill. Android 14+ is
@@ -1380,8 +1382,10 @@ Import files are limited to 128 MiB and 100,000 items.
 history, resetting its password age. `keep-both` adds a new stable ID and appends
 an `(imported)` suffix.
 
-The format is detected from the input content; exports use a versioned portable
-JSON envelope when the path ends in `.json`, otherwise CSV. Portable JSON
+The import format is detected from the input content. Exports choose their format
+from the file name: `.json` writes a versioned portable JSON envelope and `.csv`
+writes CSV; any other name is refused. `--format` must agree with the name, and
+the desktop's format picker rewrites the extension to match. Portable JSON
 preserves active item types, additional URLs, custom fields, password-age
 metadata, password history (bounded by the configured limit), and TOTP
 configurations. Imported IDs are always remapped to safe local IDs. Supported inputs also include Chrome/Chromium

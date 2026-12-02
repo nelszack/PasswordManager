@@ -1,6 +1,6 @@
 # Contributor guide
 
-[Back to README](../README.md) · [User guide](user-guide.md) · [Architecture review](architecture-review.md)
+[Back to README](../README.md) · [User guide](user-guide.md) · [Documentation index](README.md)
 
 - [Architecture](#architecture)
 - [Testing and coverage](#testing)
@@ -47,8 +47,8 @@
 - `docs/commands.template.html` - Static layout used by the command-reference generator
 - `extension/` - Browser extension (Chrome/Chromium, plus a generated Firefox build from `scripts/package_extension.cjs --browser firefox`); `ui_transport.js` shares window messaging and reports failures without retrying mutations
 
-See the [architecture review](architecture-review.md) for the reasoning behind
-the domain, protocol, and session refactor.
+[Simplified boundaries](#simplified-boundaries) summarizes how the domain,
+protocol, and session layers divide responsibilities.
 
 For cloud-sync changes, run `go test -race ./...` and `go vet ./...` in
 `sync-server/`. After building `pm`, run `python3 scripts/test_cloud_sync.py`
@@ -281,8 +281,9 @@ maintained registry dependencies checked by the dependency audit.
 On Linux with Orca, GTK3, PyGObject, AT-SPI, and DBus installed, run
 `python scripts/test_gui_accessibility.py` after building. The smoke check uses
 private profiles and buses, a GTK reference control, and the real desktop app.
-It checks named controls, a button action, protected input focus, and, on Hyprland
-with `wtype`, typing and Tab navigation. `--output DIR` retains diagnostic
+It checks named controls, a button action, protected input focus, and, on Wayland
+with `wtype`, typing and Tab navigation (the script finds the focused window
+through `hyprctl`, so this part currently needs Hyprland). `--output DIR` retains diagnostic
 evidence; `--orca-runtime DIR` accepts an extracted user-local Orca installation.
 For repeatable native X11 checks without desktop focus changes, supply
 `--xvfb /path/to/Xvfb`; this also needs `xdotool`. The extended check requires
@@ -474,7 +475,7 @@ alone only packages existing `jniLibs` and does not rebuild Rust:
 
 ```bash
 python3 scripts/build_android.py
-# Physical ARM64 phone only:
+# Build only the ABI your device uses (most phones are arm64-v8a):
 python3 scripts/build_android.py --abi arm64-v8a
 ```
 
@@ -776,6 +777,19 @@ query counts and control counts help identify skipped work or lost detection.
 The largest fixture deliberately exceeds the observer snapshot cache capacity;
 attribute-only updates can therefore expose cache churn rather than always giving
 cache hits. These workloads do not measure the entire browser extension or native desktop UI.
+
+Ignored Rust tests in `src/vault/benchmarks.rs` hold narrower opt-in comparisons
+(search strategies, list pipelines, cursors and bulk edits). Run one by name with
+release optimizations; `PM_BENCH_OUTPUT` appends JSON lines, so use a fresh file:
+
+```bash
+PM_BENCH_SIZES=100,1000,10000 PM_BENCH_SAMPLES=15 PM_BENCH_SAMPLE_MS=20 \
+PM_BENCH_OUTPUT=test-results/simd-search.jsonl \
+cargo test --locked --release --no-default-features --lib \
+  simd_search_benchmarks -- --ignored --nocapture --test-threads=1
+```
+
+Compare results only from the same machine and toolchain.
 
 Concurrent sync commits have a separate opt-in Go benchmark:
 

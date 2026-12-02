@@ -1,4 +1,5 @@
-// pm-sync stores opaque encrypted vault snapshots. Run behind Tailscale Serve.
+// pm-sync stores opaque encrypted vault snapshots. Run it behind an HTTPS reverse
+// proxy, such as Caddy, nginx or Tailscale Serve.
 package main
 
 import (

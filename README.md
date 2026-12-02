@@ -9,8 +9,9 @@ XChaCha20-Poly1305 encryption.
 - Store logins, secure notes, payment cards, identities, Wi-Fi credentials,
   software licenses, SSH keys, and API secrets, with multiple URLs and custom fields;
   organize them with tags and favorites, and attach small encrypted files.
-- Generate passwords or passphrases; search, filter, and audit for weak, reused,
-  duplicate, stale, or breached passwords and missing authenticators.
+- Generate passwords or passphrases; search, filter, and audit logins, API
+  secrets, and Wi-Fi passwords for weak, reused, duplicate, stale, or breached
+  passwords and missing authenticators.
 - Use TOTP/HOTP codes and experimental Duo passcode and manual Push enrollment.
 - Serve Ed25519 SSH keys to `ssh` and `git` through a built-in SSH agent
   (Linux and macOS, opt-in).
@@ -27,14 +28,14 @@ XChaCha20-Poly1305 encryption.
 [Contributor guide](docs/development.md) · [Security policy](SECURITY.md) ·
 [All documentation](docs/README.md)
 
-Android development: [private APK build and setup](android/README.md) ·
-[mobile/passkey implementation and device acceptance checklist](docs/mobile-implementation.md).
-Android supports 64-bit Android 9+ with Vault/Tools/Settings navigation, live
+Android: [build and setup](android/README.md) ·
+[implementation status and device checks](docs/mobile-implementation.md).
+The app supports 64-bit Android 9+ with Vault/Tools/Settings navigation, live
 search, typed editing, recovery tools, encrypted sync, optional fingerprint
-unlock, and native password/TOTP/card/identity autofill. Its passkey provider requires Android
-14+. Install privately by APK; no store publication is needed. iPhone support
-remains planned. See the checklist for implemented features and remaining device
-acceptance checks.
+unlock, native password/TOTP/card/identity autofill, and strong-password
+suggestions on sign-up forms. Its passkey provider requires Android 14+. You
+build the APK yourself and install it by USB/ADB or the package installer; it is
+not published to an app store. iPhone support is planned.
 
 ## Installation
 
@@ -156,8 +157,9 @@ custom fields, history, rekeying, authenticators, Duo Push, and scripted JSON ou
 Optional self-hosted sync stores encrypted vault snapshots on a small Go server
 and supports downloading existing vaults onto a new device. Install the server
 separately, issue a credential per device, and connect with
-`pm sync connect https://SERVER --token-file TOKEN_FILE`. Then run
-`pm sync enable` for an unlocked vault. See the
+`pm sync connect https://SERVER --token-file TOKEN_FILE`. Sync is opt-in for
+each vault on every client: run `pm sync enable` for an unlocked vault (or turn
+it on in the desktop or Android sync settings). See the
 [cloud sync setup and current limitations](docs/cloud-sync.md).
 
 ## Browser extension
@@ -202,7 +204,7 @@ pm config --length 24 --clipboard-timeout 30 --unlock-timeout 15m
 pm config --password-history-limit 20 --trash-retention-days 30
 ```
 
-Defaults include a 12-character generated password, 15-second clipboard cleanup,
+Defaults include a 20-character generated password, 15-second clipboard cleanup,
 15-minute inactivity lock, ten password revisions, no trash expiration, and
 loopback server port `7878`. Restart the server after changing recovery settings (the desktop app offers **Restart service now** under Settings).
 Use `pm config --reset` to restore defaults.
