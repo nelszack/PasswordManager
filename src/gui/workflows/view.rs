@@ -259,12 +259,9 @@ fn duo_requests<'a>(state: &'a State, app: &'a App) -> Column<'a, AppMessage> {
         form = form
             .push(text("Refresh paused while you review. Fetch requests to check again.").size(14));
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let now = password_manager::clock::unix_seconds();
     for (index, request) in requests.iter().enumerate() {
-        let current = request.expires_at > now;
+        let current = request.is_current(now);
         let mut card = column![
             text(&request.application).size(18),
             text(format!(
@@ -272,7 +269,7 @@ fn duo_requests<'a>(state: &'a State, app: &'a App) -> Column<'a, AppMessage> {
                 request.username,
                 request.location,
                 request.summary,
-                expiry(request.expires_at)
+                password_manager::client::presentation::unix_timestamp(request.expires_at)
             )),
             text(request.unsupported.as_deref().unwrap_or(if current {
                 "Review this request before responding."
@@ -849,11 +846,19 @@ fn files_form<'a>(
         FileOperation::Export => form
             .push(
                 text(
-                    "Exports plaintext secrets. Use .json to preserve rich metadata; \
-                     other extensions produce CSV. Prefer an encrypted backup for \
-                     safekeeping.",
+                    "Exports plaintext secrets. Portable JSON keeps every detail; CSV is for \
+                     other password managers. Prefer an encrypted backup for safekeeping.",
                 )
                 .size(14),
+            )
+            .push(
+                pick_list(
+                    password_manager::types::ExportFormat::ALL,
+                    Some(state.files.export_format),
+                    |value| event(Event::ExportFormat(value)),
+                )
+                .placeholder("Export format")
+                .padding(10),
             )
             .push(toggle(
                 "Replace an existing export file",
@@ -1223,7 +1228,7 @@ fn results<'a>(state: &'a State, app: &'a App) -> Element<'a, AppMessage> {
                         text(format!(
                             "Revision {} · {}",
                             index + 1,
-                            crate::gui::presentation::display_date(changed)
+                            password_manager::client::presentation::timestamp(changed)
                         ))
                         .width(Fill),
                         action(
@@ -1600,8 +1605,9 @@ pub(super) fn report(payload: &ResponsePayload) -> String {
                 .unwrap_or_default()
         ),
         ResponsePayload::Message(message) => message.clone(),
+        // Restoring a backup and creating a vault both name the new file.
         ResponsePayload::Vault(reference) => format!(
-            "Restored vault: {}\nUnlock it using the backup password or key.",
+            "Vault file: {}\nIt is selected on the Vault tab; unlock it with its password or key.",
             reference.vault_file
         ),
         ResponsePayload::ImportReport(report) => format!(
@@ -1689,24 +1695,11 @@ pub(super) fn audit_summary(report: &password_manager::vault::AuditReport) -> (S
     }
 }
 
-fn expiry(seconds: u64) -> String {
-    i64::try_from(seconds)
-        .ok()
-        .and_then(|value| jiff::Timestamp::from_second(value).ok())
-        .map(|value| {
-            value
-                .to_zoned(jiff::tz::TimeZone::system())
-                .strftime("%Y-%m-%d %H:%M:%S %Z")
-                .to_string()
-        })
-        .unwrap_or_else(|| "unknown".into())
-}
-
 pub(super) fn trash_label(entry: &password_manager::vault::TrashSummary) -> String {
     format!(
         "{} · {} · Deleted {}",
         entry.name,
         crate::gui::model::profile(entry.kind).title,
-        crate::gui::presentation::display_date(&entry.deleted)
+        password_manager::client::presentation::timestamp(&entry.deleted)
     )
 }

@@ -115,32 +115,19 @@ class CredentialActivity : VaultActivity() {
             }
             is CreatePasswordRequest -> {
                 task({ CallerIdentity.passwordOrigin(this, provider.callingAppInfo) }) { origin ->
-                    page("Save login")
-                    label("Website or app: $origin\nAccount: ${request.id}")
-                    val name = edit("Login name", origin)
-                    button("Save login") {
-                        val title = name.text.toString()
-                        task({
-                            Vault.command(
-                                VaultCommands.add(
-                                    title,
-                                    request.id,
-                                    request.password,
-                                    listOf(origin),
-                                )
-                            )
-                            Vault.queueSync()
-                        }) {
-                            val result = Intent()
-                            PendingIntentHandler.setCreateCredentialResponse(
-                                result,
-                                CreatePasswordResponse(),
-                            )
-                            setResult(RESULT_OK, result)
-                            finish()
-                        }
+                    LoginSaveReview(this, layout, ::guarded).show(
+                        origin,
+                        request.id,
+                        request.password,
+                    ) {
+                        val result = Intent()
+                        PendingIntentHandler.setCreateCredentialResponse(
+                            result,
+                            CreatePasswordResponse(),
+                        )
+                        setResult(RESULT_OK, result)
+                        finish()
                     }
-                    button("Cancel") { finish() }
                 }
             }
             else -> {

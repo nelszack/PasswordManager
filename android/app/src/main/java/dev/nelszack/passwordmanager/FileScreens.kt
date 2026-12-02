@@ -6,7 +6,7 @@ import org.json.JSONArray
 /** Backups, restores, imports, exports and key files, shown inside a [ManagementActivity]. */
 internal class FileScreens(private val host: ManagementActivity) {
     private fun readFile(uri: Uri): ByteArray =
-        host.contentResolver.openInputStream(uri)?.use { it.readBounded(MAX_TRANSFER) }
+        host.contentResolver.openInputStream(uri)?.use { it.readBounded(Vault.transferLimit) }
             ?: error("Could not open selected file")
 
     /** Sends the file at [uri] as the raw content of [op], wiping the bytes afterwards. */
@@ -25,7 +25,7 @@ internal class FileScreens(private val host: ManagementActivity) {
     private fun writeResult(uri: Uri, op: String, vararg args: Pair<String, Any?>) {
         val reply = Vault.transfer(op, null, *args)
         try {
-            check(reply.size <= MAX_TRANSFER) { "File exceeds the 16 MiB mobile transfer limit" }
+            check(reply.size <= Vault.transferLimit) { "File exceeds the mobile transfer limit" }
             host.contentResolver.openOutputStream(uri, "wt")?.use { reply.writeTo(it) }
                 ?: error("Could not write selected file")
         } finally {
@@ -95,7 +95,7 @@ internal class FileScreens(private val host: ManagementActivity) {
             }
             button("Use existing backup key file") {
                 pickFile { key ->
-                    // The file picker locks the vault; unlock again before creating the backup.
+                    // The picker may outlast the leave-lock delay; ensure the vault is unlocked again.
                     val encoded = DeviceKeys.encode(key)
                     key.fill(0)
                     unlock({
@@ -225,10 +225,5 @@ internal class FileScreens(private val host: ManagementActivity) {
             }
             button("Back") { showHome() }
         }
-    }
-
-    private companion object {
-        /** Matches the Rust mobile transfer limit. */
-        const val MAX_TRANSFER = 16 * 1024 * 1024
     }
 }

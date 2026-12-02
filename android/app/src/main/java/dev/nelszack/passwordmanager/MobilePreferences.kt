@@ -9,6 +9,24 @@ internal data class MobilePreference(
 )
 
 internal object MobilePreferences {
+    /**
+     * The preferences with their ranges from the Rust policies that validate them: generator
+     * bounds from the shared generator policy, the rest from the mobile settings table.
+     */
+    fun fields(
+        generatorPolicy: org.json.JSONObject,
+        mobilePolicy: org.json.JSONObject,
+    ): List<MobilePreference> =
+        fields.map { field ->
+            val bounds =
+                when (field.key) {
+                    "generator_length" -> generatorPolicy.getJSONObject("length")
+                    "passphrase_words" -> generatorPolicy.getJSONObject("words")
+                    else -> mobilePolicy.getJSONObject("settings").optJSONObject(field.key)
+                } ?: return@map field
+            field.copy(range = bounds.getLong("min")..bounds.getLong("max"))
+        }
+
     val fields =
         listOf(
             MobilePreference(
@@ -16,49 +34,49 @@ internal object MobilePreferences {
                 "Lock after inactivity",
                 "seconds",
                 "Time without activity before the vault locks. 300 seconds is 5 minutes. Turning off the screen locks it at once; leaving the app locks it after the delay below.",
-                15L..86400L,
+                LongRange.EMPTY, // From the mobile policy; see fields().
             ),
             MobilePreference(
                 "leave_lock_seconds",
                 "Lock after leaving the app",
                 "seconds",
                 "How long the vault stays unlocked after you switch to another app, so you can copy a code or password and come back without unlocking again. Zero locks immediately. Turning off the screen always locks at once.",
-                0L..300L,
+                LongRange.EMPTY, // From the mobile policy; see fields().
             ),
             MobilePreference(
                 "clipboard_seconds",
                 "Clear copied secrets after",
                 "seconds",
                 "How long a copied secret stays on the clipboard before the app clears it. One-time codes can expire sooner. Zero turns copying off, as on the desktop.",
-                0L..300L,
+                LongRange.EMPTY, // From the mobile policy; see fields().
             ),
             MobilePreference(
                 "history_limit",
                 "Previous passwords to keep",
                 "passwords per item",
                 "Keep this many older passwords for each item. Zero stops keeping old passwords on future changes.",
-                0L..1000L,
+                LongRange.EMPTY, // From the mobile policy; see fields().
             ),
             MobilePreference(
                 "trash_days",
                 "Deleted-item retention",
                 "days",
                 "Used only when you choose Apply configured trash retention in Deleted items. Zero disables age-based purging. Changing this value never deletes items automatically.",
-                0L..36500L,
+                LongRange.EMPTY, // From the mobile policy; see fields().
             ),
             MobilePreference(
                 "generator_length",
                 "Generated password length",
                 "characters",
                 "Number of characters in new passwords. Existing passwords are unchanged.",
-                1L..255L,
+                LongRange.EMPTY, // From the generator policy; see fields().
             ),
             MobilePreference(
                 "passphrase_words",
                 "Generated passphrase length",
                 "words",
                 "Number of words in new passphrases, separated by your chosen separator, such as a hyphen.",
-                1L..64L,
+                LongRange.EMPTY, // From the generator policy; see fields().
             ),
         )
 

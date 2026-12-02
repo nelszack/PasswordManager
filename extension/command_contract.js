@@ -1,7 +1,7 @@
 // Generated from Rust native-operation policy; do not edit by hand.
 module.exports = (function () {
     "use strict";
-    const protocolVersion = 6;
+    const protocolVersion = 7;
     const operations = Object.freeze({
   "checkSavedLogin": {
     "mutates": false,
@@ -250,6 +250,7 @@ module.exports = (function () {
     "timeoutMs": 15000,
     "allowedSenders": [
       "popup",
+      "picker",
       "background"
     ],
     "requiredFields": [],
@@ -419,11 +420,6 @@ module.exports = (function () {
         return text(value) && new TextEncoder().encode(value).length <= limit && (!singleLine || !/[\0\r\n]/.test(value));
     }
     function fail(message) { throw new Error(message); }
-    function validField(field) {
-        return object(field) && bounded(field.name, 4096) && field.name.trim().length > 0
-            && bounded(field.value, 65536) && typeof field.secret === "boolean"
-            && Object.keys(field).every(key => ["name", "value", "secret"].includes(key));
-    }
     function validateRequest(action, fields = {}) {
         const policy = operations[action];
         if (!policy || !object(fields)) fail("Unsupported native operation");
@@ -488,7 +484,7 @@ module.exports = (function () {
             case "status": valid = object(data) && typeof data.locked === "boolean" && text(data.version) && nullableText(data.warning); break;
             case "summaryArray": valid = Array.isArray(data) && data.every(summary); break;
             case "login": valid = object(data) && positive(data.id) && integer(data.revision) && text(data.name) && nullableText(data.username) && text(data.password) && typeof data.has_totp === "boolean"; break;
-            case "autofill": valid = object(data) && positive(data.id) && integer(data.revision) && text(data.name) && kinds.has(data.kind) && nullableText(data.username) && text(data.primary_secret) && Array.isArray(data.custom_fields) && data.custom_fields.every(validField); break;
+            case "autofill": valid = object(data) && positive(data.id) && integer(data.revision) && text(data.name) && kinds.has(data.kind) && nullableText(data.username) && object(data.values) && Object.entries(data.values).every(([role, value]) => bounded(role, 64, true) && bounded(value, 65536)); break;
             case "authenticator": valid = authenticator(data); break;
             case "duoArray": valid = Array.isArray(data) && data.every(duoRequest); break;
             case "receipt": valid = receipt(data); break;

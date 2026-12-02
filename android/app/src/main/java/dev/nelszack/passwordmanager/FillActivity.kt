@@ -273,19 +273,7 @@ class FillActivity : VaultActivity() {
             val choices = searchable(entries.length(), "Search accounts")
             for (i in 0 until entries.length()) {
                 val entry = entries.getJSONObject(i)
-                val selectedOrigin =
-                    if (form.hostnameOnly) CallerIdentity.websiteOrigin(entry.getString("origin"))
-                    else form.origin
-                if (form.hostnameOnly)
-                    check(
-                        java.net
-                            .URI(selectedOrigin)
-                            .host
-                            .trimEnd('.')
-                            .equals(java.net.URI(form.origin).host.trimEnd('.'), ignoreCase = true)
-                    ) {
-                        "Login hostname mismatch"
-                    }
+                val selectedOrigin = AutofillSuggestions.origin(form, entry)
                 val address = if (form.hostnameOnly) "\nSaved address: $selectedOrigin" else ""
                 val searchText = entry.getString("name") + " " + entry.optString("username")
                 button(
@@ -366,134 +354,14 @@ class FillActivity : VaultActivity() {
         val password = intent.getStringExtra("password") ?: return finish()
         intent.removeExtra("password")
         val hostnameOnly = intent.getBooleanExtra("hostname_only", false)
-        task({
-            val entries =
-                Vault.request(if (hostnameOnly) "hostname_logins" else "logins", "origin" to origin)
-                    as JSONArray
-            // Typed or filled by another app: unchanged if the vault already holds it. Rust compares
-            // and returns summaries only.
-            val saved =
-                Vault.request(
-                    "saved_logins",
-                    "origin" to origin,
-                    "hostname_only" to hostnameOnly,
-                    "username" to username,
-                    "password" to password,
-                ) as JSONArray
-            entries to saved
-        }) { (entries, saved) ->
-            if (saved.length() > 0) {
-                page("Login already saved")
-                label(
-                    "“${saved.getJSONObject(0).getString("name")}” already has this username and password. Nothing was changed."
-                )
-                MobileUi.button(this, "Done", primary = true) {
-                        setResult(RESULT_OK)
-                        finish()
-                    }
-                    .also(layout::addView)
-                return@task
-            }
-            page("Save login")
-            label(
-                "Website or app: $origin\nUsername: ${username.ifBlank { "(not captured)" }}"
-            )
-            val address =
-                if (hostnameOnly) {
-                    label(
-                        "Chrome supplied the hostname but not the port. Check the saved website address and include a nonstandard port if needed."
-                    )
-                    edit("Saved website address", origin)
-                } else null
-            // Suggest the site's name ("example.com"), not the full origin.
-            val suggested =
-                runCatching { java.net.URI(origin).host?.removePrefix("www.") }.getOrNull()
-                    ?: origin
-            val name = edit("Login name", suggested)
-            fun save(
-                id: Long? = null,
-                title: String = name.text.toString(),
-                previousOrigin: String? = null,
-            ) {
-                val savedOrigin =
-                    address?.let {
-                        CallerIdentity.addressBarOrigin(it.text.toString().trim(), origin)
-                    } ?: origin
-                check(previousOrigin == null || previousOrigin == savedOrigin) {
-                    "Set the saved website address to match this login before updating it"
-                }
-                task({
-                    Vault.command(
-                        if (id == null)
-                            VaultCommands.add(title, username, password, listOf(savedOrigin))
-                        else
-                            // No captured username keeps the saved one.
-                            VaultCommands.update(
-                                id,
-                                title,
-                                username.ifBlank { null },
-                                password,
-                                listOf(savedOrigin),
-                            )
-                    )
-                    // The browser gets its result without waiting for sync.
-                    Vault.queueSync()
-                }) {
-                    setResult(RESULT_OK)
-                    finish()
-                }
-            }
-            // Usernames match ignoring case and surrounding space, as sites do for emails. Without a
-            // captured username (change-password forms rarely show one) every account may be updated.
-            val captured = username.trim()
-            val updatable =
-                (0 until entries.length()).map(entries::getJSONObject).filter {
-                    captured.isEmpty() ||
-                        it.optString("username").trim().equals(captured, ignoreCase = true)
-                }
-            // With one saved login for the site and no username, the new password almost
-            // certainly belongs to it.
-            val preferUpdate = captured.isEmpty() && entries.length() == 1
-            fun updateButton(entry: org.json.JSONObject, primary: Boolean) {
-                val previousOrigin = if (hostnameOnly) entry.getString("origin") else origin
-                val account =
-                    entry.optString("username").takeIf { captured.isEmpty() && it.isNotBlank() }
-                val title =
-                    "Update ${entry.getString("name")}" +
-                        (account?.let { " ($it)" } ?: "") +
-                        "\n$previousOrigin"
-                MobileUi.button(this, title, primary = primary) {
-                        guarded {
-                            com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
-                                .setMessage(
-                                    "Replace the password for ${entry.getString("name")} at $previousOrigin?"
-                                )
-                                .setNegativeButton("Cancel", null)
-                                .setPositiveButton("Update") { _, _ ->
-                                    guarded {
-                                        save(
-                                            entry.getLong("id"),
-                                            entry.getString("name"),
-                                            previousOrigin,
-                                        )
-                                    }
-                                }
-                                .show()
-                        }
-                    }
-                    .also(layout::addView)
-            }
-            if (preferUpdate) {
-                label(
-                    "Update the saved password for “${updatable[0].getString("name")}”, or save a new login."
-                )
-                updateButton(updatable[0], primary = true)
-                button("Save new login") { save() }
-            } else {
-                button("Save new login") { save() }
-                updatable.forEach { updateButton(it, primary = false) }
-            }
-            button("Cancel") { finish() }
+        LoginSaveReview(this, layout, ::guarded).show(
+            origin,
+            username,
+            password,
+            hostnameOnly,
+        ) {
+            setResult(RESULT_OK)
+            finish()
         }
     }
 }

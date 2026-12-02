@@ -55,3 +55,11 @@ code { overflow-wrap: anywhere; }
 }
 [hidden] { display: none !important; }
 @media (forced-colors: active) { :focus-visible { outline-color: Highlight; } }
+/* Decision windows (picker, save prompt, Duo, passkey) share one layout. */
+.decision main { padding: 16px 18px; display: grid; gap: 10px; }
+.decision h1 { font-size: 17px; margin: 0; }
+.decision main > p { margin: 0; }
+.decision #destination, .decision #site {
+  font-size: 13px; font-weight: 600; color: var(--accent); overflow-wrap: anywhere;
+}
+.decision #cancel { width: 100%; }

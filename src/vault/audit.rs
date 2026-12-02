@@ -51,9 +51,8 @@ async fn breached_hashes<'a>(password_hashes: impl Iterator<Item = &'a str>) -> 
         .iter()
         .map(|hash| hash[..5].to_string())
         .collect::<HashSet<_>>();
-    let client = match reqwest::Client::builder()
+    let client = match crate::http::client(true)
         .timeout(std::time::Duration::from_secs(15))
-        .user_agent("password-manager/0.1 breach-audit")
         .build()
     {
         Ok(client) => client,
@@ -147,35 +146,20 @@ async fn fetch_breached_prefix(
         .map_err(|error| format!("Pwned Passwords request failed: {error}"))?
         .error_for_status()
         .map_err(|error| format!("Pwned Passwords returned an error: {error}"))?;
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_RANGE_RESPONSE_BYTES)
-    {
-        return Err("Pwned Passwords returned an oversized response".to_string());
-    }
     let mut response = response;
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    let body = crate::http::read_limited(&mut response, MAX_RANGE_RESPONSE_BYTES, None)
         .await
-        .map_err(|error| format!("could not read Pwned Passwords response: {error}"))?
-    {
-        if body.len().saturating_add(chunk.len()) > MAX_RANGE_RESPONSE_BYTES as usize {
-            body.zeroize();
-            return Err("Pwned Passwords returned an oversized response".to_string());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    let text = match std::str::from_utf8(&body) {
-        Ok(text) => text,
-        Err(error) => {
-            body.zeroize();
-            return Err(format!("Pwned Passwords returned invalid UTF-8: {error}"));
-        }
-    };
-    let matches = parse_pwned_range_matching(text, &prefix, |hash| targets.0.contains(hash));
-    body.zeroize();
-    Ok(matches)
+        .map_err(|error| match error {
+            crate::http::BodyError::Read(error) => {
+                format!("could not read Pwned Passwords response: {error}")
+            }
+            _ => "Pwned Passwords returned an oversized response".to_string(),
+        })?;
+    let text = std::str::from_utf8(&body)
+        .map_err(|error| format!("Pwned Passwords returned invalid UTF-8: {error}"))?;
+    Ok(parse_pwned_range_matching(text, &prefix, |hash| {
+        targets.0.contains(hash)
+    }))
 }
 
 impl Vault {

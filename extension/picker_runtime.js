@@ -5,10 +5,8 @@ const modules = {
 "picker.js": (module, exports, require) => {
 "use strict";
 // Page entry; scripts/build_extension.cjs bundles it into picker_runtime.js.
-const PasswordManagerUiTransport = require("ui_transport.js");
-require("ui_session.js");
 const PasswordManagerPickerState = require("picker_state.js");
-const token = new URLSearchParams(location.search).get("token");
+const page = require("decision_page.js").create({ fallback: "Picker unavailable", missing: "Missing picker token" });
 const items = document.getElementById("items");
 const status = document.getElementById("status");
 const title = document.getElementById("title");
@@ -25,28 +23,23 @@ let readyAt = Infinity;
 const search = document.getElementById("search");
 const recovery = document.getElementById("recovery");
 
-const send = PasswordManagerUiTransport.send;
-
 async function complete(id) {
     if (Date.now() < readyAt) return;
     if (crossOrigin && !confirmation.checked) {
         status.textContent = "Confirm the embedded site's origin before filling";
         return;
     }
-    const response = await send({
+    await page.request({
         action: "completeSecurePicker",
-        token,
         id,
         confirmCrossOrigin: crossOrigin && confirmation.checked,
     });
-    if (response?.success) window.close();
-    else showError({ message: response?.error || "Selection failed" });
+    window.close();
 }
 
 async function load(retry = false) {
-    if (!token) throw new Error("Missing picker token");
-    const response = await send({ action: "getSecurePickerData", token, ...(retry ? { retry: true } : {}) });
-    if (!response?.success) throw new Error(response?.error || "Picker unavailable");
+    const response = await page.request({ action: "getSecurePickerData", ...(retry ? { retry: true } : {}) });
+    // The picker exists but its items could not be loaded (for example, locked).
     if (response.error) throw new Error(response.error);
     title.textContent = PasswordManagerPickerState.title(response.kind);
     document.getElementById("destination").textContent = `Fill on: ${response.origin}`;
@@ -101,7 +94,7 @@ function renderItems() {
         button.appendChild(text);
         button.disabled = Date.now() < readyAt;
         button.addEventListener("click", event => {
-            if (event.isTrusted) complete(item.id);
+            if (event.isTrusted) complete(item.id).catch(showError);
         });
         button.addEventListener("focus", () => highlight(index));
         items.appendChild(button);
@@ -131,13 +124,15 @@ function showError(error) {
     const kind = PasswordManagerPickerState.failure(message);
     // Offer only the recovery that can help with this failure.
     recovery.hidden = kind === "expired";
-    document.getElementById("openDesktop").hidden = kind !== "locked" && kind !== "disconnected";
+    const openDesktop = document.getElementById("openDesktop");
+    if (openDesktop) openDesktop.hidden = kind !== "locked" && kind !== "disconnected";
     status.textContent =
         kind === "expired" ? `${message}. Close this window and choose the field's key button again.` : message;
 }
 
+// Closing is the answer even when the worker no longer knows this picker.
 async function cancel() {
-    await send({ action: "completeSecurePicker", token, cancel: true });
+    await page.request({ action: "completeSecurePicker", cancel: true }).catch(() => {});
     window.close();
 }
 
@@ -165,27 +160,220 @@ document.addEventListener("keydown", event => {
     // Enter fills only an item the user highlighted by typing or with arrow keys.
     if (event.key === "Enter" && event.target === search && !event.repeat && visibleItems[activeIndex]) {
         event.preventDefault();
-        complete(visibleItems[activeIndex].id);
+        complete(visibleItems[activeIndex].id).catch(showError);
     }
 });
 
 search.addEventListener("input", renderItems);
-document.getElementById("openDesktop")?.addEventListener("click", async event => {
-    if (!event.isTrusted) return;
-    const response = await send({ action: "openDesktop" });
-    status.textContent = response?.success
-        ? "Unlock your vault in the desktop app; this window will continue."
-        : response?.error || "Could not open the desktop app";
+page.openDesktopButton(document.getElementById("openDesktop"), {
+    onOpened: () => {
+        status.textContent = "Unlock your vault in the desktop app; this window will continue.";
+    },
 });
 // Continue automatically once the vault is unlocked elsewhere.
-chrome.runtime.onMessage?.addListener?.(message => {
-    const unlocked = message?.action === "statusChanged" && message.status?.running && !message.status.locked;
-    if (unlocked && !recovery.hidden) load(true).catch(showError);
+page.followStatus({
+    onUnlocked: () => {
+        if (!recovery.hidden) load(true).catch(showError);
+    },
 });
 document.getElementById("retry").addEventListener("click", event => {
     if (event.isTrusted) load(true).catch(showError);
 });
 load().catch(showError);
+
+},
+"picker_state.js": (module, exports, require) => {
+const { lockedError } = require("native_protocol.js");
+var PasswordManagerPickerState = (() => {
+    const TITLES = {
+        login: "Choose a login",
+        totp: "Choose an authenticator",
+        "payment-card": "Choose a payment card",
+        identity: "Choose an identity",
+    };
+    function title(kind) {
+        return TITLES[kind] || "Password Manager";
+    }
+    function itemLabel(item = {}) {
+        return item.name || item.username || "Unnamed item";
+    }
+    function initial(item = {}) {
+        const match = itemLabel(item).match(/[\p{L}\p{N}]/u);
+        return match ? match[0].toUpperCase() : "•";
+    }
+    const EMPTY = {
+        login: "No saved login matches this site yet. Save it when you sign in, or add it from the toolbar popup.",
+        totp: "No login for this site has a one-time code. Add the code's setup key to the login in the desktop app.",
+        "payment-card": "No payment cards are saved yet. Add one in the desktop app (Add item → Payment card).",
+        identity: "No identities are saved yet. Add one in the desktop app (Add item → Identity).",
+    };
+    function status(items, kind = "login") {
+        return Array.isArray(items) && items.length
+            ? "Use ↑ ↓ and Enter, or click an item to fill it"
+            : EMPTY[kind] || EMPTY.login;
+    }
+    // Which recovery a failure needs: unlock, reconnect, or reopen from the page.
+    function failure(message = "") {
+        if (lockedError(message)) return "locked";
+        if (/expired/i.test(message)) return "expired";
+        if (/native|connect|host|not running|worker/i.test(message)) return "disconnected";
+        return "other";
+    }
+    // Filter by query, then rank: name prefix, name substring, username match.
+    function rank(items = [], query = "") {
+        const needle = query.trim().toLowerCase();
+        if (!needle) return items.slice();
+        const score = item => {
+            const name = itemLabel(item).toLowerCase();
+            const username = String(item.username || "").toLowerCase();
+            if (name.startsWith(needle)) return 0;
+            if (name.includes(needle)) return 1;
+            if (username.includes(needle)) return 2;
+            return -1;
+        };
+        return items
+            .map((item, index) => ({ item, index, score: score(item) }))
+            .filter(entry => entry.score >= 0)
+            .sort((a, b) => a.score - b.score || a.index - b.index)
+            .map(entry => entry.item);
+    }
+    // Arrow-key movement that wraps; -1 means nothing is highlighted.
+    function move(index, count, key) {
+        if (!count) return -1;
+        if (key === "ArrowDown") return index < 0 ? 0 : (index + 1) % count;
+        if (key === "ArrowUp") return index <= 0 ? count - 1 : index - 1;
+        if (key === "Home") return 0;
+        if (key === "End") return count - 1;
+        return index;
+    }
+    return {
+        failure, title, itemLabel, initial, status, rank, move };
+})();
+
+module.exports = PasswordManagerPickerState;
+
+},
+"native_protocol.js": (module, exports, require) => {
+module.exports = (function () {
+    "use strict";
+
+    function validateResponse(response, expectedProtocolVersion, expectedOperationId) {
+        if (expectedProtocolVersion !== undefined && response?.protocolVersion !== expectedProtocolVersion) {
+            // A reachable host of another version: status reports "Update needed".
+            throw Object.assign(
+                new Error("Incompatible native protocol. Update the native host and extension together."),
+                {
+                    code: "protocol_mismatch",
+                    protocolVersion: response?.protocolVersion,
+                    nativeVersion: response?.nativeVersion,
+                }
+            );
+        }
+        if (
+            !response ||
+            !Number.isSafeInteger(response.id) ||
+            response.id <= 0 ||
+            typeof response.success !== "boolean" ||
+            ("uncertain" in response && typeof response.uncertain !== "boolean") ||
+            (response.success && response.uncertain)
+        ) {
+            throw new Error("Invalid native host response");
+        }
+        if (response.sessionId != null) sessionId(response);
+        if (response.success) {
+            if (!("data" in response)) throw new Error("Invalid native host response");
+        } else if (typeof response.error !== "string" || !response.error.trim()) {
+            throw new Error("Invalid native host response");
+        }
+        if (expectedOperationId && response.success) {
+            const receipt = response.operation;
+            if (
+                !receipt ||
+                receipt.operationId !== expectedOperationId ||
+                receipt.state !== "committed" ||
+                !(receipt.revision === null || (Number.isSafeInteger(receipt.revision) && receipt.revision >= 0))
+            ) {
+                throw new Error("Invalid native mutation receipt");
+            }
+        }
+        return response;
+    }
+
+    function parseItems(response) {
+        if (!response?.success) throw new Error(response?.error || "Vault items unavailable");
+        const items = response.data;
+        if (!Array.isArray(items)) throw new Error("Invalid vault item response");
+        return items;
+    }
+
+    function sessionId(response) {
+        if (typeof response?.sessionId !== "string" || !/^[a-fA-F0-9]{64}$/.test(response.sessionId)) {
+            throw new Error("Unlock session unavailable; refresh and reopen the selection");
+        }
+        return response.sessionId;
+    }
+    // The one test for a failure that means "unlock the vault first", whether the
+    // native host or the worker reported it.
+    function lockedError(message) {
+        return /locked/i.test(String(message || ""));
+    }
+    return { validateResponse, parseItems, sessionId, lockedError };
+})();
+
+},
+"decision_page.js": (module, exports, require) => {
+"use strict";
+// What every decision window (picker, save prompt, Duo, passkey) shares: its
+// decision token, one request and error style, following vault status changes
+// made elsewhere, and the "Open desktop app" button. Each page keeps only its
+// own decision. The worker lease comes from ui_session.js.
+const PasswordManagerUiTransport = require("ui_transport.js");
+require("ui_session.js");
+
+// `fallback` is the error shown when the worker gives no message; `missing`
+// when the window was opened without a token.
+function create({ fallback, missing }) {
+    const token = new URLSearchParams(location.search).get("token");
+
+    // Every request names this window's decision. A failure throws an Error with
+    // the worker's message; its response stays available as error.response.
+    function request(message) {
+        if (!token) return Promise.reject(new Error(missing));
+        return PasswordManagerUiTransport.request({ ...message, token }, fallback);
+    }
+
+    // Errors always appear in the page's #status line.
+    function showError(error) {
+        document.getElementById("status").textContent = error?.message || fallback;
+    }
+
+    // React to the worker's statusChanged broadcasts: `onUnlocked` once the vault
+    // is usable again, `onUnavailable` when it locks or the service goes away.
+    function followStatus({ onUnlocked, onUnavailable }) {
+        chrome.runtime.onMessage?.addListener?.(message => {
+            if (message?.action !== "statusChanged") return;
+            const status = message.status;
+            if (status?.native && status.running && !status.locked) onUnlocked?.();
+            else onUnavailable?.();
+        });
+    }
+
+    // The "Open desktop app" button, offered where unlocking there lets this
+    // window continue. `onOpened` runs after a successful launch request.
+    function openDesktopButton(button, { onOpened } = {}) {
+        button?.addEventListener("click", event => {
+            if (!event.isTrusted) return;
+            PasswordManagerUiTransport.request({ action: "openDesktop" }, "Could not open the desktop app").then(
+                () => onOpened?.(),
+                showError
+            );
+        });
+    }
+
+    return { token, request, showError, followStatus, openDesktopButton };
+}
+
+module.exports = { create };
 
 },
 "ui_transport.js": (module, exports, require) => {
@@ -209,9 +397,11 @@ var PasswordManagerUiTransport = (() => {
             }
         });
     }
+    // The throwing form: a failure becomes an Error with the worker's message,
+    // keeping the response (for example `uncertain`) as error.response.
     async function request(message, fallback) {
         const response = await send(message);
-        if (!response.success) throw new Error(response.error || fallback);
+        if (!response.success) throw Object.assign(new Error(response.error || fallback), { response });
         return response;
     }
     return { send, request };
@@ -250,76 +440,6 @@ module.exports = PasswordManagerUiTransport;
     );
     connect();
 })();
-
-},
-"picker_state.js": (module, exports, require) => {
-var PasswordManagerPickerState = (() => {
-    const TITLES = {
-        login: "Choose a login",
-        totp: "Choose an authenticator",
-        "payment-card": "Choose a payment card",
-        identity: "Choose an identity",
-    };
-    function title(kind) {
-        return TITLES[kind] || "Password Manager";
-    }
-    function itemLabel(item = {}) {
-        return item.name || item.username || "Unnamed item";
-    }
-    function initial(item = {}) {
-        const match = itemLabel(item).match(/[\p{L}\p{N}]/u);
-        return match ? match[0].toUpperCase() : "•";
-    }
-    const EMPTY = {
-        login: "No saved login matches this site yet. Save it when you sign in, or add it from the toolbar popup.",
-        totp: "No login for this site has a one-time code. Add the code's setup key to the login in the desktop app.",
-        "payment-card": "No payment cards are saved yet. Add one in the desktop app (Add item → Payment card).",
-        identity: "No identities are saved yet. Add one in the desktop app (Add item → Identity).",
-    };
-    function status(items, kind = "login") {
-        return Array.isArray(items) && items.length
-            ? "Use ↑ ↓ and Enter, or click an item to fill it"
-            : EMPTY[kind] || EMPTY.login;
-    }
-    // Which recovery a failure needs: unlock, reconnect, or reopen from the page.
-    function failure(message = "") {
-        if (/locked/i.test(message)) return "locked";
-        if (/expired/i.test(message)) return "expired";
-        if (/native|connect|host|not running|worker/i.test(message)) return "disconnected";
-        return "other";
-    }
-    // Filter by query, then rank: name prefix, name substring, username match.
-    function rank(items = [], query = "") {
-        const needle = query.trim().toLowerCase();
-        if (!needle) return items.slice();
-        const score = item => {
-            const name = itemLabel(item).toLowerCase();
-            const username = String(item.username || "").toLowerCase();
-            if (name.startsWith(needle)) return 0;
-            if (name.includes(needle)) return 1;
-            if (username.includes(needle)) return 2;
-            return -1;
-        };
-        return items
-            .map((item, index) => ({ item, index, score: score(item) }))
-            .filter(entry => entry.score >= 0)
-            .sort((a, b) => a.score - b.score || a.index - b.index)
-            .map(entry => entry.item);
-    }
-    // Arrow-key movement that wraps; -1 means nothing is highlighted.
-    function move(index, count, key) {
-        if (!count) return -1;
-        if (key === "ArrowDown") return index < 0 ? 0 : (index + 1) % count;
-        if (key === "ArrowUp") return index <= 0 ? count - 1 : index - 1;
-        if (key === "Home") return 0;
-        if (key === "End") return count - 1;
-        return index;
-    }
-    return {
-        failure, title, itemLabel, initial, status, rank, move };
-})();
-
-module.exports = PasswordManagerPickerState;
 
 }
 };

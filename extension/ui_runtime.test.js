@@ -142,7 +142,7 @@ test("popup runtime renders cached/live status and performs an explicit lock", a
 async function pickerEnvironment(items, data = {}, search = "?token=picker-token") {
     const env = environment([
         "items", "status", "title", "cancel", "destination", "crossOriginWarning", "confirmCrossOrigin",
-        "crossOriginText", "search", "recovery", "retry"
+        "crossOriginText", "search", "recovery", "retry", "openDesktop"
     ], {
         getSecurePickerData: { success: true, kind: "login", origin: "https://example.com",
             topOrigin: "https://example.com", items, ...data },
@@ -334,12 +334,15 @@ test("popup requires a reviewed unknown outcome and explicit inspection without 
     env.elements.operation.value = "save-one";
     await env.elements.reviewOperation.dispatch("click");
     assert.equal(env.elements.unknownReview.hidden, true);
+    // Outcome states read as sentences (operation_outcome.js), never raw names.
+    assert.match(env.elements.output.innerText, /still running/);
     env.elements.inspected.checked = true;
     await env.elements.acknowledgeOperation.dispatch("click");
     assert.equal(env.messages.some(message => message.action === "acknowledgeUnknownOperation"), false);
     responses.reconcileOperation.data.state = "unknown";
     await env.elements.reviewOperation.dispatch("click");
     assert.equal(env.elements.unknownReview.hidden, false);
+    assert.match(env.elements.output.innerText, /outcome is unknown.*acknowledge it below/);
     assert.equal(env.elements.inspected.checked, false);
     env.elements.inspected.checked = true;
     await env.elements.inspected.dispatch("change", { target: env.elements.inspected });
@@ -387,6 +390,49 @@ test("credential prompt can stop offering to save on this site", async () => {
     await settle();
     assert.equal(env.messages.at(-1).selection.action, "never");
     assert.equal(env.context.closed, true);
+});
+
+test("a locked picker offers the desktop app and continues by itself once unlocked", async () => {
+    const env = await pickerEnvironment([], { items: [], error: "Vault is locked" });
+    assert.equal(env.elements.recovery.hidden, false);
+    assert.equal(env.elements.openDesktop.hidden, false);
+    assert.match(env.elements.status.textContent, /locked/);
+    // Open desktop app goes through the shared decision page.
+    env.context.chrome.runtime.sendMessage = (message, callback) => {
+        env.messages.push(message);
+        callback(message.action === "openDesktop" ? { success: true } : {
+            success: true, kind: "login", origin: "https://example.com", topOrigin: "https://example.com",
+            items: [{ id: 7, name: "Personal" }],
+        });
+    };
+    env.elements.openDesktop.dispatch("click", { isTrusted: false });
+    await settle();
+    assert.equal(env.messages.some(message => message.action === "openDesktop"), false);
+    env.elements.openDesktop.dispatch("click", { isTrusted: true });
+    await settle();
+    assert.match(env.elements.status.textContent, /this window will continue/);
+    env.runtimeListener()({ action: "statusChanged", status: { native: true, running: true, locked: true } });
+    assert.equal(env.messages.at(-1).action, "openDesktop", "still locked: no reload");
+    env.runtimeListener()({ action: "statusChanged", status: { native: true, running: true, locked: false } });
+    await settle();
+    const reload = env.messages.at(-1);
+    assert.equal(JSON.stringify(reload), JSON.stringify({ action: "getSecurePickerData", retry: true, token: "picker-token" }));
+    assert.equal(env.elements.recovery.hidden, true);
+    assert.equal(env.elements.items.children.length, 1);
+    // A failed selection shows the worker's reason; an expired picker says how to reopen it.
+    env.advance();
+    env.context.chrome.runtime.sendMessage = (message, callback) => {
+        env.messages.push(message);
+        callback({ success: false, error: "Secure picker expired" });
+    };
+    await new Promise(resolve => setTimeout(resolve, 550));
+    env.elements.items.children[0].dispatch("click", { isTrusted: true });
+    await settle();
+    assert.match(env.elements.status.textContent, /expired\. Close this window/);
+    assert.equal(env.elements.recovery.hidden, true);
+    env.elements.cancel.dispatch("click", { isTrusted: true });
+    await settle();
+    assert.equal(env.context.closed, true, "cancel closes even when the picker is gone");
 });
 
 test("picker supports search, arrow keys, Enter, and Escape", async () => {
@@ -826,6 +872,15 @@ test("passkey prompt shows the browser-reported site and sends only explicit cho
     const locked = await prompt({ ...site, kind: "create", origin: "not a url", user: "a", locked: true, choices: [] },
         { success: false, error: "Passkey request expired" }, "?token=t2");
     assert.match(locked.elements.status.textContent, /locked/);
+    assert.equal(locked.elements.openDesktop.hidden, false);
+    locked.elements.openDesktop.dispatch("click", { isTrusted: true });
+    await settle();
+    assert.equal(locked.messages.at(-1).action, "openDesktop");
+    assert.match(locked.elements.status.textContent, /Could not contact the extension worker/, "a failed launch is shown");
+    // Unlocking elsewhere looks the request up again.
+    locked.runtimeListener()({ action: "statusChanged", status: { native: true, running: true, locked: false } });
+    await settle();
+    assert.equal(locked.messages.at(-1).refresh, true);
     assert.equal(locked.elements.confirm.disabled, true);
     locked.elements.fallback.dispatch("click");
     await settle();

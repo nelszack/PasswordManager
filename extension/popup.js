@@ -5,6 +5,8 @@ require("./ui_session.js");
 const PasswordManagerPopupState = require("./popup_state.js");
 const PasswordManagerGenerator = require("./password_generator.js");
 const PasswordManagerCommandContract = require("./command_contract.js");
+const PasswordManagerSharedRules = require("./shared_rules.js");
+const PasswordManagerOutcome = require("./operation_outcome.js");
 let pendingOperations = [];
 let reviewedOperationId = null;
 let lastStatus = null;
@@ -418,23 +420,20 @@ element("vaultQuery")?.addEventListener("input", () => {
 });
 
 // --- Generator ------------------------------------------------------------------
-// Settings persist in pmGenerator, shared with the in-page ✨ button.
+// One setting, pmGenerator, used on every site by the in-page ✨ button too;
+// there are no per-site generator settings.
 let generatorStored = {};
 function currentGenerator() {
-    // Invalid stored settings (from an older version or manual edits) fall back to defaults.
-    try {
-        return PasswordManagerGenerator.validate(generatorStored);
-    } catch (_) {
-        return PasswordManagerGenerator.defaults;
-    }
+    return PasswordManagerGenerator.stored(generatorStored);
 }
 function generatorView() {
     const settings = currentGenerator();
     const passphrase = settings.mode === "passphrase";
     element("genLength").value = String(passphrase ? settings.words : settings.length);
-    element("genLength").min = passphrase ? "3" : "8";
-    // The same ranges as the desktop app, CLI and Android: 8–255 characters, 3–64 words.
-    element("genLength").max = passphrase ? "64" : "255";
+    // The shared ranges every app uses (generator.rs, via generated shared rules).
+    const bounds = PasswordManagerSharedRules.generator[passphrase ? "words" : "length"];
+    element("genLength").min = String(bounds.min);
+    element("genLength").max = String(bounds.max);
     element("genLength").setAttribute("aria-label", passphrase ? "Number of words" : "Password length");
     element("genLengthValue").textContent = passphrase ? `${settings.words} words` : `${settings.length}`;
     element("genSymbols").checked = settings.symbols;
@@ -596,7 +595,12 @@ element("reviewOperation").addEventListener("click", async () => {
     resetReview();
     const operationId = element("operation").value;
     const result = await sendMessage({ action: "reconcileOperation", operationId });
-    say(result?.success ? `Operation: ${result.data.state}` : result?.error || "Outcome unavailable", !result?.success);
+    say(
+        result?.success
+            ? PasswordManagerOutcome.describe(result.data.state, { acknowledge: "below" })
+            : result?.error || "Outcome unavailable",
+        !result?.success
+    );
     if (operationId !== element("operation").value) return;
     reviewedOperationId = result?.success && result.data.state === "unknown" ? operationId : null;
     element("unknownReview").hidden = reviewedOperationId === null;

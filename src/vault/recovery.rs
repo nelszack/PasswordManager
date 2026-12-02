@@ -75,12 +75,10 @@ impl Vault {
             return Ok(false);
         };
         if self
-            .active_entries()
-            .any(|e| e.name == item.entry.name && e.username == item.entry.username)
+            .duplicate_of(&item_rules::identity(&item.entry), Some(id))
+            .is_some()
         {
-            return Err(VaultError::Conflict(
-                "active item has the same name and username".into(),
-            ));
+            return Err(VaultError::Conflict(item_rules::DUPLICATE.into()));
         }
         self.transaction(TransactionScope::Entry(id), key, |v| {
             let item = v.item_mut(id).unwrap();

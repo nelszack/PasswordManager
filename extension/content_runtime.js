@@ -488,12 +488,7 @@ module.exports.create = function create({
 module.exports = (function () {
     "use strict";
 
-    const USERNAME_HINT_RE = /user(name)?|login|e-?mail|account|sign-?in|auth|identif/i;
-    const SEARCH_HINT_RE = /search|query|lookup|find/i;
-    const TOTP_HINT_RE =
-        /\b(otp|totp|2fa|mfa)\b|one[-_ ]?time|verification[-_ ]?(code|token)|security[-_ ]?code|authenticator[-_ ]?code/i;
-    // Only explicit card-code wording: descriptors include CSS classes such as "card-input".
-    const CARD_CODE_HINT_RE = /\b(cvv2?|cvc2?|csc)\b|card[-_ ]?(security|verification)/i;
+    const { loginHints, isCardCode, loginRole } = require("content_fields.js");
     const USERNAME_INPUT_TYPES = new Set(["text", "email", "tel"]);
 
     function inputDescriptors(input) {
@@ -563,26 +558,28 @@ module.exports = (function () {
     }
 
     function hasUsernameHint(input) {
-        return inputDescriptors(input).some(value => USERNAME_HINT_RE.test(value));
+        return loginHints("usernameHints", inputDescriptors(input));
     }
 
     function hasSearchHint(input) {
         return (
             input.type === "search" ||
             input.getAttribute("role") === "searchbox" ||
-            inputDescriptors(input).some(value => SEARCH_HINT_RE.test(value))
+            loginHints("searchHints", inputDescriptors(input))
         );
     }
 
     function isNewPasswordInput(input) {
-        return (
-            autocompleteTokens(input).includes("new-password") ||
-            inputDescriptors(input).some(value => /confirm|repeat|retype|new[-_ ]?pass|create[-_ ]?pass/i.test(value))
-        );
+        return loginRole(inputDescriptors(input), input.type === "password") === "new-password";
+    }
+
+    function isConfirmationPasswordInput(input) {
+        return loginHints("confirmationHints", inputDescriptors(input));
     }
 
     function isLoginPasswordInput(input) {
-        return isUsableInput(input) && input.type === "password" && !isNewPasswordInput(input);
+        return isUsableInput(input) && input.type === "password" &&
+            loginRole(inputDescriptors(input), true) === "current-password";
     }
 
     function usernameCandidates(fields) {
@@ -591,7 +588,8 @@ module.exports = (function () {
                 !isUsableInput(field) ||
                 !USERNAME_INPUT_TYPES.has(field.type) ||
                 hasSearchHint(field) ||
-                isTotpInput(field)
+                isTotpInput(field) ||
+                isCardCode(inputDescriptors(field))
             )
                 return false;
             const tokens = autocompleteTokens(field).filter(
@@ -658,14 +656,8 @@ module.exports = (function () {
     }
 
     function isTotpInput(input) {
-        if (!isUsableInput(input)) return false;
-        const tokens = autocompleteTokens(input);
-        if (tokens.includes("one-time-code")) return true;
-        // A card's "security code" (CVC) is not a sign-in code.
-        if (tokens.some(token => token.startsWith("cc-"))) return false;
-        const descriptors = inputDescriptors(input);
-        if (descriptors.some(value => CARD_CODE_HINT_RE.test(value))) return false;
-        return ["text", "tel", "number"].includes(input.type) && descriptors.some(value => TOTP_HINT_RE.test(value));
+        return isUsableInput(input) && ["text", "email", "tel", "number", "password"].includes(input.type) &&
+            loginRole(inputDescriptors(input), input.type === "password") === "one-time-code";
     }
 
     function isUsernameBeforePassword(input, formUsernames) {
@@ -680,7 +672,7 @@ module.exports = (function () {
 
     function isCredentialInput(input, formUsernames) {
         if (!isUsableInput(input)) return false;
-        if (input.type === "password") return !isNewPasswordInput(input);
+        if (input.type === "password") return isLoginPasswordInput(input);
         if (!usernameCandidates([input]).length) return false;
         return hasUsernameHint(input) || isUsernameBeforePassword(input, formUsernames);
     }
@@ -728,6 +720,7 @@ module.exports = (function () {
         isCredentialInput,
         isElementVisible,
         isLoginPasswordInput,
+        isConfirmationPasswordInput,
         isNewPasswordInput,
         isTotpInput,
         isUsableInput,
@@ -736,6 +729,80 @@ module.exports = (function () {
         withVisibilityCache,
     };
 })();
+
+},
+"content_fields.js": (module, exports, require) => {
+const { autofill: rules } = require("shared_rules.js");
+
+// Login, card and identity roles guessed from a field's names and labels, using the
+// same Rust tables as Android autofill (pm-contracts autofill.rs).
+var PasswordManagerContentFields = (() => {
+    function normalize(value) {
+        return String(value || "")
+            .toLowerCase()
+            .replace(/[^a-z0-9]/g, "");
+    }
+
+    function infer(guesses, descriptors) {
+        const description = normalize(descriptors.filter(Boolean).join(" "));
+        const match = guesses.find(guess =>
+            guess.any.some(fragments => fragments.every(fragment => description.includes(fragment)))
+        );
+        return match ? match.role : null;
+    }
+
+    const inferCard = descriptors => infer(rules.cardGuesses, descriptors);
+    const inferIdentity = descriptors => infer(rules.identityGuesses, descriptors);
+
+    function loginHints(key, descriptors) {
+        const description = normalize(descriptors.filter(Boolean).join(" "));
+        return rules.login[key].some(hint => description.includes(hint));
+    }
+
+    function isCardCode(descriptors) {
+        const description = descriptors.filter(Boolean).join(" ").toLowerCase();
+        return description.split(/\s+/).some(token => rules.login.cardTokens.includes(token)) ||
+            description.split(/[^a-z0-9]+/).some(word => rules.login.cardCodeWords.includes(word)) ||
+            loginHints("cardCodeHints", descriptors);
+    }
+
+    function loginRole(descriptors, passwordInput = false) {
+        const description = descriptors.filter(Boolean).join(" ").toLowerCase();
+        const words = description.split(/[^a-z0-9]+/);
+        const password = passwordInput || loginHints("passwordHints", descriptors);
+        for (const role of rules.login.priority) {
+            let matches;
+            switch (role) {
+                case "card-code": matches = isCardCode(descriptors); break;
+                case "one-time-code":
+                    matches = words.some(word => rules.login.otpWords.includes(word)) || loginHints("otpHints", descriptors);
+                    break;
+                case "new-password": matches = password && loginHints("newPasswordHints", descriptors); break;
+                case "current-password": matches = password; break;
+                case "search": matches = loginHints("searchHints", descriptors); break;
+                case "username": matches = loginHints("usernameHints", descriptors); break;
+                default: throw new Error(`Unknown login rule: ${role}`);
+            }
+            if (matches) return role === "card-code" || role === "search" ? null : role;
+        }
+        return null;
+    }
+
+    return { inferCard, inferIdentity, normalize, loginHints, isCardCode, loginRole };
+})();
+
+module.exports = PasswordManagerContentFields;
+
+},
+"shared_rules.js": (module, exports, require) => {
+// Generated from Rust shared rules (pm-contracts generator.rs and autofill.rs); do not edit by hand.
+// Run `pm generate-command-contract` after changing them.
+"use strict";
+function freeze(value) {
+    if (value && typeof value === "object") Object.values(Object.freeze(value)).forEach(freeze);
+    return value;
+}
+module.exports = freeze({"autofill":{"cardGuesses":[{"any":[["cvc"],["cvv"],["cccsc"],["cardsecurity"],["cardverification"]],"role":"cc-csc"},{"any":[["expir","month"],["expmonth"],["ccmonth"]],"role":"cc-exp-month"},{"any":[["expir","year"],["expyear"],["ccyear"]],"role":"cc-exp-year"},{"any":[["expir"],["cardexp"],["ccexp"]],"role":"cc-exp"},{"any":[["cardholder"],["nameoncard"],["ccname"]],"role":"cc-name"},{"any":[["cardnumber"],["ccnumber"],["creditcard"]],"role":"cc-number"}],"cardRoles":["cc-name","cc-given-name","cc-additional-name","cc-family-name","cc-number","cc-exp","cc-exp-month","cc-exp-year","cc-csc","cc-type"],"contactRoles":["nickname","email","tel"],"identityContextRoles":["name","given-name","additional-name","family-name","honorific-prefix","honorific-suffix","organization","street-address","address-line1","address-line2","address-line3","address-level1","address-level2","address-level3","address-level4","country","country-name","postal-code"],"identityGuesses":[{"any":[["postal"],["zip"]],"role":"postal-code"},{"any":[["addressline3"],["address3"]],"role":"address-line3"},{"any":[["addressline2"],["address2"],["apartment"],["suite"]],"role":"address-line2"},{"any":[["street"],["addressline1"],["address1"]],"role":"address-line1"},{"any":[["city"],["town"]],"role":"address-level2"},{"any":[["county"],["district"]],"role":"address-level3"},{"any":[["state"],["province"],["region"]],"role":"address-level1"},{"any":[["countryname"]],"role":"country-name"},{"any":[["country"]],"role":"country"},{"any":[["first","name"],["given","name"]],"role":"given-name"},{"any":[["middle","name"],["additional","name"]],"role":"additional-name"},{"any":[["last"],["family"],["surname"]],"role":"family-name"},{"any":[["fullname"],["contactname"]],"role":"name"},{"any":[["company"],["organization"]],"role":"organization"},{"any":[["phone"],["mobile"],["telephone"]],"role":"tel"},{"any":[["email"]],"role":"email"}],"login":{"cardCodeHints":["cardsecurity","cardverification"],"cardCodeWords":["cvv","cvv2","cvc","cvc2","csc"],"cardTokens":["cc-name","cc-given-name","cc-additional-name","cc-family-name","cc-number","cc-exp","cc-exp-month","cc-exp-year","cc-csc","cc-type"],"confirmationHints":["confirm","repeat","retype"],"newPasswordHints":["confirm","repeat","retype","newpass","createpass"],"otpHints":["onetime","verificationcode","verificationtoken","verificationpin","securitycode","securitypin","authenticatorcode","authenticatorpin","authenticationcode","authenticationpin","totppin","totpcode","smsotp","otpcode","otppin","2facode","2fapin","mfacode","mfapin"],"otpWords":["otp","totp","2fa","mfa"],"passwordHints":["password"],"priority":["card-code","one-time-code","new-password","current-password","search","username"],"searchHints":["search","query","lookup","find"],"usernameHints":["user","login","email","account","signin","auth","identif"]},"loginTokens":["username","current-password","new-password","one-time-code"]},"generator":{"adjectives":["amber","ancient","autumn","bold","bright","calm","cedar","cinder","clear","cloud","cobalt","coral","crisp","dawn","deep","ember","fable","fair","fern","frost","gentle","gold","grand","green","harbor","hidden","indigo","iron","ivory","jade","keen","lively","lunar","maple","merry","misty","noble","north","ocean","olive","opal","quiet","rapid","red","river","royal","sage","silver","solar","solid","spring","stone","swift","tender","tidal","true","velvet","vivid","warm","wild","winter","wise","young","zenith"],"ambiguous":"Il1O0o|`'\"","digits":"0123456789","excludeAmbiguous":true,"length":{"default":20,"max":255,"min":8},"lowercase":"abcdefghijklmnopqrstuvwxyz","nouns":["acorn","badger","beacon","birch","brook","canyon","castle","comet","crane","creek","dolphin","eagle","falcon","field","finch","forest","fox","garden","glade","grove","heron","hill","island","lake","lantern","lark","leaf","meadow","moon","oak","otter","owl","panda","peak","pine","planet","quartz","raven","reef","ridge","robin","sail","shore","sparrow","star","summit","sun","tiger","trail","tree","valley","violet","wave","willow","wind","wolf","wren","yard","zephyr","harvest","isle","orchard","prairie","rain"],"separator":{"default":"-","maxBytes":32},"symbols":{"default":"!@#$%^&*-_=+","maxBytes":128},"uppercase":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","words":{"default":6,"max":64,"min":3}}});
 
 },
 "form_submission.js": (module, exports, require) => {
@@ -1004,8 +1071,9 @@ const {
     scopeInputs,
     isUsableInput,
     isNewPasswordInput,
+    isLoginPasswordInput,
+    isConfirmationPasswordInput,
     autocompleteTokens,
-    inputDescriptors,
     usernameCandidates,
     hasUsernameHint,
     credentialScope,
@@ -1022,7 +1090,8 @@ module.exports.create = function create({ roots = () => [document] } = {}) {
     function credentialsFromScope(scope) {
         const fields = scopeInputs(scope);
         const filledPasswords = fields.filter(
-            field => isUsableInput(field) && field.type === "password" && field.value
+            field => isUsableInput(field) && field.type === "password" &&
+                (isLoginPasswordInput(field) || isNewPasswordInput(field)) && field.value
         );
         // Sites label new-password fields inconsistently ("Verify", "password2").
         // A value typed into two fields is the new password and its confirmation;
@@ -1043,7 +1112,7 @@ module.exports.create = function create({ roots = () => [document] } = {}) {
         // but never autofill these fields (credentialFields excludes them).
         const passwordField =
             newPasswords.find(field => autocompleteTokens(field).includes("new-password")) ||
-            newPasswords.find(field => !inputDescriptors(field).some(value => /confirm|repeat|retype/i.test(value))) ||
+            newPasswords.find(field => !isConfirmationPasswordInput(field)) ||
             newPasswords[0] ||
             (currentPasswords.includes(selectedPassword) ? selectedPassword : null) ||
             currentPasswords.find(field => autocompleteTokens(field).includes("current-password")) ||
@@ -1178,41 +1247,13 @@ module.exports.create = function create({ roots = () => [document] } = {}) {
 const { autocompleteTokens, inputDescriptors, isElementVisible } = require("content_detection.js");
 const { setControlValue } = require("content_value.js");
 const PasswordManagerContentFields = require("content_fields.js");
+const { autofill: rules } = require("shared_rules.js");
 module.exports.create = function create({ bridge }) {
-    const CARD_AUTOCOMPLETE_FIELDS = new Set([
-        "cc-name",
-        "cc-given-name",
-        "cc-additional-name",
-        "cc-family-name",
-        "cc-number",
-        "cc-exp",
-        "cc-exp-month",
-        "cc-exp-year",
-        "cc-csc",
-        "cc-type",
-    ]);
+    const CARD_AUTOCOMPLETE_FIELDS = new Set(rules.cardRoles);
     // Name and address fields establish identity context for email/phone fields.
-    const IDENTITY_CONTEXT_FIELDS = new Set([
-        "name",
-        "given-name",
-        "additional-name",
-        "family-name",
-        "honorific-prefix",
-        "honorific-suffix",
-        "organization",
-        "street-address",
-        "address-line1",
-        "address-line2",
-        "address-line3",
-        "address-level1",
-        "address-level2",
-        "address-level3",
-        "address-level4",
-        "country",
-        "country-name",
-        "postal-code",
-    ]);
-    const IDENTITY_AUTOCOMPLETE_FIELDS = new Set([...IDENTITY_CONTEXT_FIELDS, "nickname", "email", "tel"]);
+    const IDENTITY_CONTEXT_FIELDS = new Set(rules.identityContextRoles);
+    const IDENTITY_AUTOCOMPLETE_FIELDS = new Set([...rules.identityContextRoles, ...rules.contactRoles]);
+    const LOGIN_TOKENS = new Set(rules.loginTokens);
 
     function formScope(input) {
         return input.form || input.closest("[role='form'], dialog, form") || input.parentElement || document;
@@ -1253,11 +1294,13 @@ module.exports.create = function create({ bridge }) {
             token =>
                 CARD_AUTOCOMPLETE_FIELDS.has(token) ||
                 IDENTITY_AUTOCOMPLETE_FIELDS.has(token) ||
-                ["username", "current-password", "new-password", "one-time-code"].includes(token)
+                LOGIN_TOKENS.has(token)
         );
         const fields = kind === "payment-card" ? CARD_AUTOCOMPLETE_FIELDS : IDENTITY_AUTOCOMPLETE_FIELDS;
         // Explicit field roles override guesses from names, labels and classes.
         if (explicit) return fields.has(explicit) ? explicit : null;
+        const loginRole = PasswordManagerContentFields.loginRole(inputDescriptors(control));
+        if (["one-time-code", "new-password", "current-password"].includes(loginRole)) return null;
         return kind === "payment-card" ? inferredCardField(control) : inferredIdentityField(control);
     }
 
@@ -1292,49 +1335,10 @@ module.exports.create = function create({ bridge }) {
         return groups.has(fieldGroup(input)) ? "identity" : null;
     }
 
-    function customAutofillValue(item, aliases) {
-        return PasswordManagerContentFields.customValue(item.custom_fields, aliases);
-    }
-
-    const AUTOFILL_ALIASES = {
-        "cc-name": ["cardholder", "cardholder name", "name on card", "cc name"],
-        "cc-given-name": ["cardholder first name", "cc given name"],
-        "cc-additional-name": ["cardholder middle name", "cc additional name"],
-        "cc-family-name": ["cardholder last name", "cc family name"],
-        "cc-exp": ["expiration", "expiry", "expiration date", "expiry date", "cc exp"],
-        "cc-exp-month": ["expiration month", "expiry month", "exp month", "cc exp month"],
-        "cc-exp-year": ["expiration year", "expiry year", "exp year", "cc exp year"],
-        "cc-csc": ["cvv", "cvc", "csc", "security code", "card security code"],
-        "cc-type": ["card type", "network", "brand"],
-        name: ["name", "full name", "legal name"],
-        "given-name": ["first name", "given name"],
-        "additional-name": ["middle name", "additional name"],
-        "family-name": ["last name", "family name", "surname"],
-        "honorific-prefix": ["title", "prefix", "honorific prefix"],
-        "honorific-suffix": ["suffix", "honorific suffix"],
-        nickname: ["nickname", "preferred name"],
-        email: ["email", "email address"],
-        tel: ["phone", "telephone", "mobile", "phone number"],
-        organization: ["organization", "company", "business"],
-        "street-address": ["street address", "full address", "address"],
-        "address-line1": ["address line 1", "address1", "street"],
-        "address-line2": ["address line 2", "address2", "apartment", "suite", "unit"],
-        "address-line3": ["address line 3", "address3"],
-        "address-level1": ["state", "province", "region"],
-        "address-level2": ["city", "town"],
-        "address-level3": ["district", "county"],
-        "address-level4": ["suburb", "neighborhood"],
-        country: ["country code", "country"],
-        "country-name": ["country name", "country"],
-        "postal-code": ["postal code", "zip", "zip code"],
-    };
-
+    // The vault computes each role's value (custom-field aliases, split
+    // expiry dates, names), exactly as it does for Android autofill.
     function autofillValue(item, field) {
-        if (field === "cc-number") return String(item.primary_secret || "");
-        const custom = customAutofillValue(item, AUTOFILL_ALIASES[field] || [field]);
-        if (custom) return custom;
-        if (field === "cc-name" || field === "email") return item.username || "";
-        return "";
+        return Object.hasOwn(item.values || {}, field) ? String(item.values[field]) : "";
     }
 
     function fillFormControl(control, value) {
@@ -1395,60 +1399,6 @@ module.exports.create = function create({ bridge }) {
 
     return { typedAutofillKind, fillTypedItem, typedFillContext };
 };
-
-},
-"content_fields.js": (module, exports, require) => {
-var PasswordManagerContentFields = (() => {
-    function inferCard(descriptors) {
-        const description = descriptors.filter(Boolean).join(" ").toLowerCase();
-        if (/cvc|cvv|card.?security|security.?code/.test(description)) return "cc-csc";
-        if (/expir.*month|exp.?month|cc.?month/.test(description)) return "cc-exp-month";
-        if (/expir.*year|exp.?year|cc.?year/.test(description)) return "cc-exp-year";
-        if (/expir|card.?exp|cc.?exp/.test(description)) return "cc-exp";
-        if (/cardholder|name.?on.?card|cc.?name/.test(description)) return "cc-name";
-        if (/card.?number|cc.?number|credit.?card/.test(description)) return "cc-number";
-        return null;
-    }
-
-    function inferIdentity(descriptors) {
-        const description = descriptors.filter(Boolean).join(" ").toLowerCase();
-        if (/postal|zip/.test(description)) return "postal-code";
-        if (/address.?line.?3|address.?3/.test(description)) return "address-line3";
-        if (/address.?line.?2|address.?2|apartment|suite|unit/.test(description)) return "address-line2";
-        if (/street|address.?line.?1|address.?1/.test(description)) return "address-line1";
-        if (/city|town/.test(description)) return "address-level2";
-        if (/county|district/.test(description)) return "address-level3";
-        if (/state|province|region/.test(description)) return "address-level1";
-        if (/country.?name/.test(description)) return "country-name";
-        if (/country/.test(description)) return "country";
-        if (/first|given/.test(description) && /name/.test(description)) return "given-name";
-        if (/middle|additional/.test(description) && /name/.test(description)) return "additional-name";
-        if (/last|family|surname/.test(description)) return "family-name";
-        if (/full.?name|contact.?name/.test(description)) return "name";
-        if (/company|organization/.test(description)) return "organization";
-        if (/phone|mobile|telephone/.test(description)) return "tel";
-        if (/e-?mail/.test(description)) return "email";
-        return null;
-    }
-
-    function normalize(value) {
-        return String(value || "")
-            .toLowerCase()
-            .replace(/[^a-z0-9]/g, "");
-    }
-
-    function customValue(fields, aliases) {
-        const accepted = new Set(aliases.map(normalize));
-        const field = (Array.isArray(fields) ? fields : []).find(
-            candidate => candidate && accepted.has(normalize(candidate.name))
-        );
-        return field ? String(field.value ?? "") : "";
-    }
-
-    return { inferCard, inferIdentity, normalize, customValue };
-})();
-
-module.exports = PasswordManagerContentFields;
 
 },
 "content_controls.js": (module, exports, require) => {
@@ -1863,22 +1813,22 @@ module.exports.create = function create({ controls, bridge, credentials }) {
     let pageGeneratorSettings = PasswordManagerGenerator.defaults;
     let pageGeneratorStorage = null;
     let disposed = false;
+    // The popup's generator setting (pmGenerator) applies on every site.
     const storageChanged = (changes, area) => {
-        if (area !== "local" || !pageGeneratorStorage) return;
-        for (const key of ["pmGenerator", "pmGeneratorsByOrigin"])
-            if (changes[key]) pageGeneratorStorage[key] = changes[key].newValue;
-        pageGeneratorSettings = PasswordManagerGenerator.settingsForSite(pageGeneratorStorage, location.href);
+        if (area !== "local" || !pageGeneratorStorage || !changes.pmGenerator) return;
+        pageGeneratorStorage.pmGenerator = changes.pmGenerator.newValue;
+        pageGeneratorSettings = PasswordManagerGenerator.stored(pageGeneratorStorage.pmGenerator);
     };
-    // Most frames never show a generator. Read site settings only once one does.
+    // Most frames never show a generator. Read the setting only once one does.
     function loadSettings() {
         if (pageGeneratorStorage || disposed) return;
         pageGeneratorStorage = {};
         chrome.storage.onChanged.addListener(storageChanged);
-        chrome.storage.local.get(["pmGenerator", "pmGeneratorsByOrigin"], result => {
+        chrome.storage.local.get(["pmGenerator"], result => {
             if (disposed) return;
             // Changes reported while the read was pending are newer than its result.
             pageGeneratorStorage = { ...result, ...pageGeneratorStorage };
-            pageGeneratorSettings = PasswordManagerGenerator.settingsForSite(pageGeneratorStorage, location.href);
+            pageGeneratorSettings = PasswordManagerGenerator.stored(pageGeneratorStorage.pmGenerator);
         });
     }
     function generatePagePassword(length) {
@@ -1952,33 +1902,36 @@ module.exports.create = function create({ controls, bridge, credentials }) {
 
 },
 "password_generator.js": (module, exports, require) => {
+const { generator: policy } = require("shared_rules.js");
+
+// Generation runs in the page, but every limit, default and word list comes
+// from the shared Rust policy (generator.rs) through generated shared rules.
 const PasswordManagerGenerator = (() => {
     const defaults = Object.freeze({
         mode: "password",
-        length: 20,
+        length: policy.length.default,
         uppercase: true,
         lowercase: true,
         digits: true,
         symbols: true,
-        symbolSet: "!@#$%^&*-_=+",
-        excludeAmbiguous: true,
-        words: 6,
-        separator: "-",
+        symbolSet: policy.symbols.default,
+        excludeAmbiguous: policy.excludeAmbiguous,
+        words: policy.words.default,
+        separator: policy.separator.default,
     });
-    const left =
-        "amber ancient autumn bold bright calm cedar cinder clear cloud cobalt coral crisp dawn deep ember fable fair fern frost gentle gold grand green harbor hidden indigo iron ivory jade keen lively lunar maple merry misty noble north ocean olive opal quiet rapid red river royal sage silver solar solid spring stone swift tender tidal true velvet vivid warm wild winter wise young zenith".split(
-            " "
-        );
-    const right =
-        "acorn badger beacon birch brook canyon castle comet crane creek dolphin eagle falcon field finch forest fox garden glade grove heron hill island lake lantern lark leaf meadow moon oak otter owl panda peak pine planet quartz raven reef ridge robin sail shore sparrow star summit sun tiger trail tree valley violet wave willow wind wolf wren yard zephyr harvest isle orchard prairie rain".split(
-            " "
-        );
+    const within = (value, { min, max }) => Number.isInteger(value) && value >= min && value <= max;
+    // UTF-8 length, matching the Rust byte limits.
+    const bytes = value =>
+        [...value].reduce((total, c) => {
+            const point = c.codePointAt(0);
+            return total + (point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4);
+        }, 0);
     function groups(settings) {
-        const ambiguous = new Set("Il1O0o|`'\"");
+        const ambiguous = new Set(policy.ambiguous);
         return [
-            [settings.uppercase, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"],
-            [settings.lowercase, "abcdefghijklmnopqrstuvwxyz"],
-            [settings.digits, "0123456789"],
+            [settings.uppercase, policy.uppercase],
+            [settings.lowercase, policy.lowercase],
+            [settings.digits, policy.digits],
             [settings.symbols, settings.symbolSet],
         ]
             .filter(([enabled]) => enabled)
@@ -1991,17 +1944,13 @@ const PasswordManagerGenerator = (() => {
         const settings = { ...defaults, ...input };
         if (
             !["password", "passphrase"].includes(settings.mode) ||
-            !Number.isInteger(settings.length) ||
-            settings.length < 1 ||
-            settings.length > 255 ||
-            !Number.isInteger(settings.words) ||
-            settings.words < 1 ||
-            settings.words > 32 ||
+            !within(settings.length, policy.length) ||
+            !within(settings.words, policy.words) ||
             typeof settings.separator !== "string" ||
-            settings.separator.length > 16 ||
-            /[\x00-\x1f\x7f]/.test(settings.separator) ||
+            bytes(settings.separator) > policy.separator.maxBytes ||
+            /[\x00-\x1f\x7f-\x9f]/.test(settings.separator) ||
             typeof settings.symbolSet !== "string" ||
-            settings.symbolSet.length > 128 ||
+            settings.symbolSet.length > policy.symbols.maxBytes ||
             /[^\x21-\x7e]/.test(settings.symbolSet) ||
             ["uppercase", "lowercase", "digits", "symbols", "excludeAmbiguous"].some(
                 key => typeof settings[key] !== "boolean"
@@ -2026,7 +1975,9 @@ const PasswordManagerGenerator = (() => {
         if (settings.mode === "passphrase") {
             return Array.from(
                 { length: settings.words },
-                () => left[randomIndex(left.length)] + right[randomIndex(right.length)]
+                () =>
+                    policy.adjectives[randomIndex(policy.adjectives.length)] +
+                    policy.nouns[randomIndex(policy.nouns.length)]
             ).join(settings.separator);
         }
         const classes = groups(settings),
@@ -2040,27 +1991,17 @@ const PasswordManagerGenerator = (() => {
         }
         return characters.join("");
     }
-    function settingsForSite(storage, url) {
-        let origin;
+    // The one stored setting (pmGenerator), shared by the popup and the in-page
+    // ✨ button. Invalid stored settings (from an older version or manual edits)
+    // fall back to the defaults.
+    function stored(value) {
         try {
-            origin = new URL(url).origin;
+            return validate(value && typeof value === "object" ? value : {});
         } catch (_) {
-            origin = "";
-        }
-        const override = Object.hasOwn(storage.pmGeneratorsByOrigin || {}, origin)
-            ? storage.pmGeneratorsByOrigin[origin]
-            : undefined;
-        try {
-            return validate(override || storage.pmGenerator || {});
-        } catch (_) {
-            try {
-                return validate(storage.pmGenerator || {});
-            } catch (_) {
-                return defaults;
-            }
+            return defaults;
         }
     }
-    return { defaults, validate, generate, settingsForSite };
+    return { defaults, validate, generate, stored };
 })();
 module.exports = PasswordManagerGenerator;
 

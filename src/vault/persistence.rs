@@ -333,7 +333,7 @@ impl VaultStore {
         }
     }
 }
-fn active_vault_limit() -> u64 {
+pub(super) fn active_vault_limit() -> u64 {
     #[cfg(test)]
     {
         TEST_MAX_VAULT_BYTES.get()
@@ -584,11 +584,13 @@ pub(crate) fn with_write_fault<T>(fault: u8, operation: impl FnOnce() -> T) -> T
     operation()
 }
 
+/// Creates a vault file and returns its name, so every client can name and
+/// open exactly the vault it created.
 pub(crate) fn create_vault(
     vault: &mut Option<Vault>,
     credentials: &mut VaultCredentials,
     lock: bool,
-) -> Result<(), VaultError> {
+) -> Result<String, VaultError> {
     if credentials.is_locked() {
         return Err(VaultError::Locked);
     }
@@ -613,7 +615,7 @@ pub(crate) fn create_vault(
         }
         data.vault_id = rand::random();
     };
-    let created = Vault::file(data, data_dir(), filename);
+    let created = Vault::file(data, data_dir(), filename.clone());
     let result = write_vault(&created, credentials);
     if let Err(error) = result {
         if !error.committed()
@@ -629,7 +631,7 @@ pub(crate) fn create_vault(
     } else {
         *vault = Some(created);
     }
-    Ok(())
+    Ok(filename)
 }
 pub(super) fn write_vault(
     vault: &Vault,
@@ -863,7 +865,8 @@ pub(crate) fn delete_vault(
     let (filename, mut vault) = lookup_vault(&mut key.into(), selected)?
         .ok_or_else(|| "could not delete vault (is the key correct?)".to_string())?;
     vault.zeroize();
-    fs::remove_file(data.join(filename)).map_err(|e| {
+    let path = data.join(filename);
+    fs::remove_file(&path).map_err(|e| {
         VaultError::Persistence(format!("could not delete vault (is the key correct?): {e}"))
     })?;
     if let Some(mut key) = key_to_remove {
@@ -874,7 +877,7 @@ pub(crate) fn delete_vault(
         })?;
         key.zeroize();
     }
-    Ok(())
+    crate::cloud::remove_binding(&path).map_err(VaultError::Persistence)
 }
 
 #[cfg(test)]

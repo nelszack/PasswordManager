@@ -80,7 +80,9 @@ function statusService({ alarm = null, responses, now = () => 0 } = {}) {
         },
         nativeRequest: async () => {
             calls.requests++;
-            return responses[Math.min(index++, responses.length - 1)];
+            const response = responses[Math.min(index++, responses.length - 1)];
+            if (response instanceof Error) throw response;
+            return response;
         },
         state,
         version: "0.1.0",
@@ -141,6 +143,27 @@ test("badge updates and status broadcasts happen only when status changes", asyn
     await service.refresh();
     assert.equal(calls.badges, 2);
     assert.equal(calls.messages.length, 2);
+});
+
+test("a host of another protocol version is reported as needing an update, not as missing", async () => {
+    const mismatch = Object.assign(new Error("Incompatible native protocol. Update the native host and extension together."), {
+        code: "protocol_mismatch", protocolVersion: 1, nativeVersion: "0.0.9",
+    });
+    const { service } = statusService({ responses: [mismatch, new Error("Specified native messaging host not found.")] });
+    const status = await service.refresh();
+    assert.equal(status.native, true);
+    assert.equal(status.running, false);
+    assert.equal(status.nativeVersion, "0.0.9");
+    assert.match(status.versionError, /Incompatible native protocol/);
+    assert.equal(state.badge(status).text, "!");
+    assert.match(state.badge(status).title, /Update the native host/);
+    const popup = require("./popup_state.js");
+    assert.equal(popup.presentation(status).text, "Update needed");
+    assert.match(popup.hint(status), /versions match/);
+    // A host that is not installed at all is still "not connected".
+    const missing = await service.refresh();
+    assert.equal(missing.native, false);
+    assert.equal(missing.versionError, undefined);
 });
 
 test("worker restarts keep an existing status alarm instead of restarting its period", () => {

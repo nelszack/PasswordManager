@@ -1,16 +1,22 @@
+// A username remembered between the steps of a multi-page sign-in. This is the
+// one validation and the one age limit for those records.
+const credentialFields = require("./credential_fields.js");
 module.exports = (function () {
     "use strict";
 
     const MAX_AGE_MS = 60_000;
+
+    // Username limits are the command contract's (credential_fields.js).
+    function validUsername(value) {
+        return typeof value === "string" && value.length > 0 && !credentialFields.problem({ username: value });
+    }
 
     function create(pending, domain, now = Date.now()) {
         if (
             !pending ||
             typeof pending !== "object" ||
             Array.isArray(pending) ||
-            typeof pending.username !== "string" ||
-            !pending.username ||
-            pending.username.length > 4096 ||
+            !validUsername(pending.username) ||
             "password" in pending ||
             typeof domain !== "string"
         ) {
@@ -29,9 +35,7 @@ module.exports = (function () {
             typeof record === "object" &&
             !Array.isArray(record) &&
             record.domain === domain &&
-            typeof record.username === "string" &&
-            record.username.length > 0 &&
-            record.username.length <= 4096 &&
+            validUsername(record.username) &&
             !("password" in record) &&
             Number.isFinite(record.time) &&
             now >= record.time &&

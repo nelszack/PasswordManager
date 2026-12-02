@@ -21,12 +21,16 @@ data class LoginForm(
     val passwordValue: String?,
     val hostnameOnly: Boolean = false,
     val otp: AutofillId? = null,
+    val newPasswords: List<AutofillId> = emptyList(),
 ) {
     val ids
         get() = listOfNotNull(username, password, otp).toTypedArray()
 
     val codeOnly
-        get() = otp != null && username == null && password == null
+        get() = otp != null && username == null && password == null && newPasswords.isEmpty()
+
+    val savePassword
+        get() = newPasswords.firstOrNull() ?: password
 }
 
 /** A payment-card or identity form: each field's role, as classified by the vault library. */
@@ -47,6 +51,7 @@ data class TypedForm(
 enum class LoginRole {
     USERNAME,
     PASSWORD,
+    NEW_PASSWORD,
     CODE,
 }
 
@@ -80,29 +85,24 @@ object Forms {
         } ?: inheritedOrigin
     }
 
-    private val CARD_CODE = Regex("""\b(cvv2?|cvc2?|csc|cc-csc)\b|card[ _-]?(security|verification)""")
+    /** Platform input types supply masking; keyword matching comes only from Rust. */
+    fun loginRole(hints: String, inputType: Int): LoginRole? =
+        loginRole(hints, inputType, AutofillRules.login())
 
-    /**
-     * The sign-in role of a field from its lowercase descriptions (view ID, hint, HTML attributes
-     * and autofill hints, joined by spaces) and input type, or null when it plays none.
-     */
-    fun loginRole(hints: String, inputType: Int): LoginRole? {
-        if (VerificationFields.isCode(hints)) return LoginRole.CODE
-        // Checkout pages often mask a card's security code like a password.
-        if (CARD_CODE.containsMatchIn(hints)) return null
+    internal fun loginRole(hints: String, inputType: Int, rules: LoginFieldRules): LoginRole? {
         val variation = inputType and InputType.TYPE_MASK_VARIATION
         val password =
             variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
                 variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
                 variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD &&
-                    inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_NUMBER ||
-                hints.contains("password")
-        if (password) return LoginRole.PASSWORD
-        return if (
-            hints.contains("username") || hints.contains("email") || hints.contains("user_name")
-        )
-            LoginRole.USERNAME
-        else null
+                    inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_NUMBER
+        return when (rules.role(hints, password)) {
+            "username" -> LoginRole.USERNAME
+            "current-password" -> LoginRole.PASSWORD
+            "new-password" -> LoginRole.NEW_PASSWORD
+            "one-time-code" -> LoginRole.CODE
+            else -> null
+        }
     }
 
     /** One text field's identity, origin, and the text that describes its role. */
@@ -120,6 +120,7 @@ object Forms {
         val code: Boolean,
         val value: String?,
         val origin: String?,
+        val newPassword: Boolean = false,
     )
 
     /**
@@ -165,6 +166,10 @@ object Forms {
                             html["name"],
                             html["id"],
                             html["label"],
+                            html["placeholder"],
+                            html["aria-label"],
+                            html["class"],
+                            html["role"],
                             html["ua-autofill-hints"],
                             html["computed-autofill-hints"],
                         )
@@ -180,6 +185,7 @@ object Forms {
                             role == LoginRole.CODE,
                             node.autofillValue?.takeIf { it.isText }?.textValue?.toString(),
                             nodeOrigin,
+                            role == LoginRole.NEW_PASSWORD,
                         )
                     )
             }
@@ -298,20 +304,26 @@ object Forms {
                 hostnameOnly = site.hostnameOnly
                 site.origin
             }
-        val passwords = fields.filter { !it.user && !it.code }.distinctBy { it.id }
+        val passwordFields = fields.filter { !it.user && !it.code }.distinctBy { it.id }
+        val passwords =
+            loginPasswordFields(
+                passwordFields.filter { !it.newPassword }.map { it.id to it.value },
+                passwordFields.filter { it.newPassword }.map { it.id to it.value },
+            ) ?: return null
         val users = fields.filter { it.user }.distinctBy { it.id }
         val codes = fields.filter { it.code }.distinctBy { it.id }
-        if (passwords.size > 1 || users.size > 1 || codes.size > 1)
+        if (users.size > 1 || codes.size > 1)
             return null // don't combine login/signup/frame partitions
-        if (passwords.isEmpty() && users.isEmpty() && codes.isEmpty()) return null
+        if (passwords.saveTarget == null && users.isEmpty() && codes.isEmpty()) return null
         return LoginForm(
             origin,
             users.firstOrNull()?.id,
-            passwords.firstOrNull()?.id,
+            passwords.current,
             users.firstOrNull()?.value,
-            passwords.firstOrNull()?.value,
+            passwords.saveValue,
             hostnameOnly,
             codes.firstOrNull()?.id,
+            passwords.new,
         )
     }
 
@@ -366,8 +378,10 @@ class VaultAutofillService : AutofillService() {
                     Vault.autofillSession.allows(scope) &&
                         Vault.json("status").getBoolean("unlocked")
                 val builder = FillResponse.Builder()
-                val entries = if (reusable) AutofillSuggestions.entries(form) else null
-                if (entries == null || entries.length() == 0) {
+                val entries = if (reusable && form.ids.isNotEmpty()) AutofillSuggestions.entries(form) else null
+                if (form.ids.isEmpty()) {
+                    // A password-only signup can still request Android's save prompt.
+                } else if (entries == null || entries.length() == 0) {
                     builder.addDataset(
                         AutofillSuggestions.suggestion(
                             this,
@@ -425,10 +439,13 @@ class VaultAutofillService : AutofillService() {
                             )
                         )
                 }
-                form.password?.let { password ->
+                form.savePassword?.let { password ->
                     builder.setSaveInfo(
                         SaveInfo.Builder(SaveInfo.SAVE_DATA_TYPE_PASSWORD, arrayOf(password))
-                            .apply { form.username?.let { setOptionalIds(arrayOf(it)) } }
+                            .apply {
+                                val optional = listOfNotNull(form.username) + form.newPasswords.drop(1)
+                                if (optional.isNotEmpty()) setOptionalIds(optional.toTypedArray())
+                            }
                             .build()
                     )
                 }

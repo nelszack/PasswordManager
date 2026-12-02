@@ -6,7 +6,6 @@ h2 { margin: 0; font-size: 15px; }
 .dot { width: 10px; height: 10px; flex-shrink: 0; border-radius: 50%; background: var(--muted); }
 /* Shape as well as colour: unlocked is filled, locked and problems are rings. */
 .dot.success { background: var(--success); }
-.dot.danger { background: transparent; border: 3px solid var(--danger); }
 .dot.warning { background: transparent; border: 3px solid var(--warning); }
 .dot.muted { background: transparent; border: 3px solid var(--muted); }
 .lead { margin: -4px 0 0; }

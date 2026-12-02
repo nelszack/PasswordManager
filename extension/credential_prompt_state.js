@@ -1,3 +1,5 @@
+const vaultItems = require("./vault_items.js");
+const credentialFields = require("./credential_fields.js");
 module.exports = (function () {
     "use strict";
 
@@ -5,17 +7,9 @@ module.exports = (function () {
         return account?.username ? String(account.username) : "";
     }
 
+    // The logins saved for the site; an empty list is the new-site state.
     function accountsFromLookup(response) {
-        if (!response?.success) {
-            const error = String(response?.error || "Credentials unavailable").trim();
-            // The server uses NotFound when a URL has no credentials. For a
-            // save prompt that is the expected new-site state, not a failure.
-            if (/^not found\.?$/i.test(error)) return [];
-            throw new Error(error);
-        }
-        const accounts = response.data;
-        if (!Array.isArray(accounts)) throw new Error("Invalid credential response");
-        return accounts;
+        return vaultItems.list(response);
     }
 
     function describe(accounts, username, domain) {
@@ -122,15 +116,12 @@ module.exports = (function () {
         // The person may correct the captured password after revealing it.
         let password = pending.password;
         if (request.password !== undefined) {
-            if (
-                typeof request.password !== "string" ||
-                !request.password ||
-                request.password.length > 64 * 1024 ||
-                /[\0\r\n]/.test(request.password)
-            )
-                throw new Error("Enter the password to save");
+            if (typeof request.password !== "string" || !request.password) throw new Error("Enter the password to save");
             password = request.password;
         }
+        // Limits are the command contract's; say which field breaks them.
+        const problem = credentialFields.problem({ name, username, password });
+        if (problem) throw new Error(problem);
         const fields = {
             domain: pending.domain,
             expectedSession: pending.sessionId,

@@ -1,9 +1,7 @@
 "use strict";
 // Page entry; scripts/build_extension.cjs bundles it into picker_runtime.js.
-const PasswordManagerUiTransport = require("./ui_transport.js");
-require("./ui_session.js");
 const PasswordManagerPickerState = require("./picker_state.js");
-const token = new URLSearchParams(location.search).get("token");
+const page = require("./decision_page.js").create({ fallback: "Picker unavailable", missing: "Missing picker token" });
 const items = document.getElementById("items");
 const status = document.getElementById("status");
 const title = document.getElementById("title");
@@ -20,28 +18,23 @@ let readyAt = Infinity;
 const search = document.getElementById("search");
 const recovery = document.getElementById("recovery");
 
-const send = PasswordManagerUiTransport.send;
-
 async function complete(id) {
     if (Date.now() < readyAt) return;
     if (crossOrigin && !confirmation.checked) {
         status.textContent = "Confirm the embedded site's origin before filling";
         return;
     }
-    const response = await send({
+    await page.request({
         action: "completeSecurePicker",
-        token,
         id,
         confirmCrossOrigin: crossOrigin && confirmation.checked,
     });
-    if (response?.success) window.close();
-    else showError({ message: response?.error || "Selection failed" });
+    window.close();
 }
 
 async function load(retry = false) {
-    if (!token) throw new Error("Missing picker token");
-    const response = await send({ action: "getSecurePickerData", token, ...(retry ? { retry: true } : {}) });
-    if (!response?.success) throw new Error(response?.error || "Picker unavailable");
+    const response = await page.request({ action: "getSecurePickerData", ...(retry ? { retry: true } : {}) });
+    // The picker exists but its items could not be loaded (for example, locked).
     if (response.error) throw new Error(response.error);
     title.textContent = PasswordManagerPickerState.title(response.kind);
     document.getElementById("destination").textContent = `Fill on: ${response.origin}`;
@@ -96,7 +89,7 @@ function renderItems() {
         button.appendChild(text);
         button.disabled = Date.now() < readyAt;
         button.addEventListener("click", event => {
-            if (event.isTrusted) complete(item.id);
+            if (event.isTrusted) complete(item.id).catch(showError);
         });
         button.addEventListener("focus", () => highlight(index));
         items.appendChild(button);
@@ -126,13 +119,15 @@ function showError(error) {
     const kind = PasswordManagerPickerState.failure(message);
     // Offer only the recovery that can help with this failure.
     recovery.hidden = kind === "expired";
-    document.getElementById("openDesktop").hidden = kind !== "locked" && kind !== "disconnected";
+    const openDesktop = document.getElementById("openDesktop");
+    if (openDesktop) openDesktop.hidden = kind !== "locked" && kind !== "disconnected";
     status.textContent =
         kind === "expired" ? `${message}. Close this window and choose the field's key button again.` : message;
 }
 
+// Closing is the answer even when the worker no longer knows this picker.
 async function cancel() {
-    await send({ action: "completeSecurePicker", token, cancel: true });
+    await page.request({ action: "completeSecurePicker", cancel: true }).catch(() => {});
     window.close();
 }
 
@@ -160,22 +155,21 @@ document.addEventListener("keydown", event => {
     // Enter fills only an item the user highlighted by typing or with arrow keys.
     if (event.key === "Enter" && event.target === search && !event.repeat && visibleItems[activeIndex]) {
         event.preventDefault();
-        complete(visibleItems[activeIndex].id);
+        complete(visibleItems[activeIndex].id).catch(showError);
     }
 });
 
 search.addEventListener("input", renderItems);
-document.getElementById("openDesktop")?.addEventListener("click", async event => {
-    if (!event.isTrusted) return;
-    const response = await send({ action: "openDesktop" });
-    status.textContent = response?.success
-        ? "Unlock your vault in the desktop app; this window will continue."
-        : response?.error || "Could not open the desktop app";
+page.openDesktopButton(document.getElementById("openDesktop"), {
+    onOpened: () => {
+        status.textContent = "Unlock your vault in the desktop app; this window will continue.";
+    },
 });
 // Continue automatically once the vault is unlocked elsewhere.
-chrome.runtime.onMessage?.addListener?.(message => {
-    const unlocked = message?.action === "statusChanged" && message.status?.running && !message.status.locked;
-    if (unlocked && !recovery.hidden) load(true).catch(showError);
+page.followStatus({
+    onUnlocked: () => {
+        if (!recovery.hidden) load(true).catch(showError);
+    },
 });
 document.getElementById("retry").addEventListener("click", event => {
     if (event.isTrusted) load(true).catch(showError);

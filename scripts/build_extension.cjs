@@ -29,6 +29,8 @@ function bundle(entryName, outputName) {
 // Each browser entry point becomes one self-contained script.
 bundle("content_entry.js", "content_runtime.js");
 bundle("background.js", "background_runtime.js");
-for (const page of ["popup", "picker", "credential_prompt", "duo_prompt", "passkey_prompt"]) {
-    bundle(`${page}.js`, `${page}_runtime.js`);
+// Extension pages come from the worker's page registry, so a new page is listed once.
+for (const page of Object.keys(require("../extension/background_windows.js").PAGES)) {
+    const name = page.replace(/\.html$/, "");
+    bundle(`${name}.js`, `${name}_runtime.js`);
 }

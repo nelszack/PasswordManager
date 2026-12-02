@@ -128,7 +128,7 @@ separate from the vault. See [vault creation](docs/user-guide.md#create-your-fir
 ## Common commands
 
 ```bash
-pm genpass --length 24 --exclude-ambiguous --copy
+pm genpass --length 24 --include-ambiguous --copy
 pm genpass --passphrase --words 7 --separator "."
 pm search github --sort name
 pm update --id 3 --password

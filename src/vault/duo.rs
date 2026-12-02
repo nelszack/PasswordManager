@@ -582,6 +582,7 @@ mod tests {
                 path.display().to_string(),
                 ConflictPolicy::Skip,
                 false,
+                None,
                 10,
                 &mut VaultCredentials::default(),
             )

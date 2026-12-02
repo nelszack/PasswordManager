@@ -138,14 +138,13 @@ impl Owner {
                 "Server is stopping.",
             ));
         }
-        if request
-            .expected_session
-            .as_ref()
-            .is_some_and(|expected| self.session.session_id().as_ref() != Some(expected))
-        {
+        if !crate::operations::expected_session_matches(
+            self.session.session_id().as_deref(),
+            request.expected_session.as_deref(),
+        ) {
             return one(RpcResponse::message(
                 ResponseCode::Conflict,
-                "Unlock session changed; reopen the selection before continuing",
+                crate::operations::SESSION_CHANGED,
             ));
         }
         let operation_id = request.operation_id.take();

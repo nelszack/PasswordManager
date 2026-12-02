@@ -329,6 +329,23 @@ impl Journal {
     }
 }
 
+/// Connects this device to a sync server exactly as `pm sync connect` does:
+/// the address and credential are verified together before either is saved.
+pub fn connect_cloud(url: &str, token: &SecretString) -> Result<Reply, Failure> {
+    let path = config_dir().join("config.toml");
+    password_manager::cloud::validate_server_url(url).map_err(Failure::from)?;
+    let current = config::try_read_config(&path)?;
+    let conf = tokio::runtime::Handle::current()
+        .block_on(password_manager::cloud::connect_with_token(
+            current,
+            url,
+            token.expose(),
+            &path,
+        ))
+        .map_err(|error| Failure::from(format!("Connection failed: {error}")))?;
+    Ok(Reply::Configuration(conf))
+}
+
 pub fn save_settings(changes: ConfigChanges) -> Result<Reply, Failure> {
     let path = config_dir().join("config.toml");
     save_settings_at(changes, &path, server::is_running)
@@ -351,11 +368,9 @@ fn save_settings_at(
             "Stop the running server before changing its configured port.".to_owned(),
         ));
     }
-    let previous_recovery = current.recovery.clone();
-    let previous_agent = current.server.ssh_agent;
+    let previous = current.clone();
     let conf = config::try_update(current, changes, path)?;
-    let restart_required =
-        running && (conf.recovery != previous_recovery || conf.server.ssh_agent != previous_agent);
+    let restart_required = running && previous.restart_required_by(&conf);
     Ok(Reply::Settings {
         conf,
         restart_required,
@@ -415,7 +430,7 @@ mod tests {
         let path = root.path().join("config.toml");
         for invalid in [
             "not toml",
-            "[genpass]\nlength = 0\n",
+            "[genpass]\nlength = 256\n",
             "[server]\nport = 0\n",
             "[unlock]\nvault_id = '../outside.enc'\n",
             "[unlock]\nvault_id = ''\n",
@@ -424,6 +439,12 @@ mod tests {
             assert!(reload_settings_at(&path).is_err(), "{invalid}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
         }
+        // Lengths older releases accepted reload within the shared range.
+        std::fs::write(&path, "[genpass]\nlength = 5\n").unwrap();
+        let Ok(Reply::Configuration(conf)) = reload_settings_at(&path) else {
+            panic!("a legacy generator length should reload");
+        };
+        assert_eq!(conf.genpass.length, 8);
     }
 
     #[test]
@@ -710,7 +731,8 @@ fn forward_status_events(
                 connection.shutdown();
             }
         }
-        // Older servers refuse the subscription; the app keeps polling.
+        // The subscription was refused or dropped (for example at the service's
+        // subscriber limit); the app polls until it can subscribe again.
         if output
             .try_send(super::Message::StatusPushed(false))
             .is_err_and(|error| error.is_disconnected())

@@ -10,6 +10,8 @@ require("ui_session.js");
 const PasswordManagerPopupState = require("popup_state.js");
 const PasswordManagerGenerator = require("password_generator.js");
 const PasswordManagerCommandContract = require("command_contract.js");
+const PasswordManagerSharedRules = require("shared_rules.js");
+const PasswordManagerOutcome = require("operation_outcome.js");
 let pendingOperations = [];
 let reviewedOperationId = null;
 let lastStatus = null;
@@ -423,23 +425,20 @@ element("vaultQuery")?.addEventListener("input", () => {
 });
 
 // --- Generator ------------------------------------------------------------------
-// Settings persist in pmGenerator, shared with the in-page ✨ button.
+// One setting, pmGenerator, used on every site by the in-page ✨ button too;
+// there are no per-site generator settings.
 let generatorStored = {};
 function currentGenerator() {
-    // Invalid stored settings (from an older version or manual edits) fall back to defaults.
-    try {
-        return PasswordManagerGenerator.validate(generatorStored);
-    } catch (_) {
-        return PasswordManagerGenerator.defaults;
-    }
+    return PasswordManagerGenerator.stored(generatorStored);
 }
 function generatorView() {
     const settings = currentGenerator();
     const passphrase = settings.mode === "passphrase";
     element("genLength").value = String(passphrase ? settings.words : settings.length);
-    element("genLength").min = passphrase ? "3" : "8";
-    // The same ranges as the desktop app, CLI and Android: 8–255 characters, 3–64 words.
-    element("genLength").max = passphrase ? "64" : "255";
+    // The shared ranges every app uses (generator.rs, via generated shared rules).
+    const bounds = PasswordManagerSharedRules.generator[passphrase ? "words" : "length"];
+    element("genLength").min = String(bounds.min);
+    element("genLength").max = String(bounds.max);
     element("genLength").setAttribute("aria-label", passphrase ? "Number of words" : "Password length");
     element("genLengthValue").textContent = passphrase ? `${settings.words} words` : `${settings.length}`;
     element("genSymbols").checked = settings.symbols;
@@ -601,7 +600,12 @@ element("reviewOperation").addEventListener("click", async () => {
     resetReview();
     const operationId = element("operation").value;
     const result = await sendMessage({ action: "reconcileOperation", operationId });
-    say(result?.success ? `Operation: ${result.data.state}` : result?.error || "Outcome unavailable", !result?.success);
+    say(
+        result?.success
+            ? PasswordManagerOutcome.describe(result.data.state, { acknowledge: "below" })
+            : result?.error || "Outcome unavailable",
+        !result?.success
+    );
     if (operationId !== element("operation").value) return;
     reviewedOperationId = result?.success && result.data.state === "unknown" ? operationId : null;
     element("unknownReview").hidden = reviewedOperationId === null;
@@ -651,9 +655,11 @@ var PasswordManagerUiTransport = (() => {
             }
         });
     }
+    // The throwing form: a failure becomes an Error with the worker's message,
+    // keeping the response (for example `uncertain`) as error.response.
     async function request(message, fallback) {
         const response = await send(message);
-        if (!response.success) throw new Error(response.error || fallback);
+        if (!response.success) throw Object.assign(new Error(response.error || fallback), { response });
         return response;
     }
     return { send, request };
@@ -695,6 +701,7 @@ module.exports = PasswordManagerUiTransport;
 
 },
 "popup_state.js": (module, exports, require) => {
+const siteNames = require("site_names.js");
 var PasswordManagerPopupState = (() => {
     // `tone` selects a theme colour and dot shape in popup.css.
     function presentation(status = {}) {
@@ -748,9 +755,6 @@ var PasswordManagerPopupState = (() => {
         }
         return settings;
     }
-    function neverSaveSites(value) {
-        return Array.isArray(value) ? value.filter(site => typeof site === "string" && site) : [];
-    }
     // While locked, the desktop app is where you unlock.
     function desktopLabel(status = {}) {
         return status.native && status.running && !status.versionError && status.locked
@@ -773,13 +777,7 @@ var PasswordManagerPopupState = (() => {
             return `No logins are saved for ${hostOf(site.site)} yet. Use Add above, or search all items below.`;
         return "";
     }
-    function hostOf(origin) {
-        try {
-            return new URL(origin).host;
-        } catch (_) {
-            return "this site";
-        }
-    }
+    const hostOf = siteNames.hostOf;
     function filterLogins(items = [], query = "") {
         const needle = query.trim().toLowerCase();
         if (!needle) return items;
@@ -809,7 +807,7 @@ var PasswordManagerPopupState = (() => {
         hint,
         operationLabel,
         generatorSettings,
-        neverSaveSites,
+        neverSaveSites: siteNames.neverSaveSites,
         desktopLabel,
         setupCommand,
         siteMessage,
@@ -824,34 +822,63 @@ var PasswordManagerPopupState = (() => {
 module.exports = PasswordManagerPopupState;
 
 },
+"site_names.js": (module, exports, require) => {
+// How extension pages name a site, and the one "Never for this site" list that
+// the save prompt writes and the popup edits.
+
+// "https://example.com:8443" → "example.com:8443"; anything unparsable → fallback.
+function hostOf(origin, fallback = "this site") {
+    try {
+        return new URL(origin).host || fallback;
+    } catch (_) {
+        return fallback;
+    }
+}
+
+// Origins where saving is off, stored under NEVER_SAVE_KEY in local storage.
+const NEVER_SAVE_KEY = "pmNeverSave";
+const NEVER_SAVE_LIMIT = 500;
+function neverSaveSites(value) {
+    return Array.isArray(value) ? value.filter(site => typeof site === "string" && site) : [];
+}
+function withNeverSave(sites, origin) {
+    return sites.includes(origin) ? sites : [...sites, origin].slice(-NEVER_SAVE_LIMIT);
+}
+
+module.exports = { hostOf, NEVER_SAVE_KEY, neverSaveSites, withNeverSave };
+
+},
 "password_generator.js": (module, exports, require) => {
+const { generator: policy } = require("shared_rules.js");
+
+// Generation runs in the page, but every limit, default and word list comes
+// from the shared Rust policy (generator.rs) through generated shared rules.
 const PasswordManagerGenerator = (() => {
     const defaults = Object.freeze({
         mode: "password",
-        length: 20,
+        length: policy.length.default,
         uppercase: true,
         lowercase: true,
         digits: true,
         symbols: true,
-        symbolSet: "!@#$%^&*-_=+",
-        excludeAmbiguous: true,
-        words: 6,
-        separator: "-",
+        symbolSet: policy.symbols.default,
+        excludeAmbiguous: policy.excludeAmbiguous,
+        words: policy.words.default,
+        separator: policy.separator.default,
     });
-    const left =
-        "amber ancient autumn bold bright calm cedar cinder clear cloud cobalt coral crisp dawn deep ember fable fair fern frost gentle gold grand green harbor hidden indigo iron ivory jade keen lively lunar maple merry misty noble north ocean olive opal quiet rapid red river royal sage silver solar solid spring stone swift tender tidal true velvet vivid warm wild winter wise young zenith".split(
-            " "
-        );
-    const right =
-        "acorn badger beacon birch brook canyon castle comet crane creek dolphin eagle falcon field finch forest fox garden glade grove heron hill island lake lantern lark leaf meadow moon oak otter owl panda peak pine planet quartz raven reef ridge robin sail shore sparrow star summit sun tiger trail tree valley violet wave willow wind wolf wren yard zephyr harvest isle orchard prairie rain".split(
-            " "
-        );
+    const within = (value, { min, max }) => Number.isInteger(value) && value >= min && value <= max;
+    // UTF-8 length, matching the Rust byte limits.
+    const bytes = value =>
+        [...value].reduce((total, c) => {
+            const point = c.codePointAt(0);
+            return total + (point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4);
+        }, 0);
     function groups(settings) {
-        const ambiguous = new Set("Il1O0o|`'\"");
+        const ambiguous = new Set(policy.ambiguous);
         return [
-            [settings.uppercase, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"],
-            [settings.lowercase, "abcdefghijklmnopqrstuvwxyz"],
-            [settings.digits, "0123456789"],
+            [settings.uppercase, policy.uppercase],
+            [settings.lowercase, policy.lowercase],
+            [settings.digits, policy.digits],
             [settings.symbols, settings.symbolSet],
         ]
             .filter(([enabled]) => enabled)
@@ -864,17 +891,13 @@ const PasswordManagerGenerator = (() => {
         const settings = { ...defaults, ...input };
         if (
             !["password", "passphrase"].includes(settings.mode) ||
-            !Number.isInteger(settings.length) ||
-            settings.length < 1 ||
-            settings.length > 255 ||
-            !Number.isInteger(settings.words) ||
-            settings.words < 1 ||
-            settings.words > 32 ||
+            !within(settings.length, policy.length) ||
+            !within(settings.words, policy.words) ||
             typeof settings.separator !== "string" ||
-            settings.separator.length > 16 ||
-            /[\x00-\x1f\x7f]/.test(settings.separator) ||
+            bytes(settings.separator) > policy.separator.maxBytes ||
+            /[\x00-\x1f\x7f-\x9f]/.test(settings.separator) ||
             typeof settings.symbolSet !== "string" ||
-            settings.symbolSet.length > 128 ||
+            settings.symbolSet.length > policy.symbols.maxBytes ||
             /[^\x21-\x7e]/.test(settings.symbolSet) ||
             ["uppercase", "lowercase", "digits", "symbols", "excludeAmbiguous"].some(
                 key => typeof settings[key] !== "boolean"
@@ -899,7 +922,9 @@ const PasswordManagerGenerator = (() => {
         if (settings.mode === "passphrase") {
             return Array.from(
                 { length: settings.words },
-                () => left[randomIndex(left.length)] + right[randomIndex(right.length)]
+                () =>
+                    policy.adjectives[randomIndex(policy.adjectives.length)] +
+                    policy.nouns[randomIndex(policy.nouns.length)]
             ).join(settings.separator);
         }
         const classes = groups(settings),
@@ -913,36 +938,37 @@ const PasswordManagerGenerator = (() => {
         }
         return characters.join("");
     }
-    function settingsForSite(storage, url) {
-        let origin;
+    // The one stored setting (pmGenerator), shared by the popup and the in-page
+    // ✨ button. Invalid stored settings (from an older version or manual edits)
+    // fall back to the defaults.
+    function stored(value) {
         try {
-            origin = new URL(url).origin;
+            return validate(value && typeof value === "object" ? value : {});
         } catch (_) {
-            origin = "";
-        }
-        const override = Object.hasOwn(storage.pmGeneratorsByOrigin || {}, origin)
-            ? storage.pmGeneratorsByOrigin[origin]
-            : undefined;
-        try {
-            return validate(override || storage.pmGenerator || {});
-        } catch (_) {
-            try {
-                return validate(storage.pmGenerator || {});
-            } catch (_) {
-                return defaults;
-            }
+            return defaults;
         }
     }
-    return { defaults, validate, generate, settingsForSite };
+    return { defaults, validate, generate, stored };
 })();
 module.exports = PasswordManagerGenerator;
+
+},
+"shared_rules.js": (module, exports, require) => {
+// Generated from Rust shared rules (pm-contracts generator.rs and autofill.rs); do not edit by hand.
+// Run `pm generate-command-contract` after changing them.
+"use strict";
+function freeze(value) {
+    if (value && typeof value === "object") Object.values(Object.freeze(value)).forEach(freeze);
+    return value;
+}
+module.exports = freeze({"autofill":{"cardGuesses":[{"any":[["cvc"],["cvv"],["cccsc"],["cardsecurity"],["cardverification"]],"role":"cc-csc"},{"any":[["expir","month"],["expmonth"],["ccmonth"]],"role":"cc-exp-month"},{"any":[["expir","year"],["expyear"],["ccyear"]],"role":"cc-exp-year"},{"any":[["expir"],["cardexp"],["ccexp"]],"role":"cc-exp"},{"any":[["cardholder"],["nameoncard"],["ccname"]],"role":"cc-name"},{"any":[["cardnumber"],["ccnumber"],["creditcard"]],"role":"cc-number"}],"cardRoles":["cc-name","cc-given-name","cc-additional-name","cc-family-name","cc-number","cc-exp","cc-exp-month","cc-exp-year","cc-csc","cc-type"],"contactRoles":["nickname","email","tel"],"identityContextRoles":["name","given-name","additional-name","family-name","honorific-prefix","honorific-suffix","organization","street-address","address-line1","address-line2","address-line3","address-level1","address-level2","address-level3","address-level4","country","country-name","postal-code"],"identityGuesses":[{"any":[["postal"],["zip"]],"role":"postal-code"},{"any":[["addressline3"],["address3"]],"role":"address-line3"},{"any":[["addressline2"],["address2"],["apartment"],["suite"]],"role":"address-line2"},{"any":[["street"],["addressline1"],["address1"]],"role":"address-line1"},{"any":[["city"],["town"]],"role":"address-level2"},{"any":[["county"],["district"]],"role":"address-level3"},{"any":[["state"],["province"],["region"]],"role":"address-level1"},{"any":[["countryname"]],"role":"country-name"},{"any":[["country"]],"role":"country"},{"any":[["first","name"],["given","name"]],"role":"given-name"},{"any":[["middle","name"],["additional","name"]],"role":"additional-name"},{"any":[["last"],["family"],["surname"]],"role":"family-name"},{"any":[["fullname"],["contactname"]],"role":"name"},{"any":[["company"],["organization"]],"role":"organization"},{"any":[["phone"],["mobile"],["telephone"]],"role":"tel"},{"any":[["email"]],"role":"email"}],"login":{"cardCodeHints":["cardsecurity","cardverification"],"cardCodeWords":["cvv","cvv2","cvc","cvc2","csc"],"cardTokens":["cc-name","cc-given-name","cc-additional-name","cc-family-name","cc-number","cc-exp","cc-exp-month","cc-exp-year","cc-csc","cc-type"],"confirmationHints":["confirm","repeat","retype"],"newPasswordHints":["confirm","repeat","retype","newpass","createpass"],"otpHints":["onetime","verificationcode","verificationtoken","verificationpin","securitycode","securitypin","authenticatorcode","authenticatorpin","authenticationcode","authenticationpin","totppin","totpcode","smsotp","otpcode","otppin","2facode","2fapin","mfacode","mfapin"],"otpWords":["otp","totp","2fa","mfa"],"passwordHints":["password"],"priority":["card-code","one-time-code","new-password","current-password","search","username"],"searchHints":["search","query","lookup","find"],"usernameHints":["user","login","email","account","signin","auth","identif"]},"loginTokens":["username","current-password","new-password","one-time-code"]},"generator":{"adjectives":["amber","ancient","autumn","bold","bright","calm","cedar","cinder","clear","cloud","cobalt","coral","crisp","dawn","deep","ember","fable","fair","fern","frost","gentle","gold","grand","green","harbor","hidden","indigo","iron","ivory","jade","keen","lively","lunar","maple","merry","misty","noble","north","ocean","olive","opal","quiet","rapid","red","river","royal","sage","silver","solar","solid","spring","stone","swift","tender","tidal","true","velvet","vivid","warm","wild","winter","wise","young","zenith"],"ambiguous":"Il1O0o|`'\"","digits":"0123456789","excludeAmbiguous":true,"length":{"default":20,"max":255,"min":8},"lowercase":"abcdefghijklmnopqrstuvwxyz","nouns":["acorn","badger","beacon","birch","brook","canyon","castle","comet","crane","creek","dolphin","eagle","falcon","field","finch","forest","fox","garden","glade","grove","heron","hill","island","lake","lantern","lark","leaf","meadow","moon","oak","otter","owl","panda","peak","pine","planet","quartz","raven","reef","ridge","robin","sail","shore","sparrow","star","summit","sun","tiger","trail","tree","valley","violet","wave","willow","wind","wolf","wren","yard","zephyr","harvest","isle","orchard","prairie","rain"],"separator":{"default":"-","maxBytes":32},"symbols":{"default":"!@#$%^&*-_=+","maxBytes":128},"uppercase":"ABCDEFGHIJKLMNOPQRSTUVWXYZ","words":{"default":6,"max":64,"min":3}}});
 
 },
 "command_contract.js": (module, exports, require) => {
 // Generated from Rust native-operation policy; do not edit by hand.
 module.exports = (function () {
     "use strict";
-    const protocolVersion = 6;
+    const protocolVersion = 7;
     const operations = Object.freeze({
   "checkSavedLogin": {
     "mutates": false,
@@ -1191,6 +1217,7 @@ module.exports = (function () {
     "timeoutMs": 15000,
     "allowedSenders": [
       "popup",
+      "picker",
       "background"
     ],
     "requiredFields": [],
@@ -1360,11 +1387,6 @@ module.exports = (function () {
         return text(value) && new TextEncoder().encode(value).length <= limit && (!singleLine || !/[\0\r\n]/.test(value));
     }
     function fail(message) { throw new Error(message); }
-    function validField(field) {
-        return object(field) && bounded(field.name, 4096) && field.name.trim().length > 0
-            && bounded(field.value, 65536) && typeof field.secret === "boolean"
-            && Object.keys(field).every(key => ["name", "value", "secret"].includes(key));
-    }
     function validateRequest(action, fields = {}) {
         const policy = operations[action];
         if (!policy || !object(fields)) fail("Unsupported native operation");
@@ -1429,7 +1451,7 @@ module.exports = (function () {
             case "status": valid = object(data) && typeof data.locked === "boolean" && text(data.version) && nullableText(data.warning); break;
             case "summaryArray": valid = Array.isArray(data) && data.every(summary); break;
             case "login": valid = object(data) && positive(data.id) && integer(data.revision) && text(data.name) && nullableText(data.username) && text(data.password) && typeof data.has_totp === "boolean"; break;
-            case "autofill": valid = object(data) && positive(data.id) && integer(data.revision) && text(data.name) && kinds.has(data.kind) && nullableText(data.username) && text(data.primary_secret) && Array.isArray(data.custom_fields) && data.custom_fields.every(validField); break;
+            case "autofill": valid = object(data) && positive(data.id) && integer(data.revision) && text(data.name) && kinds.has(data.kind) && nullableText(data.username) && object(data.values) && Object.entries(data.values).every(([role, value]) => bounded(role, 64, true) && bounded(value, 65536)); break;
             case "authenticator": valid = authenticator(data); break;
             case "duoArray": valid = Array.isArray(data) && data.every(duoRequest); break;
             case "receipt": valid = receipt(data); break;
@@ -1442,6 +1464,42 @@ module.exports = (function () {
     }
     return { protocolVersion, operations, itemProfiles, validateRequest, validateResult };
 })();
+
+},
+"operation_outcome.js": (module, exports, require) => {
+// The one reading of a native operation receipt's state (OperationState in
+// command_contract.d.ts), shared by the worker's reconciliation and the pages
+// that show an outcome, so each state means the same thing everywhere.
+const STATES = Object.freeze(["pending", "committed", "committed_durability_unknown", "failed", "unknown"]);
+
+// The operation reached a final state: nothing is left to reconcile.
+function settled(state) {
+    return state === "committed" || state === "committed_durability_unknown" || state === "failed";
+}
+
+// The change is in the vault (perhaps not yet durably stored).
+function committed(state) {
+    return state === "committed" || state === "committed_durability_unknown";
+}
+
+// One plain-language sentence for a state. `noun` names the change ("save");
+// `acknowledge` says where an unknown outcome is acknowledged.
+function describe(state, { noun = "change", acknowledge = "in the extension popup" } = {}) {
+    switch (state) {
+        case "pending":
+            return `The ${noun} is still running. Check again shortly.`;
+        case "committed":
+            return `The ${noun} finished.`;
+        case "committed_durability_unknown":
+            return `The ${noun} finished, but storage durability is uncertain. Inspect your storage before closing the vault.`;
+        case "failed":
+            return `The ${noun} did not happen; nothing changed.`;
+        default:
+            return `The ${noun} outcome is unknown. Inspect the vault in the desktop app, then acknowledge it ${acknowledge}.`;
+    }
+}
+
+module.exports = { STATES, settled, committed, describe };
 
 }
 };

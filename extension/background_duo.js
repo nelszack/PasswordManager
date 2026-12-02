@@ -1,12 +1,12 @@
+const vaultItems = require("./vault_items.js");
 const PasswordManagerBackgroundDuo = {
     create({ chrome, security, protocol, detection, nativeRequest, refreshStatus, crypto, setTimeout }) {
         const sessions = new Map(),
             tokens = new Map(),
             windows = require("./background_windows.js").create({
                 chrome,
+                security,
                 page: "duo_prompt.html",
-                width: 440,
-                height: 590,
                 setTimeout,
                 unavailable: "Could not open Duo window",
             }),
@@ -21,13 +21,13 @@ const PasswordManagerBackgroundDuo = {
         const lifetime = 5 * 60_000;
         const keyFor = sender => JSON.stringify([sender.tab.id, sender.frameId, sender.documentId]);
         const requestKey = r => JSON.stringify([r.entryId, r.id, r.fingerprint]);
-        const trusted = sender =>
-            security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL("duo_prompt.html"));
+        const trusted = windows.owns;
 
+        // Accounts are vault_items.js summaries with the session that listed them.
         function rememberLogin({ sender, accounts }) {
             const items = accounts
-                .filter(item => item.has_duo === true && Number.isSafeInteger(item.id) && item.id > 0)
-                .map(({ id, name, sessionId }) => ({ id, name: String(name || ""), sessionId }));
+                .filter(item => item.hasDuo === true)
+                .map(({ id, name, sessionId }) => ({ id, name, sessionId }));
             if (!Number.isInteger(sender?.tab?.id)) return;
             // A new login context can enroll a Duo-hosted page in this tab.
             for (const key of unenrolled.keys()) if (JSON.parse(key)[0] === sender.tab.id) unenrolled.delete(key);
@@ -84,11 +84,8 @@ const PasswordManagerBackgroundDuo = {
         }
         async function lookup(origin, action = "getLoginItems") {
             const response = await nativeRequest(action, { domain: origin });
-            if (!response.success && /not found/i.test(response.error)) return [];
-            return protocol
-                .parseItems(response)
-                .filter(item => item.has_duo === true && Number.isSafeInteger(item.id) && item.id > 0)
-                .map(({ id, name }) => ({ id, name: String(name || ""), sessionId: protocol.sessionId(response) }));
+            const items = vaultItems.list(response).filter(item => item.hasDuo);
+            return items.map(({ id, name }) => ({ id, name, sessionId: protocol.sessionId(response) }));
         }
         async function poll(session) {
             if (session.decision.phase === "failed") throw new Error(session.decision.error);

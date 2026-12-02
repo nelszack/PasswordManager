@@ -64,6 +64,11 @@ def main():
         env[f"AR_{slug}"] = str(tools / "llvm-ar")
         env["ANDROID_NDK_HOME"] = str(ndk)
         env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C link-arg=-Wl,-z,max-page-size=16384"
+        if abi == abis[0]:
+            # The JNI code compiles only for Android targets, so the desktop
+            # validator's Clippy run cannot see it; lint it here once.
+            subprocess.run(["cargo", "clippy", "--locked", "-p", "pm-mobile", "--target", target,
+                            "--", "-D", "warnings"], cwd=ROOT, env=env, check=True)
         command = ["cargo", "build", "--locked", "-p", "pm-mobile", "--target", target]
         if args.release:
             command.append("--release")

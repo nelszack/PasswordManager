@@ -5,9 +5,11 @@ const modules = {
 "credential_prompt.js": (module, exports, require) => {
 "use strict";
 // Page entry; scripts/build_extension.cjs bundles it into credential_prompt_runtime.js.
-const PasswordManagerUiTransport = require("ui_transport.js");
-require("ui_session.js");
-const token = new URLSearchParams(location.search).get("token");
+const outcome = require("operation_outcome.js");
+const page = require("decision_page.js").create({
+    fallback: "Credential prompt unavailable",
+    missing: "Missing credential prompt token",
+});
 const form = document.getElementById("credentials");
 const site = document.getElementById("site");
 const status = document.getElementById("status");
@@ -27,11 +29,9 @@ let passwordEdited = false;
 let completing = false;
 let uncertain = false;
 
-const send = PasswordManagerUiTransport.send;
-
 function showError(error) {
     completing = false;
-    status.textContent = error?.message || "Credential prompt unavailable";
+    page.showError(error);
 }
 
 async function complete(action) {
@@ -40,33 +40,32 @@ async function complete(action) {
     if (uncertain && !dismissing) return;
     if (!dismissing && !form.reportValidity()) return;
     completing = true;
-    const response = await send({
-        action: "completeCredentialPrompt",
-        token,
-        selection: {
-            action,
-            name: nameInput.value,
-            username: usernameInput.value,
-            // Only a revealed, edited password replaces the captured one.
-            ...(passwordEdited && passwordInput.value ? { password: passwordInput.value } : {}),
-        },
-    });
-    if (response?.success) window.close();
-    else {
-        uncertain = Boolean(response?.uncertain);
+    try {
+        await page.request({
+            action: "completeCredentialPrompt",
+            selection: {
+                action,
+                name: nameInput.value,
+                username: usernameInput.value,
+                // Only a revealed, edited password replaces the captured one.
+                ...(passwordEdited && passwordInput.value ? { password: passwordInput.value } : {}),
+            },
+        });
+    } catch (error) {
+        // An accepted save may still finish: offer only its review, never a retry.
+        uncertain = Boolean(error.response?.uncertain);
         if (uncertain) {
             document.getElementById("reviewOutcome").hidden = false;
             updateButton.disabled = true;
             document.getElementById("add").disabled = true;
         }
-        showError(new Error(response?.error || "Could not save credentials"));
+        throw error;
     }
+    window.close();
 }
 
 async function load() {
-    if (!token) throw new Error("Missing credential prompt token");
-    const response = await send({ action: "getCredentialPromptData", token });
-    if (!response?.success) throw new Error(response?.error || "Credential prompt unavailable");
+    const response = await page.request({ action: "getCredentialPromptData" });
     if (response.error) throw new Error(response.error);
     render(response.data, true);
 }
@@ -133,9 +132,8 @@ async function searchTargets() {
         targetResults.replaceChildren();
         return;
     }
-    const response = await send({ action: "searchCredentialTargets", token, query });
+    const response = await page.request({ action: "searchCredentialTargets", query });
     if (serial !== searchSerial) return;
-    if (!response?.success) throw new Error(response?.error || "Search failed");
     const rows = response.items.map(item => {
         const button = document.createElement("button");
         button.type = "button";
@@ -161,8 +159,7 @@ async function searchTargets() {
     targetResults.replaceChildren(...rows);
 }
 async function chooseTarget(entryId) {
-    const response = await send({ action: "chooseCredentialTarget", token, entryId });
-    if (!response?.success) throw new Error(response?.error || "Could not choose that login");
+    const response = await page.request({ action: "chooseCredentialTarget", entryId });
     render(response.data, false);
     chooser.hidden = true;
     chooseOtherButton.setAttribute("aria-expanded", "false");
@@ -209,9 +206,11 @@ revealButton.addEventListener("click", async event => {
         return;
     }
     if (!passwordEdited) {
-        const response = await send({ action: "revealCredentialPassword", token });
-        if (!response?.success) {
-            showError(new Error(response?.error || "Password unavailable"));
+        let response;
+        try {
+            response = await page.request({ action: "revealCredentialPassword" });
+        } catch (error) {
+            showError(error);
             return;
         }
         passwordInput.value = response.password;
@@ -235,25 +234,111 @@ document.addEventListener("keydown", event => {
 document.getElementById("reviewOutcome").addEventListener("click", event => {
     if (!event.isTrusted || completing) return;
     completing = true;
-    send({ action: "reviewCredentialPrompt", token })
+    page.request({ action: "reviewCredentialPrompt" })
         .then(response => {
             completing = false;
-            if (!response?.success) throw new Error(response?.error || "Could not check save outcome");
             const state = response.data.state;
-            if (["committed", "failed"].includes(state)) window.close();
-            else if (state === "committed_durability_unknown") {
-                status.textContent =
-                    "Saved, but storage durability is uncertain. Inspect your storage before closing the vault.";
-                document.getElementById("reviewOutcome").hidden = true;
-            } else
-                status.textContent =
-                    state === "pending"
-                        ? "The save is still running. Check again shortly."
-                        : "The save outcome is unknown. Inspect the vault in the desktop app, then acknowledge the unknown operation in the extension popup.";
+            // A plainly finished or failed save needs nothing more from this window.
+            if (state === "committed" || state === "failed") window.close();
+            else {
+                status.textContent = outcome.describe(state, { noun: "save" });
+                if (outcome.settled(state)) document.getElementById("reviewOutcome").hidden = true;
+            }
         })
         .catch(showError);
 });
 load().catch(showError);
+
+},
+"operation_outcome.js": (module, exports, require) => {
+// The one reading of a native operation receipt's state (OperationState in
+// command_contract.d.ts), shared by the worker's reconciliation and the pages
+// that show an outcome, so each state means the same thing everywhere.
+const STATES = Object.freeze(["pending", "committed", "committed_durability_unknown", "failed", "unknown"]);
+
+// The operation reached a final state: nothing is left to reconcile.
+function settled(state) {
+    return state === "committed" || state === "committed_durability_unknown" || state === "failed";
+}
+
+// The change is in the vault (perhaps not yet durably stored).
+function committed(state) {
+    return state === "committed" || state === "committed_durability_unknown";
+}
+
+// One plain-language sentence for a state. `noun` names the change ("save");
+// `acknowledge` says where an unknown outcome is acknowledged.
+function describe(state, { noun = "change", acknowledge = "in the extension popup" } = {}) {
+    switch (state) {
+        case "pending":
+            return `The ${noun} is still running. Check again shortly.`;
+        case "committed":
+            return `The ${noun} finished.`;
+        case "committed_durability_unknown":
+            return `The ${noun} finished, but storage durability is uncertain. Inspect your storage before closing the vault.`;
+        case "failed":
+            return `The ${noun} did not happen; nothing changed.`;
+        default:
+            return `The ${noun} outcome is unknown. Inspect the vault in the desktop app, then acknowledge it ${acknowledge}.`;
+    }
+}
+
+module.exports = { STATES, settled, committed, describe };
+
+},
+"decision_page.js": (module, exports, require) => {
+"use strict";
+// What every decision window (picker, save prompt, Duo, passkey) shares: its
+// decision token, one request and error style, following vault status changes
+// made elsewhere, and the "Open desktop app" button. Each page keeps only its
+// own decision. The worker lease comes from ui_session.js.
+const PasswordManagerUiTransport = require("ui_transport.js");
+require("ui_session.js");
+
+// `fallback` is the error shown when the worker gives no message; `missing`
+// when the window was opened without a token.
+function create({ fallback, missing }) {
+    const token = new URLSearchParams(location.search).get("token");
+
+    // Every request names this window's decision. A failure throws an Error with
+    // the worker's message; its response stays available as error.response.
+    function request(message) {
+        if (!token) return Promise.reject(new Error(missing));
+        return PasswordManagerUiTransport.request({ ...message, token }, fallback);
+    }
+
+    // Errors always appear in the page's #status line.
+    function showError(error) {
+        document.getElementById("status").textContent = error?.message || fallback;
+    }
+
+    // React to the worker's statusChanged broadcasts: `onUnlocked` once the vault
+    // is usable again, `onUnavailable` when it locks or the service goes away.
+    function followStatus({ onUnlocked, onUnavailable }) {
+        chrome.runtime.onMessage?.addListener?.(message => {
+            if (message?.action !== "statusChanged") return;
+            const status = message.status;
+            if (status?.native && status.running && !status.locked) onUnlocked?.();
+            else onUnavailable?.();
+        });
+    }
+
+    // The "Open desktop app" button, offered where unlocking there lets this
+    // window continue. `onOpened` runs after a successful launch request.
+    function openDesktopButton(button, { onOpened } = {}) {
+        button?.addEventListener("click", event => {
+            if (!event.isTrusted) return;
+            PasswordManagerUiTransport.request({ action: "openDesktop" }, "Could not open the desktop app").then(
+                () => onOpened?.(),
+                showError
+            );
+        });
+    }
+
+    return { token, request, showError, followStatus, openDesktopButton };
+}
+
+module.exports = { create };
 
 },
 "ui_transport.js": (module, exports, require) => {
@@ -277,9 +362,11 @@ var PasswordManagerUiTransport = (() => {
             }
         });
     }
+    // The throwing form: a failure becomes an Error with the worker's message,
+    // keeping the response (for example `uncertain`) as error.response.
     async function request(message, fallback) {
         const response = await send(message);
-        if (!response.success) throw new Error(response.error || fallback);
+        if (!response.success) throw Object.assign(new Error(response.error || fallback), { response });
         return response;
     }
     return { send, request };

@@ -1,12 +1,12 @@
 // Own state per worker instance; browser services are supplied by background.js.
+const vaultItems = require("./vault_items.js");
 const PasswordManagerBackgroundPickers = {
     create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, onLoginSelected }) {
         const pendingPickers = new Map();
         const pickerWindows = require("./background_windows.js").create({
             chrome,
+            security,
             page: "picker.html",
-            width: 380,
-            height: 480,
             setTimeout,
             unavailable: "Could not open secure picker",
         });
@@ -53,32 +53,19 @@ const PasswordManagerBackgroundPickers = {
             }, filledLoginLifetime);
         }
 
-        function pickerSenderAllowed(sender) {
-            return security.securePickerSender(sender, chrome.runtime.id, chrome.runtime.getURL("picker.html"));
-        }
+        const pickerSenderAllowed = pickerWindows.owns;
 
         async function loadSecurePickerItems(kind, domain) {
             let items, response;
             if (kind === "login" || kind === "totp") {
                 response = await nativeRequest("getLoginItems", { domain });
-                items = protocol.parseItems(response);
-                if (kind === "totp") items = items.filter(item => item?.has_totp === true);
+                items = vaultItems.list(response);
+                if (kind === "totp") items = items.filter(item => item.hasTotp);
             } else {
                 response = await nativeRequest("getAutofillItems");
-                items = protocol.parseItems(response);
-                items = items.filter(item => item?.kind === kind);
+                items = vaultItems.list(response).filter(item => item.kind === kind);
             }
-            const summaries = items
-                .map(item => ({
-                    id: item.id,
-                    revision: item.revision,
-                    name: String(item.name || ""),
-                    username: String(item.username || ""),
-                    kind,
-                    has_duo: item.has_duo === true,
-                }))
-                .filter(item => Number.isSafeInteger(item.id) && item.id > 0);
-            return { items: summaries, sessionId: protocol.sessionId(response) };
+            return { items, sessionId: protocol.sessionId(response) };
         }
 
         // Fetch account metadata into the pending picker. The returned promise
@@ -322,7 +309,7 @@ const PasswordManagerBackgroundPickers = {
                       origin: pending.domain,
                       topOrigin: pending.topOrigin,
                       crossOrigin: pending.crossOrigin,
-                      items: pending.items,
+                      items: pending.items.map(vaultItems.forPage),
                       loading: pending.loading,
                       error: pending.error,
                   }

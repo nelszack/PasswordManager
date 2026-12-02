@@ -59,6 +59,19 @@ test("lock and status have a control host independent of ordinary work and Duo",
     assert.equal(env.timers.size, 0);
 });
 
+test("a host of another protocol version rejects with its versions, for an Update needed status", async () => {
+    const env = environment();
+    const status = env.bridge.request("status");
+    env.answer(env.ports[0], -1, { protocolVersion: 1, nativeVersion: "0.0.9" });
+    await assert.rejects(status, error =>
+        error.code === "protocol_mismatch" && error.protocolVersion === 1 && error.nativeVersion === "0.0.9"
+            && /Incompatible native protocol/.test(error.message));
+    // Any other malformed reply stays a generic failure.
+    const other = env.bridge.request("status");
+    env.answer(env.ports[0], -1, { success: "yes" });
+    await assert.rejects(other, error => error.code === undefined && /Invalid native host response/.test(error.message));
+});
+
 test("a queued mutation expires without ever reaching the native host", async () => {
     const env = environment();
     const first = env.bridge.request("getLoginItems");

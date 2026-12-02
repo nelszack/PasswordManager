@@ -6,8 +6,12 @@ fn test_generate_password_length_and_character_classes() {
     const CHARSET: &[u8] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*-_=+";
     // Below, at, and above the four-class boundary, plus typical and maximum lengths.
+    let options = PasswordOptions {
+        exclude_ambiguous: false,
+        ..PasswordOptions::default()
+    };
     for len in [1, 3, 4, 5, 12, 32, u8::MAX] {
-        let pass = generate_password(len);
+        let pass = generate_password_with_rng(len, &options, &mut rand::rng()).unwrap();
         assert_eq!(pass.len(), len as usize, "length {len}");
         assert!(
             pass.bytes().all(|byte| CHARSET.contains(&byte)),
@@ -79,6 +83,7 @@ fn invalid_or_empty_character_sets_are_rejected() {
     };
     for (label, length, options) in [
         ("zero length", 0, PasswordOptions::default()),
+        ("below the shared minimum", 7, PasswordOptions::default()),
         ("disabled classes", 16, PasswordOptions { ..no_characters }),
         (
             "empty symbols",
@@ -114,7 +119,7 @@ fn short_passwords_still_use_only_the_requested_characters() {
         exclude_ambiguous: false,
     };
     for length in 1..=3 {
-        let password = generate_password_with_options(length, &symbols_only).unwrap();
+        let password = generate_password_with_rng(length, &symbols_only, &mut rand::rng()).unwrap();
         assert_eq!(password.len(), length as usize);
         assert!(password.bytes().all(|byte| matches!(byte, b'x' | b'y')));
     }
@@ -125,6 +130,17 @@ fn test_passphrase_word_count_and_separator() {
     let phrase = generate_passphrase(6, ".").unwrap();
     assert_eq!(phrase.split('.').count(), 6);
     assert!(generate_passphrase(0, "-").is_err());
-    assert!(generate_passphrase(2, "\n").is_err());
-    assert!(generate_passphrase(2, "\r\n").is_err());
+    assert!(generate_passphrase(2, "-").is_err());
+    assert!(generate_passphrase(65, "-").is_err());
+    assert!(generate_passphrase(3, "\n").is_err());
+    assert!(generate_passphrase(3, "\r\n").is_err());
+    assert!(generate_passphrase(3, &"-".repeat(MAX_SEPARATOR_BYTES + 1)).is_err());
+}
+
+#[test]
+fn defaults_exclude_look_alike_characters() {
+    for _ in 0..20 {
+        let password = generate_password(u8::MAX);
+        assert!(!password.contains(|c| AMBIGUOUS.contains(c)));
+    }
 }

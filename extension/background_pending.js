@@ -3,7 +3,7 @@ const PasswordManagerBackgroundPending = {
     create({ chrome, security, records, setTimeout }) {
         const memory = new Map(),
             operations = new Map();
-        const prefix = "pmPopupPending:";
+        const prefix = security.PENDING_PREFIX;
         // This context bridges top-level login steps. An embedded document must
         // never replace or consume the containing page's username.
         const keyFor = sender =>
@@ -41,22 +41,15 @@ const PasswordManagerBackgroundPending = {
         function set(request, sender, sendResponse) {
             const key = keyFor(sender),
                 domain = security.senderOrigin(sender);
-            const pending = request?.pending;
-            if (
-                !key ||
-                !domain ||
-                !pending ||
-                typeof pending !== "object" ||
-                Array.isArray(pending) ||
-                "password" in pending ||
-                typeof pending.username !== "string" ||
-                !pending.username ||
-                pending.username.length > 4096
-            ) {
-                sendResponse({ success: false, error: "Invalid pending credentials" });
+            let record;
+            try {
+                if (!key || !domain) throw new Error("Invalid pending credentials");
+                // pending_credentials.js owns what a valid record is.
+                record = records.create(request?.pending, domain);
+            } catch (error) {
+                sendResponse({ success: false, error: error.message });
                 return;
             }
-            const record = records.create(pending, domain);
             respond(
                 ordered(key, async () => {
                     await storage("set", { [key]: record });

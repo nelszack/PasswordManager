@@ -55,6 +55,6 @@ test("secure picker messages only come from the extension picker page", () => {
         ["prompt query token", { ...sender, url: `${credentialPrompt}?token=secret` }, credentialPrompt, true],
         ["picker cannot impersonate prompt", { ...sender, url: picker }, credentialPrompt, false]
     ]) {
-        assert.equal(security.securePickerSender(source, sender.id, page), allowed, label);
+        assert.equal(security.extensionPageSender(source, sender.id, page), allowed, label);
     }
 });

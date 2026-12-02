@@ -3,7 +3,7 @@
 All three clients run the same Rust vault code. The CLI and desktop send typed
 server commands to the local service. Android sends the same `ServerCommand`s to
 the shared library in process (`src/vault/mobile.rs`). Item-type labels and
-suggested fields come from one shared table (`src/item_profile.rs`), so a card or
+suggested fields come from one shared table (`crates/pm-contracts/src/item_profile.rs`), so a card or
 identity created on any client has the field names that card and identity autofill
 recognize.
 
@@ -66,7 +66,9 @@ These exist only where they make sense:
   Duo when you tap Check again.
 - **Per-unlock timeout**: `unlock --timeout` and the desktop unlock form override
   the default for one session. Android always uses the auto-lock preference.
-- **Generator ranges** are the same everywhere: 8–255 characters or 3–64 words.
+- **Generator ranges** are the same everywhere: 8–255 characters or 3–64 words,
+  with look-alike characters excluded by default (`genpass --include-ambiguous`
+  allows them). All come from one Rust policy (`pm-contracts` `generator.rs`).
   Android and the browser extension remember your last choice on that device; the
   CLI and desktop start passphrases at 6 words (`genpass --words`).
 - **Android only**: biometric unlock, password/card/identity autofill and the

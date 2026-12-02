@@ -1,4 +1,5 @@
 // The daemon owns mutation identity. Timeouts never replay a sent operation.
+const outcome = require("./operation_outcome.js");
 const PasswordManagerBackgroundNative = {
     create({
         chrome,
@@ -158,12 +159,14 @@ const PasswordManagerBackgroundNative = {
                             : {}),
                     });
                 } catch (error) {
-                    pending.reject(
-                        failure(
-                            pending,
-                            error.code === "protocol_mismatch" ? error.message : "Invalid native host response"
-                        )
-                    );
+                    const mismatch = error.code === "protocol_mismatch";
+                    const rejected = failure(pending, mismatch ? error.message : "Invalid native host response");
+                    // Keep the versions so status can say "Update needed", not "not installed".
+                    if (mismatch) {
+                        const { code, protocolVersion, nativeVersion } = error;
+                        Object.assign(rejected, { code, protocolVersion, nativeVersion });
+                    }
+                    pending.reject(rejected);
                 }
                 release(channel, pending);
                 pump(channel);
@@ -285,8 +288,7 @@ const PasswordManagerBackgroundNative = {
             if (response.success) {
                 if (response.data.operationId !== operationId)
                     throw new Error("Operation review returned a different identity");
-                if (["committed", "committed_durability_unknown", "failed"].includes(response.data.state))
-                    forget(operationId);
+                if (outcome.settled(response.data.state)) forget(operationId);
                 else if (response.data.state === "unknown") observedUnknown.add(operationId);
                 else observedUnknown.delete(operationId);
             }

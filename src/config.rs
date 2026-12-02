@@ -99,10 +99,18 @@ impl Default for DesktopConfig {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 pub struct GeneratorConfig {
+    /// Older releases accepted shorter lengths; they load raised into the
+    /// shared range, as Android does, so generation and settings keep working.
+    #[serde(deserialize_with = "generator_length")]
     pub length: u8,
     pub stats: bool,
     pub copy: bool,
 }
+fn generator_length<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    let range = crate::password::LENGTH_RANGE;
+    Ok(u8::deserialize(deserializer)?.clamp(*range.start(), *range.end()))
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 pub struct CopyConfig {
@@ -119,6 +127,15 @@ pub struct ClipboardConfig {
 pub struct UnlockConfig {
     pub timeout: u64,
     pub vault_id: Option<String>,
+}
+
+impl Config {
+    /// Whether moving to `next` changes what a running service reads only at
+    /// start: recovery limits and the SSH agent. Every client asks this one
+    /// question after saving or reloading settings.
+    pub fn restart_required_by(&self, next: &Config) -> bool {
+        self.recovery != next.recovery || self.server.ssh_agent != next.server.ssh_agent
+    }
 }
 
 /// Configuration changes are independent of any argument parser.
@@ -194,7 +211,7 @@ impl Default for RecoveryConfig {
 impl Default for GeneratorConfig {
     fn default() -> Self {
         Self {
-            length: 20,
+            length: crate::password::DEFAULT_LENGTH,
             stats: false,
             copy: true,
         }
@@ -283,12 +300,6 @@ pub fn try_read_config(config_path: &Path) -> Result<Config, String> {
             config_path.display()
         )
     })?;
-    if config.genpass.length == 0 {
-        return Err(format!(
-            "invalid configuration at {}; genpass.length must be between 1 and 255; the file was left unchanged",
-            config_path.display()
-        ));
-    }
     if config.server.port == 0 {
         return Err(format!(
             "invalid configuration at {}; server.port must be between 1 and 65535; the file was left unchanged",
@@ -325,8 +336,8 @@ pub fn try_update(
         config = Config::default();
     }
     if let Some(i) = modify.genpass_length {
-        if i == 0 {
-            return Err("generator length must be at least 1".to_string());
+        if !crate::password::LENGTH_RANGE.contains(&i) {
+            return Err(crate::password::length_error());
         }
         config.genpass.length = i;
     }

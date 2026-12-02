@@ -1,3 +1,4 @@
+const siteNames = require("./site_names.js");
 var PasswordManagerPopupState = (() => {
     // `tone` selects a theme colour and dot shape in popup.css.
     function presentation(status = {}) {
@@ -51,9 +52,6 @@ var PasswordManagerPopupState = (() => {
         }
         return settings;
     }
-    function neverSaveSites(value) {
-        return Array.isArray(value) ? value.filter(site => typeof site === "string" && site) : [];
-    }
     // While locked, the desktop app is where you unlock.
     function desktopLabel(status = {}) {
         return status.native && status.running && !status.versionError && status.locked
@@ -76,13 +74,7 @@ var PasswordManagerPopupState = (() => {
             return `No logins are saved for ${hostOf(site.site)} yet. Use Add above, or search all items below.`;
         return "";
     }
-    function hostOf(origin) {
-        try {
-            return new URL(origin).host;
-        } catch (_) {
-            return "this site";
-        }
-    }
+    const hostOf = siteNames.hostOf;
     function filterLogins(items = [], query = "") {
         const needle = query.trim().toLowerCase();
         if (!needle) return items;
@@ -112,7 +104,7 @@ var PasswordManagerPopupState = (() => {
         hint,
         operationLabel,
         generatorSettings,
-        neverSaveSites,
+        neverSaveSites: siteNames.neverSaveSites,
         desktopLabel,
         setupCommand,
         siteMessage,

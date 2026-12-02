@@ -408,23 +408,19 @@ impl HttpTransport {
         phase: RequestPhase,
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         let status = response.status();
-        let mut body = Zeroizing::new(Vec::new());
-        while let Some(chunk) = response.chunk().await.map_err(|_| {
-            invalid(&format!(
-                "could not read {} response (HTTP {})",
-                phase.label(),
-                status.as_u16()
-            ))
-        })? {
-            if body.len().saturating_add(chunk.len()) as u64 > MAX_RESPONSE_BYTES {
-                return Err(invalid(&format!(
-                    "{} response exceeded the size limit (HTTP {})",
-                    phase.label(),
+        let body = crate::http::read_limited(&mut response, MAX_RESPONSE_BYTES, None)
+            .await
+            .map_err(|error| {
+                invalid(&format!(
+                    "{} (HTTP {})",
+                    match error {
+                        crate::http::BodyError::TooLarge =>
+                            format!("{} response exceeded the size limit", phase.label()),
+                        _ => format!("could not read {} response", phase.label()),
+                    },
                     status.as_u16()
-                )));
-            }
-            body.extend_from_slice(&chunk);
-        }
+                ))
+            })?;
         if !status.is_success() {
             return Err(rejection_error(phase, Some(status), &body));
         }
@@ -565,15 +561,8 @@ fn validate_link(link: &str) -> Result<(), VaultError> {
 
 fn enrollment_transport() -> Result<HttpTransport, VaultError> {
     Ok(HttpTransport {
-        client: reqwest::Client::builder()
-            .user_agent(concat!(
-                "password-manager/",
-                env!("CARGO_PKG_VERSION"),
-                " duo-enrollment"
-            ))
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
+        // Redirects are followed by hand so each hop is validated (see `get`).
+        client: crate::http::client(true)
             .timeout(ENROLLMENT_TIMEOUT)
             .build()
             .map_err(|_| invalid("could not initialize Duo enrollment client"))?,

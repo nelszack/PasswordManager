@@ -1,4 +1,5 @@
 use crate::config::parse_duration;
+use crate::password;
 use crate::types::{ItemKind, ListOptions, SortField};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum, ValueHint};
 use clap_complete::Shell;
@@ -266,12 +267,12 @@ pub enum CliCommands {
     /// Generate a random password or passphrase without opening the vault.
     #[command(
         after_help = "Examples:\n  pm genpass --length 24 --copy\n  pm genpass --passphrase \
-                      --words 7 --separator .\n  pm genpass --no-symbols --exclude-ambiguous"
+                      --words 7 --separator .\n  pm genpass --no-symbols --include-ambiguous"
     )]
     Genpass {
         /// Password length, 8–255 (the same range in every app); defaults to the
         /// configured generator length.
-        #[arg(short, long, value_parser = clap::value_parser!(u8).range(8..))]
+        #[arg(short, long, value_parser = clap::value_parser!(u8).range(i64::from(*password::LENGTH_RANGE.start())..))]
         length: Option<u8>,
         /// Hide password strength/statistics, overriding configuration.
         #[arg(long("no-stats"), default_value_t = false, conflicts_with = "stats")]
@@ -303,9 +304,13 @@ pub enum CliCommands {
         /// Use this exact symbol set instead of the built-in set.
         #[arg(long, conflicts_with = "no_symbols")]
         symbols: Option<String>,
-        /// Exclude visually ambiguous characters such as 0, O, 1, and l.
-        #[arg(long)]
+        /// Exclude visually ambiguous characters such as 0, O, 1, and l (the
+        /// default in every app; accepted for compatibility).
+        #[arg(long, conflicts_with = "include_ambiguous")]
         exclude_ambiguous: bool,
+        /// Allow visually ambiguous characters such as 0, O, 1, and l.
+        #[arg(long)]
+        include_ambiguous: bool,
         /// Generate a word-based passphrase instead of a character password.
         #[arg(
             long,
@@ -316,20 +321,23 @@ pub enum CliCommands {
                 "no_digits",
                 "no_symbols",
                 "symbols",
-                "exclude_ambiguous"
+                "exclude_ambiguous",
+                "include_ambiguous"
             ]
         )]
         passphrase: bool,
-        /// Number of words in a passphrase, 3–64.
+        /// Number of words in a passphrase, 3–64 (the same range in every app).
         #[arg(
             long,
-            default_value_t = 6,
+            default_value_t = password::DEFAULT_WORDS,
             requires = "passphrase",
-            value_parser = clap::value_parser!(u8).range(3..=64)
+            value_parser = clap::value_parser!(u8).range(
+                i64::from(*password::WORDS_RANGE.start())..=i64::from(*password::WORDS_RANGE.end())
+            )
         )]
         words: u8,
-        /// Text placed between passphrase words.
-        #[arg(long, default_value = "-", requires = "passphrase")]
+        /// Text placed between passphrase words (at most 32 bytes).
+        #[arg(long, default_value = password::DEFAULT_SEPARATOR, requires = "passphrase")]
         separator: String,
     },
     /// Estimate password strength without storing it.
@@ -863,7 +871,7 @@ pub struct ConfigArgs {
     )]
     pub reset: bool,
     /// Default character-password length used by generation commands.
-    #[arg(long = "length", value_parser = clap::value_parser!(u8).range(1..))]
+    #[arg(long = "length", value_parser = clap::value_parser!(u8).range(i64::from(*password::LENGTH_RANGE.start())..))]
     pub genpass_length: Option<u8>,
     /// Whether generated passwords show strength/statistics by default.
     #[arg(long = "stats")]
@@ -1015,6 +1023,7 @@ pub struct ListArgs {
     #[arg(long, conflicts_with = "totp")]
     pub no_totp: bool,
     /// Include only items whose password is weak (strength score 0–2 of 4).
+    /// Without --type, checks logins, API secrets and Wi-Fi networks.
     #[arg(long)]
     pub weak: bool,
     /// Show passwords at least this many days old.
@@ -1073,13 +1082,7 @@ pub struct DeleteArgs {
     pub id: Option<usize>,
 }
 
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExportFormat {
-    /// This application's portable JSON, with every detail.
-    Json,
-    /// Interoperable CSV for other password managers.
-    Csv,
-}
+pub use crate::types::ExportFormat;
 
 #[derive(Subcommand, Debug)]
 pub enum VaultsCommand {
@@ -1218,7 +1221,7 @@ pub enum DuoCommands {
         /// Seconds between polls. Polling does not extend the vault unlock timeout.
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(3..=60))]
         interval: u64,
-        /// Show passive desktop alerts via notify-send if installed.
+        /// Show passive desktop alerts for new requests.
         #[arg(long)]
         notify: bool,
         /// Review and approve/deny in this terminal with a/d, Enter to skip, or q to quit.

@@ -2,17 +2,18 @@
 pub mod cli;
 pub use pm_client as client;
 pub mod clipboard;
-mod clock;
+pub mod clock;
 pub mod cloud;
 pub mod config;
 pub mod docs;
 mod duo;
 pub mod encryption;
+mod http;
 pub use pm_contracts::item_profile;
 pub use pm_platform::file;
 /// In-process mobile API used by the Android JNI adapter.
 pub mod mobile {
-    pub use crate::vault::mobile::{Cancellation, MobileVault, wipe_response};
+    pub use crate::vault::mobile::{Cancellation, MobileVault, envelope, wipe_response};
 }
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod native_messaging;

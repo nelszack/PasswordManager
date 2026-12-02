@@ -3,9 +3,15 @@ module.exports = (function () {
 
     function validateResponse(response, expectedProtocolVersion, expectedOperationId) {
         if (expectedProtocolVersion !== undefined && response?.protocolVersion !== expectedProtocolVersion) {
-            const error = new Error("Incompatible native protocol. Update the native host and extension together.");
-            error.code = "protocol_mismatch";
-            throw error;
+            // A reachable host of another version: status reports "Update needed".
+            throw Object.assign(
+                new Error("Incompatible native protocol. Update the native host and extension together."),
+                {
+                    code: "protocol_mismatch",
+                    protocolVersion: response?.protocolVersion,
+                    nativeVersion: response?.nativeVersion,
+                }
+            );
         }
         if (
             !response ||
@@ -50,5 +56,10 @@ module.exports = (function () {
         }
         return response.sessionId;
     }
-    return { validateResponse, parseItems, sessionId };
+    // The one test for a failure that means "unlock the vault first", whether the
+    // native host or the worker reported it.
+    function lockedError(message) {
+        return /locked/i.test(String(message || ""));
+    }
+    return { validateResponse, parseItems, sessionId, lockedError };
 })();

@@ -269,7 +269,7 @@ pub async fn server(
     #[cfg(target_os = "windows")]
     // Use a sidecar: Windows byte-range locks also prevent other handles from
     // reading the ownership file. Publish before the authenticated listener.
-    crate::cloud::write_private(
+    crate::file::write_private(
         &directory.join(crate::file::SERVER_PID_FILE),
         std::process::id().to_string().as_bytes(),
         true,

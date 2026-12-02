@@ -1,30 +1,33 @@
+const { generator: policy } = require("./shared_rules.js");
+
+// Generation runs in the page, but every limit, default and word list comes
+// from the shared Rust policy (generator.rs) through generated shared rules.
 const PasswordManagerGenerator = (() => {
     const defaults = Object.freeze({
         mode: "password",
-        length: 20,
+        length: policy.length.default,
         uppercase: true,
         lowercase: true,
         digits: true,
         symbols: true,
-        symbolSet: "!@#$%^&*-_=+",
-        excludeAmbiguous: true,
-        words: 6,
-        separator: "-",
+        symbolSet: policy.symbols.default,
+        excludeAmbiguous: policy.excludeAmbiguous,
+        words: policy.words.default,
+        separator: policy.separator.default,
     });
-    const left =
-        "amber ancient autumn bold bright calm cedar cinder clear cloud cobalt coral crisp dawn deep ember fable fair fern frost gentle gold grand green harbor hidden indigo iron ivory jade keen lively lunar maple merry misty noble north ocean olive opal quiet rapid red river royal sage silver solar solid spring stone swift tender tidal true velvet vivid warm wild winter wise young zenith".split(
-            " "
-        );
-    const right =
-        "acorn badger beacon birch brook canyon castle comet crane creek dolphin eagle falcon field finch forest fox garden glade grove heron hill island lake lantern lark leaf meadow moon oak otter owl panda peak pine planet quartz raven reef ridge robin sail shore sparrow star summit sun tiger trail tree valley violet wave willow wind wolf wren yard zephyr harvest isle orchard prairie rain".split(
-            " "
-        );
+    const within = (value, { min, max }) => Number.isInteger(value) && value >= min && value <= max;
+    // UTF-8 length, matching the Rust byte limits.
+    const bytes = value =>
+        [...value].reduce((total, c) => {
+            const point = c.codePointAt(0);
+            return total + (point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4);
+        }, 0);
     function groups(settings) {
-        const ambiguous = new Set("Il1O0o|`'\"");
+        const ambiguous = new Set(policy.ambiguous);
         return [
-            [settings.uppercase, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"],
-            [settings.lowercase, "abcdefghijklmnopqrstuvwxyz"],
-            [settings.digits, "0123456789"],
+            [settings.uppercase, policy.uppercase],
+            [settings.lowercase, policy.lowercase],
+            [settings.digits, policy.digits],
             [settings.symbols, settings.symbolSet],
         ]
             .filter(([enabled]) => enabled)
@@ -37,17 +40,13 @@ const PasswordManagerGenerator = (() => {
         const settings = { ...defaults, ...input };
         if (
             !["password", "passphrase"].includes(settings.mode) ||
-            !Number.isInteger(settings.length) ||
-            settings.length < 1 ||
-            settings.length > 255 ||
-            !Number.isInteger(settings.words) ||
-            settings.words < 1 ||
-            settings.words > 32 ||
+            !within(settings.length, policy.length) ||
+            !within(settings.words, policy.words) ||
             typeof settings.separator !== "string" ||
-            settings.separator.length > 16 ||
-            /[\x00-\x1f\x7f]/.test(settings.separator) ||
+            bytes(settings.separator) > policy.separator.maxBytes ||
+            /[\x00-\x1f\x7f-\x9f]/.test(settings.separator) ||
             typeof settings.symbolSet !== "string" ||
-            settings.symbolSet.length > 128 ||
+            settings.symbolSet.length > policy.symbols.maxBytes ||
             /[^\x21-\x7e]/.test(settings.symbolSet) ||
             ["uppercase", "lowercase", "digits", "symbols", "excludeAmbiguous"].some(
                 key => typeof settings[key] !== "boolean"
@@ -72,7 +71,9 @@ const PasswordManagerGenerator = (() => {
         if (settings.mode === "passphrase") {
             return Array.from(
                 { length: settings.words },
-                () => left[randomIndex(left.length)] + right[randomIndex(right.length)]
+                () =>
+                    policy.adjectives[randomIndex(policy.adjectives.length)] +
+                    policy.nouns[randomIndex(policy.nouns.length)]
             ).join(settings.separator);
         }
         const classes = groups(settings),
@@ -86,26 +87,16 @@ const PasswordManagerGenerator = (() => {
         }
         return characters.join("");
     }
-    function settingsForSite(storage, url) {
-        let origin;
+    // The one stored setting (pmGenerator), shared by the popup and the in-page
+    // ✨ button. Invalid stored settings (from an older version or manual edits)
+    // fall back to the defaults.
+    function stored(value) {
         try {
-            origin = new URL(url).origin;
+            return validate(value && typeof value === "object" ? value : {});
         } catch (_) {
-            origin = "";
-        }
-        const override = Object.hasOwn(storage.pmGeneratorsByOrigin || {}, origin)
-            ? storage.pmGeneratorsByOrigin[origin]
-            : undefined;
-        try {
-            return validate(override || storage.pmGenerator || {});
-        } catch (_) {
-            try {
-                return validate(storage.pmGenerator || {});
-            } catch (_) {
-                return defaults;
-            }
+            return defaults;
         }
     }
-    return { defaults, validate, generate, settingsForSite };
+    return { defaults, validate, generate, stored };
 })();
 module.exports = PasswordManagerGenerator;

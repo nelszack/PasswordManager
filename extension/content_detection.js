@@ -1,12 +1,7 @@
 module.exports = (function () {
     "use strict";
 
-    const USERNAME_HINT_RE = /user(name)?|login|e-?mail|account|sign-?in|auth|identif/i;
-    const SEARCH_HINT_RE = /search|query|lookup|find/i;
-    const TOTP_HINT_RE =
-        /\b(otp|totp|2fa|mfa)\b|one[-_ ]?time|verification[-_ ]?(code|token)|security[-_ ]?code|authenticator[-_ ]?code/i;
-    // Only explicit card-code wording: descriptors include CSS classes such as "card-input".
-    const CARD_CODE_HINT_RE = /\b(cvv2?|cvc2?|csc)\b|card[-_ ]?(security|verification)/i;
+    const { loginHints, isCardCode, loginRole } = require("./content_fields.js");
     const USERNAME_INPUT_TYPES = new Set(["text", "email", "tel"]);
 
     function inputDescriptors(input) {
@@ -76,26 +71,28 @@ module.exports = (function () {
     }
 
     function hasUsernameHint(input) {
-        return inputDescriptors(input).some(value => USERNAME_HINT_RE.test(value));
+        return loginHints("usernameHints", inputDescriptors(input));
     }
 
     function hasSearchHint(input) {
         return (
             input.type === "search" ||
             input.getAttribute("role") === "searchbox" ||
-            inputDescriptors(input).some(value => SEARCH_HINT_RE.test(value))
+            loginHints("searchHints", inputDescriptors(input))
         );
     }
 
     function isNewPasswordInput(input) {
-        return (
-            autocompleteTokens(input).includes("new-password") ||
-            inputDescriptors(input).some(value => /confirm|repeat|retype|new[-_ ]?pass|create[-_ ]?pass/i.test(value))
-        );
+        return loginRole(inputDescriptors(input), input.type === "password") === "new-password";
+    }
+
+    function isConfirmationPasswordInput(input) {
+        return loginHints("confirmationHints", inputDescriptors(input));
     }
 
     function isLoginPasswordInput(input) {
-        return isUsableInput(input) && input.type === "password" && !isNewPasswordInput(input);
+        return isUsableInput(input) && input.type === "password" &&
+            loginRole(inputDescriptors(input), true) === "current-password";
     }
 
     function usernameCandidates(fields) {
@@ -104,7 +101,8 @@ module.exports = (function () {
                 !isUsableInput(field) ||
                 !USERNAME_INPUT_TYPES.has(field.type) ||
                 hasSearchHint(field) ||
-                isTotpInput(field)
+                isTotpInput(field) ||
+                isCardCode(inputDescriptors(field))
             )
                 return false;
             const tokens = autocompleteTokens(field).filter(
@@ -171,14 +169,8 @@ module.exports = (function () {
     }
 
     function isTotpInput(input) {
-        if (!isUsableInput(input)) return false;
-        const tokens = autocompleteTokens(input);
-        if (tokens.includes("one-time-code")) return true;
-        // A card's "security code" (CVC) is not a sign-in code.
-        if (tokens.some(token => token.startsWith("cc-"))) return false;
-        const descriptors = inputDescriptors(input);
-        if (descriptors.some(value => CARD_CODE_HINT_RE.test(value))) return false;
-        return ["text", "tel", "number"].includes(input.type) && descriptors.some(value => TOTP_HINT_RE.test(value));
+        return isUsableInput(input) && ["text", "email", "tel", "number", "password"].includes(input.type) &&
+            loginRole(inputDescriptors(input), input.type === "password") === "one-time-code";
     }
 
     function isUsernameBeforePassword(input, formUsernames) {
@@ -193,7 +185,7 @@ module.exports = (function () {
 
     function isCredentialInput(input, formUsernames) {
         if (!isUsableInput(input)) return false;
-        if (input.type === "password") return !isNewPasswordInput(input);
+        if (input.type === "password") return isLoginPasswordInput(input);
         if (!usernameCandidates([input]).length) return false;
         return hasUsernameHint(input) || isUsernameBeforePassword(input, formUsernames);
     }
@@ -241,6 +233,7 @@ module.exports = (function () {
         isCredentialInput,
         isElementVisible,
         isLoginPasswordInput,
+        isConfirmationPasswordInput,
         isNewPasswordInput,
         isTotpInput,
         isUsableInput,

@@ -62,9 +62,9 @@
     <p id="siteEmpty" class="hint" hidden></p>
     <form id="addForm" class="add" hidden>
       <label for="addName">Name</label>
-      <input id="addName" autocomplete="off" required maxlength="200">
+      <input id="addName" autocomplete="off" required maxlength="4096">
       <label for="addUsername">Username or email</label>
-      <input id="addUsername" autocomplete="off" maxlength="400">
+      <input id="addUsername" autocomplete="off" maxlength="4096">
       <label class="check"><input id="addOwn" type="checkbox"> I already have a password for this site</label>
       <div id="addGeneratedRow">
         <span class="label">Generated password</span>
@@ -76,7 +76,7 @@
       </div>
       <div id="addOwnRow" hidden>
         <label for="addOwnPassword">Password for this login</label>
-        <input id="addOwnPassword" type="password" autocomplete="off" maxlength="4096">
+        <input id="addOwnPassword" type="password" autocomplete="off" maxlength="65536">
       </div>
       <div class="row">
         <button id="addSave" type="submit" class="primary">Save login</button>
@@ -115,7 +115,7 @@
         <label><input id="genAmbiguous" type="checkbox"> Avoid look-alike characters (0, O, 1, l)</label>
       </div>
       <label for="genSeparator">Word separator</label>
-      <input id="genSeparator" maxlength="16" autocomplete="off">
+      <input id="genSeparator" maxlength="32" autocomplete="off">
     </details>
     <p class="hint">Saved in this browser and also used by the ✨ button on sign-up forms.</p>
   </details>

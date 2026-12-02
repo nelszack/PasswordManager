@@ -1,8 +1,10 @@
 "use strict";
 // Page entry; scripts/build_extension.cjs bundles it into credential_prompt_runtime.js.
-const PasswordManagerUiTransport = require("./ui_transport.js");
-require("./ui_session.js");
-const token = new URLSearchParams(location.search).get("token");
+const outcome = require("./operation_outcome.js");
+const page = require("./decision_page.js").create({
+    fallback: "Credential prompt unavailable",
+    missing: "Missing credential prompt token",
+});
 const form = document.getElementById("credentials");
 const site = document.getElementById("site");
 const status = document.getElementById("status");
@@ -22,11 +24,9 @@ let passwordEdited = false;
 let completing = false;
 let uncertain = false;
 
-const send = PasswordManagerUiTransport.send;
-
 function showError(error) {
     completing = false;
-    status.textContent = error?.message || "Credential prompt unavailable";
+    page.showError(error);
 }
 
 async function complete(action) {
@@ -35,33 +35,32 @@ async function complete(action) {
     if (uncertain && !dismissing) return;
     if (!dismissing && !form.reportValidity()) return;
     completing = true;
-    const response = await send({
-        action: "completeCredentialPrompt",
-        token,
-        selection: {
-            action,
-            name: nameInput.value,
-            username: usernameInput.value,
-            // Only a revealed, edited password replaces the captured one.
-            ...(passwordEdited && passwordInput.value ? { password: passwordInput.value } : {}),
-        },
-    });
-    if (response?.success) window.close();
-    else {
-        uncertain = Boolean(response?.uncertain);
+    try {
+        await page.request({
+            action: "completeCredentialPrompt",
+            selection: {
+                action,
+                name: nameInput.value,
+                username: usernameInput.value,
+                // Only a revealed, edited password replaces the captured one.
+                ...(passwordEdited && passwordInput.value ? { password: passwordInput.value } : {}),
+            },
+        });
+    } catch (error) {
+        // An accepted save may still finish: offer only its review, never a retry.
+        uncertain = Boolean(error.response?.uncertain);
         if (uncertain) {
             document.getElementById("reviewOutcome").hidden = false;
             updateButton.disabled = true;
             document.getElementById("add").disabled = true;
         }
-        showError(new Error(response?.error || "Could not save credentials"));
+        throw error;
     }
+    window.close();
 }
 
 async function load() {
-    if (!token) throw new Error("Missing credential prompt token");
-    const response = await send({ action: "getCredentialPromptData", token });
-    if (!response?.success) throw new Error(response?.error || "Credential prompt unavailable");
+    const response = await page.request({ action: "getCredentialPromptData" });
     if (response.error) throw new Error(response.error);
     render(response.data, true);
 }
@@ -128,9 +127,8 @@ async function searchTargets() {
         targetResults.replaceChildren();
         return;
     }
-    const response = await send({ action: "searchCredentialTargets", token, query });
+    const response = await page.request({ action: "searchCredentialTargets", query });
     if (serial !== searchSerial) return;
-    if (!response?.success) throw new Error(response?.error || "Search failed");
     const rows = response.items.map(item => {
         const button = document.createElement("button");
         button.type = "button";
@@ -156,8 +154,7 @@ async function searchTargets() {
     targetResults.replaceChildren(...rows);
 }
 async function chooseTarget(entryId) {
-    const response = await send({ action: "chooseCredentialTarget", token, entryId });
-    if (!response?.success) throw new Error(response?.error || "Could not choose that login");
+    const response = await page.request({ action: "chooseCredentialTarget", entryId });
     render(response.data, false);
     chooser.hidden = true;
     chooseOtherButton.setAttribute("aria-expanded", "false");
@@ -204,9 +201,11 @@ revealButton.addEventListener("click", async event => {
         return;
     }
     if (!passwordEdited) {
-        const response = await send({ action: "revealCredentialPassword", token });
-        if (!response?.success) {
-            showError(new Error(response?.error || "Password unavailable"));
+        let response;
+        try {
+            response = await page.request({ action: "revealCredentialPassword" });
+        } catch (error) {
+            showError(error);
             return;
         }
         passwordInput.value = response.password;
@@ -230,21 +229,16 @@ document.addEventListener("keydown", event => {
 document.getElementById("reviewOutcome").addEventListener("click", event => {
     if (!event.isTrusted || completing) return;
     completing = true;
-    send({ action: "reviewCredentialPrompt", token })
+    page.request({ action: "reviewCredentialPrompt" })
         .then(response => {
             completing = false;
-            if (!response?.success) throw new Error(response?.error || "Could not check save outcome");
             const state = response.data.state;
-            if (["committed", "failed"].includes(state)) window.close();
-            else if (state === "committed_durability_unknown") {
-                status.textContent =
-                    "Saved, but storage durability is uncertain. Inspect your storage before closing the vault.";
-                document.getElementById("reviewOutcome").hidden = true;
-            } else
-                status.textContent =
-                    state === "pending"
-                        ? "The save is still running. Check again shortly."
-                        : "The save outcome is unknown. Inspect the vault in the desktop app, then acknowledge the unknown operation in the extension popup.";
+            // A plainly finished or failed save needs nothing more from this window.
+            if (state === "committed" || state === "failed") window.close();
+            else {
+                status.textContent = outcome.describe(state, { noun: "save" });
+                if (outcome.settled(state)) document.getElementById("reviewOutcome").hidden = true;
+            }
         })
         .catch(showError);
 });

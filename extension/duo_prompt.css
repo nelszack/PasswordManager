@@ -1,6 +1,6 @@
-#destination, .hint { font-size: 13px; margin: 0; }
+.hint { font-size: 13px; }
 #requests { display: grid; gap: 14px; }
-article { padding: 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); overflow-wrap: anywhere; }
+article.card { background: var(--surface); overflow-wrap: anywhere; }
 article h2 { margin: 0 0 10px; font-size: 16px; }
 article p { margin: 6px 0; font-size: 13px; }
 article label { display: block; margin: 14px 0; font-size: 13px; font-weight: 600; }

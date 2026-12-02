@@ -10,6 +10,8 @@ impl Vault {
             item.matches_list_metadata(options)
                 && (!options.weak
                     || (!item.entry.password.is_empty()
+                        && (options.kind.is_some()
+                            || ItemKind::PASSWORD_KINDS.contains(&item.metadata.kind))
                         && item.password_score() <= zxcvbn::Score::Two))
                 && options
                     .stale_days

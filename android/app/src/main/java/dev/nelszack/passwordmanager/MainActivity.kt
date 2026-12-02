@@ -23,7 +23,6 @@ internal fun addRequestIntent(context: Context): Intent =
         .putExtra(EXTRA_ADD_REQUEST_TOKEN, AddRequestToken.issue())
 
 /** Matches the vault's per-attachment limit. */
-private const val MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
 
 open class MainActivity : ManagementActivity() {
     override fun showItems(message: String) {
@@ -265,7 +264,7 @@ open class MainActivity : ManagementActivity() {
             unlock({ syncAndOpen() })
         }
         actionRow("Import a vault file", "Open an existing .enc vault file", "open") {
-            pickFile(16 * 1024 * 1024) { bytes ->
+            pickFile(Vault.transferLimit) { bytes ->
                 task({
                     try {
                         Vault.transfer("import_vault", bytes).data as org.json.JSONObject
@@ -457,7 +456,7 @@ open class MainActivity : ManagementActivity() {
                         val result = Vault.json("sync", *syncArgs(), "if_enabled" to true)
                         if (result.optBoolean("disabled")) "" else "Synchronized"
                     }
-                    .getOrElse { "Using the vault on this device; sync will retry. ${friendlyError(it.message)}" }
+                    .getOrElse { "Using the vault on this device; sync will retry. ${friendlyError(it)}" }
         }) { message ->
             items(message = message)
             offerRecoveryCleanup()
@@ -469,7 +468,7 @@ open class MainActivity : ManagementActivity() {
         val id = entry.getLong("id")
         val name = entry.getString("name")
         val username = entry.opt("username") as? String ?: ""
-        val profile = runCatching { Vault.itemProfiles()[entry.getString("kind")] }.getOrNull()
+        val profile = MobileItemProfiles.get(entry.getString("kind"))
         val owner = profile?.optString("owner")?.substringBefore(" (")?.ifBlank { null } ?: "Username"
         val secret = profile?.optString("secret")?.substringBefore(" (")?.ifBlank { null } ?: "Password"
         val secretWord = profile?.optString("secret_phrase")?.ifBlank { null } ?: "password"
@@ -623,6 +622,10 @@ open class MainActivity : ManagementActivity() {
     }
 
     private fun items(query: String = searchText, message: String = "") {
+        task({ MobileItemProfiles.load() }) { profiles -> items(query, message, profiles) }
+    }
+
+    private fun items(query: String, message: String, profiles: Map<String, JSONObject>) {
         pendingAddKind?.let { kind ->
             pendingAddKind = null
             typedEditor(null, JSONObject().put("kind", kind))
@@ -684,17 +687,7 @@ open class MainActivity : ManagementActivity() {
             }
         layout.addView(tagFilter)
         val options =
-            listOf(
-                "All" to null,
-                "Logins" to "login",
-                "Notes" to "secure-note",
-                "Cards" to "payment-card",
-                "Identity" to "identity",
-                "Wi-Fi" to "wifi",
-                "Licenses" to "software-license",
-                "SSH keys" to "ssh-key",
-                "API secrets" to "api-secret",
-            )
+            listOf("All" to null) + profiles.keys.map { MobileUi.kindLabel(it) to it }
         val count = label("Loading your items…", 13f)
         // Selection mode: tap rows to choose them, then tag or trash them together.
         val chosen = MobileUi.text(this, "", 14f, muted = true)
@@ -759,7 +752,7 @@ open class MainActivity : ManagementActivity() {
                                 }) { result ->
                                     if (result.isFailure) {
                                         recoverSelection(
-                                            "Review the refreshed selection. ${friendlyError(result.exceptionOrNull()?.message)}",
+                                            "Review the refreshed selection. ${friendlyError(result.exceptionOrNull())}",
                                         )
                                         return@task
                                     }
@@ -790,7 +783,7 @@ open class MainActivity : ManagementActivity() {
                         }) { result ->
                             if (result.isFailure) {
                                 recoverSelection(
-                                    "Review the refreshed selection. ${friendlyError(result.exceptionOrNull()?.message)}",
+                                    "Review the refreshed selection. ${friendlyError(result.exceptionOrNull())}",
                                 )
                                 return@task
                             }
@@ -1491,7 +1484,7 @@ open class MainActivity : ManagementActivity() {
                                     ?: "attachment"
                             val bytes =
                                 contentResolver.openInputStream(uri)?.use {
-                                    it.readBounded(MAX_ATTACHMENT_BYTES)
+                                    it.readBounded(Vault.attachmentLimit)
                                 } ?: error("Could not open selected file")
                             try {
                                 Vault.transfer(
@@ -1516,7 +1509,7 @@ open class MainActivity : ManagementActivity() {
     }
 
     private fun detail(id: Long) {
-        task({ Vault.commandJson(VaultCommands.item(id)) to Vault.itemProfiles() }) {
+        task({ Vault.commandJson(VaultCommands.item(id)) to MobileItemProfiles.load() }) {
             (entry, profiles) ->
             page("Item details")
             val profile = profiles[entry.getString("kind")]

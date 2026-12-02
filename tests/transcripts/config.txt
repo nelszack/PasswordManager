@@ -67,10 +67,16 @@ automatic = true
 $ pm --json genpass --no-copy --no-stats --no-symbols
 ? 0
 {"data":{"copied":false,"copy_error":null,"password":"[..]","rating":"Strong","score":4},"ok":true}
+# Generator lengths share one range (8-255) across every app.
 $ pm config --length 3
+? 2
+! error: invalid value '3' for '--length <GENPASS_LENGTH>': 3 is not in 8..=255
+!
+! For more information, try '--help'.
+$ pm config --length 30
 ? 0
 [genpass]
-length = 3
+length = 30
 stats = false
 copy = true
 
@@ -99,7 +105,7 @@ close_action = "ask"
 [sync]
 server_url = ""
 automatic = true
-! Saved: genpass.length = 3.
+! Saved: genpass.length = 30.
 $ pm config --reset
 ? 0
 [genpass]

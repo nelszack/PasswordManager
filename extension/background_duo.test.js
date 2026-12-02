@@ -176,7 +176,7 @@ test("locking during tab lookup cannot recreate a Duo session after invalidation
 
 test("a new login without Duo clears a previous account's redirect context", async () => {
     const env = environment();
-    env.duo.rememberLogin({ sender: env.sender, accounts: [{ id: 1, has_duo: true, sessionId: "a".repeat(64) }] });
+    env.duo.rememberLogin({ sender: env.sender, accounts: [{ id: 1, name: "", hasDuo: true, sessionId: "a".repeat(64) }] });
     env.duo.rememberLogin({ sender: env.sender, accounts: [{ id: 2, has_duo: false }] });
     env.setItems([]); env.setOrigin("https://api-test.duosecurity.com"); env.sender.url = env.sender.origin = "https://api-test.duosecurity.com";
     await env.duo.observe({}, env.sender);
@@ -202,7 +202,7 @@ test("an uncertain decision preserves an error window and blocks retries until a
 test("selected logins follow a same-tab Duo redirect, but never an unrelated host or tab", async () => {
     for (const allowed of [true, false]) {
         const env = environment();
-        env.duo.rememberLogin({ sender: env.sender, accounts: [{ id: 1, name: "Work", has_duo: true, sessionId: "a".repeat(64) }] });
+        env.duo.rememberLogin({ sender: env.sender, accounts: [{ id: 1, name: "Work", hasDuo: true, sessionId: "a".repeat(64) }] });
         env.setItems([]);
         const url = allowed ? "https://api-test.duosecurity.com" : "https://other.example";
         env.setOrigin(url); env.sender.url = env.sender.origin = url;
@@ -211,7 +211,7 @@ test("selected logins follow a same-tab Duo redirect, but never an unrelated hos
         if (allowed) assert.equal((await env.duo.data({ token: env.token() }, env.popup)).sourceOrigin, "https://login.example");
     }
     const env = environment();
-    env.duo.rememberLogin({ sender: { ...env.sender, tab: { id: 99 } }, accounts: [{ id: 1, has_duo: true, sessionId: "a".repeat(64) }] });
+    env.duo.rememberLogin({ sender: { ...env.sender, tab: { id: 99 } }, accounts: [{ id: 1, name: "", hasDuo: true, sessionId: "a".repeat(64) }] });
     env.setItems([]); env.setOrigin("https://api-test.duosecurity.com"); env.sender.url = env.sender.origin = "https://api-test.duosecurity.com";
     await env.duo.observe({}, env.sender); assert.equal(env.created.length, 0);
 });

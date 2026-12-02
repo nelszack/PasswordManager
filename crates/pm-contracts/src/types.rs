@@ -504,6 +504,13 @@ pub struct DuoPushRequest {
     pub fingerprint: String,
 }
 
+impl DuoPushRequest {
+    /// Whether the request can still be answered at `now` (Unix seconds).
+    pub fn is_current(&self, now: u64) -> bool {
+        self.expires_at > now
+    }
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ItemKind {
@@ -524,6 +531,73 @@ pub enum ItemKind {
     SshKey,
     /// API token, client secret, or other service credential.
     ApiSecret,
+}
+
+/// A plaintext export format. The file name decides it, so every client
+/// writes the same format for the same name and a typo such as `.jsn` is
+/// refused instead of silently producing a lossy CSV file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    /// This application's portable JSON, with every detail.
+    Json,
+    /// Interoperable CSV for other password managers.
+    Csv,
+}
+
+impl std::fmt::Display for ExportFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Json => "Portable JSON (keeps every detail)",
+            Self::Csv => "CSV (for other password managers)",
+        })
+    }
+}
+
+impl ExportFormat {
+    pub const ALL: [Self; 2] = [Self::Json, Self::Csv];
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Csv => "csv",
+        }
+    }
+
+    /// The format a file name asks for, or why it asks for none. With
+    /// `wanted`, the name must also match that choice.
+    pub fn of_path(path: &str, wanted: Option<Self>) -> Result<Self, String> {
+        let extension = std::path::Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default();
+        let found = Self::ALL
+            .into_iter()
+            .find(|format| extension.eq_ignore_ascii_case(format.extension()))
+            .ok_or(
+                "Choose a file name ending in .json (portable, keeps every detail) or .csv \
+                 (for other password managers).",
+            )?;
+        match wanted {
+            Some(wanted) if wanted != found => Err(format!(
+                "The {} format needs a .{} file name.",
+                wanted.extension().to_ascii_uppercase(),
+                wanted.extension()
+            )),
+            _ => Ok(found),
+        }
+    }
+
+    /// `path` with its extension replaced by this format's, for a picker.
+    /// An empty path stays empty.
+    pub fn with_extension(self, path: &str) -> String {
+        if path.trim().is_empty() {
+            return path.to_owned();
+        }
+        std::path::Path::new(path)
+            .with_extension(self.extension())
+            .to_string_lossy()
+            .into_owned()
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
@@ -563,6 +637,13 @@ impl Zeroize for CustomField {
         self.secret.zeroize();
         *self = Self::default();
     }
+}
+
+impl ItemKind {
+    /// Kinds whose main secret is a password someone chose, so a weak-password
+    /// search without a kind checks these (a card number is not a password).
+    pub const PASSWORD_KINDS: [ItemKind; 3] =
+        [ItemKind::Login, ItemKind::ApiSecret, ItemKind::Wifi];
 }
 
 impl std::fmt::Display for ItemKind {
@@ -975,6 +1056,11 @@ pub struct ImportRequest {
     pub preview: bool,
     pub conflicts: ConflictPolicy,
     pub password_history_limit: usize,
+    /// A preview's `ImportReport::review`: the import is refused unless the
+    /// file, duplicate policy and vault are unchanged since that preview.
+    /// Without it (the CLI's direct import) the file is imported as found.
+    #[serde(default)]
+    pub review: Option<String>,
 }
 
 impl std::fmt::Debug for ImportRequest {
@@ -987,6 +1073,7 @@ impl std::fmt::Debug for ImportRequest {
             .field("preview", &self.preview)
             .field("conflicts", &self.conflicts)
             .field("password_history_limit", &self.password_history_limit)
+            .field("review", &self.review)
             .finish()
     }
 }
@@ -1073,5 +1160,22 @@ mod contract_tests {
                 .is_none()
         );
         assert!(!format!("{command:?}").contains("private note"));
+    }
+
+    #[test]
+    fn export_file_names_choose_one_format_for_every_client() {
+        use ExportFormat::*;
+        assert_eq!(ExportFormat::of_path("vault.JSON", None), Ok(Json));
+        assert_eq!(
+            ExportFormat::of_path("dir.v1/vault.csv", Some(Csv)),
+            Ok(Csv)
+        );
+        for name in ["vault.jsn", "vault", "vault.json.txt"] {
+            assert!(ExportFormat::of_path(name, None).is_err(), "{name}");
+        }
+        assert!(ExportFormat::of_path("vault.csv", Some(Json)).is_err());
+        assert_eq!(Csv.with_extension("/tmp/vault.json"), "/tmp/vault.csv");
+        assert_eq!(Json.with_extension("export"), "export.json");
+        assert_eq!(Json.with_extension(""), "");
     }
 }

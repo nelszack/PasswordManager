@@ -45,10 +45,13 @@ the vault again until the local vault or the cloud version changes. Network and
 server errors are retried with increasing delays, up to 15 minutes apart; a
 local edit or a change notification retries at once.
 
-On Android, unlock and open **Tools → Sync controls → Enable sync for this
-vault**. The app checks sync on opening the vault and after supported mutations;
-use **Synchronize now** for an explicit request. Android does not run the desktop
-daemon or a continuous background sync service. Leaving management locks it.
+On Android, unlock and open **Tools → Sync controls → Turn on sync for this
+vault**, which connects and synchronizes at once. Sync is opt-in on every
+client: a vault that was never turned on (including a new vault or a recovery
+copy) is not uploaded. Once on, the app checks sync on opening the vault and
+after supported mutations; use **Synchronize now** for an explicit request.
+Android does not run the desktop daemon or a continuous background sync
+service. Leaving management locks the vault after the configured leave delay.
 
 ## Download onto another device
 

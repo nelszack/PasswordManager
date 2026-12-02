@@ -99,11 +99,14 @@ impl App {
                 None
             };
             self.clear_vault();
-            if let Some(filename) = restored {
-                self.connection.vault = Some(filename);
+            if let Some(filename) = &restored {
+                self.connection.vault = Some(filename.clone());
             }
-            if matches!(action, workflows::Action::NewVault)
-                || action == workflows::Action::Import && self.workspace.files.import_new
+            // A created vault is named by the reply; an import into a new
+            // vault is found as the one vault that appeared.
+            if restored.is_none()
+                && action == workflows::Action::Import
+                && self.workspace.files.import_new
             {
                 self.connection.select_created_vault = true;
             }

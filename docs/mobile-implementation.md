@@ -48,7 +48,11 @@ Linux shortcuts are platform-specific and do not need mobile equivalents.
 - [x] Native Android project packages the Rust library and has reproducible build instructions.
 - [x] All vault files live in app-private storage; cloud backups and screenshots are disabled.
 - [x] Unlock, vault selection, search, editing, generator, OTP and explicit lock UI.
-- [x] Backgrounding, screen lock, and inactivity clear the unlocked session, except the bounded same-site grant after a completed autofill handoff described below.
+- [x] Management locks after the configured `leave_lock_seconds` delay when backgrounded
+  (default 30 seconds; zero locks immediately). Returning before the delay expires preserves
+  the session and drafts. Screen lock and the configured inactivity timeout clear the session
+  immediately. Leaving an incomplete Autofill handoff locks immediately; a completed handoff
+  may retain the bounded same-site grant described below.
 - [x] Long-running encryption and network operations run off the main thread.
 - [x] Vault state has its own Rust mutex, held only for local steps. Sync, Duo push and
   breach-check network transfers run between a snapshot/prepare step and an apply step that
@@ -479,9 +483,12 @@ and the installed phone APK were unchanged by this test maintenance.
 7. Edit on two devices offline, reconnect, review conflicting fields, and verify
    both encrypted recovery copies. Confirm synced passkeys work on another Android
    device with the same vault, without copying an unencrypted private key.
-8. Background the app or turn off the screen while viewing a secret, during an
-   unlock, and during sync. Verify the UI clears, late callbacks stay invalid, and
-   authentication is required on return. Check the five-minute idle timeout.
+8. Background management while viewing a secret, during an unlock, and during sync.
+   Return before the configured leave-lock delay expires and verify the session/draft is
+   retained; leave beyond it and verify the UI clears and authentication is required.
+   Repeat with a zero-second delay, screen-off, and an incomplete Autofill handoff to
+   check immediate locking. Verify stale authentication callbacks stay invalid and check
+   the configured idle timeout (five minutes by default).
 9. Export/import an encrypted vault, restore its passkeys/history/trash, and check
    that screenshots, Android backups, and device transfer cannot capture app data.
 10. With a synthetic multi-step login, check the locked **Unlock** suggestion,

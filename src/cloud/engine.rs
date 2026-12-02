@@ -60,26 +60,20 @@ async fn with_unlocked<T: Send + 'static>(
     .map_err(|error| error.to_string())
 }
 
-/// How a sync treats a vault that has no checkpoint yet.
+/// How a sync treats a vault that has no checkpoint yet. Sync is opt-in on
+/// every client: only an explicit enable connects a vault, so new vaults,
+/// recovery copies and comparison copies never start syncing by themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bind {
     /// Require an existing checkpoint.
     Existing,
-    /// Connect an ordinary vault on first sync; recovery copies still need `Enable`.
-    CreateIfMissing,
     /// Connect or re-enable explicitly.
     Enable,
 }
 
-/// Local copies that must not start syncing until the user enables them.
-/// `conflict-` copies were written by earlier mobile builds.
-const RECOVERY_PREFIXES: [&str; 4] = ["rekey-recovery-", "recovery-", "comparison-", "conflict-"];
-
-pub(crate) fn recovery_copy(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| RECOVERY_PREFIXES.iter().any(|p| name.starts_with(p)))
-}
+/// The refusal for a vault that was never connected; each client names its
+/// own way to enable sync.
+pub(crate) const NOT_BOUND: &str = "This vault is not connected to sync";
 
 fn new_binding(server_url: &str, vault_id: &str, enabled: bool) -> Binding {
     Binding {
@@ -207,14 +201,7 @@ pub(crate) async fn sync_checked<H: SyncHost>(
     let client = host.client().await?;
     let mut state = match snap.state.clone() {
         Some(state) => state,
-        None if bind == Bind::Existing => {
-            return Err("This vault is not connected to sync; run pm sync enable".into());
-        }
-        None if bind == Bind::CreateIfMissing && recovery_copy(&snap.path) => {
-            return Err(
-                "Recovery/comparison copy: enable sync explicitly before synchronizing".into(),
-            );
-        }
+        None if bind == Bind::Existing => return Err(NOT_BOUND.into()),
         None => new_binding(&client.url, &snap.id, true),
     };
     if state.server_url != client.url || state.vault_id != snap.id {
@@ -330,8 +317,6 @@ pub(crate) async fn still_stuck<H: SyncHost>(host: &H, stuck: &Stuck) -> Result<
 pub(crate) struct Status {
     pub binding: Option<Binding>,
     pub local_changed: bool,
-    /// Whether this unbound file is a recovery copy that must be enabled explicitly.
-    pub recovery_copy: bool,
     /// The cloud head, when requested.
     pub remote: Option<RemoteVault>,
 }
@@ -346,7 +331,6 @@ pub(crate) async fn status<H: SyncHost>(host: &H, check_remote: bool) -> Result<
     Ok(Status {
         local_changed: snap.state.as_ref().and_then(|b| b.digest.as_deref())
             != Some(&digest(&snap.bytes)),
-        recovery_copy: recovery_copy(&snap.path),
         binding: snap.state,
         remote,
     })
@@ -377,9 +361,7 @@ pub(crate) async fn set_enabled<H: SyncHost>(
             state.enabled = enabled;
             state
         }
-        None if bind == Bind::Existing => {
-            return Err("This vault is not connected to sync".into());
-        }
+        None if bind == Bind::Existing => return Err(NOT_BOUND.into()),
         None => new_binding(&host.client().await?.url, &snap.id, enabled),
     };
     let saved = state.clone();
@@ -553,10 +535,7 @@ async fn fetch_for_review<H: SyncHost>(
 ) -> Result<(Snapshot, String, String, Vec<u8>), String> {
     let snap = current(host, expected).await?;
     let client = host.client().await?;
-    let state = snap
-        .state
-        .as_ref()
-        .ok_or("This vault is not connected to sync")?;
+    let state = snap.state.as_ref().ok_or(NOT_BOUND)?;
     if !state.enabled || state.server_url != client.url || state.vault_id != snap.id {
         return Err("Sync binding or connection changed; review again".into());
     }
@@ -567,19 +546,6 @@ async fn fetch_for_review<H: SyncHost>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn recovery_and_comparison_copies_never_sync_implicitly() {
-        for name in [
-            "rekey-recovery-1.enc",
-            "recovery-local-1.enc",
-            "comparison-1-2.enc",
-            "conflict-1-2.enc",
-        ] {
-            assert!(recovery_copy(Path::new(name)), "{name}");
-        }
-        assert!(!recovery_copy(Path::new("vault-1.enc")));
-    }
 
     #[test]
     fn reconciliation_preserves_both_copies_until_a_comparison_is_known() {
@@ -603,18 +569,5 @@ mod tests {
         assert_eq!(compare_snapshot(true, true), UpToDate);
         assert_eq!(compare_snapshot(true, false), Conflict);
         assert_eq!(compare_snapshot(false, false), Download);
-    }
-
-    #[test]
-    fn recovery_copies_are_recognized_by_name() {
-        for name in [
-            "rekey-recovery-a.enc",
-            "recovery-local-a.enc",
-            "recovery-cloud-a.enc",
-            "comparison-a.enc",
-        ] {
-            assert!(recovery_copy(Path::new(name)), "{name}");
-        }
-        assert!(!recovery_copy(Path::new("0123.enc")));
     }
 }

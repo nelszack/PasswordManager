@@ -1,49 +1,12 @@
 //! Payment-card and identity autofill for platforms that describe form fields
 //! with text (Android autofill hints, HTML `autocomplete` tokens, view IDs, and
-//! labels). Field roles use HTML `autocomplete` names; the rules mirror the
-//! browser extension's (`content_autofill.js`, `content_fields.js`).
+//! labels). The role tables and guesses are shared with the browser extension
+//! (`pm_contracts::autofill`), and fill values are computed here for both.
 use super::*;
-
-const CARD_ROLES: &[&str] = &[
-    "cc-name",
-    "cc-given-name",
-    "cc-additional-name",
-    "cc-family-name",
-    "cc-number",
-    "cc-exp",
-    "cc-exp-month",
-    "cc-exp-year",
-    "cc-csc",
-    "cc-type",
-];
-/// Name and address fields establish identity context for email/phone fields.
-const IDENTITY_CONTEXT_ROLES: &[&str] = &[
-    "name",
-    "given-name",
-    "additional-name",
-    "family-name",
-    "honorific-prefix",
-    "honorific-suffix",
-    "organization",
-    "street-address",
-    "address-line1",
-    "address-line2",
-    "address-line3",
-    "address-level1",
-    "address-level2",
-    "address-level3",
-    "address-level4",
-    "country",
-    "country-name",
-    "postal-code",
-];
-const CONTACT_ROLES: &[&str] = &["nickname", "email", "tel"];
-const LOGIN_TOKENS: &[&str] = &[
-    "username",
-    "current-password",
-    "new-password",
-    "one-time-code",
-];
+use pm_contracts::autofill::{
+    CARD_GUESSES, CARD_ROLES, CONTACT_ROLES, IDENTITY_CONTEXT_ROLES, IDENTITY_GUESSES,
+    LOGIN_TOKENS, aliases, infer, login_role, normalize,
+};
 
 /// Android `View.AUTOFILL_HINT_*` and androidx `HintConstants` values, lowercased.
 const ANDROID_HINTS: &[(&str, &str)] = &[
@@ -70,92 +33,6 @@ const ANDROID_HINTS: &[(&str, &str)] = &[
     ("addresscountry", "country"),
     ("postalcode", "postal-code"),
 ];
-
-fn alphanumeric(value: &str) -> String {
-    value
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect::<String>()
-        .to_ascii_lowercase()
-}
-
-/// Whether `words` appear in order in a normalized description.
-fn ordered(description: &str, words: &[&str]) -> bool {
-    let mut rest = description;
-    words.iter().all(|word| match rest.find(word) {
-        Some(index) => {
-            rest = &rest[index + word.len()..];
-            true
-        }
-        None => false,
-    })
-}
-
-fn infer_card(d: &str) -> Option<&'static str> {
-    if ["cvc", "cvv", "cardsecurity", "securitycode"]
-        .iter()
-        .any(|w| d.contains(w))
-    {
-        Some("cc-csc")
-    } else if ordered(d, &["expir", "month"]) || d.contains("expmonth") || d.contains("ccmonth") {
-        Some("cc-exp-month")
-    } else if ordered(d, &["expir", "year"]) || d.contains("expyear") || d.contains("ccyear") {
-        Some("cc-exp-year")
-    } else if ["expir", "cardexp", "ccexp"].iter().any(|w| d.contains(w)) {
-        Some("cc-exp")
-    } else if ["cardholder", "nameoncard", "ccname"]
-        .iter()
-        .any(|w| d.contains(w))
-    {
-        Some("cc-name")
-    } else if ["cardnumber", "ccnumber", "creditcard"]
-        .iter()
-        .any(|w| d.contains(w))
-    {
-        Some("cc-number")
-    } else {
-        None
-    }
-}
-
-fn infer_identity(d: &str) -> Option<&'static str> {
-    let has = |w: &str| d.contains(w);
-    Some(if has("postal") || has("zip") {
-        "postal-code"
-    } else if has("addressline3") || has("address3") {
-        "address-line3"
-    } else if has("addressline2") || has("address2") || has("apartment") || has("suite") {
-        "address-line2"
-    } else if has("street") || has("addressline1") || has("address1") {
-        "address-line1"
-    } else if has("city") || has("town") {
-        "address-level2"
-    } else if has("county") || has("district") {
-        "address-level3"
-    } else if has("state") || has("province") || has("region") {
-        "address-level1"
-    } else if has("countryname") {
-        "country-name"
-    } else if has("country") {
-        "country"
-    } else if (has("first") || has("given")) && has("name") {
-        "given-name"
-    } else if (has("middle") || has("additional")) && has("name") {
-        "additional-name"
-    } else if has("last") || has("family") || has("surname") {
-        "family-name"
-    } else if has("fullname") || has("contactname") {
-        "name"
-    } else if has("company") || has("organization") {
-        "organization"
-    } else if has("phone") || has("mobile") || has("telephone") {
-        "tel"
-    } else if has("email") {
-        "email"
-    } else {
-        return None;
-    })
-}
 
 /// One field's role and the kind of item that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -191,7 +68,7 @@ fn role_of(description: &str) -> Option<FieldRole> {
                 role,
             });
         }
-        let hint = alphanumeric(token);
+        let hint = normalize(token);
         if let Some((_, role)) = ANDROID_HINTS.iter().find(|(known, _)| *known == hint) {
             let kind = if role.starts_with("cc-") {
                 ItemKind::PaymentCard
@@ -201,14 +78,20 @@ fn role_of(description: &str) -> Option<FieldRole> {
             return Some(FieldRole { kind, role });
         }
     }
-    let normalized = alphanumeric(description);
-    if let Some(role) = infer_card(&normalized) {
+    if matches!(
+        login_role(description, false),
+        Some("one-time-code" | "new-password" | "current-password")
+    ) {
+        return None;
+    }
+    let normalized = normalize(description);
+    if let Some(role) = infer(CARD_GUESSES, &normalized) {
         return Some(FieldRole {
             kind: ItemKind::PaymentCard,
             role,
         });
     }
-    infer_identity(&normalized).map(|role| FieldRole {
+    infer(IDENTITY_GUESSES, &normalized).map(|role| FieldRole {
         kind: ItemKind::Identity,
         role,
     })
@@ -233,53 +116,6 @@ pub(crate) fn classify(descriptions: &[String]) -> Vec<Option<FieldRole>> {
     roles
 }
 
-fn aliases(role: &str) -> &'static [&'static str] {
-    match role {
-        "cc-name" => &["cardholder", "cardholder name", "name on card", "cc name"],
-        "cc-given-name" => &["cardholder first name", "cc given name"],
-        "cc-additional-name" => &["cardholder middle name", "cc additional name"],
-        "cc-family-name" => &["cardholder last name", "cc family name"],
-        "cc-exp" => &[
-            "expiration",
-            "expiry",
-            "expiration date",
-            "expiry date",
-            "cc exp",
-        ],
-        "cc-exp-month" => &[
-            "expiration month",
-            "expiry month",
-            "exp month",
-            "cc exp month",
-        ],
-        "cc-exp-year" => &["expiration year", "expiry year", "exp year", "cc exp year"],
-        "cc-csc" => &["cvv", "cvc", "csc", "security code", "card security code"],
-        "cc-type" => &["card type", "network", "brand"],
-        "name" => &["name", "full name", "legal name"],
-        "given-name" => &["first name", "given name"],
-        "additional-name" => &["middle name", "additional name"],
-        "family-name" => &["last name", "family name", "surname"],
-        "honorific-prefix" => &["title", "prefix", "honorific prefix"],
-        "honorific-suffix" => &["suffix", "honorific suffix"],
-        "nickname" => &["nickname", "preferred name"],
-        "email" => &["email", "email address"],
-        "tel" => &["phone", "telephone", "mobile", "phone number"],
-        "organization" => &["organization", "company", "business"],
-        "street-address" => &["street address", "full address", "address"],
-        "address-line1" => &["address line 1", "address1", "street"],
-        "address-line2" => &["address line 2", "address2", "apartment", "suite", "unit"],
-        "address-line3" => &["address line 3", "address3"],
-        "address-level1" => &["state", "province", "region"],
-        "address-level2" => &["city", "town"],
-        "address-level3" => &["district", "county"],
-        "address-level4" => &["suburb", "neighborhood"],
-        "country" => &["country code", "country"],
-        "country-name" => &["country name", "country"],
-        "postal-code" => &["postal code", "zip", "zip code"],
-        _ => &[],
-    }
-}
-
 /// `MM/YY`, `MM/YYYY`, `MM-YY`, or `MMYY` split into month and year.
 fn split_expiry(value: &str) -> Option<(String, String)> {
     let digits: Vec<&str> = value
@@ -298,12 +134,12 @@ fn split_expiry(value: &str) -> Option<(String, String)> {
 
 impl Item {
     fn typed_field(&self, role: &str) -> Option<&SecretString> {
-        let accepted: Vec<String> = aliases(role).iter().map(|a| alphanumeric(a)).collect();
+        let accepted: Vec<String> = aliases(role).iter().map(|a| normalize(a)).collect();
         self.metadata
             .custom_fields
             .iter()
             .filter(|f| !item_rules::is_reserved_field(&f.name))
-            .find(|f| accepted.contains(&alphanumeric(&f.name)))
+            .find(|f| accepted.contains(&normalize(&f.name)))
             .map(|f| &f.value)
             .filter(|value| !value.is_empty())
     }
@@ -316,10 +152,13 @@ impl Item {
         if let Some(value) = self.typed_field(role) {
             return Some(value.expose().to_owned());
         }
+        // The owner field holds a name ("Cardholder", "Full name"), though
+        // some people store an email address there; fill it where it fits.
         let username = || self.entry.username.clone().filter(|u| !u.is_empty());
+        let email_like = |u: &String| u.contains('@');
         match role {
-            "cc-name" | "name" => username(),
-            "email" if self.metadata.kind == ItemKind::PaymentCard => username(),
+            "cc-name" | "name" => username().filter(|u| !email_like(u)),
+            "email" => username().filter(email_like),
             "cc-exp-month" | "cc-exp-year" => {
                 let (month, year) = split_expiry(self.typed_field("cc-exp")?.expose())?;
                 Some(if role == "cc-exp-month" { month } else { year })
@@ -328,7 +167,7 @@ impl Item {
                 let full = self
                     .typed_field("name")
                     .map(|v| v.expose().to_owned())
-                    .or_else(username)?;
+                    .or_else(|| username().filter(|u| !email_like(u)))?;
                 let words: Vec<&str> = full.split_whitespace().collect();
                 (words.len() >= 2).then(|| {
                     if role == "given-name" {
@@ -340,6 +179,26 @@ impl Item {
             }
             _ => None,
         }
+    }
+}
+
+impl Item {
+    /// Every value this card or identity can fill, by role. The browser
+    /// extension receives these instead of the item's raw custom fields.
+    pub(super) fn fill_values(&self) -> BTreeMap<String, SecretString> {
+        let roles: Vec<&str> = match self.metadata.kind {
+            ItemKind::PaymentCard => CARD_ROLES.to_vec(),
+            ItemKind::Identity => IDENTITY_CONTEXT_ROLES
+                .iter()
+                .chain(CONTACT_ROLES)
+                .copied()
+                .collect(),
+            _ => vec![],
+        };
+        roles
+            .into_iter()
+            .filter_map(|role| Some((role.to_owned(), self.typed_value(role)?.into())))
+            .collect()
     }
 }
 
@@ -424,6 +283,16 @@ mod tests {
                 Some("tel"),
             ]
         );
+        assert_eq!(
+            roles(&[
+                "Security code",
+                "verification code email",
+                "mfa",
+                "new password"
+            ]),
+            [None, None, None, None]
+        );
+        assert_eq!(roles(&["Card security code"]), [Some("cc-csc")]);
         // Without a name or address field, email and phone stay unclassified.
         assert_eq!(roles(&["emailAddress", "tel"]), [None, None]);
         // An explicit login token wins over a guess from its label.
@@ -533,6 +402,19 @@ mod tests {
         assert!(request(99, ItemKind::PaymentCard, &["cc-number"]).is_err());
         assert_eq!(vault.typed_fill_choices(ItemKind::PaymentCard).len(), 1);
         assert!(vault.typed_fill_choices(ItemKind::Login).is_empty());
+        // An email stored as the owner fills email fields, not name fields.
+        vault.item_mut(2).unwrap().entry.username = Some("alex@example.com".into());
+        vault.item_mut(2).unwrap().metadata.custom_fields.clear();
+        let roles = ["name", "given-name", "email"].map(String::from);
+        let values = vault
+            .typed_fill_values(2, ItemKind::Identity, &roles)
+            .unwrap();
+        assert_eq!(values.keys().collect::<Vec<_>>(), ["email"]);
+        assert_eq!(values["email"], "alex@example.com");
+        // The browser receives every value the item can fill, keyed by role.
+        let values = vault.item(1).unwrap().fill_values();
+        assert_eq!(values["cc-exp-month"], "09");
+        assert!(!values.contains_key("email"));
         for (value, expected) in [
             ("09/30", Some(("09", "30"))),
             ("1-2031", Some(("01", "2031"))),

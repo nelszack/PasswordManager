@@ -3,7 +3,7 @@
 pub(crate) mod engine;
 use crate::{
     config::SyncConfig,
-    file::{AtomicWriteMode, atomic_write_private, config_dir, read_bounded_file},
+    file::{config_dir, read_bounded_file, write_private},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,8 +17,10 @@ pub use pm_contracts::cloud::{
     Action, Choice, ConflictField, ConflictItem, ConflictReview, RemoteVault, Resolution, Side,
 };
 
-pub const MAX_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_BYTES: u64 = pm_contracts::vault::MAX_VAULT_BYTES;
 /// Total deadline for small requests (metadata, acknowledgements, events).
+/// It must exceed the sync server's event long-poll (`events` in
+/// `sync-server/main.go`, 25 s), so a quiet wait ends normally; a test checks.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
 /// A vault transfer fails only when no progress is made for this long, so a
 /// large vault on a slow link is not cut off by a fixed total deadline.
@@ -84,22 +86,18 @@ pub fn validate_server_url(value: &str) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn write_private(path: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
-    let parent = path.parent().ok_or("Missing parent directory")?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    atomic_write_private(
-        path,
-        bytes,
-        if replace {
-            AtomicWriteMode::Replace
-        } else {
-            AtomicWriteMode::CreateNew
-        },
-    )
-    .map_err(|e| e.to_string())
-}
 fn binding_path(vault: &Path) -> PathBuf {
     vault.with_extension("sync.json")
+}
+/// Deletes a vault's sync checkpoint, if any, once the vault itself is gone,
+/// so a later vault with the same file name never inherits its binding.
+/// Every client's vault deletion calls this.
+pub(crate) fn remove_binding(vault: &Path) -> Result<(), String> {
+    match fs::remove_file(binding_path(vault)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("Vault removed, but its sync settings could not be removed".into()),
+    }
 }
 pub fn binding(vault: &Path) -> Result<Option<Binding>, String> {
     let path = binding_path(vault);
@@ -196,11 +194,20 @@ pub struct CloudClient {
     http: reqwest::Client,
 }
 
+const TIMED_OUT: &str = "Sync request timed out";
+const UNREACHABLE: &str = "Could not connect to sync server";
+
+/// Whether a sync failure means the server could not be reached, so a client
+/// can say the local vault still works rather than show transport details.
+pub(crate) fn unreachable(message: &str) -> bool {
+    message.starts_with(TIMED_OUT) || message.starts_with(UNREACHABLE)
+}
+
 fn transport_error(error: reqwest::Error) -> String {
     let summary = if error.is_timeout() {
-        "Sync request timed out"
+        TIMED_OUT
     } else if error.is_connect() {
-        "Could not connect to sync server"
+        UNREACHABLE
     } else {
         "Sync request failed"
     };
@@ -244,20 +251,15 @@ impl CloudClient {
         // The transport holds no credentials: authorization is attached per
         // request. Reuse pools while rereading tokens for every new CloudClient.
         static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-        let http = if let Some(http) = HTTP.get() {
-            http.clone()
-        } else {
-            // Deadlines are per request: small requests have a total limit,
-            // transfers an idle limit (see `transfer` and `upload_deadline`).
-            let http = reqwest::Client::builder()
+        // Deadlines are per request: small requests have a total limit,
+        // transfers an idle limit (see `transfer` and `upload_deadline`).
+        // `validate_server_url` admits plain HTTP only on loopback.
+        let http = crate::http::pooled(&HTTP, || {
+            crate::http::client(false)
                 .connect_timeout(Duration::from_secs(5))
-                .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
-                .build()
-                .map_err(transport_error)?;
-            let _ = HTTP.set(http);
-            HTTP.get().expect("transport initialized").clone()
-        };
+        })
+        .map_err(transport_error)?;
         Ok(Self {
             url: url.trim_end_matches('/').into(),
             token: std::sync::Arc::new(token),
@@ -288,17 +290,14 @@ impl CloudClient {
         }
     }
     async fn read(mut response: reqwest::Response, limit: u64) -> Result<Vec<u8>, String> {
-        if response.content_length().is_some_and(|n| n > limit) {
-            return Err("Sync response exceeds size limit".into());
+        use crate::http::BodyError;
+        match crate::http::read_limited(&mut response, limit, Some(TRANSFER_IDLE_TIMEOUT)).await {
+            // Snapshots are already encrypted; the caller owns the bytes.
+            Ok(mut bytes) => Ok(std::mem::take(&mut *bytes)),
+            Err(BodyError::TooLarge) => Err("Sync response exceeds size limit".into()),
+            Err(BodyError::Idle) => Err(IDLE_TIMEOUT_MESSAGE.into()),
+            Err(BodyError::Read(error)) => Err(transport_error(error)),
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = idle(response.chunk()).await? {
-            if chunk.len() as u64 > limit.saturating_sub(bytes.len() as u64) {
-                return Err("Sync response exceeds size limit".into());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
     }
     pub async fn list(&self) -> Result<Vec<RemoteVault>, String> {
         let response = Self::checked(
@@ -387,20 +386,6 @@ impl CloudClient {
         crate::encryption::validate_vault_header(&bytes).map_err(str::to_owned)?;
         Ok(Fetched::Snapshot { version, bytes })
     }
-    pub async fn upload(
-        &self,
-        id: &str,
-        version: Option<&str>,
-        bytes: Vec<u8>,
-    ) -> Result<String, String> {
-        match self.try_upload(id, version, bytes).await? {
-            Uploaded::Committed(version) => Ok(version),
-            Uploaded::Stale => Err(
-                "Sync conflict: another device uploaded changes; both copies have been preserved"
-                    .into(),
-            ),
-        }
-    }
     /// Replaces the snapshot only if the cloud version still equals `version`
     /// (or, without one, if no snapshot exists yet).
     pub(crate) async fn try_upload(
@@ -462,9 +447,10 @@ async fn idle<T>(
 ) -> Result<T, String> {
     tokio::time::timeout(TRANSFER_IDLE_TIMEOUT, step)
         .await
-        .map_err(|_| "Sync request timed out: no progress from the server".to_owned())?
+        .map_err(|_| IDLE_TIMEOUT_MESSAGE.to_owned())?
         .map_err(transport_error)
 }
+const IDLE_TIMEOUT_MESSAGE: &str = "Sync request timed out: no progress from the server";
 
 fn upload_deadline(len: usize) -> Duration {
     REQUEST_TIMEOUT + Duration::from_secs(len as u64 / MIN_UPLOAD_BYTES_PER_SECOND)
@@ -519,6 +505,28 @@ pub(crate) fn install_download(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sync_server_enforces_the_shared_vault_limit() {
+        let server = include_str!("../sync-server/main.go");
+        let declared = server
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("const maxVault = "))
+            .expect("sync-server declares maxVault");
+        let (megabytes, shift) = declared.split_once(" << ").expect("a shifted constant");
+        assert_eq!(
+            megabytes.parse::<u64>().unwrap() << shift.parse::<u32>().unwrap(),
+            MAX_BYTES,
+            "sync-server/main.go maxVault must equal pm_contracts::vault::MAX_VAULT_BYTES"
+        );
+        let long_poll = server
+            .split("time.NewTimer(")
+            .nth(1)
+            .and_then(|rest| rest.split_once(" * time.Second)"))
+            .and_then(|(seconds, _)| seconds.parse::<u64>().ok())
+            .expect("the event long-poll timer");
+        assert!(Duration::from_secs(long_poll) < REQUEST_TIMEOUT);
+    }
+
     use super::*;
 
     #[tokio::test]

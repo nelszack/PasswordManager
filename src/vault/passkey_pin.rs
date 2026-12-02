@@ -118,7 +118,7 @@ pub(crate) fn set(
         }
     }
     let bytes = serde_json::to_vec_pretty(&entries).map_err(|e| e.to_string())?;
-    crate::cloud::write_private(&path(dir), &bytes, true)
+    crate::file::write_private(&path(dir), &bytes, true)
         .map_err(|e| format!("Could not save the passkey PIN: {e}"))
 }
 

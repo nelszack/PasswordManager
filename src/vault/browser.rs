@@ -177,8 +177,7 @@ impl Vault {
             name: item.entry.name.clone(),
             kind: item.metadata.kind,
             username: item.entry.username.clone(),
-            primary_secret: item.entry.password.clone(),
-            custom_fields: item.metadata.custom_fields.clone(),
+            values: item.fill_values(),
         })
     }
 }

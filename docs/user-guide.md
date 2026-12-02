@@ -220,7 +220,8 @@ require a server restart. **Settings → Browser & service** provides **Stop loc
 and lock policy in effect.
 
 The local service notifies the window of CLI/extension locks and vault
-switches as they happen (older services are polled every two seconds) and the
+switches as they happen (if the service refuses the live connection, for
+example at its subscriber limit, the window checks every two seconds) and the
 old window contents are cleared. Status updates do not extend the inactivity
 timeout.
 Edits check the reviewed revision; if another client changes an item, refresh
@@ -467,6 +468,14 @@ saved nonstandard ports; it cannot verify the current page port. See the
 [origin and browser restrictions](../android/README.md#setup). Native-app matching
 uses the app's package and signing certificate.
 
+Login, new-password and one-time-code fields use the same hint rules as the
+browser extension. Explicit card codes (CVV/CVC or card security code) are never
+filled with a sign-in code, even if the page also labels them as OTP fields.
+On signup and password-change forms, Android can save a manually entered or
+pasted new password; confirmation values must agree. Saved current passwords
+are filled only into current-password fields. Generating and filling a new
+password directly from Android's autofill suggestion is not yet supported.
+
 Payment-card and identity forms (checkout, address, and contact forms) offer
 **Fill a saved card** or **Fill a saved identity** when the screen has no login
 fields. Choosing it opens the sheet: unlock if needed, then pick the card or
@@ -494,8 +503,8 @@ screens support larger system text.
 | Clear copied secrets after | 30 seconds | 1–300 seconds; verification-code expiry may shorten it. Cleanup is best effort and never clears a newer clipboard value. |
 | Previous passwords to keep | 10 per item | 0–1,000; zero stops keeping history on future password changes. |
 | Deleted-item retention | Off | 0–36,500 days; zero disables age-based purging. Apply it explicitly from Deleted items. |
-| Generated password length | 24 characters | 1–255 characters; existing passwords are unchanged. |
-| Generated passphrase length | 6 words | 1–64 words. |
+| Generated password length | 20 characters | 8–255 characters; existing passwords are unchanged. |
+| Generated passphrase length | 6 words | 3–64 words. |
 
 These device-local preferences are independent of desktop `pm config` and are
 not synchronized with the vault. Generator character groups and separators are
@@ -569,14 +578,17 @@ the operating system releases the lock when the server exits.
 
 ```bash
 pm genpass --length 20 --copy
-pm genpass --length 24 --exclude-ambiguous --no-symbols
+pm genpass --length 24 --include-ambiguous --no-symbols
 pm genpass --passphrase --words 7 --separator "."
 ```
 
 Character classes can be disabled with `--no-uppercase`, `--no-lowercase`,
 `--no-digits`, and `--no-symbols`; replace the default symbol set with
-`--symbols`. Lengths and passphrase word counts must be at least one, and at
-least one non-empty character class must remain. Character-set flags cannot be
+`--symbols`. Look-alike characters (such as 0, O, 1 and l) are left out by
+default, as in the desktop app, Android and the browser extension; pass
+`--include-ambiguous` to allow them. Lengths are 8–255 characters and
+passphrases 3–64 words on every surface, and at least one non-empty character
+class must remain. Character-set flags cannot be
 combined with passphrase generation.
 
 ### Add a New Entry
@@ -786,9 +798,12 @@ combined, so every supplied filter must match. Matching is case-insensitive.
 The `--type`, `--totp`, `--no-totp`, `--weak`, and `--stale-days` filters work with both
 `list` and `search`. Supported types are `login`, `secure-note`,
 `payment-card`, `identity`, `wifi`, `software-license`, `ssh-key`, and
-`api-secret`. TOTP and weakness filters apply across item types; `--no-totp`
-also includes non-login items without authenticators. Add `--type login` to limit
-these filters to accounts. Weakness filtering ignores items with no primary
+`api-secret`. The TOTP filters apply across item types; `--no-totp` also includes
+non-login items without authenticators. Add `--type login` to limit them to
+accounts. Without `--type`, `--weak` checks logins, API secrets, and Wi-Fi
+networks (the kinds whose secret is a chosen password; a card number or license
+key is not), the same in the CLI, desktop app, and every other client. With
+`--type`, it checks that kind. Weakness filtering ignores items with no primary
 secret and selects zxcvbn scores of 0–2.
 
 Vault writes enforce the same 128 MiB encrypted-file limit used during unlock.
@@ -1111,7 +1126,11 @@ buttons wake after a short pause, and the code field appears only for Verified
 Push. **Check again** refreshes the list after you start a login. Monitoring polls while this
 item is open; CLI monitoring runs until Ctrl+C, an error, or vault lock. It does
 not register with Android/iOS notification services. `--notify` provides passive
-desktop alerts using `notify-send`, if available. Polling does not reset auto-lock.
+desktop alerts through the same senders as the desktop app (`notify-send` on Linux,
+the notification service on macOS, a registered PowerShell sender on Windows), once
+per new unexpired request. Alerts carry no account details or codes. If delivery is
+unavailable or fails, the watch says so once and keeps printing requests. Polling
+does not reset auto-lock.
 
 Each approval or denial requires an explicit choice after reviewing the
 application, account, location, expiry and request ID. Approve only a login you
@@ -1368,7 +1387,12 @@ item types; extra properties are retained as secret fields with a report of
 unsupported behavior. Portable JSON provides full fidelity for this application's
 own metadata.
 Conflicts compare the exact name, username, and primary URL, including duplicate
-rows within one input file. They are skipped by default; `--conflicts` changes
+rows within one input file. This is the same rule every client uses: adding an
+item, renaming or re-addressing one, and restoring one from trash are refused
+when another active item already has that name, username, and website.
+Imported items must also satisfy the same item rules as the editors (name,
+website, custom-field and tag limits); a field named like the reserved passkey
+record is accepted only from this application's portable JSON. They are skipped by default; `--conflicts` changes
 that behavior. Password values are preserved exactly, including whitespace and
 empty strings. Generic login items require a password field; typed imports use
 their corresponding secret, such as a note body, card number, or private key.
@@ -1751,6 +1775,13 @@ street-address lines, city, state/region, country, and postal code. Select boxes
 are matched using either their option value or visible label. Payment and
 identity secrets are never requested merely because a page loaded.
 
+Fields are recognized with the same rules as Android autofill, and the vault
+works out each value the same way: custom fields such as **Expiry** or
+**Security code** by name, an `MM/YY` expiry split into month and year fields,
+and a full name split into first and last names. The browser receives only
+those fill values, never an item's other custom fields. An identity's owner
+field fills name fields, or email fields when it holds an email address.
+
 Credentials match the normalized saved origin: scheme, hostname, and port.
 Bare domains mean HTTPS on port 443. Different ports and HTTP/HTTPS origins
 require separate saved URLs. To deliberately share an entry with subdomains,
@@ -1774,7 +1805,7 @@ secret output to a pipe and plaintext exports preserve the stored values.
 The badge and any open popup track native-host, server, and vault lock state
 continuously, including changes made through the CLI and automatic locking.
 While a popup or manager window is open, the service pushes each change as it
-happens; older native hosts and services are polled every two seconds instead.
+happens; if the live connection is refused, it checks every two seconds instead.
 They also show a warning when the extension release, installed native host,
 and running password-manager server are not the same version. Restart the
 server and reinstall/reload the extension after an upgrade to clear it.

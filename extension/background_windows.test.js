@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const windows = require("./background_windows.js");
+const security = require("./background_security.js");
 
 function environment(result) {
     const created = [],
@@ -23,9 +24,8 @@ function environment(result) {
     };
     const service = windows.create({
         chrome,
+        security,
         page: "picker.html",
-        width: 380,
-        height: 480,
         setTimeout: (callback, delay) => timers.push({ callback, delay }),
         unavailable: "Could not open secure picker",
     });
@@ -79,4 +79,41 @@ test("window creation failures reject with the browser's or the caller's message
         environment({ window: {} }).service.open("t", "v", { isCurrent: () => true }),
         /Could not open secure picker/
     );
+});
+
+test("one page registry names every extension page's contract role and window size", () => {
+    const chrome = { runtime: { id: "ext", getURL: path => `chrome-extension://ext/${path}` } };
+    const deps = { chrome, security };
+    assert.deepEqual(windows.DECISION_PAGES, ["picker.html", "passkey_prompt.html", "credential_prompt.html", "duo_prompt.html"]);
+    for (const [page, role] of [
+        ["popup.html", "popup"],
+        ["picker.html", "picker"],
+        ["passkey_prompt.html", "picker"],
+        ["credential_prompt.html", "prompt"],
+        ["duo_prompt.html", "duoPrompt"],
+    ]) {
+        const sender = { id: "ext", url: `chrome-extension://ext/${page}?token=t` };
+        assert.equal(windows.pageOf(sender, deps), page);
+        assert.equal(windows.roleOf(sender, deps), role, page);
+    }
+    for (const sender of [
+        { id: "other", url: "chrome-extension://ext/popup.html" },
+        { id: "ext", url: "chrome-extension://ext/help.html" },
+        { url: "https://example.com", origin: "https://example.com" },
+        undefined,
+    ]) {
+        assert.equal(windows.pageOf(sender, deps), null);
+        assert.equal(windows.roleOf(sender, deps), null);
+    }
+});
+
+test("a decision window service recognises only its own page", () => {
+    const chrome = {
+        runtime: { id: "ext", getURL: path => `chrome-extension://ext/${path}` },
+        windows: {},
+    };
+    const service = windows.create({ chrome, security, page: "duo_prompt.html", setTimeout });
+    assert.equal(service.owns({ id: "ext", url: "chrome-extension://ext/duo_prompt.html?token=t" }), true);
+    assert.equal(service.owns({ id: "ext", url: "chrome-extension://ext/picker.html?token=t" }), false);
+    assert.equal(service.owns({ id: "other", url: "chrome-extension://ext/duo_prompt.html" }), false);
 });

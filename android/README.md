@@ -223,8 +223,9 @@ then asks you to choose that saved file to create a vault. **Vault credentials**
 requires an original password/key-file unlock for rekeying or local vault deletion.
 Rekeying preserves a private encrypted recovery snapshot before atomic replacement,
 then locks the vault. Biometric enrollment is disabled and must be set up again.
-Recovery/comparison copies require explicitly enabling sync before synchronizing;
-old encrypted recovery copies still need their original credentials.
+Sync is opt-in for every vault, including recovery and comparison copies: turn
+it on under **Tools → Sync controls**. Old encrypted recovery copies still need
+their original credentials.
 
 **Mobile settings** groups preferences and displays readable current values such
 as **5 minutes** or **24 characters**. Tap a row for its units, default, valid
@@ -236,8 +237,10 @@ remain scoped to one caller/site and at most five minutes between completed fill
 and can end sooner when the configured vault timeout expires.
 
 **Sync controls** shows local checkpoint state, checks the server without applying
-changes, and enables/disables sync per vault. Cloud download also offers a separate
-comparison copy with sync disabled. Use Review sync conflicts to resolve concurrent
+changes, and turns sync on or off per vault. Turning it on connects the vault and
+synchronizes at once, as `pm sync enable` does on the desktop; until then, opening
+the vault and saving changes never contact the server. A downloaded vault stays
+connected; Cloud download also offers a separate comparison copy with sync off. Use Review sync conflicts to resolve concurrent
 changes; full two-device acceptance remains a separate test.
 
 ## Keyboard autofill interaction

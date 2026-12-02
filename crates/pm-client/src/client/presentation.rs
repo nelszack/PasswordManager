@@ -341,7 +341,8 @@ fn import_report(report: &crate::vault::ImportReport) -> String {
     output
 }
 
-fn byte_size(bytes: u64) -> String {
+/// A short file size (`512 B`, `1.5 KiB`, `2.0 MiB`) shared by every client.
+pub fn byte_size(bytes: u64) -> String {
     match bytes {
         0..1024 => format!("{bytes} B"),
         1024..1_048_576 => format!("{:.1} KiB", bytes as f64 / 1024.0),
@@ -370,19 +371,35 @@ fn urls(style: Style, values: &[String]) -> String {
 }
 
 /// Show RFC 3339 instants in the local time zone as `YYYY-MM-DD HH:MM ZONE`;
-/// leave anything that is not a timestamp unchanged.
-fn timestamp(value: &str) -> String {
+/// leave anything that is not a timestamp unchanged. Every client displays
+/// times in this one form.
+pub fn timestamp(value: &str) -> String {
     timestamp_in(value, &jiff::tz::TimeZone::system())
+}
+
+/// [`timestamp`] for whole seconds since the Unix epoch, such as an expiry.
+pub fn unix_timestamp(seconds: u64) -> String {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+        .map_or_else(
+            || "unknown".into(),
+            |instant| local(instant, &jiff::tz::TimeZone::system()),
+        )
 }
 
 fn timestamp_in(value: &str, zone: &jiff::tz::TimeZone) -> String {
     match value.parse::<jiff::Timestamp>() {
-        Ok(instant) => instant
-            .to_zoned(zone.clone())
-            .strftime("%Y-%m-%d %H:%M %Z")
-            .to_string(),
+        Ok(instant) => local(instant, zone),
         Err(_) => value.to_owned(),
     }
+}
+
+fn local(instant: jiff::Timestamp, zone: &jiff::tz::TimeZone) -> String {
+    instant
+        .to_zoned(zone.clone())
+        .strftime("%Y-%m-%d %H:%M %Z")
+        .to_string()
 }
 
 /// Item list: one aligned line per item so long vaults stay scannable.
@@ -673,6 +690,14 @@ mod tests {
             super::timestamp_in("2026-11-19T04:11:18Z", &plus_one).starts_with("2026-11-19 05:11")
         );
         assert_eq!(super::timestamp_in("yesterday", &utc), "yesterday");
+        assert_eq!(super::unix_timestamp(u64::MAX), "unknown");
+    }
+
+    #[test]
+    fn byte_sizes_use_binary_units() {
+        assert_eq!(super::byte_size(1023), "1023 B");
+        assert_eq!(super::byte_size(1536), "1.5 KiB");
+        assert_eq!(super::byte_size(2 * 1_048_576), "2.0 MiB");
     }
 
     #[test]

@@ -734,8 +734,9 @@ impl ImportedItem {
 }
 
 const BACKUP_MAGIC: &[u8; 8] = b"PMBACKUP";
-const MAX_BACKUP_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_VAULT_BYTES: u64 = 128 * 1024 * 1024;
+/// An encrypted backup is a whole encrypted vault.
+const MAX_BACKUP_BYTES: u64 = MAX_VAULT_BYTES;
+use pm_contracts::vault::{MAX_MOBILE_TRANSFER_BYTES, MAX_VAULT_BYTES};
 const MAX_IMPORT_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_IMPORT_ITEMS: usize = 100_000;
 

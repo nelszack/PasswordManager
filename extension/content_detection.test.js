@@ -52,6 +52,8 @@ test("credential detection distinguishes login, registration, search, and TOTP f
     assert.equal(detection.isCredentialInput(registration), false);
     const confirmation = new FakeInput("password", { placeholder: "Repeat password" });
     assert.equal(detection.isNewPasswordInput(confirmation), true);
+    assert.equal(detection.isConfirmationPasswordInput(confirmation), true);
+    assert.equal(detection.isConfirmationPasswordInput(registration), false);
 
     const search = new FakeInput("search", { role: "searchbox", placeholder: "Find account" });
     assert.equal(detection.hasSearchHint(search), true);
@@ -316,4 +318,42 @@ test("extension UI is recognized by registration, not by page-controlled names",
     assert.equal(detection.isExtensionUi(host), true);
     assert.equal(detection.isExtensionUi({ className: "my-extension-ui", localName: "pm-field-control" }), false);
     assert.equal(detection.isExtensionUi(null), false);
+});
+
+test("shared sign-in hints cover masked OTP, card exclusions and new passwords", () => {
+    for (const name of ["mfa", "2fa_pin", "totpPin", "verification PIN", "security code", "one-time-password"]) {
+        const field = new FakeInput("password", { name });
+        assert.equal(detection.isTotpInput(field), true, name);
+        assert.equal(detection.isLoginPasswordInput(field), false, name);
+        assert.equal(detection.isCredentialInput(field), false, name);
+    }
+    for (const attributes of [
+        { name: "cvv2", autocomplete: "one-time-code" },
+        { name: "otp", autocomplete: "cc-csc" },
+        { name: "mfa", "aria-label": "Card verification code" },
+    ]) {
+        const field = new FakeInput("password", attributes);
+        assert.equal(detection.isTotpInput(field), false);
+        assert.equal(detection.isLoginPasswordInput(field), false);
+        assert.equal(detection.isCredentialInput(field), false);
+    }
+    const cvv = new FakeInput("text", { name: "cvc" });
+    assert.deepEqual(detection.usernameCandidates([cvv]), []);
+    const repurposed = new FakeInput("text", { id: "confirmPassword", autocomplete: "username" });
+    assert.equal(detection.isCredentialInput(repurposed), true);
+    for (const name of ["Confirm", "Repeat", "Retype", "Create password", "New pass"]) {
+        assert.equal(detection.isNewPasswordInput(new FakeInput("password", { name })), true, name);
+    }
+    assert.equal(detection.isTotpInput(new FakeInput("button", { name: "otp" })), false);
+    for (const name of ["account", "identifier", "Login"]) {
+        assert.equal(detection.isCredentialInput(new FakeInput("text", { name })), true, name);
+    }
+});
+
+test("typed autofill does not offer a card for a sign-in security code", () => {
+    const { typedAutofillKind } = require("./content_autofill.js").create({ bridge: {} });
+    for (const name of ["Security code", "Verification code email", "MFA", "new password"]) {
+        assert.equal(typedAutofillKind(new FakeInput("text", { name })), null, name);
+    }
+    assert.equal(typedAutofillKind(new FakeInput("text", { name: "Card security code" })), "payment-card");
 });

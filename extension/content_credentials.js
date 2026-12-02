@@ -2,8 +2,9 @@ const {
     scopeInputs,
     isUsableInput,
     isNewPasswordInput,
+    isLoginPasswordInput,
+    isConfirmationPasswordInput,
     autocompleteTokens,
-    inputDescriptors,
     usernameCandidates,
     hasUsernameHint,
     credentialScope,
@@ -20,7 +21,8 @@ module.exports.create = function create({ roots = () => [document] } = {}) {
     function credentialsFromScope(scope) {
         const fields = scopeInputs(scope);
         const filledPasswords = fields.filter(
-            field => isUsableInput(field) && field.type === "password" && field.value
+            field => isUsableInput(field) && field.type === "password" &&
+                (isLoginPasswordInput(field) || isNewPasswordInput(field)) && field.value
         );
         // Sites label new-password fields inconsistently ("Verify", "password2").
         // A value typed into two fields is the new password and its confirmation;
@@ -41,7 +43,7 @@ module.exports.create = function create({ roots = () => [document] } = {}) {
         // but never autofill these fields (credentialFields excludes them).
         const passwordField =
             newPasswords.find(field => autocompleteTokens(field).includes("new-password")) ||
-            newPasswords.find(field => !inputDescriptors(field).some(value => /confirm|repeat|retype/i.test(value))) ||
+            newPasswords.find(field => !isConfirmationPasswordInput(field)) ||
             newPasswords[0] ||
             (currentPasswords.includes(selectedPassword) ? selectedPassword : null) ||
             currentPasswords.find(field => autocompleteTokens(field).includes("current-password")) ||

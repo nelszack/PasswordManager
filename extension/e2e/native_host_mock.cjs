@@ -14,7 +14,8 @@ let activeRequest, outcomes = {};
 let duoRequests = JSON.parse(process.env.PM_E2E_NATIVE_DUO_REQUESTS || "[]");
 
 function write(response) {
-    response.protocolVersion = contract.protocolVersion;
+    // "protocol-mismatch" plays a host from another release: reachable but incompatible.
+    response.protocolVersion = contract.protocolVersion + (mode === "protocol-mismatch" ? 1 : 0);
     if (!locked) response.sessionId = "a".repeat(64);
     if (activeRequest?.operationId && contract.operations[activeRequest.action]?.mutates) {
         const operationId = activeRequest.operationId;
@@ -58,11 +59,13 @@ function handle(request) {
                 .map(({ password, ...summary }) => summary)
             : accounts.filter(account => !account.domain || account.domain === request.domain);
         if (request.action === "getLoginItems") matches = matches.map(({ password, ...summary }) => summary);
-        if (request.action === "getLoginItem") matches = matches.filter(account => account.id === request.entryId);
-        if (matches.length === 0) {
-            write({ id: request.id, success: false, error: "Not found." });
+        if (request.action === "getLoginItem") {
+            matches = matches.filter(account => account.id === request.entryId);
+            write(matches.length ? { id: request.id, success: true, data: matches[0] }
+                : { id: request.id, success: false, error: "Not found." });
         } else {
-            write({ id: request.id, success: true, data: request.action === "getLoginItem" ? matches[0] : matches });
+            // As the real host: a site with nothing saved is an empty list, never an error.
+            write({ id: request.id, success: true, data: matches });
         }
     } else if (request.action === "searchItems") {
         if (locked) {
@@ -107,7 +110,7 @@ function handle(request) {
          });
     } else if (request.action === "getAutofillItem") {
         const item = autofillItems.find(item => item.id === request.entryId);
-        write(item ? { id: request.id, success: true, data: { revision: 1, username: null, custom_fields: [], ...item } }
+        write(item ? { id: request.id, success: true, data: { revision: 1, username: null, values: {}, ...item } }
             : { id: request.id, success: false, error: "Not found." });
     } else if (request.action === "saveCredentials") {
         accounts.push({

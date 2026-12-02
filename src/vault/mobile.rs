@@ -37,8 +37,6 @@ const SYNC_BUSY: &str = "A background sync is still running; try again shortly";
 const SYNC_TURN_WAIT: Duration = Duration::from_secs(15);
 /// Largest request accepted over the FFI boundary (encoded imports and backups).
 const MAX_REQUEST_BYTES: usize = 180 * 1024 * 1024;
-/// Largest encrypted vault handed back to the app as a snapshot.
-const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
 /// Biometric material is a 32-byte key followed by the vault's authenticated
 /// 38-byte format/KDF/salt prefix, so a re-keyed vault invalidates it.
 const KEY_BYTES: usize = 32;
@@ -108,6 +106,16 @@ enum Request {
     },
     /// Per-type editor labels and suggested custom fields, shared with the desktop.
     ItemProfiles,
+    /// Password generator limits and defaults, shared with every client.
+    GeneratorPolicy,
+    /// Field-classification rules shared with the browser extension
+    /// (`pm_contracts::autofill::rules_json`).
+    AutofillRules,
+    /// Mobile setting ranges and defaults and file-size limits.
+    MobilePolicy,
+    /// The user is active in the app: extends the idle timeout. Status reads
+    /// never do, so background checks cannot keep a vault unlocked.
+    Touch,
     CloudList {
         server: String,
         token: SecretString,
@@ -123,6 +131,10 @@ enum Request {
     Vault {
         command: Box<ServerCommand>,
         expected_revision: Option<u64>,
+        /// The session the app read its item IDs in (from a reply's
+        /// `session`); the command is refused after a lock and unlock.
+        #[serde(default)]
+        expected_session: Option<String>,
         /// The user confirmed an irreversible command (see `confirmation`).
         #[serde(default)]
         confirmed: bool,
@@ -286,6 +298,10 @@ impl Request {
                 | Self::Generate(_)
                 | Self::Passcheck { .. }
                 | Self::ItemProfiles
+                | Self::GeneratorPolicy
+                | Self::AutofillRules
+                | Self::MobilePolicy
+                | Self::Touch
                 | Self::CloudList { .. }
                 | Self::CloudDownload { .. }
                 | Self::TypedFields { .. }
@@ -404,15 +420,9 @@ struct MobileState {
     /// True only when unlocked with the original password or key file, not biometrics.
     primary_unlock: bool,
     settings: tools::MobileSettings,
-    import_review: Option<ImportReview>,
-}
-
-/// An import preview the user must confirm against unchanged input and vault state.
-struct ImportReview {
-    token: String,
-    revision: u64,
-    digest: String,
-    conflicts: ConflictPolicy,
+    /// The last import preview's review token (see `Vault::import_contents`),
+    /// so an import must follow a preview in this session.
+    import_review: Option<String>,
 }
 
 /// A shared vault command after its vault step, waiting for deferred work.
@@ -488,6 +498,11 @@ impl MobileVault {
 
     fn state(&self) -> MutexGuard<'_, MobileState> {
         guard(&self.state)
+    }
+
+    /// The current unlock session, if any (see [`envelope`]).
+    pub fn session(&self) -> Option<String> {
+        self.state().session_id()
     }
 
     /// Held for one sync-engine operation; never while holding the vault state.
@@ -579,14 +594,14 @@ impl MobileVault {
                 ))
             }
             (_, Some(mut other)) => {
-                wipe_json(&mut other);
-                wipe_json(&mut envelope);
+                crate::secret::wipe_json(&mut other);
+                crate::secret::wipe_json(&mut envelope);
                 return Err(invalid());
             }
         };
         // Deserialization errors can echo rejected values; report only the operation.
         let request = Request::deserialize(&envelope).map_err(|_| invalid());
-        wipe_json(&mut envelope);
+        crate::secret::wipe_json(&mut envelope);
         let mut request = request?;
         match (request.payload_mut(), payload) {
             (Some(slot), Some(bytes)) => *slot = bytes,
@@ -627,7 +642,7 @@ impl MobileVault {
         let outgoing = take_outgoing();
         if ticket.cancelled() {
             if let Ok(Ok(mut value)) = result {
-                wipe_json(&mut value);
+                crate::secret::wipe_json(&mut value);
             }
             drop(outgoing);
             // A session another request opened after the app's `lock` is not ours to end.
@@ -654,8 +669,15 @@ impl MobileVault {
             Request::Vault {
                 command,
                 expected_revision,
+                expected_session,
                 confirmed,
-            } => self.run_command(ticket, *command, expected_revision, confirmed),
+            } => self.run_command(
+                ticket,
+                *command,
+                expected_revision,
+                expected_session,
+                confirmed,
+            ),
             request @ (Request::CloudList { .. }
             | Request::CloudDownload { .. }
             | Request::Sync { .. }
@@ -714,9 +736,13 @@ impl MobileVault {
                     }));
                 }
                 let _turn = self.sync_turn(ticket, background)?;
-                let message =
-                    self.run_sync(ticket, Some(client(&server, token)?), async |host| {
-                        engine::sync(host, None, Bind::CreateIfMissing).await
+                let message = self
+                    .run_sync(ticket, Some(client(&server, token)?), async |host| {
+                        engine::sync(host, None, Bind::Existing).await
+                    })
+                    .map_err(|error| match error.as_str() {
+                        engine::NOT_BOUND => NOT_BOUND_HINT.to_owned(),
+                        _ => error,
                     })?;
                 Ok(json!({ "synced": true, "message": message }))
             }
@@ -732,8 +758,16 @@ impl MobileVault {
                 let client = client(&server, token)?;
                 {
                     let _turn = self.sync_turn(ticket, false)?;
+                    // Enabling connects and synchronizes at once, as on the
+                    // desktop; disabling needs an existing connection.
                     self.run_sync(ticket, Some(client.clone()), async |host| {
-                        engine::set_enabled(host, None, enabled, Bind::Enable).await
+                        if enabled {
+                            engine::sync(host, None, Bind::Enable).await.map(drop)
+                        } else {
+                            engine::set_enabled(host, None, false, Bind::Existing)
+                                .await
+                                .map(drop)
+                        }
                     })?;
                 }
                 self.sync_status(ticket, Some(client), false)
@@ -775,6 +809,7 @@ impl MobileVault {
         ticket: &Ticket,
         command: ServerCommand,
         expected_revision: Option<u64>,
+        expected_session: Option<String>,
         confirmed: bool,
     ) -> Result<Value, String> {
         let PreparedCommand {
@@ -782,9 +817,12 @@ impl MobileVault {
             deferred,
             existing_update,
             session,
-        } = self
-            .state()
-            .prepare_command(command, expected_revision, confirmed)?;
+        } = self.state().prepare_command(
+            command,
+            expected_revision,
+            expected_session,
+            confirmed,
+        )?;
         let host = self.host(ticket, None);
         block_on(
             ticket,
@@ -823,7 +861,7 @@ impl MobileVault {
             engine::status(host, check).await
         })?;
         Ok(json!({
-            "enabled": status.binding.as_ref().map_or(!status.recovery_copy, |b| b.enabled),
+            "enabled": status.binding.as_ref().is_some_and(|b| b.enabled),
             "configured": status.binding.is_some(),
             "local_changed": status.local_changed,
             "remote": status.remote,
@@ -833,6 +871,9 @@ impl MobileVault {
 }
 
 const MISROUTED: &str = "Mobile request was routed incorrectly";
+/// The engine's refusal for an unconnected vault, with Android's way to connect it.
+const NOT_BOUND_HINT: &str =
+    "This vault is not connected to sync; turn it on in Tools > Sync controls";
 
 impl MobileState {
     fn lock(&mut self) {
@@ -841,13 +882,30 @@ impl MobileState {
         self.primary_unlock = false;
     }
 
-    /// Applies the idle timeout, then requires an open vault.
-    fn open(&mut self) -> Result<(), String> {
+    fn status_json(&self, unlocked: bool) -> Value {
+        json!({
+            "unlocked": unlocked,
+            "unlock_seconds": self.settings.unlock_seconds,
+            "clipboard_seconds": self.settings.clipboard_seconds,
+            "leave_lock_seconds": self.settings.leave_lock_seconds,
+        })
+    }
+
+    /// Applies the idle timeout without counting as activity, then requires
+    /// an open vault.
+    fn expire_idle(&mut self) -> Result<(), String> {
         if self.touched.elapsed() >= Duration::from_secs(self.settings.unlock_seconds) {
             self.lock();
         }
-        self.touched = Instant::now();
         self.vault().map(|_| ())
+    }
+
+    /// Applies the idle timeout, then requires an open vault and counts the
+    /// request as activity.
+    fn open(&mut self) -> Result<(), String> {
+        self.expire_idle()?;
+        self.touched = Instant::now();
+        Ok(())
     }
 
     fn vault(&self) -> Result<&Vault, String> {
@@ -924,13 +982,11 @@ impl MobileState {
         Ok(json!({ "vault": name }))
     }
 
-    /// Whether a sync of this vault would run: an explicit checkpoint setting,
-    /// or for an unbound vault, anything but a recovery copy. Reads only the
-    /// small checkpoint file, never the vault.
+    /// Whether a sync of this vault would run. Sync is opt-in, so an unbound
+    /// vault never syncs. Reads only the small checkpoint file, never the vault.
     fn sync_enabled(&self) -> Result<bool, String> {
         let path = self.vault()?.sync_path()?;
-        Ok(crate::cloud::binding(&path)?
-            .map_or_else(|| !engine::recovery_copy(&path), |binding| binding.enabled))
+        Ok(crate::cloud::binding(&path)?.is_some_and(|binding| binding.enabled))
     }
 
     /// Runs one local request; the caller has applied the idle timeout.
@@ -940,6 +996,7 @@ impl MobileState {
         }
         match request {
             request @ (Request::Status
+            | Request::Touch
             | Request::Vaults
             | Request::Unlock { .. }
             | Request::BiometricUnlock { .. }
@@ -953,7 +1010,10 @@ impl MobileState {
             | Request::SettingsSave { .. }
             | Request::Generate(_)
             | Request::Passcheck { .. }
-            | Request::ItemProfiles) => self.settings_request(request),
+            | Request::ItemProfiles
+            | Request::GeneratorPolicy
+            | Request::AutofillRules
+            | Request::MobilePolicy) => self.settings_request(request),
             request @ (Request::Logins { .. }
             | Request::HostnameLogins { .. }
             | Request::SavedLogins { .. }
@@ -973,12 +1033,14 @@ impl MobileState {
     /// Vault files, unlocking, and the biometric key.
     fn session_request(&mut self, request: Request) -> Result<Value, String> {
         match request {
-            Request::Status => Ok(json!({
-                "unlocked": self.open().is_ok(),
-                "unlock_seconds": self.settings.unlock_seconds,
-                "clipboard_seconds": self.settings.clipboard_seconds,
-                "leave_lock_seconds": self.settings.leave_lock_seconds,
-            })),
+            Request::Status => {
+                let unlocked = self.expire_idle().is_ok();
+                Ok(self.status_json(unlocked))
+            }
+            Request::Touch => {
+                let unlocked = self.open().is_ok();
+                Ok(self.status_json(unlocked))
+            }
             Request::Vaults => Ok(json!(self.vault_names()?)),
             Request::Unlock {
                 vault,
@@ -1016,11 +1078,11 @@ impl MobileState {
             Request::NewKeyFile => Ok(tools::new_key_file()),
             Request::ImportVault { data } => {
                 crate::encryption::validate_vault_header(&data)?;
-                if data.len() as u64 > MAX_VAULT_BYTES {
-                    return Err("Vault exceeds size limit".into());
+                if data.len() > MAX_MOBILE_TRANSFER_BYTES {
+                    return Err("Vault exceeds the 16 MiB mobile transfer limit".into());
                 }
                 let name = format!("{}.enc", hex::encode(rand::random::<[u8; 16]>()));
-                crate::cloud::write_private(&self.path(&name)?, &data, false)?;
+                crate::file::write_private(&self.path(&name)?, &data, false)?;
                 Ok(json!({ "vault": name }))
             }
             Request::RestoreBackup {
@@ -1054,6 +1116,9 @@ impl MobileState {
                 }))
             }
             Request::ItemProfiles => Ok(crate::item_profile::profiles_json()),
+            Request::GeneratorPolicy => Ok(crate::password::policy_json()),
+            Request::AutofillRules => Ok(pm_contracts::autofill::rules_json()),
+            Request::MobilePolicy => Ok(tools::policy_json()),
             _ => Err(MISROUTED.into()),
         }
     }
@@ -1179,9 +1244,10 @@ impl MobileState {
         match request {
             Request::Snapshot => {
                 let path = self.vault()?.sync_path()?;
-                let bytes = crate::file::read_bounded_file(&path, MAX_SNAPSHOT_BYTES).map_err(
-                    |_| "Encrypted vault exceeds mobile transfer limit or could not be read",
-                )?;
+                let bytes = crate::file::read_bounded_file(&path, MAX_MOBILE_TRANSFER_BYTES as u64)
+                    .map_err(
+                        |_| "Encrypted vault exceeds mobile transfer limit or could not be read",
+                    )?;
                 Ok(binary_reply(bytes))
             }
             Request::ExportItems { format, confirmed } => {
@@ -1248,6 +1314,7 @@ impl MobileState {
         &mut self,
         mut command: ServerCommand,
         expected_revision: Option<u64>,
+        expected_session: Option<String>,
         confirmed: bool,
     ) -> Result<PreparedCommand, String> {
         self.open()?;
@@ -1257,6 +1324,10 @@ impl MobileState {
         }
         let history_limit = self.settings.history_limit;
         let session = self.session_id();
+        if !operations::expected_session_matches(session.as_deref(), expected_session.as_deref()) {
+            command.zeroize();
+            return Err(operations::SESSION_CHANGED.into());
+        }
         let mut reply = None;
         let mut existing_update = false;
         let ran = self.session.with_unlocked(|vault, credentials| {
@@ -1645,17 +1716,40 @@ fn client(server: &str, token: SecretString) -> Result<CloudClient, String> {
     CloudClient::with_token(server, Zeroizing::new(token.expose_owned()))
 }
 
-fn wipe_json(v: &mut Value) {
-    match v {
-        Value::String(s) => s.zeroize(),
-        Value::Array(a) => a.iter_mut().for_each(wipe_json),
-        Value::Object(o) => o.values_mut().for_each(wipe_json),
-        _ => {}
+pub fn wipe_response(value: &mut Value) {
+    crate::secret::wipe_json(value);
+}
+
+/// A stable class for an error message, so the app chooses its wording by
+/// code instead of matching text. Unlisted errors are shown as written.
+fn error_code(message: &str) -> &'static str {
+    if message == LOCKED {
+        "locked"
+    } else if message == ITEM_CHANGED || message == operations::SESSION_CHANGED {
+        "changed"
+    } else if message == VaultError::WrongKey.to_string() {
+        "wrong_key"
+    } else if crate::cloud::unreachable(message) {
+        "unreachable"
+    } else {
+        "error"
     }
 }
 
-pub fn wipe_response(value: &mut Value) {
-    wipe_json(value);
+/// The reply the app reads: `data`, or `error` with its `code`. `session`
+/// names the unlock session current after the request; the app sends it
+/// back as a command's `expected_session`.
+pub fn envelope(vault: Option<&MobileVault>, result: Result<Value, String>) -> Value {
+    let session = vault.and_then(MobileVault::session);
+    match result {
+        Ok(data) => json!({ "ok": true, "data": data, "session": session }),
+        Err(error) => json!({
+            "ok": false,
+            "code": error_code(&error),
+            "error": error,
+            "session": session,
+        }),
+    }
 }
 
 async fn interruptible<T>(
@@ -1784,6 +1878,7 @@ mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             for (call, tag) in [
                 ("request(", "op"),
+                ("json(", "op"),
                 ("transfer(", "op"),
                 ("command(", "operation"),
             ] {
@@ -2541,7 +2636,16 @@ mod tests {
                 .unwrap_err(),
             "No matching login"
         );
+        // Passive status reads never extend the idle timeout; only `touch`
+        // (real use of the app) and vault requests do.
+        api.state().touched = Instant::now() - Duration::from_secs(200);
+        let status = api.call(r#"{"op":"status"}"#).unwrap();
+        assert_eq!(status["unlocked"], true);
+        assert!(api.state().touched.elapsed() >= Duration::from_secs(200));
+        api.call(r#"{"op":"touch"}"#).unwrap();
+        assert!(api.state().touched.elapsed() < Duration::from_secs(5));
         api.state().touched = Instant::now() - Duration::from_secs(301);
+        assert_eq!(api.call(r#"{"op":"status"}"#).unwrap()["unlocked"], false);
         assert!(list(&mut api).is_err());
     }
 }

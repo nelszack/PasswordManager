@@ -18,9 +18,11 @@ var PasswordManagerUiTransport = (() => {
             }
         });
     }
+    // The throwing form: a failure becomes an Error with the worker's message,
+    // keeping the response (for example `uncertain`) as error.response.
     async function request(message, fallback) {
         const response = await send(message);
-        if (!response.success) throw new Error(response.error || fallback);
+        if (!response.success) throw Object.assign(new Error(response.error || fallback), { response });
         return response;
     }
     return { send, request };

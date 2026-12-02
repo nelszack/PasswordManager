@@ -7,6 +7,9 @@ pub struct FilesForm {
     pub force: bool,
     pub import_new: bool,
     pub policy: Policy,
+    pub export_format: password_manager::types::ExportFormat,
+    /// The last preview's review token; Import applies exactly that preview.
+    pub review: Option<String>,
 }
 impl Default for FilesForm {
     fn default() -> Self {
@@ -16,6 +19,8 @@ impl Default for FilesForm {
             force: false,
             import_new: false,
             policy: Policy::Skip,
+            export_format: password_manager::types::ExportFormat::Json,
+            review: None,
         }
     }
 }

@@ -1,3 +1,4 @@
+const { lockedError } = require("./native_protocol.js");
 var PasswordManagerPickerState = (() => {
     const TITLES = {
         login: "Choose a login",
@@ -28,7 +29,7 @@ var PasswordManagerPickerState = (() => {
     }
     // Which recovery a failure needs: unlock, reconnect, or reopen from the page.
     function failure(message = "") {
-        if (/locked/i.test(message)) return "locked";
+        if (lockedError(message)) return "locked";
         if (/expired/i.test(message)) return "expired";
         if (/native|connect|host|not running|worker/i.test(message)) return "disconnected";
         return "other";

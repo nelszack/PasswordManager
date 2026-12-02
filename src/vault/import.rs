@@ -13,20 +13,13 @@ impl std::ops::Deref for SensitiveJson {
 }
 impl Drop for SensitiveJson {
     fn drop(&mut self) {
-        fn wipe(value: &mut serde_json::Value) {
-            match value {
-                serde_json::Value::String(value) => value.zeroize(),
-                serde_json::Value::Array(values) => values.iter_mut().for_each(wipe),
-                serde_json::Value::Object(values) => values.values_mut().for_each(wipe),
-                _ => {}
-            }
-        }
-        wipe(&mut self.0);
+        crate::secret::wipe_json(&mut self.0);
     }
 }
 
 #[derive(Default)]
 struct ImportLosses {
+    source: item_rules::ImportSource,
     unsupported: usize,
     count: usize,
     messages: Vec<String>,
@@ -147,13 +140,6 @@ fn import_portable(
             if let Some(credentials) = &item.duo {
                 crate::duo::validate_credentials(credentials).map_err(|e| e.to_string())?;
             }
-            item_rules::normalize_tags(&mut item.tags)
-                .and_then(|()| {
-                    (item.tags.len() <= item_rules::MAX_TAGS)
-                        .then_some(())
-                        .ok_or_else(|| VaultError::InvalidInput("too many tags".into()))
-                })
-                .map_err(|error| format!("invalid tags for {:?}: {error}", item.name))?;
             let attachments = std::mem::take(&mut item.attachments)
                 .into_iter()
                 .map(|mut attachment| {
@@ -196,8 +182,31 @@ fn import_portable(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    Ok((items, ImportLosses::default()))
+    Ok((
+        items,
+        ImportLosses {
+            source: item_rules::ImportSource::Portable,
+            ..Default::default()
+        },
+    ))
 }
+
+/// Ties an import to the preview the user reviewed: the same file contents,
+/// duplicate policy and vault state. Desktop and mobile both check it. An
+/// empty vault (including one just created for the import) has no state
+/// that could change the plan, so previews of it match any empty vault.
+fn review_token(vault: &Vault, contents: &str, conflicts: ConflictPolicy) -> String {
+    let mut hasher = blake3::Hasher::new_derive_key("password-manager import review v1");
+    hasher.update(blake3::hash(contents.as_bytes()).as_bytes());
+    hasher.update(&[conflicts as u8]);
+    if !vault.data.items.is_empty() {
+        hasher.update(&vault.vault_id());
+        hasher.update(&vault.data.revision.to_le_bytes());
+    }
+    hex::encode(&hasher.finalize().as_bytes()[..16])
+}
+
+pub(crate) const REVIEW_CHANGED: &str = "Import or vault changed; preview again";
 
 impl Vault {
     /// Imported attachments must fit the vault-wide budget. A portable
@@ -279,6 +288,7 @@ impl Vault {
         path: String,
         conflicts: ConflictPolicy,
         preview: bool,
+        review: Option<&str>,
         password_history_limit: usize,
         key_pass: &mut VaultCredentials,
     ) -> Result<ImportReport, VaultError> {
@@ -326,6 +336,7 @@ impl Vault {
             &contents,
             conflicts,
             preview,
+            review,
             password_history_limit,
             key_pass,
         )
@@ -335,19 +346,34 @@ impl Vault {
         contents: &str,
         conflicts: ConflictPolicy,
         preview: bool,
+        review: Option<&str>,
         password_history_limit: usize,
         key_pass: &mut VaultCredentials,
     ) -> Result<ImportReport, VaultError> {
         if contents.len() as u64 > MAX_IMPORT_BYTES {
             return Err(VaultError::InvalidInput("Import exceeds size limit".into()));
         }
+        let token = review_token(self, contents, conflicts);
+        if !preview && review.is_some_and(|review| review != token) {
+            return Err(VaultError::Validation(REVIEW_CHANGED.into()));
+        }
         let path = "selected import";
         let trimmed = contents.trim_start();
-        let (imported, mut losses) = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let (mut imported, mut losses) = if trimmed.starts_with('{') || trimmed.starts_with('[') {
             import_json_with_losses(contents, path)?
         } else {
             formats::csv_with_losses(contents, path)?
         };
+        for (position, item) in imported.iter_mut().enumerate() {
+            item_rules::check_imported(item, losses.source).map_err(|error| {
+                let source_item = losses
+                    .source_positions
+                    .get(position)
+                    .copied()
+                    .unwrap_or(position + 1);
+                VaultError::InvalidInput(format!("Source item {source_item}: {error}"))
+            })?;
+        }
         if imported.len() + losses.unsupported > MAX_IMPORT_ITEMS {
             return Err(
                 (format!("import contains more than the {MAX_IMPORT_ITEMS} item limit")).into(),
@@ -364,6 +390,7 @@ impl Vault {
         plan.report.loss_count = losses.count;
         plan.report.losses = losses.messages;
         if preview {
+            plan.report.review = Some(token);
             return Ok(plan.report);
         }
         let affected: HashSet<ItemId> = plan
@@ -461,30 +488,18 @@ impl Vault {
             preview,
             ..Default::default()
         };
+        // The same duplicate rule as creating an item (`item_rules::identity`).
         let mut duplicates = HashMap::new();
         for entry in self.active_entries() {
             duplicates
-                .entry((
-                    entry.name.clone(),
-                    entry.username.clone(),
-                    entry.url.clone(),
-                ))
+                .entry(item_rules::identity(entry))
                 .or_insert(entry.id);
         }
-        let mut names: HashSet<_> = self
-            .active_entries()
-            .map(|e| (e.name.clone(), e.username.clone()))
-            .collect();
         let mut operations = Vec::new();
         let mut next_suffix = HashMap::new();
         let mut next_index = self.next_entry_id()?;
         for mut item in imported {
-            let key = (
-                item.entry.name.clone(),
-                item.entry.username.clone(),
-                item.entry.url.clone(),
-            );
-            let duplicate = duplicates.get(&key).copied();
+            let duplicate = duplicates.get(&item_rules::identity(&item.entry)).copied();
             match (duplicate, conflicts) {
                 (Some(_), ConflictPolicy::Skip) => {
                     report.skipped += 1;
@@ -502,14 +517,13 @@ impl Vault {
                         .entry((base.clone(), item.entry.username.clone()))
                         .or_insert(1usize);
                     loop {
-                        let candidate = if *suffix == 1 {
+                        item.entry.name = if *suffix == 1 {
                             format!("{base} (imported)")
                         } else {
                             format!("{base} (imported {suffix})")
                         };
                         *suffix += 1;
-                        if !names.contains(&(candidate.clone(), item.entry.username.clone())) {
-                            item.entry.name = candidate;
+                        if !duplicates.contains_key(&item_rules::identity(&item.entry)) {
                             break;
                         }
                     }
@@ -517,15 +531,7 @@ impl Vault {
                 (None, _) => {}
             }
             report.added += 1;
-            names.insert((item.entry.name.clone(), item.entry.username.clone()));
-            duplicates.insert(
-                (
-                    item.entry.name.clone(),
-                    item.entry.username.clone(),
-                    item.entry.url.clone(),
-                ),
-                next_index,
-            );
+            duplicates.insert(item_rules::identity(&item.entry), next_index);
             next_index = next_index
                 .checked_add(1)
                 .ok_or_else(|| VaultError::InvalidInput("item ID space exhausted".into()))?;

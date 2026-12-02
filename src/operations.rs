@@ -53,6 +53,17 @@ pub(crate) type Blocking<T> = std::pin::Pin<Box<dyn Future<Output = Option<T>> +
 /// See [`VaultHost::staleness`].
 pub(crate) type Stale = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// The refusal for a command sent from a selection made in another session.
+pub(crate) const SESSION_CHANGED: &str =
+    "Unlock session changed; reopen the selection before continuing";
+
+/// Whether a command may run in the `current` unlock session. A client that
+/// read item IDs in one session sends that session, so a lock and unlock in
+/// between (possibly of another vault) can never redirect its command.
+pub(crate) fn expected_session_matches(current: Option<&str>, expected: Option<&str>) -> bool {
+    expected.is_none_or(|expected| current == Some(expected))
+}
+
 /// Commands that a vault-owning client (not a lifecycle manager) may run.
 pub(crate) fn expected_revision_matches(
     vault: Option<&Vault>,
@@ -923,6 +934,7 @@ fn recovery_command(
                 args.path,
                 args.conflicts,
                 args.preview,
+                args.review.as_deref(),
                 args.password_history_limit,
                 server_info,
             ),

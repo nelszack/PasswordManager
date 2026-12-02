@@ -74,9 +74,11 @@ struct PortableRevisionRef<'a> {
 
 impl Vault {
     pub fn export(&self, path: String, force: bool) -> Result<(), VaultError> {
-        let json = Path::new(&path)
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        // Every client sends a file name; the vault refuses one that names no
+        // export format rather than guessing.
+        let json = crate::types::ExportFormat::of_path(&path, None)
+            .map_err(VaultError::InvalidInput)?
+            == crate::types::ExportFormat::Json;
         persistence::persist_private_stream(Path::new(&path), force, |file| {
             self.write_export(file, json)
         })
@@ -86,7 +88,7 @@ impl Vault {
         struct Bounded<'a>(&'a mut SecretBuffer);
         impl Write for Bounded<'_> {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                if self.0.len().saturating_add(bytes.len()) > 16 * 1024 * 1024 {
+                if self.0.len().saturating_add(bytes.len()) > MAX_MOBILE_TRANSFER_BYTES {
                     return Err(std::io::Error::other(
                         "Export exceeds the 16 MiB mobile transfer limit",
                     ));
@@ -99,11 +101,6 @@ impl Vault {
             }
         }
         self.write_export(Bounded(&mut bytes), json)?;
-        if bytes.len() as u64 > MAX_IMPORT_BYTES {
-            return Err(VaultError::InvalidInput(
-                "Export exceeds mobile transfer limit".into(),
-            ));
-        }
         Ok(bytes.into_inner())
     }
     fn write_export(&self, destination: impl Write, json: bool) -> Result<(), VaultError> {

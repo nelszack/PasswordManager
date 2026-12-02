@@ -157,7 +157,10 @@ fn offline_conflicts_stale_reviews_and_lost_ack_preserve_data() {
         "https://example.com",
     )
     .unwrap();
-    peer.call(&mut a, "sync", json!({})).unwrap();
+    // Sync is opt-in: before it is turned on, syncing is refused.
+    assert!(peer.call(&mut a, "sync", json!({})).is_err());
+    peer.call(&mut a, "sync_enabled", json!({"enabled":true}))
+        .unwrap();
     let id = created["vault"].as_str().unwrap().trim_end_matches(".enc");
     let downloaded = peer
         .call(&mut b, "cloud_download", json!({"id":id}))
@@ -252,7 +255,10 @@ fn network_waits_release_the_vault_and_the_lock_signal_interrupts_them() {
     let api = &api;
     thread::scope(|scope| {
         let syncing = scope.spawn(|| {
-            api.call(&json!({"op":"sync","server":url,"token":"1".repeat(64)}).to_string())
+            api.call(
+                &json!({"op":"sync_enabled","server":url,"token":"1".repeat(64),"enabled":true})
+                    .to_string(),
+            )
         });
         let _held = socket.accept().unwrap();
         // The sync is now waiting on the network; autofill still answers.
@@ -289,13 +295,17 @@ fn background_syncs_finish_their_upload_after_the_app_locks() {
         "https://example.com",
     )
     .unwrap();
+    peer.call(&mut api, "sync_enabled", json!({"enabled":true}))
+        .unwrap();
+    save(&mut api, "Second", "bob", "secret", "https://example.org").unwrap();
+    let uploads = peer.requests.load(Ordering::SeqCst);
     let held = peer.state.lock().unwrap();
     let api = &api;
     thread::scope(|scope| {
         let syncing = scope
             .spawn(|| peer.call_shared(api, "sync", json!({"background":true,"if_enabled":true})));
         // Wait until the snapshot was taken and the request reached the peer.
-        while peer.requests.load(Ordering::SeqCst) == 0 {
+        while peer.requests.load(Ordering::SeqCst) == uploads {
             thread::sleep(Duration::from_millis(5));
         }
         CANCEL.signal();
@@ -303,7 +313,7 @@ fn background_syncs_finish_their_upload_after_the_app_locks() {
         drop(held);
         assert_eq!(syncing.join().unwrap().unwrap()["synced"], true);
     });
-    assert_eq!(peer.state.lock().unwrap().version, 1);
+    assert_eq!(peer.state.lock().unwrap().version, 2);
     // A sync started after the lock is refused rather than run without a session.
     assert!(
         peer.call_shared(api, "sync", json!({"background":true}))

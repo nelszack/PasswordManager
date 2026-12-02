@@ -2,16 +2,18 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const prompt = require("./credential_prompt_state.js");
 
-test("credential lookups distinguish missing sites from native and malformed errors", () => {
-    const accounts = [{ id: 7, username: "alice" }];
-    for (const [label, response, expected] of [
-        ["new site", { success: false, error: "Not found." }, []],
-        ["existing site", { success: true, data: accounts }, accounts]
-    ]) assert.deepEqual(prompt.accountsFromLookup(response), expected, label);
+test("credential lookups return summaries and treat every failure as one", () => {
+    const accounts = [{ id: 7, revision: 2, name: "Work", username: "alice", kind: "login", urls: [], has_totp: false, has_duo: true }];
+    assert.deepEqual(prompt.accountsFromLookup({ success: true, data: [] }), [], "a new site has an empty list");
+    assert.deepEqual(prompt.accountsFromLookup({ success: true, data: accounts }), [
+        { id: 7, revision: 2, name: "Work", username: "alice", kind: "login", site: "", hasTotp: false, hasDuo: true }
+    ]);
     for (const [label, response, error] of [
+        // The host answers an empty list for a new site; any error is a real failure.
+        ["not found", { success: false, error: "Not found." }, /Not found/],
         ["locked vault", { success: false, error: "Vault is locked" }, /locked/],
-        ["encoded data", { success: true, data: "not json" }, /Invalid credential response/],
-        ["object data", { success: true, data: {} }, /Invalid credential response/]
+        ["encoded data", { success: true, data: "not json" }, /Invalid vault item response/],
+        ["object data", { success: true, data: {} }, /Invalid vault item response/]
     ]) assert.throws(() => prompt.accountsFromLookup(response), error, label);
 });
 

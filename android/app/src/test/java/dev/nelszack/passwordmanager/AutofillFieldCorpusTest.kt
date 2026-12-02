@@ -33,10 +33,20 @@ class AutofillFieldCorpusTest {
             case("web login username", text, LoginRole.USERNAME, "username", "text", "login", "login_field"),
             case("web login password", webPassword, LoginRole.PASSWORD, "current-password", "password", "password"),
             case("web email-first sign-in", text, LoginRole.USERNAME, "username webauthn", "email", "identifier"),
-            case("web signup new password", webPassword, LoginRole.PASSWORD, "new-password", "password", "new_password"),
-            case("web confirm password", webPassword, LoginRole.PASSWORD, "new-password", "password", "confirm_password"),
+            case("web signup new password", webPassword, LoginRole.NEW_PASSWORD, "new-password", "password", "new_password"),
+            case("web confirm password", webPassword, LoginRole.NEW_PASSWORD, "new-password", "password", "confirm_password"),
             case("web one-time code", number, LoginRole.CODE, "one-time-code", "text", "otp", "Verification code"),
             case("web authenticator code", text, LoginRole.CODE, "totpPin", "Authenticator code"),
+            case("web login identifier", text, LoginRole.USERNAME, "account identifier", "login"),
+            case("web search account", text, null, "Find account"),
+            case("web MFA code", number, LoginRole.CODE, "mfa"),
+            case("web 2FA PIN", numberPassword, LoginRole.CODE, "2fa_pin"),
+            case("web verification PIN", numberPassword, LoginRole.CODE, "verification PIN"),
+            case("web security code", text, LoginRole.CODE, "Security code"),
+            case("web masked OTP", webPassword, LoginRole.CODE, "one-time-password"),
+            case("web CVV with wrong OTP hint", webPassword, null, "one-time-code", "cvv2", "verification code"),
+            case("web confirm without password label", webPassword, LoginRole.NEW_PASSWORD, "Confirm"),
+            case("web create password", webPassword, LoginRole.NEW_PASSWORD, "Create password"),
             case("web search box", text, null, "search", "q", "site-search"),
             case("web coupon code", text, null, "coupon_code", "Promo code"),
             case("web masked card CVV", webPassword, null, "cc-csc", "password", "cvv"),
@@ -60,7 +70,7 @@ class AutofillFieldCorpusTest {
         val mismatches =
             corpus.mapNotNull { case ->
                 val hints = case.descriptions.joinToString(" ").lowercase()
-                val actual = Forms.loginRole(hints, case.inputType)
+                val actual = Forms.loginRole(hints, case.inputType, AutofillRulesFixture.login)
                 if (actual == case.expected) null
                 else "${case.source}: expected ${case.expected}, got $actual"
             }

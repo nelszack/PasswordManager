@@ -7,6 +7,7 @@ mod view;
 use forms::*;
 
 use super::*;
+use crate::app::duo::notify::{self as duo_notify, Delivery as DuoDelivery};
 use password_manager::{
     cli::NativeBrowser,
     types::{
@@ -316,6 +317,7 @@ pub enum Event {
     Toggle(Toggle, bool),
     Select(Choice),
     Policy(Policy),
+    ExportFormat(password_manager::types::ExportFormat),
     Mode(Mode),
     Browser(Browser),
     Shell(clap_complete::Shell),
@@ -327,7 +329,7 @@ pub enum Event {
     Cancel,
     Pick(Field, bool),
     ClearResult,
-    NotificationFinished(Result<(), String>),
+    NotificationFinished(DuoDelivery),
 }
 
 pub struct Prepared {
@@ -360,7 +362,8 @@ pub struct DuoState {
     pub result: Option<DuoRequests>,
     /// When the listed requests last changed; decisions wait out [DUO_INPUT_GUARD].
     pub shown_at: Option<Instant>,
-    seen: std::collections::HashSet<String>,
+    /// Requests already announced by a desktop alert.
+    alerts: duo_notify::Announced,
     pub notify: bool,
 }
 /// Approve and Deny answer a listed request in one click, so a click is
@@ -466,7 +469,7 @@ impl State {
     pub fn reset_duo(&mut self) {
         self.duo.watch = None;
         self.duo.inflight = None;
-        self.duo.seen.clear();
+        self.duo.alerts.clear();
         self.clear_duo_requests();
     }
     pub fn clear_duo_requests(&mut self) {
@@ -510,9 +513,23 @@ impl State {
                 } = value.expose_owned()
             }
         }
+        if field == Field::Path {
+            // A new file needs a new import preview.
+            self.files.review = None;
+            // A typed or picked export file name selects its format, so the
+            // picker and the name never disagree.
+            if let Ok(format) =
+                password_manager::types::ExportFormat::of_path(&self.files.path, None)
+            {
+                self.files.export_format = format;
+            }
+        }
     }
     pub fn toggle(&mut self, toggle: Toggle, value: bool) {
         self.prepared = None;
+        if matches!(toggle, Toggle::ImportNew) {
+            self.files.review = None;
+        }
         *match toggle {
             Toggle::UseKey => &mut self.credentials.use_key,
             Toggle::Force => &mut self.files.force,
@@ -596,14 +613,11 @@ impl State {
         if !result.target.same_context(watch) || !result.target.current(app) {
             return false;
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = password_manager::clock::unix_seconds();
         result
             .requests
             .iter()
-            .any(|request| request.expires_at > now)
+            .any(|request| request.is_current(now))
     }
     pub fn prepare(&self, action: Action, app: &App) -> Result<Prepared, String> {
         self.prepare_for(action, app, None)
@@ -856,7 +870,20 @@ impl State {
             }
             Action::PreviewImport | Action::Import => {
                 let preview = action == Action::PreviewImport;
+                // Import applies exactly what was previewed; the vault refuses
+                // it if the file or vault changed since.
+                let review = if preview {
+                    None
+                } else {
+                    Some(
+                        self.files
+                            .review
+                            .clone()
+                            .ok_or("Preview the import first.")?,
+                    )
+                };
                 let request = ImportRequest {
+                    review,
                     path: absolute(&self.files.path)?,
                     new: self.files.import_new,
                     preview,
@@ -883,10 +910,15 @@ impl State {
                 ServerCommand::Import(request)
             }
             Action::Export => {
+                password_manager::types::ExportFormat::of_path(
+                    &self.files.path,
+                    Some(self.files.export_format),
+                )?;
                 let path = absolute(&self.files.path)?;
                 *confirmation = Some(format!(
-                    "Export plaintext secrets to {path}{}? Anyone who can read this file can read \
-                         its passwords. JSON preserves richer data than CSV.",
+                    "Export plaintext secrets to {path} as {}{}? Anyone who can read this file \
+                         can read its passwords.",
+                    self.files.export_format,
                     if self.files.force {
                         ", replacing any existing file"
                     } else {
@@ -999,11 +1031,7 @@ impl State {
                 let request = requests
                     .get(index)
                     .ok_or("The selected request is no longer listed.")?;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|e| e.to_string())?
-                    .as_secs();
-                if now >= request.expires_at {
+                if !request.is_current(password_manager::clock::unix_seconds()) {
                     return Err("This request expired. Refresh pending requests.".into());
                 }
                 if approve {
@@ -1127,24 +1155,13 @@ impl State {
         self.otp.previous = code.code.clone();
         changed
     }
+    /// Whether `requests` include a current request not announced yet.
     fn observe_duo(&mut self, requests: &[DuoPushRequest]) -> bool {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let pending: std::collections::HashSet<_> = requests
-            .iter()
-            .filter(|request| request.expires_at > now)
-            .map(|request| request.fingerprint.clone())
-            .collect();
-        self.duo
-            .seen
-            .retain(|fingerprint| pending.contains(fingerprint));
-        let mut fresh = false;
-        for fingerprint in pending {
-            fresh |= self.duo.seen.insert(fingerprint);
-        }
-        fresh
+        !self
+            .duo
+            .alerts
+            .fresh(requests, password_manager::clock::unix_seconds())
+            .is_empty()
     }
     pub fn receive(&mut self, payload: ResponsePayload) {
         if let ResponsePayload::DuoRequests(requests) = payload {
@@ -1194,6 +1211,9 @@ impl State {
             self.history.inflight = None;
             None
         };
+        if let ResponsePayload::ImportReport(report) = &payload {
+            self.files.review = report.review.clone();
+        }
         self.result = Some(payload);
         self.result_page = 0;
         self.show_results = true;
@@ -1253,11 +1273,11 @@ impl App {
         {
             return Task::none();
         }
-        let now = u64::try_from(jiff::Timestamp::now().as_second()).unwrap_or(0);
+        let now = password_manager::clock::unix_seconds();
         if self
             .workspace
             .duo_requests_for(self)
-            .is_some_and(|requests| requests.iter().any(|request| request.expires_at > now))
+            .is_some_and(|requests| requests.iter().any(|request| request.is_current(now)))
         {
             return Task::none();
         }
@@ -1430,17 +1450,11 @@ impl App {
         if notify {
             return Task::perform(
                 async {
-                    tokio::task::spawn_blocking(notify_duo)
+                    tokio::task::spawn_blocking(|| duo_notify::send(duo_notify::ReviewIn::App))
                         .await
-                        .unwrap_or_else(|_| {
-                            Err(
-                                "Desktop notification could not be delivered. Review Duo requests \
-                                 on the account."
-                                    .into(),
-                            )
-                        })
+                        .unwrap_or_else(|_| duo_notify::lost())
                 },
-                |ok| super::Message::Workflow(Event::NotificationFinished(ok)),
+                |delivery| super::Message::Workflow(Event::NotificationFinished(delivery)),
             );
         }
         Task::none()
@@ -1548,7 +1562,7 @@ impl App {
                         }
                         self.workspace.hide_secrets();
                         self.workspace.clear_duo_requests();
-                        self.workspace.duo.seen.clear();
+                        self.workspace.duo.alerts.clear();
                         self.workspace.duo.watch = Some(target.clone());
                         Action::Requests
                     };
@@ -1572,6 +1586,13 @@ impl App {
             }
             Event::Policy(policy) => {
                 self.workspace.files.policy = policy;
+                self.workspace.files.review = None;
+                self.workspace.prepared = None;
+            }
+            Event::ExportFormat(format) => {
+                let files = &mut self.workspace.files;
+                files.export_format = format;
+                files.path = format.with_extension(&files.path);
                 self.workspace.prepared = None;
             }
             Event::Mode(mode) => {
@@ -1594,9 +1615,9 @@ impl App {
                 self.workspace.result = None;
                 self.workspace.prepared = None;
             }
-            Event::NotificationFinished(result) => {
-                if let Err(reason) = result {
-                    self.notice = reason;
+            Event::NotificationFinished(delivery) => {
+                if let Some(problem) = delivery.problem() {
+                    self.notice = format!("{problem} Review Duo requests on the account.");
                 }
             }
             Event::Cancel => {
@@ -1790,97 +1811,5 @@ fn optional_number(value: &str) -> Result<Option<u64>, String> {
             .parse()
             .map(Some)
             .map_err(|_| "Days must be a nonnegative whole number.".into())
-    }
-}
-
-/// Passive notification: no request metadata, codes, or approval action is sent
-/// to the desktop notification service.
-fn notify_duo() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    let mut command = {
-        let mut command = std::process::Command::new("notify-send");
-        command.args([
-            "--app-name=Password Manager",
-            "--",
-            "Duo login request",
-            "Open Password Manager to review pending requests.",
-        ]);
-        command
-    };
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = std::process::Command::new("osascript");
-        command.args(["-e", r#"display notification "Open Password Manager to review pending requests." with title "Duo login request""#]);
-        command
-    };
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        use std::os::windows::process::CommandExt;
-        let mut command = std::process::Command::new("powershell.exe");
-        // Fixed script only; no vault or request data enters PowerShell/XML.
-        command.creation_flags(0x08000000).args([
-            "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
-            r#"$ErrorActionPreference = 'Stop'; try {
-    # Get-StartApps returns installed Start-menu AUMIDs. Never invent one for
-    # this unpackaged executable or create/modify a user's shortcut/registry.
-    $sender = Get-StartApps | Where-Object { $_.AppID -eq 'Microsoft.Windows.PowerShell' -or $_.Name -eq 'Windows PowerShell' -or $_.AppID -like '*WindowsPowerShell*v1.0*powershell.exe' } | Select-Object -First 1;
-    if ($null -eq $sender) { exit 2 };
-    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;
-    [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;
-    $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($sender.AppID);
-    if ($notifier.Setting.ToString() -ne 'Enabled') { exit 4 };
-    $xml = New-Object Windows.Data.Xml.Dom.XmlDocument;
-    $xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text>Password Manager: Duo login request</text><text>Open Password Manager to review pending requests. Sent via Windows PowerShell.</text></binding></visual></toast>');
-    $toast = [Windows.UI.Notifications.ToastNotification]::new($xml);
-    $notifier.Show($toast);
-} catch { exit 3 }"#,
-        ]);
-        command
-    };
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    {
-        let status = command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|_| {
-                "Desktop notification command is unavailable. Review Duo requests on the account."
-                    .to_owned()
-            })?;
-        if status.success() {
-            return Ok(());
-        }
-        #[cfg(target_os = "windows")]
-        {
-            Err(match status.code() {
-                Some(2) => {
-                    "Windows notifications need a registered Windows PowerShell Start-menu sender, \
-                     which is unavailable. Review Duo requests on the account."
-                }
-                Some(4) => {
-                    "Windows notifications are disabled for the Windows PowerShell sender. Review \
-                     Duo requests on the account."
-                }
-                _ => {
-                    "Windows could not send an alert through its registered Windows PowerShell \
-                     sender. Review Duo requests on the account."
-                }
-            }
-            .into())
-        }
-        #[cfg(not(target_os = "windows"))]
-        Err(
-            "Desktop notification could not be delivered. Review Duo requests on the account."
-                .into(),
-        )
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        Err(
-            "Desktop notifications are unavailable on this platform. Review Duo requests on the \
-             account."
-                .into(),
-        )
     }
 }

@@ -243,16 +243,24 @@ fn invalid_config_is_reported_without_overwriting_the_file() {
             "[server]\nport = 0\n",
             "server.port must be between 1 and 65535",
         ),
-        (
-            "[genpass]\nlength = 0\n",
-            "genpass.length must be between 1 and 255",
-        ),
     ] {
         let (_directory, config_path) = isolated_config();
         fs::write(&config_path, invalid).unwrap();
         let error = try_read_config(&config_path).unwrap_err();
         assert!(error.contains(expected_error), "{invalid:?}: {error}");
         assert_eq!(fs::read_to_string(&config_path).unwrap(), invalid);
+    }
+}
+
+#[test]
+fn legacy_short_generator_lengths_load_within_the_shared_range() {
+    for (stored, loaded) in [(0, 8), (5, 8), (8, 8), (200, 200)] {
+        let (_directory, config_path) = isolated_config();
+        fs::write(&config_path, format!("[genpass]\nlength = {stored}\n")).unwrap();
+        assert_eq!(
+            try_read_config(&config_path).unwrap().genpass.length,
+            loaded
+        );
     }
 }
 

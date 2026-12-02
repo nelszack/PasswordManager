@@ -78,13 +78,6 @@ abstract class ManagementActivity : VaultActivity() {
         showHome()
     }
 
-    /** The list's scroll position, so returning from an item keeps your place. */
-    internal fun scrollPosition() = if (::scaffold.isInitialized) scaffold.scroll.scrollY else 0
-
-    internal fun restoreScroll(y: Int) {
-        if (::scaffold.isInitialized) scaffold.scroll.post { scaffold.scroll.scrollTo(0, y) }
-    }
-
     override fun onWorkStarted() {
         workCount++
         if (::scaffold.isInitialized) scaffold.working(true)
@@ -178,17 +171,6 @@ abstract class ManagementActivity : VaultActivity() {
 
     internal open fun afterToolChange() = syncAfterChange()
 
-    private val kinds =
-        listOf(
-            "login",
-            "secure-note",
-            "payment-card",
-            "identity",
-            "wifi",
-            "software-license",
-            "ssh-key",
-            "api-secret",
-        )
     private var documentAction: ((Uri) -> Unit)? = null
 
     protected fun choice(title: String, values: List<String>, selected: String? = null): Spinner {
@@ -331,7 +313,7 @@ abstract class ManagementActivity : VaultActivity() {
     /** Opens the item editor once the shared per-type labels are available. */
     /** Edits [entry], or adds a new item starting from [prefill] (for example a website). */
     protected fun typedEditor(entry: JSONObject?, prefill: JSONObject? = null) {
-        task({ Vault.itemProfiles() }) { profiles -> typedEditor(entry, profiles, prefill) }
+        task({ MobileItemProfiles.load() }) { profiles -> typedEditor(entry, profiles, prefill) }
     }
 
     private fun typedEditor(
@@ -342,11 +324,12 @@ abstract class ManagementActivity : VaultActivity() {
         page(if (entry == null) "Add item" else "Edit item")
         // Initial values: the item being edited, or the suggested new item.
         val values = entry ?: prefill
+        val kinds = profiles.keys.toList()
         val kind =
             choice(
                 "Item type",
-                kinds.map { profiles[it]?.optString("title") ?: MobileUi.kindLabel(it) },
-                values?.optString("kind")?.let { profiles[it]?.optString("title") ?: MobileUi.kindLabel(it) },
+                kinds.map(MobileUi::kindLabel),
+                values?.optString("kind")?.let(MobileUi::kindLabel),
             )
         val guidance = label("")
         section("Item details")
@@ -717,11 +700,8 @@ abstract class ManagementActivity : VaultActivity() {
         message: String = "",
     ) = duoScreens.inbox(accounts, back, message)
 
-    /** Duo-enrolled items, by name, from an item list response. */
-    protected fun duoAccounts(entries: JSONArray) = DuoScreens.enrolledAccounts(entries)
-
     protected fun generator(use: ((String) -> Unit)? = null, back: (() -> Unit)? = null) {
-        task({ Vault.json("settings_get") }) { defaults ->
+        task({ Vault.json("settings_get") to Vault.generatorPolicy() }) { (defaults, policy) ->
             page("Password generator")
             pageBack = back ?: { navigate("Tools") }
             // The result comes first, with its actions beside it.
@@ -747,13 +727,14 @@ abstract class ManagementActivity : VaultActivity() {
             val words = edit("Number of words", defaults.getInt("passphrase_words").toString())
             for (number in listOf(length, words))
                 number.inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            val separator = edit("Word separator", "-")
+            val separator = edit("Word separator", policy.getJSONObject("separator").getString("default"))
             val upper = toggle("Uppercase letters", true)
             val lower = toggle("Lowercase letters", true)
             val digits = toggle("Digits", true)
             val symbols = toggle("Symbols", true)
-            val symbolSet = edit("Allowed symbols", "!@#$%^&*-_=+")
-            val ambiguous = toggle("Avoid look-alike characters (0, O, 1, l)")
+            val symbolSet = edit("Allowed symbols", policy.getJSONObject("symbols").getString("default"))
+            val ambiguous =
+                toggle("Avoid look-alike characters (0, O, 1, l)", policy.getBoolean("excludeAmbiguous"))
             // Show only the options that apply to the chosen mode.
             fun show(input: EditText, visible: Boolean) {
                 val container = input.parent as? android.view.View ?: return
@@ -771,6 +752,8 @@ abstract class ManagementActivity : VaultActivity() {
                 for (box in listOf(upper, lower, digits, symbols, ambiguous))
                     box.visibility = if (words_) android.view.View.GONE else android.view.View.VISIBLE
             }
+            fun bounds(name: String) =
+                policy.getJSONObject(name).let { it.getInt("min")..it.getInt("max") }
             fun number(input: EditText, range: IntRange): Int? {
                 val value = input.text.toString().trim().toIntOrNull()
                 if (value == null || value !in range) {
@@ -785,9 +768,9 @@ abstract class ManagementActivity : VaultActivity() {
                 val usePhrase = phrase.isChecked
                 val chars =
                     if (usePhrase) defaults.getInt("generator_length")
-                    else number(length, 8..255) ?: return@generate
+                    else number(length, bounds("length")) ?: return@generate
                 val count =
-                    if (usePhrase) number(words, 3..64) ?: return@generate
+                    if (usePhrase) number(words, bounds("words")) ?: return@generate
                     else defaults.getInt("passphrase_words")
                 val options =
                     arrayOf(
@@ -809,7 +792,7 @@ abstract class ManagementActivity : VaultActivity() {
                             assessment.text = it.getString("assessment")
                             copy.isEnabled = true
                         },
-                        { error -> assessment.text = friendlyError(error.message) },
+                        { error -> assessment.text = friendlyError(error) },
                     )
                 }
             }
@@ -838,6 +821,10 @@ abstract class ManagementActivity : VaultActivity() {
     private var generateNow: () -> Unit = {}
 
     private fun advancedSearch() {
+        task({ MobileItemProfiles.load() }) { profiles -> advancedSearch(profiles) }
+    }
+
+    private fun advancedSearch(profiles: Map<String, JSONObject>) {
         page("Advanced search")
         val query = edit("Search text")
         val name = edit("Name contains")
@@ -847,7 +834,7 @@ abstract class ManagementActivity : VaultActivity() {
         val kind =
             labeledChoice(
                 "Item type",
-                listOf("all" to "All types") + kinds.map { it to MobileUi.kindLabel(it) },
+                listOf("all" to "All types") + profiles.keys.map { it to MobileUi.kindLabel(it) },
             )
         val otp =
             labeledChoice(
@@ -991,7 +978,8 @@ abstract class ManagementActivity : VaultActivity() {
             page("Sync controls")
             label(
                 when {
-                    !state.getBoolean("configured") -> "Sync isn't set up on this device yet."
+                    !state.getBoolean("configured") ->
+                        "Sync is off for this vault. Turn it on to upload it and keep it up to date."
                     !state.getBoolean("enabled") -> "Sync is off for this vault."
                     state.getBoolean("local_changed") -> "Sync is on. This device has changes to upload."
                     else -> "Sync is on and up to date with the last check."
@@ -1010,8 +998,8 @@ abstract class ManagementActivity : VaultActivity() {
                 }
             }
             button(
-                if (state.getBoolean("enabled")) "Disable sync for this vault"
-                else "Enable sync for this vault"
+                if (state.getBoolean("enabled")) "Turn off sync for this vault"
+                else "Turn on sync for this vault"
             ) {
                 task({
                     Vault.json(
@@ -1023,8 +1011,11 @@ abstract class ManagementActivity : VaultActivity() {
                     syncControls()
                 }
             }
-            button("Synchronize now") {
-                task({ Vault.request("sync", *syncArgs()) }) { syncControls() }
+            // Sync is opt-in: only a vault turned on above can synchronize.
+            if (state.getBoolean("enabled")) {
+                button("Synchronize now") {
+                    task({ Vault.request("sync", *syncArgs()) }) { syncControls() }
+                }
             }
             button("Back to tools") { tools() }
         }

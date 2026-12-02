@@ -196,6 +196,20 @@ const PasswordManagerBackgroundStatus = {
                 }
                 return statusFrom(response);
             } catch (error) {
+                // The host answered with another protocol version: it is installed
+                // and reachable but unusable until both sides are updated.
+                if (error.code === "protocol_mismatch") {
+                    const status = {
+                        native: true,
+                        running: false,
+                        locked: false,
+                        extensionVersion: version,
+                        nativeVersion: error.nativeVersion,
+                        protocolVersion: error.protocolVersion,
+                        extensionProtocolVersion: protocolVersion,
+                    };
+                    return { ...status, versionError: state.versionError(status) };
+                }
                 return {
                     native: false,
                     running: false,
