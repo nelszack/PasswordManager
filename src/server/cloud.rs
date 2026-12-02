@@ -183,7 +183,8 @@ pub(super) async fn command(
 }
 
 /// The engine's refusal for an unconnected vault, with the desktop's way to connect it.
-const NOT_BOUND_HINT: &str = "This vault is not connected to sync; run pm sync enable";
+const NOT_BOUND_HINT: &str =
+    "This vault is not connected to sync; turn it on in Settings > Sync or run pm sync enable";
 
 fn downloaded(filename: String) -> String {
     format!(

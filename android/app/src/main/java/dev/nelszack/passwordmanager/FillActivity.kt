@@ -51,7 +51,7 @@ class FillActivity : VaultActivity() {
     }
 
     override fun showFailure(error: Throwable) {
-        if (window.decorView.alpha == 0f && intent.getStringExtra("mode") == "generate") {
+        if (window.decorView.alpha == 0f && generating) {
             showSheet()
             page("Strong password")
             button("Cancel") { finish() }
@@ -69,9 +69,11 @@ class FillActivity : VaultActivity() {
 
     private var completedScope: AutofillScope? = null
 
+    // Generating a password never unlocks or reads the vault, so its sheet leaves the vault
+    // as it was, even when generation fails or the sheet is dismissed.
     override fun retainVaultOnStop(): Boolean =
-        isFinishing &&
-            (generated || completedScope?.let(Vault.autofillSession::allows) == true)
+        generating ||
+            isFinishing && completedScope?.let(Vault.autofillSession::allows) == true
 
     override fun delayLockOnLeave(): Boolean = false
 
@@ -111,7 +113,6 @@ class FillActivity : VaultActivity() {
             val dataset =
                 Dataset.Builder(Forms.presentation(this, AutofillSuggestions.GENERATED_TITLE))
             form.newPasswords.forEach { dataset.setValue(it, AutofillValue.forText(password)) }
-            generated = true
             android.widget.Toast.makeText(
                     applicationContext,
                     AutofillSuggestions.GENERATED_NOTICE,
@@ -126,8 +127,8 @@ class FillActivity : VaultActivity() {
         }
     }
 
-    /** Generating used no vault data, so finishing it leaves the vault as it was. */
-    private var generated = false
+    private val generating
+        get() = intent.getStringExtra("mode") == "generate"
 
     /** Cards and identities: the person always chooses the item in this sheet. */
     private fun prepareTyped() {

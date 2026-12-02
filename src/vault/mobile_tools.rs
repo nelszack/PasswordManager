@@ -810,6 +810,16 @@ mod tests {
             import(false, "keep-both", &preview["review_token"]),
         );
         assert_eq!(list(&mut api).unwrap()["total"], 2);
+        // History retention decides which imported revisions are kept, so
+        // changing it after the preview needs a new preview.
+        let preview = request(&mut api, import(true, "keep-both", &Value::Null));
+        api.state().settings.history_limit = 0;
+        assert_eq!(
+            api.call(&import(false, "keep-both", &preview["review_token"]).to_string())
+                .unwrap_err(),
+            crate::vault::import::REVIEW_CHANGED
+        );
+        api.state().settings.history_limit = MobileSettings::default().history_limit;
         let preview = request(&mut api, import(true, "replace", &Value::Null));
         add(&mut api, "Another", ItemKind::Login);
         assert!(

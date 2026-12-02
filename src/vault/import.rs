@@ -192,13 +192,20 @@ fn import_portable(
 }
 
 /// Ties an import to the preview the user reviewed: the same file contents,
-/// duplicate policy and vault state. Desktop and mobile both check it. An
-/// empty vault (including one just created for the import) has no state
-/// that could change the plan, so previews of it match any empty vault.
-fn review_token(vault: &Vault, contents: &str, conflicts: ConflictPolicy) -> String {
+/// duplicate policy, history retention (which decides what history is kept)
+/// and vault state. Desktop and mobile both check it. An empty vault
+/// (including one just created for the import) has no state that could
+/// change the plan, so previews of it match any empty vault.
+fn review_token(
+    vault: &Vault,
+    contents: &str,
+    conflicts: ConflictPolicy,
+    history_limit: usize,
+) -> String {
     let mut hasher = blake3::Hasher::new_derive_key("password-manager import review v1");
     hasher.update(blake3::hash(contents.as_bytes()).as_bytes());
     hasher.update(&[conflicts as u8]);
+    hasher.update(&(history_limit as u64).to_le_bytes());
     if !vault.data.items.is_empty() {
         hasher.update(&vault.vault_id());
         hasher.update(&vault.data.revision.to_le_bytes());
@@ -353,7 +360,7 @@ impl Vault {
         if contents.len() as u64 > MAX_IMPORT_BYTES {
             return Err(VaultError::InvalidInput("Import exceeds size limit".into()));
         }
-        let token = review_token(self, contents, conflicts);
+        let token = review_token(self, contents, conflicts, password_history_limit);
         if !preview && review.is_some_and(|review| review != token) {
             return Err(VaultError::Validation(REVIEW_CHANGED.into()));
         }
