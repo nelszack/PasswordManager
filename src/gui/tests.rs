@@ -2261,11 +2261,22 @@ fn status_pushed_during_an_operation_clears_an_ended_session_and_applies_after_i
     assert_eq!(app.serial, serial, "the request in flight keeps its reply");
     assert!(app.connection.feed.deferred());
     assert_eq!(app.tick_interval(), Duration::from_secs(1));
-    // The record applies as soon as the request finishes.
+    // Status is requested as soon as the request finishes; its reply
+    // replaces the held-back record.
     let _ = app.update(Message::Finished(
         serial,
         Job::Favorite(1),
         Arc::new(Err(Failure::from("synthetic".to_owned()))),
+    ));
+    assert!(app.polling());
+    let status_serial = app.serial;
+    let _ = app.update(Message::Finished(
+        status_serial,
+        Job::Status,
+        Arc::new(Ok(reply(
+            ResponsePayload::Status(ServerStatus::new(true, None)),
+            None,
+        ))),
     ));
     assert!(!app.connection.feed.deferred());
     assert!(app.connection.status_record.is_some());
@@ -2281,6 +2292,78 @@ fn status_pushed_during_an_operation_clears_an_ended_session_and_applies_after_i
     assert_eq!(app.connection.session, Some("a".repeat(64)));
     assert!(app.vault.item.is_some());
     assert!(app.connection.feed.deferred());
+}
+
+/// The status thread reads the operation journal when a record arrives. A
+/// record pushed while a deletion commits can still list the deletion's
+/// operation ID, which the request thread removes once the reply arrives.
+/// Holding that record back and applying it after the deletion succeeded
+/// would reopen the settled change for review and block every later write.
+#[test]
+fn a_record_pushed_during_an_operation_cannot_reopen_its_settled_change() {
+    let mut app = account_app(false);
+    app.request_state = RequestState::Idle;
+    app.vault.items_revision = Some(4);
+    app.connection.feed.subscribe();
+    let _ = app.update(Message::ConfirmDelete);
+    assert!(app.busy());
+    let serial = app.serial;
+    let session = app.connection.session.clone();
+
+    // Pushed after the server committed, read before the journal was cleared.
+    let id = "c".repeat(32);
+    let mut record = RpcResponse::success(ResponsePayload::Status(ServerStatus::new(false, None)));
+    record.session_id = session.clone();
+    let _ = app.update(Message::StatusEvent(
+        app.connection.endpoint,
+        backend::StatusEvent::Record(Box::new(Reply::Server {
+            response: Box::new(record),
+            vaults: vec!["stale.vault".into()],
+            pending: vec![id.clone()],
+        })),
+    ));
+    assert!(app.connection.feed.deferred());
+
+    // The deletion's reply: committed, journal entry already removed.
+    let mut response = RpcResponse::success(ResponsePayload::Message("Deleted.".into()));
+    response.session_id = session.clone();
+    response.operation = Some(OperationReceipt {
+        operation_id: id.clone(),
+        state: OperationState::Committed,
+        revision: Some(5),
+    });
+    response.changes = Some(password_manager::vault::ItemChanges {
+        base_revision: 4,
+        revision: 5,
+        items: vec![],
+        removed: vec![1],
+    });
+    let _ = app.update(Message::Finished(
+        serial,
+        Job::Delete,
+        Arc::new(Ok(server_reply(response))),
+    ));
+    assert!(
+        app.recovery.id().is_none(),
+        "the settled deletion stays settled"
+    );
+    assert!(app.writes_allowed());
+    assert!(
+        app.connection.vaults.is_empty(),
+        "the held-back vault list is not applied either"
+    );
+    // Fresh status is requested instead; its reply carries the current journal.
+    assert!(app.polling() && app.connection.feed.deferred());
+    let _ = app.update(Message::Finished(
+        app.serial,
+        Job::Status,
+        Arc::new(Ok(reply(
+            ResponsePayload::Status(ServerStatus::new(false, None)),
+            session.as_deref(),
+        ))),
+    ));
+    assert!(!app.connection.feed.deferred());
+    assert!(app.recovery.id().is_none());
 }
 
 #[test]
@@ -2318,12 +2401,9 @@ fn idle_ticks_follow_the_status_cadence_and_ignore_status_requests() {
     assert_eq!(app.tick_interval(), SUBSCRIBED_STATUS_INTERVAL);
 
     // A record pushed during another request is applied on the next second.
-    app.connection.feed.defer(Box::new(reply(
-        ResponsePayload::Status(ServerStatus::new(true, None)),
-        None,
-    )));
+    app.connection.feed.defer();
     assert_eq!(app.tick_interval(), Duration::from_secs(1));
-    app.connection.feed.take_deferred();
+    app.connection.feed.settle();
     app.request_state = RequestState::busy(Job::Save, "Testing…");
     assert_eq!(app.tick_interval(), Duration::from_secs(1));
     app.request_state = RequestState::Idle;

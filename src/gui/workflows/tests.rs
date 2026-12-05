@@ -689,23 +689,22 @@ fn subscribed_status_keeps_watches_running_between_safety_checks() {
         "the watch polls without waiting for a status refresh"
     );
     assert!(!app.busy());
-    // A record pushed during a user operation applies before any watch request.
+    // After a record was pushed during a user operation, status is requested
+    // before any watch request.
     app.request_state = RequestState::Idle;
     app.connection.running = true;
-    app.connection.feed.defer(Box::new(crate::gui::tests::reply(
-        ResponsePayload::Status(password_manager::protocol::ServerStatus::new(true, None)),
-        None,
-    )));
+    app.connection.feed.defer();
     app.workspace
         .watch
         .set_last_poll(now - Duration::from_secs(5));
-    let serial = app.serial;
+    let last_status = app.connection.last_status;
     let _ = app.update(super::super::Message::Tick(now + Duration::from_secs(1)));
-    assert!(
-        !app.connection.feed.deferred(),
-        "the pushed status applied first"
+    assert!(app.polling());
+    assert_ne!(
+        app.connection.last_status, last_status,
+        "the request is a status request, not a watch"
     );
-    assert_eq!(app.serial, serial, "no watch request in the same tick");
+    assert!(app.connection.feed.deferred(), "until its reply arrives");
 }
 
 #[test]

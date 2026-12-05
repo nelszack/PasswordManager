@@ -28,9 +28,11 @@ pub(super) enum StatusFeed {
     /// No push subscription: poll every `STATUS_INTERVAL`.
     Polling,
     /// The server pushes each change and a heartbeat; polling is only a
-    /// rare safety check. `deferred` holds the latest record pushed during
-    /// a user operation, applied once it finishes.
-    Pushed { deferred: Option<Box<Reply>> },
+    /// rare safety check. `deferred` is set when a record arrived during a
+    /// user operation: status is requested once it finishes. The record
+    /// itself is not kept, because the vault list and operation journal
+    /// attached to it may predate the operation's own outcome.
+    Pushed { deferred: bool },
 }
 
 impl StatusFeed {
@@ -38,22 +40,20 @@ impl StatusFeed {
         matches!(self, Self::Pushed { .. })
     }
     pub(super) fn deferred(&self) -> bool {
-        matches!(self, Self::Pushed { deferred: Some(_) })
+        matches!(self, Self::Pushed { deferred: true })
     }
     pub(super) fn subscribe(&mut self) {
         if !self.subscribed() {
-            *self = Self::Pushed { deferred: None };
+            *self = Self::Pushed { deferred: false };
         }
     }
-    pub(super) fn defer(&mut self, reply: Box<Reply>) {
-        *self = Self::Pushed {
-            deferred: Some(reply),
-        };
+    pub(super) fn defer(&mut self) {
+        *self = Self::Pushed { deferred: true };
     }
-    pub(super) fn take_deferred(&mut self) -> Option<Box<Reply>> {
-        match self {
-            Self::Pushed { deferred } => deferred.take(),
-            Self::Polling => None,
+    /// Status is current again: forget a record held back during an operation.
+    pub(super) fn settle(&mut self) {
+        if let Self::Pushed { deferred } = self {
+            *deferred = false;
         }
     }
 }

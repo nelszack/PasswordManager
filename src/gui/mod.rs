@@ -1597,9 +1597,10 @@ impl App {
     }
 
     /// Apply pushed status the way a status reply is applied. Heartbeats
-    /// that repeat the applied status do nothing. During a user operation the
-    /// latest record waits until it finishes, except that a lock or another
-    /// session clears the vault view at once.
+    /// that repeat the applied status do nothing. A record that arrives
+    /// during a user operation is not applied: a lock or another session
+    /// clears the vault view at once, and status is requested once the
+    /// operation finishes (see [`Self::apply_deferred_status`]).
     fn status_event(&mut self, endpoint: u64, event: backend::StatusEvent) -> Task<Message> {
         if endpoint != self.connection.endpoint || !self.connection.running {
             return Task::none();
@@ -1613,7 +1614,11 @@ impl App {
             // vault folder or operation journal was unreadable): ask instead.
             backend::StatusEvent::Refresh => {
                 self.connection.feed.subscribe();
-                if self.busy() || self.polling() {
+                if self.busy() {
+                    self.connection.feed.defer();
+                    return Task::none();
+                }
+                if self.polling() {
                     return Task::none();
                 }
                 return self.status();
@@ -1629,7 +1634,7 @@ impl App {
         }
         if self.busy() {
             self.invalidate_session(&reply);
-            self.connection.feed.defer(reply);
+            self.connection.feed.defer();
             return Task::none();
         }
         // The pushed record is newer than a status or watch read in flight.
@@ -1664,19 +1669,21 @@ impl App {
         }
     }
 
-    /// Apply a record pushed during the request that just finished, unless
-    /// newer work is running; a status read started since supersedes it.
+    /// Request status once the operation during which a record was pushed
+    /// has finished, unless newer work is running. The held-back record is
+    /// not applied: its vault list and operation journal were read when it
+    /// arrived, possibly before the operation cleared its journal entry,
+    /// which would then reopen a settled change for review. The status
+    /// reply (or a newer pushed record) clears the flag.
     fn apply_deferred_status(&mut self) -> Task<Message> {
-        if self.busy() || self.polling() || !self.connection.running {
+        if !self.connection.feed.deferred()
+            || self.busy()
+            || self.polling()
+            || !self.connection.running
+        {
             return Task::none();
         }
-        match self.connection.feed.take_deferred() {
-            Some(reply) => {
-                self.connection.last_status = Instant::now();
-                self.complete(Job::Status, *reply)
-            }
-            None => Task::none(),
-        }
+        self.status()
     }
 
     /// Expire timed values, poll watches, and check server status.
@@ -1708,11 +1715,10 @@ impl App {
         // Allow timer jitter so an idle tick at the poll cadence is not skipped.
         // The status check runs first so a fast watch can never starve it.
         let interval = self.status_interval();
+        // Until the status held back during an operation is current again,
+        // neither the poll below nor a watch may run.
         if self.connection.feed.deferred() {
-            let task = self.apply_deferred_status();
-            if !self.connection.feed.deferred() {
-                return task;
-            }
+            return self.apply_deferred_status();
         }
         if self.connection.running
             && !self.busy()
@@ -1725,7 +1731,7 @@ impl App {
         // Watches need a current session. A live status subscription keeps it
         // current (changes arrive as pushes); otherwise require a recent poll.
         let status_current = match &self.connection.feed {
-            connection::StatusFeed::Pushed { deferred } => deferred.is_none(),
+            connection::StatusFeed::Pushed { deferred } => !deferred,
             connection::StatusFeed::Polling => {
                 now.saturating_duration_since(self.connection.last_status) < Duration::from_secs(2)
             }
@@ -2023,7 +2029,7 @@ impl App {
         }
         if matches!(job, Job::Connect | Job::Attach | Job::Status) {
             // This status is newer than any record pushed while it ran.
-            self.connection.feed.take_deferred();
+            self.connection.feed.settle();
             let record = connection::StatusRecord::new(&response, &vaults, &pending);
             let known: Vec<String> = self
                 .ui
