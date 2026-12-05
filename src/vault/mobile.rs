@@ -423,6 +423,10 @@ struct MobileState {
     /// What belongs to the open session; see [`MobileState::opened`].
     opened: Option<Opened>,
     settings: tools::MobileSettings,
+    /// The last reply generation handed out (see [`envelope`]). Bumped while
+    /// the session is read, so a larger generation always reports a later
+    /// session state.
+    generation: u64,
 }
 
 /// State that lives exactly as long as one unlock session. It counts only
@@ -494,6 +498,7 @@ impl MobileVault {
                 session: VaultSession::Locked,
                 opened: None,
                 settings,
+                generation: 0,
             })),
             sync: tokio::sync::Mutex::new(()),
             cancellation: None,
@@ -518,11 +523,13 @@ impl MobileVault {
         self.state().session_id()
     }
 
-    /// The current unlock session and whether it was opened with the
-    /// original password or key file, read together (see [`envelope`]).
-    fn session_and_primary(&self) -> (Option<String>, bool) {
-        let state = self.state();
-        (state.session_id(), state.primary_unlock())
+    /// The current unlock session, whether it was opened with the original
+    /// password or key file, and a new reply generation, all read under one
+    /// hold of the state lock (see [`envelope`]).
+    fn session_report(&self) -> (Option<String>, bool, u64) {
+        let mut state = self.state();
+        state.generation += 1;
+        (state.session_id(), state.primary_unlock(), state.generation)
     }
 
     /// Held for one sync-engine operation; never while holding the vault state.
@@ -1841,16 +1848,31 @@ fn error_code(message: &str) -> &'static str {
 /// names the unlock session current after the request; the app sends it
 /// back as a command's `expected_session`. `primary` is true only while that
 /// session was opened with the original password or key file (not biometrics).
+///
+/// `generation` orders replies: it grows with every reply and is read under
+/// the same lock as `session` and `primary`. Replies from several threads can
+/// reach the app out of order, so the app applies a reply's session only when
+/// its generation is newer than any it already applied; a stale reply then
+/// cannot report a newer session as ended. Without a vault it is 0, older
+/// than any real reply.
 pub fn envelope(vault: Option<&MobileVault>, result: Result<Value, String>) -> Value {
-    let (session, primary) = vault.map_or((None, false), MobileVault::session_and_primary);
+    let (session, primary, generation) =
+        vault.map_or((None, false, 0), MobileVault::session_report);
     match result {
-        Ok(data) => json!({ "ok": true, "data": data, "session": session, "primary": primary }),
+        Ok(data) => json!({
+            "ok": true,
+            "data": data,
+            "session": session,
+            "primary": primary,
+            "generation": generation,
+        }),
         Err(error) => json!({
             "ok": false,
             "code": error_code(&error),
             "error": error,
             "session": session,
             "primary": primary,
+            "generation": generation,
         }),
     }
 }
@@ -2054,6 +2076,60 @@ mod tests {
             assert!(waited >= Duration::from_millis(40), "{patient}");
             assert!(waited < SYNC_TURN_WAIT, "{patient}");
         }
+    }
+
+    #[test]
+    fn every_envelope_carries_a_generation_that_only_grows() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let api = MobileVault::new(temp.path().into()).unwrap();
+        let generation = |reply: &Value| reply["generation"].as_u64().expect("generation");
+        assert_eq!(generation(&envelope(None, Ok(json!({})))), 0);
+        assert_eq!(generation(&envelope(None, Err("refused".into()))), 0);
+        let mut last = 0;
+        let mut next = |reply: Value| {
+            let current = generation(&reply);
+            assert!(current > last, "{current} after {last}");
+            last = current;
+            reply
+        };
+        let locked = next(envelope(Some(&api), Err(LOCKED.into())));
+        assert!(locked["session"].is_null());
+        let created = api
+            .call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
+            .unwrap();
+        let first = next(envelope(Some(&api), Ok(json!({}))))["session"].clone();
+        assert!(first.is_string());
+        assert_eq!(next(envelope(Some(&api), Ok(json!({}))))["session"], first);
+        api.lock();
+        assert!(next(envelope(Some(&api), Err("refused".into())))["session"].is_null());
+        api.call(
+            &json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"})
+                .to_string(),
+        )
+        .unwrap();
+        let second = next(envelope(Some(&api), Ok(json!({}))))["session"].clone();
+        assert!(second.is_string() && second != first);
+        // Replies built on several threads at once still get distinct generations.
+        let mut seen: Vec<u64> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..50)
+                            .map(|_| generation(&envelope(Some(&api), Ok(json!({})))))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect()
+        });
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 200);
+        assert!(seen[0] > last);
     }
 
     #[test]

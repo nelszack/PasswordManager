@@ -375,7 +375,7 @@ class VaultAutofillService : AutofillService() {
                         form.hostnameOnly,
                     )
                 val reusable =
-                    Vault.autofillSession.allows(scope) &&
+                    Vault.autofillAllows(scope) &&
                         Vault.json("status").getBoolean("unlocked")
                 val builder = FillResponse.Builder()
                 val entries = if (reusable && form.ids.isNotEmpty()) AutofillSuggestions.entries(form) else null

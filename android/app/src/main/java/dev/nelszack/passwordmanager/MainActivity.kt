@@ -114,7 +114,7 @@ open class MainActivity : ManagementActivity() {
         super.onResume()
         // A session the autofill sheet opened never unlocks the vault-management screen, even
         // after its 5-minute reuse window has passed.
-        if (Vault.autofillSession.unlockedFor == UnlockedFor.Autofill) Vault.lock()
+        if (Vault.unlockedFor == UnlockedFor.Autofill) Vault.lock()
         if (layout.childCount == 0 && listScreen?.recycler?.parent == null) home()
         // Returning from Android's autofill settings shows whether it is now on.
         else settingsShown?.let(::settingsHome)

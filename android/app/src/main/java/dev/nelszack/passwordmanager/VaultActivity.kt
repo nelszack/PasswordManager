@@ -159,7 +159,7 @@ abstract class VaultActivity : SecureActivity() {
         val relock =
             fresh ||
                 (!acceptsAutofillUnlock() &&
-                    Vault.autofillSession.unlockedFor == UnlockedFor.Autofill)
+                    Vault.unlockedFor == UnlockedFor.Autofill)
         val after: (Boolean) -> Unit = { unlocked ->
             if (unlocked) complete(request) else unlockForm(request)
         }

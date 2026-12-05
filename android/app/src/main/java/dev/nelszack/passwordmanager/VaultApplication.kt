@@ -92,8 +92,27 @@ object Vault {
     // into another app must survive the switch; the clipboard timer clears it.
     private val leaveLock = Runnable { lock(clearClipboard = false) }
 
-    internal val autofillSession = AutofillSession { android.os.SystemClock.elapsedRealtime() }
-    private val sessions = SessionTracker()
+    /** Session changes and their fan-out run one at a time, in Rust's reply order. */
+    private val sessions =
+        SessionTracker(AutofillSession { android.os.SystemClock.elapsedRealtime() }) { change ->
+            change.ended?.let { onSessionEnded(it, change.started) }
+            if (change.started != null) restartExpire()
+        }
+
+    /**
+     * A fill was returned to [scope] from [session], which the autofill sheet unlocked: later fills
+     * for the same caller and site may reuse it for 5 minutes, and the app's own screens lock first
+     * while it lasts. Ignored unless [session] is still the current one.
+     */
+    internal fun grantAutofill(session: String?, scope: AutofillScope) =
+        sessions.grantAutofill(session, scope)
+
+    /** Whether a fill for [scope] may reuse the current session without unlocking again. */
+    internal fun autofillAllows(scope: AutofillScope) = sessions.autofillAllows(scope)
+
+    /** Who opened the current session (see [AutofillSession]). */
+    internal val unlockedFor
+        get() = sessions.unlockedFor
 
     /** The current session was opened with the original password or key file (Rust says so). */
     val primaryUnlock
@@ -149,14 +168,13 @@ object Vault {
     }
 
     private fun handle(reply: JSONObject): Any {
-        // Every reply, failed or not, names the session as it is now.
-        val change =
-            sessions.observe(
-                reply.optString("session").takeUnless { reply.isNull("session") || it.isEmpty() },
-                if (reply.has("primary")) reply.optBoolean("primary") else null,
-            )
-        change.ended?.let { onSessionEnded(it, change.started) }
-        if (change.started != null) restartExpire()
+        // Every reply, failed or not, names the session as it was when Rust numbered the reply;
+        // one older than a reply already applied changes nothing.
+        sessions.observe(
+            reply.optLong("generation", 0L),
+            reply.optString("session").takeUnless { reply.isNull("session") || it.isEmpty() },
+            if (reply.has("primary")) reply.optBoolean("primary") else null,
+        )
         if (!reply.getBoolean("ok"))
             throw VaultException(
                 reply.optString("code", "error"),
@@ -186,10 +204,10 @@ object Vault {
     /**
      * The one place a session ends, however it ended: [lock], a native lock from a screen, Rust's
      * own idle expiry, a credential change, or another unlock replacing it. Runs on the thread
-     * that saw the reply.
+     * that saw the reply, under the tracker's lock; the tracker already dropped [ended]'s autofill
+     * grant.
      */
     private fun onSessionEnded(ended: String, next: String?) {
-        autofillSession.endSession()
         main.removeCallbacks(expire)
         // A pending leave-lock still applies to a session that replaced this one.
         if (next == null) main.removeCallbacks(leaveLock)
@@ -331,7 +349,7 @@ object Vault {
         main.removeCallbacks(expire)
         if (clearClipboard) SecretClipboard.clearOnLock(context)
         runCatching { NativeBridge.invalidate() }
-        autofillSession.endSession()
+        sessions.locking()
         worker.execute { runCatching { request("lock") } }
         context.sendBroadcast(Intent(LOCKED).setPackage(context.packageName))
     }
@@ -379,6 +397,10 @@ abstract class SecureActivity : FragmentActivity() {
      * screen ever showing it (one the screen ended itself for a fresh unlock) leaves it alone.
      */
     private var renderedSession: String? = null
+
+    /** The session whose content this screen shows; null before it shows any (main thread). */
+    protected val shownSession: String?
+        get() = renderedSession
     private val lockReceiver =
         object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
