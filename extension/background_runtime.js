@@ -178,7 +178,7 @@ globalThis.passwordManagerWorker = { prompts, status };
 // Generated from Rust native-operation policy; do not edit by hand.
 module.exports = (function () {
     "use strict";
-    const protocolVersion = 7;
+    const protocolVersion = 8;
     const operations = Object.freeze({
   "copyGenerated": {
     "mutates": false,

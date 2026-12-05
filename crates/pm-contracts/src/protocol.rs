@@ -145,7 +145,7 @@ pub fn decrypt_record_stream(
     Ok(plaintext)
 }
 
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 /// Failure text for commands that need an unlocked vault. Clients may append
 /// their own next step (the CLI names `pm unlock`).
 pub const VAULT_LOCKED: &str = "The vault is locked. Unlock it, then try again.";
