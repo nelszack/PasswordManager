@@ -9,7 +9,9 @@ const vaultStatus = require("./background_state.js");
 // yet), "ready" (the window shows it), "confirming" (asking the desktop app and
 // the vault), then it ends and leaves the registry. It is registered before any
 // native I/O, so cancelling the page's request or invalidating (lock,
-// disconnect) during a lookup ends it, and nothing opens afterwards.
+// disconnect) during a lookup ends it, and nothing opens afterwards. Its expiry
+// runs from registration too: a lookup that outlasts it ends the request as
+// timed out and frees the tab.
 const PasswordManagerBackgroundPasskeys = {
     create({
         chrome,
@@ -169,7 +171,10 @@ const PasswordManagerBackgroundPasskeys = {
                 }
             }
             record.phase = "ready";
-            await decisions.show(record.token);
+            // null: the request ended or expired before its window opened. The
+            // registry has already ended it (an expired one as "expired"); ending
+            // it again here is a no-op that keeps the page and tab from waiting.
+            if ((await decisions.show(record.token)) === null) decisions.end(record.token, "expired");
         }
 
         function canConfirm(status) {

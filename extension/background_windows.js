@@ -30,12 +30,12 @@ function roleOf(sender, deps) {
 
 // The decisions one page shows (pickers, save prompts, Duo, passkeys), each
 // identified by a token. This registry owns what the services share: the
-// token map, expiry, the decision's window and its expiry timer, ending a
-// decision (closing its window, clearing its timer), invalidation and the
-// browser closing a window. Each service owns its decision's contents and says
-// what ending means through `onEnd(value, outcome, token)`; `onWindowRemoved`
-// replaces the default (end with outcome "closed") when a closed window must not
-// end the decision.
+// token map, expiry (a timer armed when the decision registers), the decision's
+// window, ending a decision (closing its window, clearing its timer),
+// invalidation and the browser closing a window. Each service owns its
+// decision's contents and says what ending means through
+// `onEnd(value, outcome, token)`; `onWindowRemoved` replaces the default (end
+// with outcome "closed") when a closed window must not end the decision.
 function create({
     chrome,
     security,
@@ -57,10 +57,23 @@ function create({
         if (Number.isInteger(windowId)) chrome.windows.remove(windowId, () => void chrome.runtime.lastError);
     }
 
-    // Register a decision; it is current until it ends or expiresAt passes.
+    // Register a decision; it is current until it ends or expiresAt passes. A
+    // decision with an expiry ends with outcome "expired" at expiresAt, whether or
+    // not its window has opened yet (a service may look things up first).
     function add(token, value, { expiresAt = Infinity } = {}) {
-        decisions.set(token, { value, expiresAt, windowId: null, timer: null });
+        const entry = { value, expiresAt, windowId: null, timer: null };
+        decisions.set(token, entry);
+        if (Number.isFinite(expiresAt))
+            entry.timer = setTimeout(() => end(token, "expired"), Math.max(0, expiresAt - now()));
         return value;
+    }
+
+    // Whether a registered decision is past expiresAt; it then ends as "expired"
+    // here, so a late or throttled timer never leaves it registered.
+    function expired(token, entry) {
+        if (entry.expiresAt > now()) return false;
+        end(token, "expired");
+        return true;
     }
 
     // The decision, whether or not it has expired (null once it ended).
@@ -102,11 +115,14 @@ function create({
     }
 
     // Open the decision's window. Resolves with the window's ID once it is
-    // registered, or with null when the decision ended (or expired) while the
-    // browser opened it (that window is closed). Rejects when no window opened.
-    // A decision with an expiry ends with outcome "expired" at expiresAt.
+    // registered, or with null when the decision has ended: before the window
+    // opened (nothing opens), or while the browser opened it (that window is
+    // closed). A decision found expired here ends with outcome "expired", so null
+    // always means the service has already heard the ending. Rejects when no
+    // window opened.
     function show(token) {
         const entry = decisions.get(token);
+        if (!entry || expired(token, entry)) return Promise.resolve(null);
         return new Promise((resolve, reject) => {
             chrome.windows.create(
                 {
@@ -122,15 +138,13 @@ function create({
                         reject(new Error(error || unavailable));
                         return;
                     }
-                    if (!entry || decisions.get(token) !== entry || entry.expiresAt <= now()) {
+                    if (decisions.get(token) !== entry || expired(token, entry)) {
                         close(window.id);
                         resolve(null);
                         return;
                     }
                     entry.windowId = window.id;
                     windows.set(window.id, token);
-                    if (Number.isFinite(entry.expiresAt))
-                        entry.timer = setTimeout(() => end(token, "expired"), Math.max(0, entry.expiresAt - now()));
                     resolve(window.id);
                 }
             );

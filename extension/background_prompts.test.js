@@ -6,7 +6,7 @@ const promptState = require("./credential_prompt_state.js");
 const records = require("./pending_credentials.js");
 
 function environment(stored) {
-    const calls = [], deliveries = [], destinations = [], removed = [], timers = [], contexts = [];
+    const calls = [], deliveries = [], destinations = [], removed = [], timers = [], cleared = new Set(), contexts = [];
     let saveError, lookupError, windowError, remembered, held, resolveSave, matched = false, saved, review;
     let holdLookup, resolveLookup, holdMatch, resolveMatch, holdWindow, createWindow, searchResponse;
     const chrome = { runtime: { id: "abcdefghijklmnopabcdefghijklmnop", getURL: path => `chrome-extension://abcdefghijklmnopabcdefghijklmnop/${path}` },
@@ -29,7 +29,7 @@ function environment(stored) {
         } },
         matchesFilledLogin: async () => holdMatch ? new Promise(resolve => { resolveMatch = resolve; }) : matched,
         refreshStatus() {}, crypto: require("node:crypto").webcrypto,
-        setTimeout(fn) { timers.push(fn); }, onLoginContext(context) { contexts.push(context); },
+        setTimeout(fn) { return timers.push(fn); }, clearTimeout(id) { cleared.add(id); }, onLoginContext(context) { contexts.push(context); },
         async nativeRequest(action, fields) {
             calls.push({ action, fields });
             if (action === "reviewLoginSave") {
@@ -51,7 +51,7 @@ function environment(stored) {
     const popup = { id: chrome.runtime.id, url: chrome.runtime.getURL("credential_prompt.html") };
     const open = (request = {}) => service.open({ username: "alice", password: "synthetic", ...request }, sender);
     const complete = (token, action = "add") => service.complete({ token, selection: { action, name: "Example" } }, popup);
-    return { service, sender, popup, calls, contexts, deliveries, destinations, removed, timers, open, complete,
+    return { service, sender, popup, calls, contexts, deliveries, destinations, removed, timers, liveTimers: () => timers.filter((_, i) => !cleared.has(i + 1)), open, complete,
         failSave(error) { saveError = error; }, failLookup(error) { lookupError = error; },
         failWindow(error) { windowError = error; }, remember(record) { remembered = record; }, match() { matched = true; },
         saved(summary) { saved = summary; }, review(response) { review = response; },
@@ -91,7 +91,7 @@ test("invalidation while opening a save prompt cancels lookup, comparison, and w
             await new Promise(resolve => setImmediate(resolve));
             env.service.invalidate(); env[`release${stage}`]();
             assert.equal((await opening).skipped, true);
-            assert.equal(env.timers.length, 0);
+            assert.equal(env.liveTimers().length, 0, "no expiry timer outlives the decision");
             assert.deepEqual(env.removed, stage === "Window" ? [42] : []);
         });
     }

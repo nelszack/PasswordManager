@@ -6,7 +6,7 @@ const protocol = require("./native_protocol.js");
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function environment(username = "alice", kind = "login") {
-    const deliveries = [], removed = [], timers = [], calls = [], logins = [], requests = [];
+    const deliveries = [], removed = [], timers = [], cleared = new Set(), calls = [], logins = [], requests = [];
     let sessionId = "a".repeat(64), revision = 1, omitSession = false;
     let heldTab, releaseTab, heldWindow, releaseWindow, heldDelivery, releaseDelivery, heldNative, releaseNative, heldList, releaseList;
     let topUrl = "https://example.com", closed = false, destinationRead = 0, invalidateAtRead;
@@ -36,7 +36,7 @@ function environment(username = "alice", kind = "login") {
         }
     };
     const service = pickers.create({ chrome, security, protocol, crypto: require("node:crypto").webcrypto,
-        setTimeout(fn) { timers.push(fn); },
+        setTimeout(fn) { return timers.push(fn); }, clearTimeout(id) { cleared.add(id); },
         onLoginSelected(login) { logins.push(login); },
         async nativeRequest(action, fields) {
             calls.push(action); requests.push({ action, ...fields });
@@ -52,7 +52,7 @@ function environment(username = "alice", kind = "login") {
     });
     const sender = { tab: { id: 1 }, frameId: 3, documentId: "original-document", url: "https://example.com", origin: "https://example.com" };
     const popup = { id: chrome.runtime.id, url: chrome.runtime.getURL("picker.html") };
-    return { service, sender, popup, deliveries, removed, timers, calls, logins, delivery,
+    return { service, sender, popup, deliveries, removed, timers, liveTimers: () => timers.filter((_, i) => !cleared.has(i + 1)), calls, logins, delivery,
         open: () => service.open({ kind }, sender),
         requests, switchSession() { sessionId = "b".repeat(64); }, changeItem() { revision++; }, omitSession() { omitSession = true; },
         holdTab() { heldTab = true; }, releaseTab() { releaseTab(); },
@@ -75,7 +75,7 @@ test("invalidation while opening a picker cancels tab lookup and delayed window 
             await flush(); env.service.invalidate(); env[`release${stage}`](); await rejected;
             // Account summaries load alongside window creation; no secret is requested.
             assert.deepEqual(env.calls, stage === "Window" ? ["getLoginItems"] : []);
-            assert.equal(env.timers.length, 0);
+            assert.equal(env.liveTimers().length, 0, "no expiry timer outlives the decision");
             assert.deepEqual(env.removed, stage === "Window" ? [42] : []);
         });
     }

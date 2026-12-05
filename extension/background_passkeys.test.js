@@ -594,3 +594,64 @@ test("a prompt that expires ends its request, and ending it early clears its tim
     assert.equal((await early).error, "NotAllowedError");
     assert.equal(timers.size, 0, "the ended request's expiry timer is cleared");
 });
+
+test("a lookup that outlasts the request's lifetime times it out and frees the tab", async () => {
+    // The expiry timer fires while the vault is still being asked.
+    const timers = new Map();
+    let next = 0;
+    let answer;
+    const env = environment({
+        responses: { getPasskeys: () => new Promise(resolve => (answer = resolve)), status: confirmable() },
+        setTimeout: (fn, ms) => (timers.set(++next, { fn, ms }), next),
+        clearTimeout: id => timers.delete(id),
+    });
+    const pending = env.service.request({ kind: "get", requestId: "r1", options: signIn() }, env.sender);
+    await tick();
+    assert.equal(timers.size, 1, "expiry is armed before the lookup answers");
+    const [{ fn }] = timers.values();
+    fn();
+    assert.deepEqual({ ...(await pending) }, { error: "NotAllowedError", message: "The passkey request timed out." });
+    answer({ success: true, data: [alice], sessionId: SESSION });
+    await tick();
+    await tick();
+    assert.equal(env.created.length, 0, "no window opens for the timed-out request");
+    const again = env.service.request({ kind: "get", requestId: "r2", options: signIn() }, env.sender);
+    answer({ success: true, data: [alice], sessionId: SESSION });
+    await tick();
+    await tick();
+    assert.equal(env.created.length, 1, "the tab can ask again");
+    env.service.invalidate();
+    assert.equal((await again).error, "NotAllowedError");
+});
+
+test("a request found expired after a late timer ends instead of leaving its tab stuck", async () => {
+    // A suspended or throttled worker runs the timer late: the deadline has passed
+    // when the lookup answers, and no timer has fired.
+    const realNow = Date.now;
+    let clock = realNow();
+    Date.now = () => clock;
+    try {
+        let answer;
+        const env = environment({
+            responses: { getPasskeys: () => new Promise(resolve => (answer = resolve)), status: confirmable() },
+        });
+        let settled = null;
+        env.service.request({ kind: "get", requestId: "r1", options: signIn() }, env.sender).then(result => (settled = result));
+        await tick();
+        clock += 180_001;
+        answer({ success: true, data: [alice], sessionId: SESSION });
+        await tick();
+        await tick();
+        assert.deepEqual(settled && { ...settled }, { error: "NotAllowedError", message: "The passkey request timed out." });
+        assert.equal(env.created.length, 0, "no window opens for the expired request");
+        const again = env.service.request({ kind: "get", requestId: "r2", options: signIn() }, env.sender);
+        answer({ success: true, data: [alice], sessionId: SESSION });
+        await tick();
+        await tick();
+        assert.equal(env.created.length, 1, "the tab can ask again");
+        env.service.invalidate();
+        assert.equal((await again).error, "NotAllowedError");
+    } finally {
+        Date.now = realNow;
+    }
+});

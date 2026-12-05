@@ -46,6 +46,8 @@ test("a decision registers its window and ends once, at expiry, closing that win
     env.service.add("to ken", value, { expiresAt: 61_000 });
     assert.equal(env.service.current("to ken"), value);
     assert.equal(env.service.windowOf("to ken"), null);
+    // Expiry is armed on registration, before any window opens.
+    assert.equal(env.timers.size, 1);
     assert.equal(await env.service.show("to ken"), 42);
     assert.deepEqual(env.created, [
         {
@@ -124,8 +126,37 @@ test("a decision that ends or expires while its window opens closes that window"
     expiring.service.add("token", "value", { expiresAt: 2_000 });
     assert.equal(await expiring.service.show("token"), null);
     assert.deepEqual(expiring.removed, [8]);
+    // Found expired (its timer late), it ends as "expired" rather than staying registered.
+    assert.deepEqual(expiring.ended, [["value", "expired", "token"]]);
+    assert.equal(expiring.service.get("token"), null);
+    assert.equal(expiring.timers.size, 0);
     // A token that was never registered opens nothing either.
-    assert.equal(await environment({ window: { id: 3 } }).service.show("unknown"), null);
+    const unknown = environment({ window: { id: 3 } });
+    assert.equal(await unknown.service.show("unknown"), null);
+    assert.equal(unknown.created.length, 0);
+});
+
+test("a decision expires on schedule even if its window never opened", async () => {
+    // Its service is still looking things up when the deadline passes.
+    const env = environment({ window: { id: 5 } });
+    env.service.add("slow", "S", { expiresAt: 31_000 });
+    const [[, timer]] = env.timers.entries();
+    assert.equal(timer.delay, 30_000);
+    env.clock.now = 31_000;
+    timer.callback();
+    assert.deepEqual(env.ended, [["S", "expired", "slow"]]);
+    assert.equal(env.timers.size, 0);
+    assert.equal(await env.service.show("slow"), null, "nothing opens for an ended decision");
+    assert.equal(env.created.length, 0);
+
+    // Its timer is late (a throttled worker): showing it ends it instead of opening a window.
+    const late = environment({ window: { id: 6 } });
+    late.service.add("late", "L", { expiresAt: 2_000 });
+    late.clock.now = 2_000;
+    assert.equal(await late.service.show("late"), null);
+    assert.deepEqual(late.ended, [["L", "expired", "late"]]);
+    assert.equal(late.created.length, 0);
+    assert.equal(late.timers.size, 0);
 });
 
 test("window creation failures reject with the browser's or the caller's message", async () => {
