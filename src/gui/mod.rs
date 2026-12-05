@@ -29,7 +29,7 @@ use model::Draft;
 use password_manager::{
     client::AuthenticatedClient,
     config::Config,
-    protocol::{OperationState, RequestEnvelope, ResponseCode, ResponsePayload},
+    protocol::{RequestEnvelope, ResponseCode, ResponsePayload},
     secret::SecretString,
     types::{
         AttachmentCommand, EntryChanges, EntryUpdate, ItemKind, ListOptions, PasswordType,
@@ -1957,8 +1957,11 @@ impl App {
                 .cloned()
                 .map_or(Recovery::Clear, Recovery::AwaitingOutcome);
         }
+        // A change that committed but needs review stays open for
+        // acknowledgement (desktop policy; see backend::journal_may_forget).
         if let Some(receipt) = &response.operation
-            && receipt.state == OperationState::CommittedDurabilityUnknown
+            && receipt.state.committed()
+            && receipt.state.needs_review()
         {
             self.recovery = Recovery::AwaitingOutcome(receipt.operation_id.clone());
         }
@@ -2110,28 +2113,25 @@ impl App {
                 return self.complete_item(job, payload, incremental, changed_id, saved);
             }
             (Job::Reconcile, ResponsePayload::Operation(receipt)) => {
-                match receipt.state {
-                    OperationState::Committed | OperationState::Failed => {
-                        self.recovery = Recovery::Clear;
-
-                        self.notice = if receipt.state == OperationState::Committed {
-                            "The previous change completed. Vault contents have been refreshed."
-                        } else {
-                            "The previous change failed. Review the vault before trying again."
-                        }
+                // Desktop policy: every state that needs review, settled or
+                // not, waits for the user's acknowledgement.
+                if receipt.state.needs_review() {
+                    self.recovery = Recovery::AwaitingAcknowledgement(receipt.clone());
+                    self.notice = "The previous outcome or storage durability is uncertain. \
+                                   Inspect the vault before acknowledging it; the operation \
+                                   will not be retried."
                         .into();
+                } else if receipt.state.is_settled() {
+                    self.recovery = Recovery::Clear;
+                    self.notice = if receipt.state.committed() {
+                        "The previous change completed. Vault contents have been refreshed."
+                    } else {
+                        "The previous change failed. Review the vault before trying again."
                     }
-                    OperationState::Pending => {
-                        self.notice =
-                            "The previous operation is still running. Check again shortly.".into()
-                    }
-                    OperationState::Unknown | OperationState::CommittedDurabilityUnknown => {
-                        self.recovery = Recovery::AwaitingAcknowledgement(receipt.clone());
-                        self.notice = "The previous outcome or storage durability is uncertain. \
-                                       Inspect the vault before acknowledging it; the operation \
-                                       will not be retried."
-                            .into();
-                    }
+                    .into();
+                } else {
+                    self.notice =
+                        "The previous operation is still running. Check again shortly.".into()
                 }
                 if self.connection.session.is_some() {
                     return self.navigate(Navigate::Refresh);

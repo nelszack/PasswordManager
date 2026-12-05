@@ -598,7 +598,8 @@ element("reviewOperation").addEventListener("click", async () => {
         !result?.success
     );
     if (operationId !== element("operation").value) return;
-    reviewedOperationId = result?.success && result.data.state === "unknown" ? operationId : null;
+    reviewedOperationId =
+        result?.success && PasswordManagerOutcome.awaitsAcknowledgement(result.data.state) ? operationId : null;
     element("unknownReview").hidden = reviewedOperationId === null;
     await refreshStatus();
 });

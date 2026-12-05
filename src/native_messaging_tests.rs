@@ -920,3 +920,27 @@ fn popup_copies_are_site_bound_and_read_the_configured_timeout() {
         ServerCommand::CopyGenerated { ref value, .. } if value.expose() == "generated"
     ));
 }
+
+#[test]
+fn replayed_mutation_outcomes_warn_rather_than_block_on_uncertain_durability() {
+    for state in OperationState::ALL {
+        let outcome = replayed_outcome(state);
+        match state {
+            OperationState::Pending | OperationState::Unknown => {
+                let (error, uncertain) = outcome.unwrap_err();
+                assert!(uncertain, "{state:?}");
+                assert!(error.contains("unresolved"), "{state:?}");
+            }
+            OperationState::Failed => {
+                let (error, uncertain) = outcome.unwrap_err();
+                assert!(!uncertain);
+                assert!(error.contains("failed"));
+            }
+            // Extension policy: settled durability-unknown passes; the
+            // extension shows the warning (the desktop app blocks instead).
+            OperationState::Committed | OperationState::CommittedDurabilityUnknown => {
+                assert_eq!(outcome, Ok(()), "{state:?}")
+            }
+        }
+    }
+}

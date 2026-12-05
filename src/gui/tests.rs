@@ -1,5 +1,5 @@
 use super::*;
-use password_manager::protocol::{OperationReceipt, RpcResponse, ServerStatus};
+use password_manager::protocol::{OperationReceipt, OperationState, RpcResponse, ServerStatus};
 
 // Construct clients directly: AuthenticatedClient::new initializes the real
 // application data directory, which GUI state tests must never touch.
@@ -240,6 +240,64 @@ fn uncertain_operations_block_writes_and_remain_reviewable_from_both_origins() {
         assert!(
             !app.writes_allowed(),
             "review must not authorize replay: {label}"
+        );
+    }
+}
+
+#[test]
+fn desktop_reconcile_holds_every_state_that_needs_review_for_acknowledgement() {
+    let id = "e".repeat(32);
+    for state in OperationState::ALL {
+        let mut app = app();
+        app.recovery = Recovery::AwaitingOutcome(id.clone());
+        let _ = app.complete(
+            Job::Reconcile,
+            reply(
+                ResponsePayload::Operation(OperationReceipt {
+                    operation_id: id.clone(),
+                    state,
+                    revision: None,
+                }),
+                None,
+            ),
+        );
+        // Desktop policy: CommittedDurabilityUnknown blocks like Unknown.
+        let (reviewed, cleared, notice) = match state {
+            OperationState::Committed => (false, true, "previous change completed"),
+            OperationState::Failed => (false, true, "previous change failed"),
+            OperationState::Pending => (false, false, "still running"),
+            OperationState::Unknown | OperationState::CommittedDurabilityUnknown => {
+                (true, false, "durability is uncertain")
+            }
+        };
+        assert_eq!(app.recovery.reviewed(), reviewed, "{state:?}");
+        assert_eq!(app.recovery.id().is_none(), cleared, "{state:?}");
+        assert!(app.notice.contains(notice), "{state:?}: {}", app.notice);
+        assert_eq!(
+            backend::journal_may_forget(state),
+            cleared,
+            "the journal keeps exactly what reconcile keeps: {state:?}"
+        );
+    }
+}
+
+#[test]
+fn a_committed_reply_with_uncertain_durability_stays_open_for_review() {
+    let id = "d".repeat(32);
+    for state in OperationState::ALL {
+        let mut app = unlocked();
+        let mut response = RpcResponse::success(ResponsePayload::Message("ok".into()));
+        response.session_id = app.connection.session.clone();
+        response.operation = Some(OperationReceipt {
+            operation_id: id.clone(),
+            state,
+            revision: None,
+        });
+        let _ = app.complete(Job::Local, server_reply(response));
+        assert_eq!(
+            app.recovery.id() == Some(&id),
+            state == OperationState::CommittedDurabilityUnknown,
+            "{state:?}"
         );
     }
 }

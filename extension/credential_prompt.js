@@ -234,7 +234,7 @@ document.getElementById("reviewOutcome").addEventListener("click", event => {
             completing = false;
             const state = response.data.state;
             // A plainly finished or failed save needs nothing more from this window.
-            if (state === "committed" || state === "failed") window.close();
+            if (outcome.clean(state)) window.close();
             else {
                 status.textContent = outcome.describe(state, { noun: "save" });
                 if (outcome.settled(state)) document.getElementById("reviewOutcome").hidden = true;

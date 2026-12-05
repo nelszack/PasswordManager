@@ -198,18 +198,18 @@ pub fn request(client: &AuthenticatedClient, envelope: RequestEnvelope) -> Resul
                 journal.finish(id)?;
             }
             return Err(Failure {
+                uncertain_operation: error
+                    .uncertain_operation(operation_id.as_deref())
+                    .map(str::to_owned),
                 message: error.message,
-                uncertain_operation: error.sent.then_some(operation_id).flatten(),
             });
         }
     };
     if let Some(id) = &operation_id
-        && response.operation.as_ref().is_none_or(|receipt| {
-            matches!(
-                receipt.state,
-                OperationState::Committed | OperationState::Failed
-            )
-        })
+        && response
+            .operation
+            .as_ref()
+            .is_none_or(|receipt| journal_may_forget(receipt.state))
     {
         journal.finish(id).map_err(|error| Failure {
             message: error.message,
@@ -217,10 +217,7 @@ pub fn request(client: &AuthenticatedClient, envelope: RequestEnvelope) -> Resul
         })?;
     }
     if let ResponsePayload::Operation(receipt) = &response.payload
-        && matches!(
-            receipt.state,
-            OperationState::Committed | OperationState::Failed
-        )
+        && journal_may_forget(receipt.state)
     {
         journal.finish(&receipt.operation_id)?;
     }
@@ -235,6 +232,15 @@ pub fn request(client: &AuthenticatedClient, envelope: RequestEnvelope) -> Resul
         vaults,
         pending: journal.pending()?,
     })
+}
+
+/// Desktop policy: an operation leaves the journal only once its outcome is
+/// settled and needs no review. A state that needs review, including a
+/// settled `CommittedDurabilityUnknown`, stays until the user acknowledges it
+/// (the extension instead forgets that one after a warning; see
+/// [`OperationState`]).
+pub(super) fn journal_may_forget(state: OperationState) -> bool {
+    state.is_settled() && !state.needs_review()
 }
 
 pub fn acknowledge(client: &AuthenticatedClient, id: &str) -> Result<Reply, Failure> {

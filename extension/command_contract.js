@@ -408,7 +408,35 @@ module.exports = (function () {
   }
 });
     const kinds = new Set(["login", "secure-note", "payment-card", "identity", "wifi", "software-license", "ssh-key", "api-secret"]);
-    const outcomeStates = new Set(["pending", "committed", "committed_durability_unknown", "failed", "unknown"]);
+    // How each OperationState classifies (protocol.rs); operation_outcome.js mirrors it.
+    const operationStates = Object.freeze({
+  "committed": {
+    "committed": true,
+    "needsReview": false,
+    "settled": true
+  },
+  "committed_durability_unknown": {
+    "committed": true,
+    "needsReview": true,
+    "settled": true
+  },
+  "failed": {
+    "committed": false,
+    "needsReview": false,
+    "settled": true
+  },
+  "pending": {
+    "committed": false,
+    "needsReview": false,
+    "settled": false
+  },
+  "unknown": {
+    "committed": false,
+    "needsReview": true,
+    "settled": false
+  }
+});
+    const outcomeStates = new Set(Object.keys(operationStates));
     const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
     const integer = value => Number.isSafeInteger(value) && value >= 0;
     const positive = value => integer(value) && value > 0;
@@ -496,5 +524,5 @@ module.exports = (function () {
         if (!valid) fail("Invalid native operation result");
         return data;
     }
-    return { protocolVersion, operations, itemProfiles, validateRequest, validateResult };
+    return { protocolVersion, operations, itemProfiles, operationStates, validateRequest, validateResult };
 })();

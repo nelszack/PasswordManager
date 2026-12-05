@@ -1,7 +1,7 @@
 // Generated from Rust native-operation policy; do not edit by hand.
 export type SenderRole = "popup" | "prompt" | "picker" | "duoPrompt" | "background";
 export type ItemKind = "login" | "secure-note" | "payment-card" | "identity" | "wifi" | "software-license" | "ssh-key" | "api-secret";
-export type OperationState = "pending" | "committed" | "committed_durability_unknown" | "failed" | "unknown";
+export type OperationState = __OPERATION_STATES__;
 export interface OperationReceipt { operationId: string; state: OperationState; revision: number | null; }
 export interface ItemSummary { id: number; revision: number; name: string; username: string | null; kind: ItemKind; urls: string[]; has_totp: boolean; has_duo: boolean; }
 export interface ItemPage { items: ItemSummary[]; total: number; }
@@ -24,6 +24,8 @@ export const protocolVersion: __PROTOCOL_VERSION__;
 export const operations: Readonly<Record<NativeAction, NativePolicy>>;
 export interface ItemProfile { title: string; owner: string; secret: string; }
 export const itemProfiles: Readonly<Record<ItemKind, ItemProfile>>;
+export interface OperationClassification { readonly settled: boolean; readonly needsReview: boolean; readonly committed: boolean; }
+export const operationStates: Readonly<Record<OperationState, OperationClassification>>;
 export function validateRequest<K extends NativeAction>(action: K, fields: NativeRequests[K]): NativeRequests[K];
 export function validateResult<K extends NativeAction>(action: K, data: unknown): NativeResults[K];
 export type NativeResponse<K extends NativeAction> = { id: number; protocolVersion: number; nativeVersion: string; sessionId?: string; success: true; data: NativeResults[K]; operation?: OperationReceipt; operationId?: string } | { id: number; protocolVersion: number; nativeVersion: string; sessionId?: string; success: false; error: string; uncertain?: boolean; operationId?: string; operation?: OperationReceipt; code?: number };

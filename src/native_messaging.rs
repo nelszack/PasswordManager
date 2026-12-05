@@ -780,20 +780,10 @@ fn handle_request_with_launcher(
                         && request.action.policy().mutates
                     {
                         receipt = Some(operation.clone());
-                        if matches!(
-                            operation.state,
-                            OperationState::Pending | OperationState::Unknown
-                        ) {
-                            uncertain = true;
-                            return Err("Operation outcome is unresolved. Review before another \
-                                        change."
-                                .into());
-                        }
-                        if operation.state == OperationState::Failed {
-                            return Err(
-                                "The previous operation failed. Refresh before retrying.".into()
-                            );
-                        }
+                        replayed_outcome(operation.state).map_err(|(error, unresolved)| {
+                            uncertain = unresolved;
+                            error.to_owned()
+                        })?;
                     }
                     if response.code != 0 {
                         error_code = Some(response.code);
@@ -837,6 +827,27 @@ fn handle_request_with_launcher(
     response.operation = receipt;
     response.operation_id = operation_id;
     response
+}
+
+/// A mutation replayed under an operation ID the daemon already knows answers
+/// with that operation's receipt. Extension policy: only an unsettled outcome
+/// is uncertain; a settled `CommittedDurabilityUnknown` passes as success and
+/// the extension shows its durability warning instead of blocking (the desktop
+/// app blocks on it; see [`OperationState`]). `Err((message, uncertain))`.
+fn replayed_outcome(state: OperationState) -> Result<(), (&'static str, bool)> {
+    if !state.is_settled() {
+        Err((
+            "Operation outcome is unresolved. Review before another change.",
+            true,
+        ))
+    } else if !state.committed() {
+        Err((
+            "The previous operation failed. Refresh before retrying.",
+            false,
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn command_for_request(request: &mut NativeRequest) -> Result<ServerCommand, String> {

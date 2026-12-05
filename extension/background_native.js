@@ -299,7 +299,7 @@ const PasswordManagerBackgroundNative = {
                 if (response.data.operationId !== operationId)
                     throw new Error("Operation review returned a different identity");
                 if (outcome.settled(response.data.state)) forget(operationId);
-                else if (response.data.state === "unknown") observedUnknown.add(operationId);
+                else if (outcome.awaitsAcknowledgement(response.data.state)) observedUnknown.add(operationId);
                 else observedUnknown.delete(operationId);
             }
             return response;

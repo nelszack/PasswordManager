@@ -603,7 +603,8 @@ element("reviewOperation").addEventListener("click", async () => {
         !result?.success
     );
     if (operationId !== element("operation").value) return;
-    reviewedOperationId = result?.success && result.data.state === "unknown" ? operationId : null;
+    reviewedOperationId =
+        result?.success && PasswordManagerOutcome.awaitsAcknowledgement(result.data.state) ? operationId : null;
     element("unknownReview").hidden = reviewedOperationId === null;
     await refreshStatus();
 });
@@ -1520,7 +1521,35 @@ module.exports = (function () {
   }
 });
     const kinds = new Set(["login", "secure-note", "payment-card", "identity", "wifi", "software-license", "ssh-key", "api-secret"]);
-    const outcomeStates = new Set(["pending", "committed", "committed_durability_unknown", "failed", "unknown"]);
+    // How each OperationState classifies (protocol.rs); operation_outcome.js mirrors it.
+    const operationStates = Object.freeze({
+  "committed": {
+    "committed": true,
+    "needsReview": false,
+    "settled": true
+  },
+  "committed_durability_unknown": {
+    "committed": true,
+    "needsReview": true,
+    "settled": true
+  },
+  "failed": {
+    "committed": false,
+    "needsReview": false,
+    "settled": true
+  },
+  "pending": {
+    "committed": false,
+    "needsReview": false,
+    "settled": false
+  },
+  "unknown": {
+    "committed": false,
+    "needsReview": true,
+    "settled": false
+  }
+});
+    const outcomeStates = new Set(Object.keys(operationStates));
     const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
     const integer = value => Number.isSafeInteger(value) && value >= 0;
     const positive = value => integer(value) && value > 0;
@@ -1608,7 +1637,7 @@ module.exports = (function () {
         if (!valid) fail("Invalid native operation result");
         return data;
     }
-    return { protocolVersion, operations, itemProfiles, validateRequest, validateResult };
+    return { protocolVersion, operations, itemProfiles, operationStates, validateRequest, validateResult };
 })();
 
 },
@@ -1616,6 +1645,8 @@ module.exports = (function () {
 // The one reading of a native operation receipt's state (OperationState in
 // command_contract.d.ts), shared by the worker's reconciliation and the pages
 // that show an outcome, so each state means the same thing everywhere.
+// settled/committed/needsReview mirror OperationState in pm-contracts
+// protocol.rs; the test checks them against the generated operationStates.
 const STATES = Object.freeze(["pending", "committed", "committed_durability_unknown", "failed", "unknown"]);
 
 // The operation reached a final state: nothing is left to reconcile.
@@ -1626,6 +1657,24 @@ function settled(state) {
 // The change is in the vault (perhaps not yet durably stored).
 function committed(state) {
     return state === "committed" || state === "committed_durability_unknown";
+}
+
+// The user should inspect the vault before another change.
+function needsReview(state) {
+    return state === "committed_durability_unknown" || state === "unknown";
+}
+
+// Extension policy (the desktop app differs): a settled outcome that needs
+// review, a commit with uncertain durability, is shown as a warning and then
+// forgotten; only an unsettled one waits for the user to acknowledge it. The
+// desktop app holds both for acknowledgement.
+function awaitsAcknowledgement(state) {
+    return needsReview(state) && !settled(state);
+}
+
+// Finished with nothing for the user to look at.
+function clean(state) {
+    return settled(state) && !needsReview(state);
 }
 
 // One plain-language sentence for a state. `noun` names the change ("save");
@@ -1645,7 +1694,7 @@ function describe(state, { noun = "change", acknowledge = "in the extension popu
     }
 }
 
-module.exports = { STATES, settled, committed, describe };
+module.exports = { STATES, settled, committed, needsReview, awaitsAcknowledgement, clean, describe };
 
 }
 };

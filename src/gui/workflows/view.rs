@@ -1610,19 +1610,10 @@ fn authenticator_detail(code: &password_manager::protocol::AuthenticatorResponse
 pub(super) fn report(payload: &ResponsePayload) -> String {
     match payload {
         ResponsePayload::Operation(receipt) => format!(
-            "Operation {}\nState: {}{}",
+            "Operation {}\nState: {:?}\n{}{}",
             receipt.operation_id,
-            match receipt.state {
-                password_manager::protocol::OperationState::Committed => "Committed",
-                password_manager::protocol::OperationState::Failed => "Failed",
-                password_manager::protocol::OperationState::Pending =>
-                    "Pending — check again before making another change",
-                password_manager::protocol::OperationState::Unknown =>
-                    "Unknown — inspect the vault before deciding on a new change",
-                password_manager::protocol::OperationState::CommittedDurabilityUnknown =>
-                    "Committed, durability uncertain — inspect the vault before deciding on a new \
-                     change",
-            },
+            receipt.state,
+            receipt.state.description(),
             receipt
                 .revision
                 .map(|revision| format!("\nRevision: {revision}"))

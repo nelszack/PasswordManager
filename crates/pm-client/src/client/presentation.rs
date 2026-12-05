@@ -105,18 +105,7 @@ pub fn render(style: Style, payload: &ResponsePayload) -> String {
             "Operation {}: {:?}. {}",
             receipt.operation_id,
             receipt.state,
-            match receipt.state {
-                crate::protocol::OperationState::Committed =>
-                    "The change completed; do not repeat it.",
-                crate::protocol::OperationState::CommittedDurabilityUnknown =>
-                    "The change committed, but storage durability is uncertain. Inspect the vault and storage before continuing.",
-                crate::protocol::OperationState::Pending =>
-                    "The change is still running. Check again before making another change.",
-                crate::protocol::OperationState::Failed =>
-                    "The change failed. Inspect the vault before trying again.",
-                crate::protocol::OperationState::Unknown =>
-                    "The server has no retained outcome. Inspect the vault; do not assume the change failed.",
-            }
+            receipt.state.description()
         ),
         ResponsePayload::ItemPage(page) => item_page(style, page, None),
         ResponsePayload::Item(item) => item_detail(style, item),

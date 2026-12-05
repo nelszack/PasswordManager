@@ -504,7 +504,7 @@ mod tests {
         app.recovery =
             Recovery::AwaitingAcknowledgement(password_manager::protocol::OperationReceipt {
                 operation_id: "old-operation".into(),
-                state: OperationState::Unknown,
+                state: password_manager::protocol::OperationState::Unknown,
                 revision: None,
             });
         app.warning = Some("old-warning".into());
