@@ -345,10 +345,14 @@ struct Publisher {
     revisions: watch::Sender<Option<u64>>,
 }
 impl Publisher {
+    /// The snapshot is stored first: a receiver woken by the session or
+    /// revision watch must already read the new state through `session_id()`
+    /// and friends, or it could act on the old one and miss the change.
     fn publish(&self, state: Published) {
-        publish(&self.sessions, state.session.clone());
-        publish(&self.revisions, state.revision);
+        let (session, revision) = (state.session.clone(), state.revision);
         publish(&self.published, state);
+        publish(&self.sessions, session);
+        publish(&self.revisions, revision);
     }
 }
 
