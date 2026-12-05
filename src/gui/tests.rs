@@ -1093,7 +1093,7 @@ fn custom_field_reveal_only_shows_the_requested_secret_and_expires() {
     let (mut app, target) = field_account();
     app.item.as_mut().unwrap().fields[2].value = Some("previously shown".into());
     let _ = app.update(Message::RevealField(target));
-    assert!(app.revealing() && app.busy());
+    assert!(app.request_state == RequestState::Revealing && app.busy());
     assert!(app.item.as_ref().unwrap().password.is_none());
     assert!(app.item.as_ref().unwrap().fields[2].value.is_none());
     let _ = app.update(Message::Finished(
@@ -1575,7 +1575,6 @@ fn saved_edits_reopen_the_current_revision_without_clearing_filters() {
         ),
     );
     assert!(app.editor.is_none());
-    assert!(app.ui.saved_item.is_none());
     assert_eq!(app.query, "query");
     assert_eq!(app.ui.kind, Some(ItemKind::Login));
     assert!(app.busy());
@@ -1622,7 +1621,7 @@ fn new_save_selects_only_a_unique_new_matching_item() {
             app.editor.is_none(),
             "saved passwords must be dropped before listing"
         );
-        assert!(app.ui.saved_item.is_some());
+        assert!(app.busy(), "the list reloads to find the new item");
         let mut added = item();
         added.id = 2;
         let mut rows = vec![editor_summary(&item()), editor_summary(&added)];
@@ -1632,20 +1631,28 @@ fn new_save_selects_only_a_unique_new_matching_item() {
             rows.push(editor_summary(&other));
         }
         app.request_state = RequestState::Idle;
+        // The Save completion describes the new item in the list request.
+        let saved = presentation::SavedItem {
+            name: item().name,
+            kind: item().kind,
+            previous_ids: [item().id].into(),
+        };
         let _ = app.complete(
             Job::SavedList,
-            reply(
-                ResponsePayload::ItemPage(password_manager::vault::ItemPage {
-                    cursor: None,
-                    revision: 0,
-                    facets: None,
-                    total: rows.len(),
-                    items: rows,
-                }),
-                Some(&"a".repeat(64)),
-            ),
+            Reply::Saved {
+                reply: Box::new(reply(
+                    ResponsePayload::ItemPage(password_manager::vault::ItemPage {
+                        cursor: None,
+                        revision: 0,
+                        facets: None,
+                        total: rows.len(),
+                        items: rows,
+                    }),
+                    Some(&"a".repeat(64)),
+                )),
+                saved,
+            },
         );
-        assert!(app.ui.saved_item.is_none());
         assert_eq!(
             app.busy(),
             !ambiguous,
@@ -1886,11 +1893,11 @@ fn window_close_requires_a_discard_decision_for_unsaved_work() {
     app.editor.as_mut().unwrap().dirty = true;
     let id = iced::window::Id::unique();
     let _ = app.update(Message::CloseRequested(id));
-    assert_eq!(app.ui.confirm_close, Some(id));
+    assert_eq!(app.ui.close, presentation::CloseFlow::ConfirmDiscard(id));
     assert!(app.editor.is_some());
     assert!(app.item.as_ref().unwrap().password.is_none());
     let _ = app.update(Message::CancelClose);
-    assert!(app.ui.confirm_close.is_none());
+    assert_eq!(app.ui.close, presentation::CloseFlow::Open);
     assert!(app.editor.is_some());
 }
 
@@ -2044,10 +2051,6 @@ fn mutation_deltas_require_the_current_revision_and_save_without_a_full_list() {
     );
     assert_eq!(app.items[0].name, updated.name);
     assert_eq!(app.vault_revision, Some(11));
-    assert!(
-        app.ui.saved_item.is_none(),
-        "a confirmed delta must not start new-item list discovery"
-    );
     assert!(app.busy(), "fetch the changed item's details directly");
 }
 
@@ -2069,24 +2072,37 @@ fn newer_status_cannot_make_an_old_item_list_eligible_for_deltas() {
     assert_eq!(app.items_revision, Some(10));
 }
 
+fn pushed(app: &App, status: ServerStatus, session: Option<&str>) -> Message {
+    Message::StatusEvent(
+        app.connection.endpoint,
+        backend::StatusEvent::Record(Box::new(reply(ResponsePayload::Status(status), session))),
+    )
+}
+
 #[test]
-fn pushed_status_refreshes_at_once_and_relaxes_polling_until_the_stream_ends() {
+fn pushed_status_applies_without_requests_and_heartbeats_change_nothing() {
     let mut app = unlocked();
     app.request_state = RequestState::Idle;
-    let now = Instant::now();
-    app.connection.last_status = now;
+    let session = "a".repeat(64);
+    let serial = app.serial;
 
-    // A pushed record runs the ordinary status request immediately.
-    let _ = app.update(Message::StatusPushed(true));
-    assert!(app.connection.subscribed);
-    assert!(
-        app.polling(),
-        "a pushed change refreshes without waiting for a tick"
+    // A pushed record is applied as a status reply, with no request.
+    let _ = app.update(pushed(&app, ServerStatus::new(false, None), Some(&session)));
+    assert!(app.connection.feed.subscribed());
+    assert_eq!(
+        app.serial, serial,
+        "a pushed record sends no status request"
     );
-    app.request_state = RequestState::Idle;
+    assert!(app.connection.status_record.is_some());
+    assert_eq!(app.connection.session.as_deref(), Some(session.as_str()));
+
+    // A heartbeat repeating the applied status is skipped.
+    app.warning = Some("kept".into());
+    let _ = app.update(pushed(&app, ServerStatus::new(false, None), Some(&session)));
+    assert_eq!(app.warning.as_deref(), Some("kept"));
+    assert_eq!(app.serial, serial);
 
     // While subscribed, the 2-second poll becomes a 30-second safety check.
-    let serial = app.serial;
     let started = app.connection.last_status;
     let _ = app.update(Message::Tick(started + Duration::from_secs(5)));
     assert_eq!(app.serial, serial);
@@ -2094,22 +2110,72 @@ fn pushed_status_refreshes_at_once_and_relaxes_polling_until_the_stream_ends() {
     assert!(app.polling());
     app.request_state = RequestState::Idle;
 
-    // A change pushed during another request refreshes on the next tick.
-    app.request_state = RequestState::Busy;
-    let _ = app.update(Message::StatusPushed(true));
-    assert!(app.connection.status_stale);
-    app.request_state = RequestState::Idle;
-    let last = app.connection.last_status;
-    let _ = app.update(Message::Tick(last + Duration::from_secs(1)));
-    assert!(app.polling() && !app.connection.status_stale);
-    app.request_state = RequestState::Idle;
-
     // When the stream ends (or an older server refuses it), polling resumes.
-    let _ = app.update(Message::StatusPushed(false));
-    assert!(!app.connection.subscribed);
+    let _ = app.update(Message::StatusEvent(
+        app.connection.endpoint,
+        backend::StatusEvent::Ended,
+    ));
+    assert!(!app.connection.feed.subscribed());
     let last = app.connection.last_status;
     let _ = app.update(Message::Tick(last + Duration::from_secs(2)));
     assert!(app.polling());
+}
+
+#[test]
+fn status_pushed_during_an_operation_clears_an_ended_session_and_applies_after_it() {
+    let mut app = unlocked();
+    app.request_state = RequestState::Idle;
+    app.editor = Editor::Closed;
+    let _ = app.update(Message::ToggleFavorite);
+    assert!(app.busy());
+    let serial = app.serial;
+    // The vault locked elsewhere: the view clears at once, the request keeps running.
+    let _ = app.update(pushed(&app, ServerStatus::new(true, None), None));
+    assert!(app.connection.session.is_none());
+    assert!(app.item.is_none() && app.query.is_empty());
+    assert_eq!(app.serial, serial, "the request in flight keeps its reply");
+    assert!(app.connection.feed.deferred());
+    assert_eq!(app.tick_interval(), Duration::from_secs(1));
+    // The record applies as soon as the request finishes.
+    let _ = app.update(Message::Finished(
+        serial,
+        Job::Favorite(1),
+        Arc::new(Err(Failure::from("synthetic".to_owned()))),
+    ));
+    assert!(!app.connection.feed.deferred());
+    assert!(app.connection.status_record.is_some());
+
+    // A request that replaces the session itself is not interrupted.
+    let mut app = unlocked();
+    app.request_state = RequestState::busy(Job::Workflow(workflows::Action::Rekey), "Rekeying…");
+    let _ = app.update(pushed(
+        &app,
+        ServerStatus::new(false, None),
+        Some(&"b".repeat(64)),
+    ));
+    assert_eq!(app.connection.session, Some("a".repeat(64)));
+    assert!(app.item.is_some());
+    assert!(app.connection.feed.deferred());
+}
+
+#[test]
+fn pushed_status_from_an_older_endpoint_is_ignored() {
+    let mut app = app();
+    app.connection.running = true;
+    let old = app.connection.endpoint;
+    app.reset_connection(8787);
+    app.connection.running = true;
+    app.request_state = RequestState::Idle;
+    assert_ne!(app.connection.endpoint, old);
+    let _ = app.update(Message::StatusEvent(
+        old,
+        backend::StatusEvent::Record(Box::new(reply(
+            ResponsePayload::Status(ServerStatus::new(false, None)),
+            Some(&"a".repeat(64)),
+        ))),
+    ));
+    assert!(app.connection.session.is_none());
+    assert!(!app.connection.feed.subscribed());
 }
 
 #[test]
@@ -2121,16 +2187,19 @@ fn idle_ticks_follow_the_status_cadence_and_ignore_status_requests() {
     // A status request in flight replies with a message; it must not swap timers.
     app.request_state = RequestState::Polling;
     assert_eq!(app.tick_interval(), STATUS_INTERVAL);
-    app.connection.subscribed = true;
+    app.connection.feed.subscribe();
     assert_eq!(app.tick_interval(), SUBSCRIBED_STATUS_INTERVAL);
     app.request_state = RequestState::Idle;
     assert_eq!(app.tick_interval(), SUBSCRIBED_STATUS_INTERVAL);
 
-    // A change pushed during another request is refreshed on the next second.
-    app.connection.status_stale = true;
+    // A record pushed during another request is applied on the next second.
+    app.connection.feed.defer(Box::new(reply(
+        ResponsePayload::Status(ServerStatus::new(true, None)),
+        None,
+    )));
     assert_eq!(app.tick_interval(), Duration::from_secs(1));
-    app.connection.status_stale = false;
-    app.request_state = RequestState::Busy;
+    app.connection.feed.take_deferred();
+    app.request_state = RequestState::busy(Job::Save, "Testing…");
     assert_eq!(app.tick_interval(), Duration::from_secs(1));
     app.request_state = RequestState::Idle;
     app.generation.value = "counting down".into();
@@ -2179,7 +2248,12 @@ fn attachment_removal_needs_confirmation_and_stale_picks_are_ignored() {
     }];
     app.item = Some(detail);
     let _ = app.update(Message::RemoveAttachment(0));
-    assert_eq!(app.remove_attachment.as_deref(), Some("codes.pdf"));
+    assert_eq!(
+        app.remove_attachment
+            .as_ref()
+            .map(|removal| removal.name.as_str()),
+        Some("codes.pdf")
+    );
     assert!(!app.busy(), "the first click only asks for confirmation");
     let _ = app.update(Message::CancelRemoveAttachment);
     assert!(app.remove_attachment.is_none());
@@ -2270,17 +2344,16 @@ fn closing_an_unlocked_window_asks_whether_to_lock() {
     app.editor = Editor::Closed;
     let id = iced::window::Id::unique();
     let _ = app.request_close(id);
-    assert_eq!(app.ui.confirm_lock_close, Some(id));
+    assert_eq!(app.ui.close, presentation::CloseFlow::ChooseLock(id));
     let _ = app.update(Message::CloseWindow(true));
-    assert_eq!(app.ui.confirm_lock_close, None);
-    assert_eq!(app.ui.close_after_lock, Some(id));
+    assert_eq!(app.ui.close, presentation::CloseFlow::Locking(id));
     assert!(app.busy(), "locking runs before the window closes");
 
     let mut keep = unlocked();
     keep.editor = Editor::Closed;
     keep.conf.desktop.close_action = password_manager::config::CloseAction::KeepUnlocked;
     let _ = keep.request_close(id);
-    assert_eq!(keep.ui.confirm_lock_close, None);
+    assert_eq!(keep.ui.close, presentation::CloseFlow::Open);
     assert!(!keep.busy());
 }
 
@@ -2553,4 +2626,235 @@ fn a_failed_tools_vault_creation_forgets_its_credentials() {
         Arc::new(Ok(server_reply(response))),
     ));
     assert!(app.connection.creation.is_none());
+}
+
+#[test]
+fn opening_an_item_from_another_launch_waits_for_the_request_in_flight() {
+    let mut app = unlocked();
+    app.editor = Editor::Closed;
+    app.items = vec![summary(1), summary(7)];
+    app.items_revision = Some(1);
+    let _ = app.update(Message::ToggleFavorite);
+    let serial = app.serial;
+    let _ = app.update(Message::Raise(instance::Request::Open(7)));
+    assert_eq!(app.serial, serial, "the favorite reply must not be dropped");
+    assert_eq!(app.ui.open_after_unlock, Some(7));
+    // Other user jobs cannot replace the request either; lifecycle work can.
+    let _ = app.load_items();
+    assert_eq!(app.serial, serial);
+    // Once it finishes, the requested item opens.
+    let _ = app.update(Message::Finished(
+        serial,
+        Job::Favorite(1),
+        Arc::new(Err(Failure::from("synthetic".to_owned()))),
+    ));
+    assert!(app.ui.open_after_unlock.is_none());
+    assert!(
+        app.busy() && app.serial > serial,
+        "the item request is sent"
+    );
+    let serial = app.serial;
+    let _ = app.update(Message::Lock);
+    assert!(app.serial > serial, "locking always replaces the request");
+}
+
+#[test]
+fn request_states_carry_their_progress_and_watches_start_passive() {
+    let mut app = unlocked();
+    app.ui.notice_error = true;
+    let _ = app.launch(Job::Workflow(workflows::Action::WatchOtp), || {
+        Ok(Reply::Copied)
+    });
+    assert!(app.polling(), "a watch is a passive read from the start");
+    assert!(
+        app.ui.notice_error,
+        "a passive read keeps the error on screen"
+    );
+    let _ = app.launch(Job::Save, || Ok(Reply::Copied));
+    assert!(matches!(
+        &app.request_state,
+        RequestState::Busy { job: Job::Save, label, .. } if label == "Saving item…"
+    ));
+    assert!(!app.ui.notice_error);
+    app.request_state = RequestState::Idle;
+    let serial = app.serial;
+    let _ = app.launch(Job::OpenWebsite, || Ok(Reply::WebsiteOpened));
+    assert_eq!(app.request_state, RequestState::Idle);
+    assert!(app.serial > serial);
+}
+
+#[test]
+fn session_scoped_jobs_name_their_session() {
+    let app = unlocked();
+    let session = app.connection.session.clone();
+    for job in [
+        Job::Save,
+        Job::Item,
+        Job::Workflow(workflows::Action::Rekey),
+    ] {
+        assert!(job.session_scoped(), "{job:?}");
+        assert_eq!(
+            app.envelope(job, ServerCommand::Status, None)
+                .expected_session,
+            session
+        );
+    }
+    for job in [
+        Job::Status,
+        Job::Unlock,
+        Job::Lock { close: None },
+        Job::Stop { restart: false },
+    ] {
+        assert!(!job.session_scoped() && job.changes_session(), "{job:?}");
+        assert!(
+            app.envelope(job, ServerCommand::Status, None)
+                .expected_session
+                .is_none()
+        );
+    }
+    assert!(Job::Workflow(workflows::Action::Rekey).changes_session());
+    assert!(!Job::Workflow(workflows::Action::Audit).changes_session());
+}
+
+#[test]
+fn discarding_changes_on_close_still_follows_the_lock_policy() {
+    use password_manager::config::CloseAction;
+    let id = iced::window::Id::unique();
+    for (policy, expected) in [
+        (CloseAction::Lock, presentation::CloseFlow::Locking(id)),
+        (CloseAction::Ask, presentation::CloseFlow::ChooseLock(id)),
+    ] {
+        let mut app = unlocked();
+        app.request_state = RequestState::Idle;
+        app.conf.desktop.close_action = policy;
+        app.editor.as_mut().unwrap().dirty = true;
+        let _ = app.update(Message::CloseRequested(id));
+        assert_eq!(app.ui.close, presentation::CloseFlow::ConfirmDiscard(id));
+        let _ = app.update(Message::ConfirmClose);
+        assert_eq!(app.ui.close, expected, "{policy:?}");
+        assert_eq!(app.busy(), policy == CloseAction::Lock);
+    }
+}
+
+#[test]
+fn a_failed_lock_to_close_never_closes_on_a_later_lock() {
+    let mut app = unlocked();
+    app.editor = Editor::Closed;
+    app.conf.desktop.close_action = password_manager::config::CloseAction::Lock;
+    let id = iced::window::Id::unique();
+    let _ = app.update(Message::CloseRequested(id));
+    assert_eq!(app.ui.close, presentation::CloseFlow::Locking(id));
+    // A second close request while locking changes nothing.
+    let _ = app.update(Message::CloseRequested(id));
+    assert_eq!(app.ui.close, presentation::CloseFlow::Locking(id));
+    let mut refused = RpcResponse::message(ResponseCode::Failure, "refused");
+    refused.session_id = app.connection.session.clone();
+    let _ = app.update(Message::Finished(
+        app.serial,
+        Job::Lock { close: Some(id) },
+        Arc::new(Ok(server_reply(refused))),
+    ));
+    assert_eq!(app.ui.close, presentation::CloseFlow::Open);
+    // A later lock only locks: its completion refreshes status instead of closing.
+    app.request_state = RequestState::Idle;
+    let _ = app.update(Message::Lock);
+    let _ = app.update(Message::Finished(
+        app.serial,
+        Job::Lock { close: None },
+        Arc::new(Ok(reply(ResponsePayload::Message("Locked".into()), None))),
+    ));
+    assert!(app.polling());
+    assert_eq!(app.ui.close, presentation::CloseFlow::Open);
+}
+
+#[test]
+fn follow_ups_travel_with_their_job() {
+    let mut app = super::tests::app();
+    app.connection.running = true;
+    let _ = app.complete(
+        Job::Stop { restart: true },
+        reply(ResponsePayload::Message("Stopped".into()), None),
+    );
+    assert_eq!(app.notice, "Restarting the local service…");
+    assert!(app.busy(), "the restart connects again");
+    let mut app = super::tests::app();
+    app.connection.running = true;
+    let _ = app.complete(
+        Job::Stop { restart: false },
+        reply(ResponsePayload::Message("Stopped".into()), None),
+    );
+    assert_eq!(app.notice, "Server stopped.");
+    assert!(!app.busy());
+    for then_connect in [false, true] {
+        let mut app = super::tests::app();
+        let _ = app.update(Message::Finished(
+            app.serial,
+            Job::DiscoverVaults { then_connect },
+            Arc::new(Err(Failure::from("unreadable".to_owned()))),
+        ));
+        assert_eq!(app.busy(), then_connect);
+    }
+}
+
+#[test]
+fn tagged_notices_become_plain_when_their_text_changes() {
+    let mut notice = Notice::tagged(NoticeKind::GeneratedReady, "New secret ready.");
+    assert_eq!(notice.kind(), NoticeKind::GeneratedReady);
+    assert!(notice.starts_with("New secret ready."));
+    notice.push_str(" More.");
+    assert_eq!(notice.kind(), NoticeKind::Plain);
+    let mut app = app();
+    let conf = app.conf.clone();
+    app.apply_configuration(conf);
+    assert_eq!(app.notice.kind(), NoticeKind::SettingsReloaded);
+    // The same words written by other code are not the reload notice.
+    app.notice = "Settings reloaded.".into();
+    assert_eq!(app.notice.kind(), NoticeKind::Plain);
+}
+
+#[test]
+fn locking_clears_session_inputs_and_filters() {
+    let mut app = unlocked();
+    app.ui.pin_new = "1234".into();
+    app.ui.pin_confirm = "1234".into();
+    app.ui.passkey_secret = "master".into();
+    app.ui.passkey_requests = vec![];
+    app.ui.tag = Some("work".into());
+    app.ui.master_error = Some("too weak");
+    app.remove_attachment = Some(AttachmentRemoval {
+        id: 1,
+        revision: 3,
+        name: "codes.pdf".into(),
+    });
+    let _ = app.update(Message::Lock);
+    assert!(app.ui.pin_new.is_empty() && app.ui.pin_confirm.is_empty());
+    assert!(app.ui.passkey_secret.is_empty());
+    assert!(app.ui.tag.is_none());
+    assert!(app.ui.master_error.is_none());
+    assert!(app.remove_attachment.is_none());
+}
+
+#[test]
+fn attachment_removal_is_bound_to_the_item_it_was_asked_on() {
+    let mut app = unlocked();
+    app.editor = Editor::Closed;
+    let attachment = password_manager::vault::AttachmentInfo {
+        name: "codes.pdf".into(),
+        size: 2048,
+        added: String::new(),
+    };
+    let mut first = item();
+    first.attachments = vec![attachment.clone()];
+    app.item = Some(first);
+    let _ = app.update(Message::RemoveAttachment(0));
+    // Another item with an attachment of the same name is now open.
+    let mut other = item();
+    other.id = 2;
+    other.attachments = vec![attachment];
+    app.item = Some(other);
+    let _ = app.update(Message::ConfirmRemoveAttachment);
+    assert!(
+        !app.busy(),
+        "the confirmation never removes another item's file"
+    );
 }

@@ -453,7 +453,7 @@ fn rendered_edge_cases_fit_minimum_windows_and_all_themes() {
         app.notice = "A synthetic error with a clear next step: inspect the last operation.".into();
         app.ui.notice_error = true;
         render(&app, &format!("{prefix}-warnings"), 480, 480, 1.3);
-        app.ui.confirm_close = Some(iced::window::Id::unique());
+        app.ui.close = presentation::CloseFlow::ConfirmDiscard(iced::window::Id::unique());
         render(&app, &format!("{prefix}-close"), 480, 480, 1.3);
     }
 }

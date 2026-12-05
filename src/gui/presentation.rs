@@ -103,15 +103,10 @@ pub(super) struct State {
     /// Distinct tags of the loaded items, sorted; rebuilt when the items change.
     tags: std::cell::RefCell<Option<Vec<String>>>,
     search_text: std::cell::RefCell<std::collections::HashMap<usize, SearchText>>,
-    pub progress: String,
-    pub progress_started: Option<Instant>,
     pub reverse_items: bool,
     pub item_page: usize,
-    pub confirm_close: Option<iced::window::Id>,
-    /// Asking whether to lock before closing this window.
-    pub confirm_lock_close: Option<iced::window::Id>,
-    /// Close this window once the requested lock completes.
-    pub close_after_lock: Option<iced::window::Id>,
+    /// Where closing the window stands.
+    pub close: CloseFlow,
     pub transfer_generated: bool,
     pub width: f32,
     pub height: f32,
@@ -147,8 +142,6 @@ pub(super) struct State {
     pub open_after_unlock: Option<usize>,
     /// Saved settings only apply after the service restarts.
     pub restart_needed: bool,
-    /// Start the service again once the current stop finishes.
-    pub restart_after_stop: bool,
     pub active_vault: Option<(String, String)>,
     pub undo_trash: Option<(usize, String)>,
     pub vault_name: String,
@@ -172,11 +165,38 @@ pub(super) struct State {
     pub master_strength: Option<super::model::Strength>,
     /// A generated master passphrase shown once so it can be written down.
     pub suggested_master: Option<SecretString>,
-    pub saved_item: Option<SavedItem>,
+}
+
+/// Closing the window, from the first request to the window going away.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CloseFlow {
+    #[default]
+    Open,
+    /// Unsaved work or a running request: ask before discarding it.
+    ConfirmDiscard(iced::window::Id),
+    /// Ask whether to lock the vault before closing.
+    ChooseLock(iced::window::Id),
+    /// Locking; the window closes when the lock succeeds. Any other outcome
+    /// returns to `Open`.
+    Locking(iced::window::Id),
+}
+
+impl CloseFlow {
+    /// A close question is on screen.
+    pub fn asking(self) -> bool {
+        matches!(self, Self::ConfirmDiscard(_) | Self::ChooseLock(_))
+    }
+    /// Dismiss a close question; a lock already sent keeps going.
+    pub fn cancel(&mut self) {
+        if self.asking() {
+            *self = Self::Open;
+        }
+    }
 }
 
 /// Public metadata only, used to identify a confirmed new save without keeping
 /// its password or guessing between concurrent additions.
+#[derive(Clone, Debug)]
 pub(super) struct SavedItem {
     pub name: String,
     pub kind: ItemKind,
@@ -190,13 +210,9 @@ impl Default for State {
             matching: std::cell::RefCell::default(),
             tags: std::cell::RefCell::default(),
             search_text: std::cell::RefCell::default(),
-            progress: String::new(),
-            progress_started: None,
             reverse_items: false,
             item_page: 0,
-            confirm_close: None,
-            confirm_lock_close: None,
-            close_after_lock: None,
+            close: CloseFlow::Open,
             transfer_generated: false,
             width: 1060.0,
             height: 760.0,
@@ -223,7 +239,6 @@ impl Default for State {
             confirm_stop: false,
             open_after_unlock: None,
             restart_needed: false,
-            restart_after_stop: false,
             master_error: None,
             system_light: false,
             unlock_error: None,
@@ -235,7 +250,6 @@ impl Default for State {
             bulk: None,
             master_strength: None,
             suggested_master: None,
-            saved_item: None,
             active_vault: None,
             undo_trash: None,
             vault_name: "Personal vault".into(),

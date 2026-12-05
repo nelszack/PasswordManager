@@ -60,7 +60,7 @@ pub fn run(conf: Config, client: AuthenticatedClient, open: Option<usize>) -> Re
     }
     iced::application(
         move || App::boot(conf.clone(), client.clone(), open),
-        App::update,
+        App::update_and_publish,
         App::view,
     )
     .title("Password Manager")
@@ -127,7 +127,10 @@ struct FieldTarget {
 enum Job {
     Connect,
     Attach,
-    DiscoverVaults,
+    /// List the vault files; `then_connect` starts or attaches to the service next.
+    DiscoverVaults {
+        then_connect: bool,
+    },
     ReloadSettings,
     OpenSettings,
     /// Reload preferences (clipboard timeouts, generator defaults), then continue.
@@ -149,7 +152,10 @@ enum Job {
     SshDecision,
     PasskeyDecision,
     PasskeyPin,
-    Lock,
+    /// Lock the vault; `close` is the window to close once it is locked.
+    Lock {
+        close: Option<iced::window::Id>,
+    },
     Create,
     Save,
     SaveEditor,
@@ -158,7 +164,10 @@ enum Job {
     Bulk,
     Delete,
     Copy,
-    Stop,
+    /// Stop the local service; `restart` starts it again once it stopped.
+    Stop {
+        restart: bool,
+    },
     Reconcile,
     Acknowledge,
     Settings,
@@ -181,6 +190,39 @@ enum Job {
     CloudList,
     CloudConflicts,
     CloudResolve,
+}
+
+impl Job {
+    /// Bound to the unlock session it was sent from: the request names that
+    /// session, and a reply from another session invalidates the view.
+    fn session_scoped(self) -> bool {
+        !matches!(
+            self,
+            Job::Connect
+                | Job::Attach
+                | Job::Status
+                | Job::Lock { .. }
+                | Job::Unlock
+                | Job::Create
+                | Job::Reconcile
+                | Job::Stop { .. }
+        )
+    }
+
+    /// Its reply may name another session than the one it was sent from,
+    /// because it opens, replaces or ends that session.
+    fn changes_session(self) -> bool {
+        !self.session_scoped() || matches!(self, Job::Workflow(action) if action.changes_vault())
+    }
+
+    /// Lifecycle work that may replace a request in flight; any other job
+    /// waits until the current one finishes.
+    fn supersedes_busy(self) -> bool {
+        matches!(
+            self,
+            Job::Lock { .. } | Job::Stop { .. } | Job::Connect | Job::Attach
+        )
+    }
 }
 
 /// What a bulk change does to each selected item.
@@ -242,8 +284,8 @@ enum Message {
     Escape,
     /// Show or hide the master password while typing it.
     RevealMaster(bool),
-    /// `true`: the server pushed a status record; `false`: the push stream ended.
-    StatusPushed(bool),
+    /// Pushed server status, from the subscription of this endpoint generation.
+    StatusEvent(u64, backend::StatusEvent),
     Cloud(password_manager::cloud::Action),
     CloudToken(SecretString),
     CloudVault(String),
@@ -425,15 +467,115 @@ struct Creation {
     name: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// An attachment the person asked to remove, bound to the item revision it
+/// was shown on so a confirmation can never apply to another item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AttachmentRemoval {
+    id: usize,
+    revision: u64,
+    name: String,
+}
+
+impl AttachmentRemoval {
+    fn shown_on(&self, item: &ItemDetail, name: &str) -> bool {
+        self.id == item.id && self.revision == item.revision && self.name == name
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum RequestState {
     #[default]
     Idle,
-    Busy,
+    /// A user operation: other work waits, and the status bar shows `label`.
+    Busy {
+        job: Job,
+        label: String,
+        started: Instant,
+    },
+    /// Fetching a secret to show; focus loss or Escape cancels it.
     Revealing,
+    /// A passive read (status or a watch) that any user action replaces.
     Polling,
-    Passive,
 }
+
+impl RequestState {
+    fn busy(job: Job, label: impl Into<String>) -> Self {
+        Self::Busy {
+            job,
+            label: label.into(),
+            started: Instant::now(),
+        }
+    }
+}
+/// The status bar message. The few notices that later logic reacts to carry
+/// a [`NoticeKind`]; any other write, including an edit of the text, makes
+/// the notice plain again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Notice {
+    text: String,
+    kind: NoticeKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NoticeKind {
+    #[default]
+    Plain,
+    /// A generated secret is ready; replaced when it expires.
+    GeneratedReady,
+    /// Settings were reloaded from disk; dropped by the next settings read.
+    SettingsReloaded,
+}
+
+impl Notice {
+    fn tagged(kind: NoticeKind, text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind,
+        }
+    }
+    fn kind(&self) -> NoticeKind {
+        self.kind
+    }
+}
+
+impl std::ops::Deref for Notice {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.text
+    }
+}
+
+impl std::ops::DerefMut for Notice {
+    fn deref_mut(&mut self) -> &mut String {
+        self.kind = NoticeKind::Plain;
+        &mut self.text
+    }
+}
+
+impl From<String> for Notice {
+    fn from(text: String) -> Self {
+        Self::tagged(NoticeKind::Plain, text)
+    }
+}
+
+impl From<&str> for Notice {
+    fn from(text: &str) -> Self {
+        Self::tagged(NoticeKind::Plain, text)
+    }
+}
+
+impl std::fmt::Display for Notice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+impl PartialEq<&str> for Notice {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ItemIntent {
     View,
@@ -453,12 +595,12 @@ struct App {
     item: Option<ItemDetail>,
     editor: Editor,
     delete_confirm: bool,
-    /// Attachment name awaiting removal confirmation on the open item.
-    remove_attachment: Option<String>,
+    /// The attachment awaiting removal confirmation on the open item.
+    remove_attachment: Option<AttachmentRemoval>,
     reveal_until: Option<Instant>,
     serial: u64,
     request_state: RequestState,
-    notice: String,
+    notice: Notice,
     warning: Option<String>,
     recovery: Recovery,
     settings: SettingsDraft,
@@ -474,7 +616,6 @@ impl App {
             connection: connection::State {
                 connection_port: client.port.to_string(),
                 client,
-                connect_after_discovery: false,
                 running: false,
                 session: None,
                 vaults: vec![],
@@ -487,8 +628,9 @@ impl App {
                 select_created_vault: false,
                 creation: None,
                 last_status: Instant::now(),
-                subscribed: false,
-                status_stale: false,
+                feed: connection::StatusFeed::Polling,
+                endpoint: 0,
+                status_record: None,
             },
             generation: generator::State {
                 length: conf.genpass.length.to_string(),
@@ -536,8 +678,10 @@ impl App {
     ) -> (Self, Task<Message>) {
         let mut app = Self::new(conf, client);
         app.ui.open_after_unlock = open;
-        app.connection.connect_after_discovery = true;
-        let task = app.refresh_vaults();
+        let task = app.launch(
+            Job::DiscoverVaults { then_connect: true },
+            backend::discover_vaults,
+        );
         (
             app,
             Task::batch([task, iced::system::theme().map(Message::SystemTheme)]),
@@ -647,7 +791,7 @@ impl App {
     /// message, so switching timers for it would only recreate the subscription.
     fn tick_interval(&self) -> Duration {
         let timed = self.busy()
-            || self.connection.status_stale
+            || self.connection.feed.deferred()
             || self.reveal_until.is_some()
             || self.generation.value.deadline().is_some()
             || self.workspace.result_until.is_some()
@@ -662,7 +806,7 @@ impl App {
     }
     /// Pushed status needs only an occasional safety poll.
     fn status_interval(&self) -> Duration {
-        if self.connection.subscribed {
+        if self.connection.feed.subscribed() {
             SUBSCRIBED_STATUS_INTERVAL
         } else {
             STATUS_INTERVAL
@@ -675,6 +819,7 @@ impl App {
         }
         Subscription::run_with(
             backend::EventSource {
+                endpoint: self.connection.endpoint,
                 port: self.connection.client.port,
                 token_path: self.connection.client.token_path.clone(),
             },
@@ -684,68 +829,41 @@ impl App {
     fn busy(&self) -> bool {
         matches!(
             self.request_state,
-            RequestState::Busy | RequestState::Revealing
+            RequestState::Busy { .. } | RequestState::Revealing
         )
     }
     fn polling(&self) -> bool {
         self.request_state == RequestState::Polling
     }
-    fn revealing(&self) -> bool {
-        self.request_state == RequestState::Revealing
-    }
 
+    /// Start `job`; its reply arrives as [`Message::Finished`]. While a user
+    /// operation runs, only lifecycle work may replace it, so its reply is
+    /// never dropped by an unrelated request.
     fn launch(
         &mut self,
         job: Job,
         work: impl FnOnce() -> Result<Reply, Failure> + Send + 'static,
     ) -> Task<Message> {
-        self.serial += 1;
-        let serial = self.serial;
-        // Passive status reads must not disable focused inputs or drop typing.
-        // A user operation supersedes the poll via its newer serial number.
-        self.request_state = match job {
-            Job::Status => RequestState::Polling,
-            Job::OpenWebsite => RequestState::Passive,
+        if self.busy() && !job.supersedes_busy() {
+            return Task::none();
+        }
+        // Passive reads must not disable focused inputs or drop typing.
+        // A user operation supersedes them via its newer serial number.
+        let state = match job {
+            Job::Status
+            | Job::Workflow(workflows::Action::WatchOtp | workflows::Action::Requests) => {
+                RequestState::Polling
+            }
+            // Opening a website in the browser blocks nothing.
+            Job::OpenWebsite => RequestState::Idle,
             Job::Reveal
             | Job::Field(_)
             | Job::Reload(Then::WatchOtp | Then::Workflow(workflows::Action::ShowOtp(true))) => {
                 RequestState::Revealing
             }
-            _ => RequestState::Busy,
+            _ => RequestState::busy(job, self.progress_label(job)),
         };
-        if self.busy() {
-            self.ui.progress_started = Some(Instant::now());
-            self.ui.progress = match job {
-                Job::Save | Job::SaveEditor => "Saving item…".into(),
-                Job::Favorite(_) => "Updating favorites…".into(),
-                Job::Bulk => self.ui.bulk.as_ref().map_or_else(
-                    || "Updating items…".into(),
-                    |bulk| {
-                        format!(
-                            "Updating item {} of {}…",
-                            bulk.total - bulk.queue.len(),
-                            bulk.total
-                        )
-                    },
-                ),
-                Job::Attachment(_) => "Updating attachments…".into(),
-                Job::Unlock => "Unlocking vault…".into(),
-                Job::Create => "Creating encrypted vault…".into(),
-                Job::ConflictReview => "Loading the latest version for comparison…".into(),
-                Job::Settings => "Saving settings…".into(),
-                Job::CloudConnect => "Checking the sync server and credential…".into(),
-                Job::Reload(Then::Generate) => "Loading generation preferences…".into(),
-                Job::Copy
-                | Job::CopyGenerated
-                | Job::FieldCopy
-                | Job::Reload(Then::CopyGenerated | Then::CopyItem) => {
-                    "Copying with timed clipboard cleanup…".into()
-                }
-                Job::Workflow(action) => format!("{}…", action.confirm_label()),
-                Job::Connect | Job::Attach => "Connecting to the local vault service…".into(),
-                _ => "Working…".into(),
-            };
-        }
+        let serial = self.begin(state);
         if !self.polling() {
             self.ui.notice_error = false;
         }
@@ -761,6 +879,60 @@ impl App {
             },
             move |result| Message::Finished(serial, job, Arc::new(result)),
         )
+    }
+
+    /// Enter `state` for a new request and return its serial number; older
+    /// replies are ignored from now on.
+    fn begin(&mut self, state: RequestState) -> u64 {
+        self.serial += 1;
+        self.request_state = state;
+        self.serial
+    }
+
+    /// A local step, such as a system file chooser, that holds other work
+    /// until its reply arrives.
+    fn begin_local(&mut self, job: Job) -> u64 {
+        self.begin(RequestState::busy(job, "Waiting for the file chooser…"))
+    }
+
+    /// Drop the reply of the request in flight if its state matches.
+    fn cancel_if(&mut self, matches: impl FnOnce(&RequestState) -> bool) {
+        if matches(&self.request_state) {
+            self.begin(RequestState::Idle);
+        }
+    }
+
+    fn progress_label(&self, job: Job) -> String {
+        match job {
+            Job::Save | Job::SaveEditor => "Saving item…".into(),
+            Job::Favorite(_) => "Updating favorites…".into(),
+            Job::Bulk => self.ui.bulk.as_ref().map_or_else(
+                || "Updating items…".into(),
+                |bulk| {
+                    format!(
+                        "Updating item {} of {}…",
+                        bulk.total - bulk.queue.len(),
+                        bulk.total
+                    )
+                },
+            ),
+            Job::Attachment(_) => "Updating attachments…".into(),
+            Job::Unlock => "Unlocking vault…".into(),
+            Job::Create => "Creating encrypted vault…".into(),
+            Job::ConflictReview => "Loading the latest version for comparison…".into(),
+            Job::Settings => "Saving settings…".into(),
+            Job::CloudConnect => "Checking the sync server and credential…".into(),
+            Job::Reload(Then::Generate) => "Loading generation preferences…".into(),
+            Job::Copy
+            | Job::CopyGenerated
+            | Job::FieldCopy
+            | Job::Reload(Then::CopyGenerated | Then::CopyItem) => {
+                "Copying with timed clipboard cleanup…".into()
+            }
+            Job::Workflow(action) => format!("{}…", action.confirm_label()),
+            Job::Connect | Job::Attach => "Connecting to the local vault service…".into(),
+            _ => "Working…".into(),
+        }
     }
 
     fn reload_then(&mut self, then: Then) -> Task<Message> {
@@ -802,28 +974,23 @@ impl App {
         command: ServerCommand,
         revision: Option<u64>,
     ) -> Task<Message> {
-        let mut envelope = RequestEnvelope::new(command);
-        if !matches!(
-            job,
-            Job::Connect
-                | Job::Attach
-                | Job::Status
-                | Job::Lock
-                | Job::Unlock
-                | Job::Create
-                | Job::Reconcile
-                | Job::Stop
-        ) {
-            envelope.expected_session = self.connection.session.clone();
-        }
-        envelope.expected_revision = revision;
+        let envelope = self.envelope(job, command, revision);
         let client = self.connection.client.clone();
         self.launch(job, move || backend::request(&client, envelope))
     }
 
+    /// The request for `job`, bound to the current session when it is session scoped.
+    fn envelope(&self, job: Job, command: ServerCommand, revision: Option<u64>) -> RequestEnvelope {
+        let mut envelope = RequestEnvelope::new(command);
+        if job.session_scoped() {
+            envelope.expected_session = self.connection.session.clone();
+        }
+        envelope.expected_revision = revision;
+        envelope
+    }
+
     fn status(&mut self) -> Task<Message> {
         self.connection.last_status = Instant::now();
-        self.connection.status_stale = false;
         self.request(Job::Status, ServerCommand::Status, None)
     }
 
@@ -837,12 +1004,9 @@ impl App {
             draft.multiline = false;
             draft.secret_editor = text_editor::Content::new();
         }
-        if self.revealing() {
-            // Focus loss/Escape can arrive before a reveal or OTP settings
-            // preflight completes. Neither may dispatch new secret work later.
-            self.serial += 1;
-            self.request_state = RequestState::Idle;
-        }
+        // Focus loss/Escape can arrive before a reveal or OTP settings
+        // preflight completes. Neither may dispatch new secret work later.
+        self.cancel_if(|state| *state == RequestState::Revealing);
         self.reveal_until = None;
         self.generation.value.set_visible(false);
         if let Some(item) = self.item.as_mut() {
@@ -860,6 +1024,8 @@ impl App {
         self.cloud.choices.clear();
         self.hide_secrets();
         self.connection.session = None;
+        // The next status record applies in full, even if it repeats the last.
+        self.connection.status_record = None;
         self.workspace.clear_vault();
         self.replace_items(Vec::new());
         self.items_revision = None;
@@ -868,13 +1034,16 @@ impl App {
         self.ui.kind = None;
         self.ui.undo_trash = None;
         self.ui.active_vault = None;
-        self.ui.saved_item = None;
         // Item IDs belong to one vault: selections and bulk work never carry over.
         self.ui.selecting = false;
         self.ui.selected.clear();
         self.ui.bulk_confirm = false;
         self.ui.bulk_tag.clear();
         self.ui.bulk = None;
+
+        // Tags and pending confirmations belong to this vault's items.
+        self.ui.tag = None;
+        self.remove_attachment = None;
 
         self.ui.transfer_generated = false;
         self.ui.confirm_stop = false;
@@ -884,6 +1053,11 @@ impl App {
         self.connection.creation = None;
         self.connection.master.zeroize();
         self.connection.confirmation.zeroize();
+        self.ui.master_error = None;
+        // Passkey PINs and confirmation secrets typed for the old session.
+        self.ui.pin_new.zeroize();
+        self.ui.pin_confirm.zeroize();
+        self.ui.passkey_secret.zeroize();
         self.ui.suggested_master = None;
         self.ui.master_strength = None;
         self.connection.key_path.zeroize();
@@ -894,14 +1068,11 @@ impl App {
     }
 
     fn cancel_passive_read(&mut self) {
-        if self.polling() {
-            self.serial += 1;
-            self.request_state = RequestState::Idle;
-        }
+        self.cancel_if(|state| *state == RequestState::Polling);
     }
 
     fn report_error(&mut self, message: impl Into<String>) {
-        self.notice = message.into();
+        self.notice = message.into().into();
         self.ui.notice_error = true;
     }
 
@@ -919,18 +1090,18 @@ impl App {
         }
         match message {
             Message::CloseRequested(id) => return self.request_close(id),
-            Message::CancelClose => {
-                self.ui.confirm_close = None;
-                self.ui.confirm_lock_close = None;
-            }
+            Message::CancelClose => self.ui.close.cancel(),
             Message::CloseWindow(lock) => {
-                if let Some(id) = self.ui.confirm_lock_close.take() {
+                if let presentation::CloseFlow::ChooseLock(id) = self.ui.close {
+                    self.ui.close = presentation::CloseFlow::Open;
                     return self.close_window(id, lock);
                 }
             }
             Message::ConfirmClose => {
-                if let Some(id) = self.ui.confirm_close.take() {
-                    return self.close_and_remember(id);
+                if let presentation::CloseFlow::ConfirmDiscard(id) = self.ui.close {
+                    // Discarding the draft still follows the lock-on-close policy.
+                    self.ui.close = presentation::CloseFlow::Open;
+                    return self.close_by_policy(id);
                 }
             }
             message @ (Message::Cloud(..)
@@ -941,14 +1112,13 @@ impl App {
             | Message::CloudVault(..)
             | Message::ConnectCloud) => return self.update_cloud(message),
             Message::Finished(serial, job, result) => return self.finish(serial, job, result),
-            Message::StatusPushed(true) => return self.status_pushed(),
-            Message::StatusPushed(false) => self.connection.subscribed = false,
+            Message::StatusEvent(endpoint, event) => return self.status_event(endpoint, event),
             Message::Tick(now) => return self.tick(now),
             Message::Lock if self.connection.running => {
                 // Invalidate older completions immediately, even if a request is in flight.
                 self.clear_vault();
                 self.notice.clear();
-                return self.request(Job::Lock, ServerCommand::Lock(true), None);
+                return self.request(Job::Lock { close: None }, ServerCommand::Lock(true), None);
             }
             Message::HideSecrets => self.hide_secrets(),
             Message::Escape => {
@@ -957,9 +1127,8 @@ impl App {
                 // Close the topmost transient panel, newest first.
                 if self.ui.shortcuts {
                     self.ui.shortcuts = false;
-                } else if self.ui.confirm_lock_close.is_some() || self.ui.confirm_close.is_some() {
-                    self.ui.confirm_lock_close = None;
-                    self.ui.confirm_close = None;
+                } else if self.ui.close.asking() {
+                    self.ui.close.cancel();
                 } else if self.delete_confirm {
                     self.delete_confirm = false;
                 } else if self.remove_attachment.is_some() {
@@ -1006,6 +1175,14 @@ impl App {
             Message::Raise(request) => {
                 let raise = iced::window::latest().and_then(iced::window::gain_focus);
                 self.ui.shortcuts = false;
+                if self.busy() {
+                    // Never replace the request in flight (its reply would be
+                    // dropped): come forward, and open the item once it finishes.
+                    if let instance::Request::Open(id) = request {
+                        self.ui.open_after_unlock = Some(id);
+                    }
+                    return raise;
+                }
                 // Locked: the password field. Search: the vault search.
                 let focus = if self.connection.session.is_none() && self.connection.running {
                     self.tab = Tab::Vault;
@@ -1245,26 +1422,36 @@ impl App {
 
     /// Ask before closing over a request in flight or unsaved edits.
     pub(super) fn request_close(&mut self, id: iced::window::Id) -> Task<Message> {
+        if matches!(self.ui.close, presentation::CloseFlow::Locking(_)) {
+            // Already locking to close this window.
+            return Task::none();
+        }
         if self.busy()
             || self.editor.as_ref().is_some_and(|draft| draft.dirty)
             || self.settings.is_dirty()
         {
-            self.ui.confirm_close = Some(id);
+            self.ui.close = presentation::CloseFlow::ConfirmDiscard(id);
             self.hide_secrets();
             iced::widget::operation::focus("keep-window-open")
-        } else if self.connection.session.is_some() {
-            use password_manager::config::CloseAction;
-            match self.conf.desktop.close_action {
-                CloseAction::Ask => {
-                    self.ui.confirm_lock_close = Some(id);
-                    self.hide_secrets();
-                    iced::widget::operation::focus("lock-and-close")
-                }
-                CloseAction::Lock => self.close_window(id, true),
-                CloseAction::KeepUnlocked => self.close_and_remember(id),
-            }
         } else {
-            self.close_and_remember(id)
+            self.close_by_policy(id)
+        }
+    }
+
+    /// Close an unlocked window as the lock-on-close setting says.
+    fn close_by_policy(&mut self, id: iced::window::Id) -> Task<Message> {
+        if self.connection.session.is_none() {
+            return self.close_and_remember(id);
+        }
+        use password_manager::config::CloseAction;
+        match self.conf.desktop.close_action {
+            CloseAction::Ask => {
+                self.ui.close = presentation::CloseFlow::ChooseLock(id);
+                self.hide_secrets();
+                iced::widget::operation::focus("lock-and-close")
+            }
+            CloseAction::Lock => self.close_window(id, true),
+            CloseAction::KeepUnlocked => self.close_and_remember(id),
         }
     }
 
@@ -1288,8 +1475,12 @@ impl App {
     /// Close after locking, or right away while keeping the vault unlocked.
     fn close_window(&mut self, id: iced::window::Id, lock: bool) -> Task<Message> {
         if lock && self.connection.running && self.connection.session.is_some() {
-            self.ui.close_after_lock = Some(id);
-            self.request(Job::Lock, ServerCommand::Lock(true), None)
+            self.ui.close = presentation::CloseFlow::Locking(id);
+            self.request(
+                Job::Lock { close: Some(id) },
+                ServerCommand::Lock(true),
+                None,
+            )
         } else {
             self.close_and_remember(id)
         }
@@ -1306,78 +1497,170 @@ impl App {
             return Task::none();
         }
         self.request_state = RequestState::Idle;
+        // Whatever finished, a lock-to-close is over: it closed the window
+        // below, failed, or was replaced by newer work.
+        if matches!(self.ui.close, presentation::CloseFlow::Locking(_)) {
+            self.ui.close = presentation::CloseFlow::Open;
+        }
         let result = Arc::try_unwrap(result).unwrap_or_else(|shared| (*shared).clone());
-        match result {
+        let task = match result {
             Ok(reply) => self.complete(job, reply),
-            Err(error) => {
-                if job == Job::SavedList {
-                    self.ui.saved_item = None;
-                }
-                // A follow-up chosen for this request must not run on a later, unrelated one.
-                if job == Job::Lock {
-                    self.ui.close_after_lock = None;
-                }
-                if job == Job::Stop {
-                    self.ui.restart_after_stop = false;
-                }
-                if job == Job::Bulk
-                    && let Some(bulk) = self.ui.bulk.take()
-                {
-                    let done = bulk.total - bulk.queue.len() - 1;
-                    self.report_error(format!(
-                        "Stopped after {done} of {} items: {}",
-                        bulk.total, error.message
-                    ));
-                    return self.load_items();
-                }
-                let at_field = matches!(job, Job::Create | Job::Unlock);
-                if at_field {
-                    self.connection.creation = None;
-                    // Shown beside the password field as well as in the status bar.
-                    self.ui.unlock_error = Some(error.message.clone());
-                }
-                self.report_error(error.message);
-                if at_field {
-                    return iced::widget::operation::focus("master-password");
-                }
-                if matches!(job, Job::Workflow(_)) {
-                    self.stop_tool_watches();
-                }
-                if job == Job::Workflow(workflows::Action::NewVault) {
-                    self.connection.creation = None;
-                }
-                if let Some(id) = error.uncertain_operation {
-                    self.recovery = Recovery::AwaitingOutcome(id);
+            Err(error) => self.fail(job, error),
+        };
+        let pushed = self.apply_deferred_status();
+        Task::batch([task, pushed, self.open_requested_item()])
+    }
 
-                    self.notice.push_str(
-                        " The change may have completed. Check its outcome before making \
-                         another change.",
-                    );
-                    self.editor = Editor::Closed;
-                    self.hide_secrets();
-                }
-                if matches!(job, Job::Connect | Job::Attach | Job::Status) {
-                    self.connection.running = false;
-                    self.clear_vault();
-                }
-                if job == Job::DiscoverVaults && self.connection.connect_after_discovery {
-                    self.connection.connect_after_discovery = false;
-                    return self.connect();
-                }
-                Task::none()
+    /// Apply a request that failed before the server answered it.
+    fn fail(&mut self, job: Job, error: Failure) -> Task<Message> {
+        if job == Job::Bulk
+            && let Some(bulk) = self.ui.bulk.take()
+        {
+            let done = bulk.total - bulk.queue.len() - 1;
+            self.report_error(format!(
+                "Stopped after {done} of {} items: {}",
+                bulk.total, error.message
+            ));
+            return self.load_items();
+        }
+        let at_field = matches!(job, Job::Create | Job::Unlock);
+        if at_field {
+            self.connection.creation = None;
+            // Shown beside the password field as well as in the status bar.
+            self.ui.unlock_error = Some(error.message.clone());
+        }
+        self.report_error(error.message);
+        if at_field {
+            return iced::widget::operation::focus("master-password");
+        }
+        if matches!(job, Job::Workflow(_)) {
+            self.stop_tool_watches();
+        }
+        if job == Job::Workflow(workflows::Action::NewVault) {
+            self.connection.creation = None;
+        }
+        if let Some(id) = error.uncertain_operation {
+            self.recovery = Recovery::AwaitingOutcome(id);
+
+            self.notice.push_str(
+                " The change may have completed. Check its outcome before making \
+                 another change.",
+            );
+            self.editor = Editor::Closed;
+            self.hide_secrets();
+        }
+        if matches!(job, Job::Connect | Job::Attach | Job::Status) {
+            self.service_stopped();
+            self.clear_vault();
+        }
+        if job == (Job::DiscoverVaults { then_connect: true }) {
+            return self.connect();
+        }
+        Task::none()
+    }
+
+    /// Open an item asked for while another request ran (`pm gui --open`
+    /// or the extension), once the vault is unlocked, listed and idle.
+    fn open_requested_item(&mut self) -> Task<Message> {
+        if self.busy() || self.connection.session.is_none() || self.items_revision.is_none() {
+            return Task::none();
+        }
+        let Some(id) = self.ui.open_after_unlock.take() else {
+            return Task::none();
+        };
+        self.tab = Tab::Vault;
+        self.navigate(Navigate::Select(id))
+    }
+
+    /// The service is no longer reachable: forget its status feed, so
+    /// records still queued from its subscription are ignored.
+    fn service_stopped(&mut self) {
+        self.connection.running = false;
+        self.connection.endpoint += 1;
+        self.connection.feed = connection::StatusFeed::Polling;
+    }
+
+    /// Apply pushed status the way a status reply is applied. Heartbeats
+    /// that repeat the applied status do nothing. During a user operation the
+    /// latest record waits until it finishes, except that a lock or another
+    /// session clears the vault view at once.
+    fn status_event(&mut self, endpoint: u64, event: backend::StatusEvent) -> Task<Message> {
+        if endpoint != self.connection.endpoint || !self.connection.running {
+            return Task::none();
+        }
+        let reply = match event {
+            backend::StatusEvent::Ended => {
+                self.connection.feed = connection::StatusFeed::Polling;
+                return Task::none();
             }
+            // The record arrived but could not be completed locally (the
+            // vault folder or operation journal was unreadable): ask instead.
+            backend::StatusEvent::Refresh => {
+                self.connection.feed.subscribe();
+                if self.busy() || self.polling() {
+                    return Task::none();
+                }
+                return self.status();
+            }
+            backend::StatusEvent::Record(reply) => reply,
+        };
+        self.connection.feed.subscribe();
+        let record = connection::StatusRecord::of(&reply);
+        if record.is_some() && record == self.connection.status_record {
+            // Nothing changed since the status on screen.
+            self.connection.last_status = Instant::now();
+            return Task::none();
+        }
+        if self.busy() {
+            self.invalidate_session(&reply);
+            self.connection.feed.defer(reply);
+            return Task::none();
+        }
+        // The pushed record is newer than a status or watch read in flight.
+        self.cancel_passive_read();
+        self.connection.last_status = Instant::now();
+        self.complete(Job::Status, *reply)
+    }
+
+    /// Clear the vault view at once when pushed status shows the session on
+    /// screen ended, unless the request in flight itself changes the session.
+    fn invalidate_session(&mut self, reply: &Reply) {
+        let Reply::Server { response, .. } = reply else {
+            return;
+        };
+        let ResponsePayload::Status(status) = &response.payload else {
+            return;
+        };
+        let next = if status.locked {
+            None
+        } else {
+            response.session_id.as_ref()
+        };
+        let replacing = matches!(
+            &self.request_state,
+            RequestState::Busy { job, .. } if job.changes_session()
+        );
+        if self.connection.session.is_some()
+            && self.connection.session.as_ref() != next
+            && !replacing
+        {
+            self.clear_vault();
         }
     }
 
-    /// A pushed status record refreshes now, or after the request in flight.
-    fn status_pushed(&mut self) -> Task<Message> {
-        self.connection.subscribed = true;
-        if self.connection.running && !self.busy() && !self.polling() {
-            return self.status();
+    /// Apply a record pushed during the request that just finished, unless
+    /// newer work is running; a status read started since supersedes it.
+    fn apply_deferred_status(&mut self) -> Task<Message> {
+        if self.busy() || self.polling() || !self.connection.running {
+            return Task::none();
         }
-        // Refresh once the current request finishes (next tick).
-        self.connection.status_stale = true;
-        Task::none()
+        match self.connection.feed.take_deferred() {
+            Some(reply) => {
+                self.connection.last_status = Instant::now();
+                self.complete(Job::Status, *reply)
+            }
+            None => Task::none(),
+        }
     }
 
     /// Expire timed values, poll watches, and check server status.
@@ -1396,7 +1679,7 @@ impl App {
         if self.generation.value.expire(now) {
             self.generation.stats.clear();
             self.ui.transfer_generated = false;
-            if self.notice.starts_with("New secret ready.") {
+            if self.notice.kind() == NoticeKind::GeneratedReady {
                 self.notice = "Generated secret cleared after 60 seconds. Generate \
                                another when you need it."
                     .into();
@@ -1405,21 +1688,27 @@ impl App {
         // Allow timer jitter so an idle tick at the poll cadence is not skipped.
         // The status check runs first so a fast watch can never starve it.
         let interval = self.status_interval();
+        if self.connection.feed.deferred() {
+            let task = self.apply_deferred_status();
+            if !self.connection.feed.deferred() {
+                return task;
+            }
+        }
         if self.connection.running
             && !self.busy()
             && !self.polling()
-            && (self.connection.status_stale
-                || now.duration_since(self.connection.last_status)
-                    >= interval - Duration::from_millis(250))
+            && now.duration_since(self.connection.last_status)
+                >= interval - Duration::from_millis(250)
         {
             return self.status();
         }
         // Watches need a current session. A live status subscription keeps it
         // current (changes arrive as pushes); otherwise require a recent poll.
-        let status_current = if self.connection.subscribed {
-            !self.connection.status_stale
-        } else {
-            now.saturating_duration_since(self.connection.last_status) < Duration::from_secs(2)
+        let status_current = match &self.connection.feed {
+            connection::StatusFeed::Pushed { deferred } => deferred.is_none(),
+            connection::StatusFeed::Polling => {
+                now.saturating_duration_since(self.connection.last_status) < Duration::from_secs(2)
+            }
         };
         if !self.busy() && !self.polling() && status_current {
             return self.poll_tool_watches(now);
@@ -1524,12 +1813,13 @@ impl App {
         if job != Job::Status {
             self.ui.notice_error = false;
         }
-        let reply = match reply {
+        let (reply, saved) = match reply {
             Reply::Created { reply, names } => {
                 self.names = names;
-                *reply
+                (*reply, None)
             }
-            reply => reply,
+            Reply::Saved { reply, saved } => (*reply, Some(saved)),
+            reply => (reply, None),
         };
         let Reply::Server {
             response,
@@ -1572,8 +1862,7 @@ impl App {
                 Reply::Vaults { vaults, names } => {
                     self.names = names;
                     self.apply_vaults(vaults);
-                    if self.connection.connect_after_discovery {
-                        self.connection.connect_after_discovery = false;
+                    if job == (Job::DiscoverVaults { then_connect: true }) {
                         return self.connect();
                     }
                 }
@@ -1585,7 +1874,9 @@ impl App {
                 }
                 Reply::Configuration(conf) => {
                     self.apply_configuration(conf);
-                    if job != Job::ReloadSettings && self.notice == "Settings reloaded." {
+                    if job != Job::ReloadSettings
+                        && self.notice.kind() == NoticeKind::SettingsReloaded
+                    {
                         self.notice.clear();
                     }
                     if let Job::Reload(then) = job {
@@ -1596,8 +1887,10 @@ impl App {
                     let seconds = self.conf.clipboard.timeout;
                     self.notice = if job == Job::UsernameCopied {
                         format!("Username copied. The clipboard clears in {seconds} seconds.")
+                            .into()
                     } else {
                         format!("Password copied. The clipboard clears in {seconds} seconds.")
+                            .into()
                     };
                 }
                 Reply::Names(names) => {
@@ -1625,7 +1918,7 @@ impl App {
                         return self.attachment_picked(id, save, path);
                     }
                 }
-                Reply::Local(message) if job == Job::Local => self.notice = message,
+                Reply::Local(message) if job == Job::Local => self.notice = message.into(),
                 Reply::Local(message) => self.workspace.receive(ResponsePayload::Message(message)),
                 _ => {}
             }
@@ -1662,9 +1955,6 @@ impl App {
             self.hide_secrets();
         }
         if response.code != ResponseCode::Success as i32 && !incomplete_audit {
-            if job == Job::SavedList {
-                self.ui.saved_item = None;
-            }
             if matches!(
                 job,
                 Job::Create | Job::Unlock | Job::Workflow(workflows::Action::NewVault)
@@ -1693,13 +1983,16 @@ impl App {
                 }
             }
             if matches!(job, Job::Connect | Job::Attach | Job::Status) {
-                self.connection.running = false;
+                self.service_stopped();
                 self.clear_vault();
                 return Task::none();
             }
             return self.status();
         }
         if matches!(job, Job::Connect | Job::Attach | Job::Status) {
+            // This status is newer than any record pushed while it ran.
+            self.connection.feed.take_deferred();
+            let record = connection::StatusRecord::new(&response, &vaults, &pending);
             let known: Vec<String> = self
                 .ui
                 .passkey_requests
@@ -1707,6 +2000,7 @@ impl App {
                 .map(|r| r.id.clone())
                 .collect();
             let task = self.complete_status(job, response, vaults);
+            self.connection.status_record = record;
             // A new passkey request waits for this window: ask the desktop
             // to draw attention to it without stealing focus.
             if self
@@ -1727,12 +2021,7 @@ impl App {
             return task;
         }
         // A lock or another client switching vaults invalidates every selection.
-        if !matches!(
-            job,
-            Job::Unlock | Job::Lock | Job::Create | Job::Stop | Job::Reconcile
-        ) && !matches!(job, Job::Workflow(action) if action.changes_vault())
-            && self.connection.session != response.session_id
-        {
+        if !job.changes_session() && self.connection.session != response.session_id {
             self.clear_vault();
             self.notice =
                 "The vault session changed. Unlock or reopen the vault to continue.".into();
@@ -1789,7 +2078,7 @@ impl App {
                 | Job::Bulk),
                 payload,
             ) => {
-                return self.complete_item(job, payload, incremental, changed_id);
+                return self.complete_item(job, payload, incremental, changed_id, saved);
             }
             (Job::Reconcile, ResponsePayload::Operation(receipt)) => {
                 match receipt.state {
@@ -1822,25 +2111,24 @@ impl App {
             }
             (Job::SshDecision, _) => return self.status(),
             (Job::PasskeyDecision | Job::PasskeyPin, ResponsePayload::Message(message)) => {
-                self.notice = message;
+                self.notice = message.into();
                 return self.status();
             }
-            (Job::Stop, _) => {
+            (Job::Stop { restart }, _) => {
                 self.clear_vault();
-                self.connection.running = false;
+                self.service_stopped();
                 self.ui.restart_needed = false;
-                if std::mem::take(&mut self.ui.restart_after_stop) {
+                if restart {
                     self.notice = "Restarting the local service…".into();
                     return self.connect();
                 }
                 self.notice = "Server stopped.".into();
             }
-            (Job::Lock, _) if self.ui.close_after_lock.is_some() => {
+            (Job::Lock { close: Some(id) }, _) => {
                 self.clear_vault();
-                let id = self.ui.close_after_lock.take().expect("checked above");
                 return self.close_and_remember(id);
             }
-            (Job::Create | Job::Unlock | Job::Lock, payload) => {
+            (Job::Create | Job::Unlock | Job::Lock { .. }, payload) => {
                 self.ui.unlock_error = None;
                 let known = if job == Job::Unlock {
                     self.connection
@@ -1891,7 +2179,7 @@ impl App {
                         "Vault created. Select it and unlock to continue.".into()
                     }
                 } else {
-                    String::new()
+                    String::new().into()
                 };
                 return self.status();
             }
@@ -1903,10 +2191,16 @@ impl App {
         Task::none()
     }
 
-    fn view(&self) -> Element<'_, Message> {
-        // The tray mirrors the state each frame shows (a cheap atomic store).
+    /// Iced's update: apply `message`, then tell the tray about the
+    /// connection and lock state it may have changed.
+    fn update_and_publish(&mut self, message: Message) -> Task<Message> {
+        let task = self.update(message);
         #[cfg(target_os = "linux")]
         tray::set_state(self.connection.running, self.connection.session.is_some());
+        task
+    }
+
+    fn view(&self) -> Element<'_, Message> {
         view::view(self)
     }
 }

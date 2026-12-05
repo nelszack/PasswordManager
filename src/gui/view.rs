@@ -184,7 +184,7 @@ pub(super) fn view(app: &App) -> Element<'_, Message> {
     if app.editor.as_ref().is_some_and(|draft| draft.dirty) {
         chrome = chrome.push(text("Unsaved item changes · Locking discards this draft.").size(13));
     }
-    if app.ui.confirm_close.is_some() {
+    if matches!(app.ui.close, presentation::CloseFlow::ConfirmDiscard(_)) {
         chrome = chrome.push(panel(
             column![
                 text("Close this window?").size(20),
@@ -205,7 +205,7 @@ pub(super) fn view(app: &App) -> Element<'_, Message> {
             .spacing(10),
         ));
     }
-    if app.ui.confirm_lock_close.is_some() {
+    if matches!(app.ui.close, presentation::CloseFlow::ChooseLock(_)) {
         chrome = chrome.push(panel(
             column![
                 text("Lock your vault before closing?").size(20),
@@ -536,20 +536,11 @@ fn shortcuts() -> Element<'static, Message> {
 
 fn feedback(app: &App) -> Element<'_, Message> {
     let progress;
-    let message = if app.busy() {
-        progress = format!(
-            "{} · {}s elapsed",
-            if app.ui.progress.is_empty() {
-                "Working…"
-            } else {
-                &app.ui.progress
-            },
-            app.ui
-                .progress_started
-                .map(|start| start.elapsed().as_secs())
-                .unwrap_or(0)
-        );
+    let message = if let RequestState::Busy { label, started, .. } = &app.request_state {
+        progress = format!("{label} · {}s elapsed", started.elapsed().as_secs());
         progress.as_str()
+    } else if app.busy() {
+        "Working…"
     } else if app.notice.is_empty() {
         "Ready"
     } else {
@@ -1356,7 +1347,11 @@ fn attachments_section<'a>(app: &'a App, item: &'a ItemDetail) -> Element<'a, Me
             !app.busy()
         )]
         .spacing(8);
-        if app.remove_attachment.as_deref() == Some(attachment.name.as_str()) {
+        if app
+            .remove_attachment
+            .as_ref()
+            .is_some_and(|removal| removal.shown_on(item, &attachment.name))
+        {
             controls = controls
                 .push(
                     action(

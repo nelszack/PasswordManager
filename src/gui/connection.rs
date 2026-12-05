@@ -3,7 +3,6 @@ use super::*;
 pub(super) struct State {
     pub(super) client: AuthenticatedClient,
     pub(super) connection_port: String,
-    pub(super) connect_after_discovery: bool,
     pub(super) running: bool,
     pub(super) session: Option<String>,
     pub(super) vaults: Vec<String>,
@@ -15,11 +14,88 @@ pub(super) struct State {
     pub(super) creating: bool,
     pub(super) select_created_vault: bool,
     pub(super) creation: Option<Creation>,
+    /// The last status check: a reply, or a pushed record.
     pub(super) last_status: Instant,
-    /// The server is pushing status changes, so polling can be rare.
-    pub(super) subscribed: bool,
-    /// A pushed change arrived while another request was running.
-    pub(super) status_stale: bool,
+    pub(super) feed: StatusFeed,
+    /// Counts endpoints and service restarts; pushed records from an older
+    /// subscription carry an older number and are ignored.
+    pub(super) endpoint: u64,
+    /// The status last applied, so repeated heartbeats are skipped.
+    pub(super) status_record: Option<StatusRecord>,
+}
+
+/// How server status reaches the window.
+pub(super) enum StatusFeed {
+    /// No push subscription: poll every `STATUS_INTERVAL`.
+    Polling,
+    /// The server pushes each change and a heartbeat; polling is only a
+    /// rare safety check. `deferred` holds the latest record pushed during
+    /// a user operation, applied once it finishes.
+    Pushed { deferred: Option<Box<Reply>> },
+}
+
+impl StatusFeed {
+    pub(super) fn subscribed(&self) -> bool {
+        matches!(self, Self::Pushed { .. })
+    }
+    pub(super) fn deferred(&self) -> bool {
+        matches!(self, Self::Pushed { deferred: Some(_) })
+    }
+    pub(super) fn subscribe(&mut self) {
+        if !self.subscribed() {
+            *self = Self::Pushed { deferred: None };
+        }
+    }
+    pub(super) fn defer(&mut self, reply: Box<Reply>) {
+        *self = Self::Pushed {
+            deferred: Some(reply),
+        };
+    }
+    pub(super) fn take_deferred(&mut self) -> Option<Box<Reply>> {
+        match self {
+            Self::Pushed { deferred } => deferred.take(),
+            Self::Polling => None,
+        }
+    }
+}
+
+/// What a status reply shows, compared to skip records that repeat it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct StatusRecord {
+    status: password_manager::protocol::ServerStatus,
+    session: Option<String>,
+    notice: Option<String>,
+    vaults: Vec<String>,
+    pending: Vec<String>,
+}
+
+impl StatusRecord {
+    pub(super) fn new(
+        response: &password_manager::protocol::ProtocolResponse,
+        vaults: &[String],
+        pending: &[String],
+    ) -> Option<Self> {
+        let ResponsePayload::Status(status) = &response.payload else {
+            return None;
+        };
+        (response.code == ResponseCode::Success as i32).then(|| Self {
+            status: status.clone(),
+            session: response.session_id.clone(),
+            notice: response.notice.clone(),
+            vaults: vaults.to_vec(),
+            pending: pending.to_vec(),
+        })
+    }
+    pub(super) fn of(reply: &Reply) -> Option<Self> {
+        match reply {
+            Reply::Server {
+                response,
+                vaults,
+                pending,
+            } => Self::new(response, vaults, pending),
+            _ => None,
+        }
+    }
 }
 
 fn parse_connection_port(value: &str) -> Result<u16, &'static str> {
@@ -33,7 +109,12 @@ fn parse_connection_port(value: &str) -> Result<u16, &'static str> {
 
 impl App {
     pub(super) fn refresh_vaults(&mut self) -> Task<Message> {
-        self.launch(Job::DiscoverVaults, backend::discover_vaults)
+        self.launch(
+            Job::DiscoverVaults {
+                then_connect: false,
+            },
+            backend::discover_vaults,
+        )
     }
 
     pub(super) fn reload_settings(&mut self) -> Task<Message> {
@@ -97,26 +178,24 @@ impl App {
         self.confirm_reset_settings = false;
         self.ui.restart_needed |= restart_required;
         self.notice = if restart_required {
-            "Settings reloaded. Restart the server to apply recovery and SSH agent settings."
+            "Settings reloaded. Restart the server to apply recovery and SSH agent settings.".into()
         } else {
-            "Settings reloaded."
-        }
-        .into();
+            Notice::tagged(NoticeKind::SettingsReloaded, "Settings reloaded.")
+        };
     }
 
     /// Invalidate the old endpoint's UI state, retaining its journal on disk.
     /// That journal is recovered when the user explicitly reconnects to it.
     pub(super) fn reset_connection(&mut self, port: u16) {
-        self.serial += 1;
+        // Replies from the old endpoint, and their follow-ups, are dropped.
+        self.cancel_if(|_| true);
         self.stop_tool_watches();
         self.clear_vault();
         self.recovery = Recovery::Clear;
 
         self.warning = None;
-        self.connection.running = false;
-        self.request_state = RequestState::Idle;
+        self.service_stopped();
         self.connection.select_created_vault = false;
-        self.connection.connect_after_discovery = false;
         self.connection.client.port = port;
         self.connection.connection_port = port.to_string();
         self.connection.last_status = Instant::now();
@@ -184,9 +263,8 @@ impl App {
             Message::BrowseKey
                 if !self.connection.creating && self.connection.session.is_none() =>
             {
-                self.serial += 1;
-                self.request_state = RequestState::Busy;
-                return file_picker::pick_key_file(self.serial);
+                let serial = self.begin_local(Job::PickKey);
+                return file_picker::pick_key_file(serial);
             }
             Message::Creating(creating) => {
                 self.connection.creating = creating;
@@ -308,16 +386,11 @@ impl App {
                 });
                 return self.request(Job::Create, ServerCommand::New(key), None);
             }
-            Message::Restart if self.recovery.id().is_none() => {
-                self.ui.confirm_stop = false;
-                self.ui.restart_after_stop = true;
-                self.clear_vault();
-                return self.request(Job::Stop, ServerCommand::Kill, None);
-            }
-            Message::Stop if self.recovery.id().is_none() => {
+            message @ (Message::Restart | Message::Stop) if self.recovery.id().is_none() => {
                 self.ui.confirm_stop = false;
                 self.clear_vault();
-                return self.request(Job::Stop, ServerCommand::Kill, None);
+                let restart = matches!(message, Message::Restart);
+                return self.request(Job::Stop { restart }, ServerCommand::Kill, None);
             }
             _ => {}
         }
@@ -497,7 +570,6 @@ mod tests {
             revision: 1,
         });
         app.connection.select_created_vault = true;
-        app.connection.connect_after_discovery = true;
         app.request_state = RequestState::Polling;
         let serial = app.serial;
         // Merely construct the Task. Do not execute an actual server request.
@@ -517,7 +589,6 @@ mod tests {
         assert!(app.workspace.otp.watch.is_none());
         assert!(app.workspace.duo.watch.is_none());
         assert!(!app.connection.select_created_vault);
-        assert!(!app.connection.connect_after_discovery);
 
         let mut response = password_manager::protocol::RpcResponse::success(
             ResponsePayload::Status(password_manager::protocol::ServerStatus::new(false, None)),

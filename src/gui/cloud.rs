@@ -11,7 +11,7 @@ pub(super) struct State {
 impl App {
     pub(super) fn update_cloud(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Cloud(action) => {
+            Message::Cloud(action) if !self.busy() => {
                 let job = if matches!(action, password_manager::cloud::Action::List) {
                     Job::CloudList
                 } else if matches!(action, password_manager::cloud::Action::Conflicts) {
@@ -77,7 +77,7 @@ impl App {
             }
             Message::CloudToken(token) => self.cloud.token = token,
             Message::CloudVault(id) => self.cloud.vault = Some(id),
-            Message::ConnectCloud => {
+            Message::ConnectCloud if !self.busy() => {
                 let token = std::mem::take(&mut self.cloud.token);
                 let url = self.settings.sync_server.trim().to_owned();
                 return self.launch(Job::CloudConnect, move || {
@@ -96,7 +96,8 @@ impl App {
             (Job::CloudList, ResponsePayload::CloudVaults(vaults)) => {
                 self.cloud.vaults = vaults.into_iter().map(|v| v.id).collect();
                 self.cloud.vault = self.cloud.vaults.first().cloned();
-                self.notice = format!("{} cloud vault(s) available", self.cloud.vaults.len());
+                self.notice =
+                    format!("{} cloud vault(s) available", self.cloud.vaults.len()).into();
             }
             (Job::CloudConflicts, ResponsePayload::CloudConflicts(review)) => {
                 self.notice = if review.items.is_empty() {
@@ -109,16 +110,15 @@ impl App {
                 self.cloud.review = Some(review);
             }
             (Job::CloudResolve, ResponsePayload::Message(message)) => {
-                self.notice = message;
+                self.notice = message.into();
                 self.workspace.clear_vault();
                 self.item = None;
                 self.editor = Editor::Closed;
                 self.ui.undo_trash = None;
-                self.ui.saved_item = None;
                 return self.load_items();
             }
             (Job::Cloud, ResponsePayload::Message(message)) => {
-                self.notice = message;
+                self.notice = message.into();
                 return self.refresh_vaults();
             }
 

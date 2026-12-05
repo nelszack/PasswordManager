@@ -80,9 +80,8 @@ impl App {
             Message::AddAttachment if self.writes_allowed() && self.editor.is_none() => {
                 if let Some(item) = &self.item {
                     let id = item.id;
-                    self.serial += 1;
-                    self.request_state = RequestState::Busy;
-                    return file_picker::pick_attachment(self.serial, id, None);
+                    let serial = self.begin_local(Job::PickAttachment { id, save: None });
+                    return file_picker::pick_attachment(serial, id, None);
                 }
             }
             Message::SaveAttachment(index) if self.editor.is_none() => {
@@ -90,22 +89,28 @@ impl App {
                     && let Some(attachment) = item.attachments.get(index)
                 {
                     let (id, name) = (item.id, attachment.name.clone());
-                    self.serial += 1;
-                    self.request_state = RequestState::Busy;
-                    return file_picker::pick_attachment(self.serial, id, Some((index, name)));
+                    let serial = self.begin_local(Job::PickAttachment {
+                        id,
+                        save: Some(index),
+                    });
+                    return file_picker::pick_attachment(serial, id, Some((index, name)));
                 }
             }
             Message::RemoveAttachment(index) if self.writes_allowed() => {
-                self.remove_attachment = self
-                    .item
-                    .as_ref()
-                    .and_then(|item| item.attachments.get(index))
-                    .map(|a| a.name.clone());
+                self.remove_attachment = self.item.as_ref().and_then(|item| {
+                    item.attachments.get(index).map(|a| AttachmentRemoval {
+                        id: item.id,
+                        revision: item.revision,
+                        name: a.name.clone(),
+                    })
+                });
             }
             Message::CancelRemoveAttachment => self.remove_attachment = None,
             Message::ConfirmRemoveAttachment if self.writes_allowed() => {
-                if let (Some(name), Some(item)) = (self.remove_attachment.take(), &self.item) {
-                    let (id, revision) = (item.id, item.revision);
+                if let (Some(removal), Some(item)) = (self.remove_attachment.take(), &self.item)
+                    && removal.shown_on(item, &removal.name)
+                {
+                    let AttachmentRemoval { id, revision, name } = removal;
                     return self.request(
                         Job::Attachment(id),
                         ServerCommand::Attachment(AttachmentCommand::Remove {
@@ -283,6 +288,7 @@ impl App {
         payload: ResponsePayload,
         incremental: bool,
         changed_id: Option<usize>,
+        saved: Option<presentation::SavedItem>,
     ) -> Task<Message> {
         match (job, payload) {
             (Job::UsernameValue, ResponsePayload::Item(item)) => {
@@ -322,7 +328,7 @@ impl App {
                 }
             }
             (Job::SavedList, ResponsePayload::ItemPage(page)) => {
-                let selected = self.ui.saved_item.take().and_then(|saved| {
+                let selected = saved.and_then(|saved| {
                     let mut matches = page.items.iter().filter(|item| {
                         !saved.previous_ids.contains(&item.id)
                             && item.name == saved.name
@@ -391,13 +397,13 @@ impl App {
                     self.notice.clear();
                 }
             }
-            (Job::FieldCopy, ResponsePayload::Message(message)) => self.notice = message,
+            (Job::FieldCopy, ResponsePayload::Message(message)) => self.notice = message.into(),
             (Job::Reveal, ResponsePayload::Item(item)) => {
                 self.item = Some(item);
                 self.reveal_until = Some(Instant::now() + Duration::from_secs(15));
             }
             (Job::Attachment(id), ResponsePayload::Message(message)) => {
-                self.notice = message;
+                self.notice = message.into();
                 return self.refresh_item(id, ItemIntent::View, incremental);
             }
             (Job::Attachment(id), _) => {
@@ -421,7 +427,7 @@ impl App {
             (Job::Save, _) => {
                 self.ui.editor_show_secret = false;
                 let id = self.editor.as_ref().and_then(|draft| draft.id);
-                self.ui.saved_item = self.editor.as_ref().filter(|_| id.is_none()).map(|draft| {
+                let saved = self.editor.as_ref().filter(|_| id.is_none()).map(|draft| {
                     presentation::SavedItem {
                         name: draft.name.clone(),
                         kind: draft.kind,
@@ -435,13 +441,10 @@ impl App {
                 self.delete_confirm = false;
                 self.remove_attachment = None;
                 self.notice = "Item saved.".into();
-                if incremental {
-                    self.ui.saved_item = None;
-                }
                 if let Some(id) = id.or(incremental.then_some(changed_id).flatten()) {
                     return self.refresh_item(id, ItemIntent::View, incremental);
                 }
-                return self.load_items_for(Job::SavedList);
+                return self.load_saved_list(saved);
             }
             (Job::Delete, _) => {
                 if let (Some(item), Some(session)) = (&self.item, &self.connection.session) {
@@ -470,7 +473,8 @@ impl App {
                 self.notice = format!(
                     "{label} copied. The clipboard clears in {} seconds.",
                     self.conf.clipboard.timeout
-                );
+                )
+                .into();
             }
             _ => {
                 self.notice =
@@ -553,15 +557,18 @@ impl App {
             let bulk = self.ui.bulk.take().expect("checked above");
             let items = if bulk.total == 1 { "item" } else { "items" };
             self.notice = match bulk.op {
-                BulkOp::Favorite(true) => format!("Added {} {items} to favorites.", bulk.total),
-                BulkOp::Favorite(false) => {
-                    format!("Removed {} {items} from favorites.", bulk.total)
+                BulkOp::Favorite(true) => {
+                    format!("Added {} {items} to favorites.", bulk.total).into()
                 }
-                BulkOp::Tag(tag) => format!("Tagged {} {items} “{tag}”.", bulk.total),
+                BulkOp::Favorite(false) => {
+                    format!("Removed {} {items} from favorites.", bulk.total).into()
+                }
+                BulkOp::Tag(tag) => format!("Tagged {} {items} “{tag}”.", bulk.total).into(),
                 BulkOp::Trash => format!(
                     "Moved {} {items} to encrypted trash. Restore them from Tools → Deleted items.",
                     bulk.total
-                ),
+                )
+                .into(),
             };
             self.ui.selected.clear();
             self.ui.selecting = false;
@@ -597,17 +604,24 @@ impl App {
     }
 
     pub(super) fn load_items_for(&mut self, job: Job) -> Task<Message> {
-        self.request(
-            job,
-            ServerCommand::List(SearchFilter {
-                list: ListOptions {
-                    sort: SortField::Name,
-                    ..Default::default()
+        self.request(job, list_command(), None)
+    }
+
+    /// Reload the list after saving a new item; the reply carries the saved
+    /// item's description so exactly that new item can be opened.
+    fn load_saved_list(&mut self, saved: Option<presentation::SavedItem>) -> Task<Message> {
+        let envelope = self.envelope(Job::SavedList, list_command(), None);
+        let client = self.connection.client.clone();
+        self.launch(Job::SavedList, move || {
+            let reply = backend::request(&client, envelope)?;
+            Ok(match saved {
+                Some(saved) => Reply::Saved {
+                    reply: Box::new(reply),
+                    saved,
                 },
-                ..Default::default()
-            }),
-            None,
-        )
+                None => reply,
+            })
+        })
     }
 
     pub(super) fn open_item(
@@ -718,10 +732,20 @@ impl App {
             Navigate::Refresh => self.load_items(),
             Navigate::Connect(port) => {
                 self.reset_connection(port);
-                self.notice = format!("Connecting to port {port}…");
+                self.notice = format!("Connecting to port {port}…").into();
                 let client = self.connection.client.clone();
                 self.launch(Job::Attach, move || backend::attach(&client))
             }
         }
     }
+}
+
+fn list_command() -> ServerCommand {
+    ServerCommand::List(SearchFilter {
+        list: ListOptions {
+            sort: SortField::Name,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
 }

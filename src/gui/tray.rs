@@ -13,20 +13,21 @@ use zbus::{OwnedVariant as OwnedValue, Structure, Variant as Value};
 type Output = iced::futures::channel::mpsc::Sender<Message>;
 
 /// What the tray shows: 0 service stopped or unknown, 1 locked, 2 unlocked.
-static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static STATE: std::sync::LazyLock<tokio::sync::watch::Sender<u8>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
 
-/// Called by the window whenever the connection or lock state changes.
+/// Called after each window update; only a real change wakes the tray.
 pub fn set_state(running: bool, unlocked: bool) {
     let state = match (running, unlocked) {
         (false, _) => 0,
         (true, false) => 1,
         (true, true) => 2,
     };
-    STATE.store(state, std::sync::atomic::Ordering::Relaxed);
+    STATE.send_if_modified(|shown| std::mem::replace(shown, state) != state);
 }
 
 fn state() -> u8 {
-    STATE.load(std::sync::atomic::Ordering::Relaxed)
+    *STATE.borrow()
 }
 /// StatusNotifierItem `ToolTip`: icon name, pixmaps, title, description.
 type ToolTip = (String, Vec<(i32, i32, Vec<u8>)>, String, String);
@@ -58,15 +59,11 @@ async fn serve(output: Output) -> zbus::Result<zbus::Connection> {
         .await?;
     // Tray hosts cache properties; signal changes so the tooltip and menu stay current.
     let watcher = connection.clone();
+    let mut changes = STATE.subscribe();
     tokio::spawn(async move {
-        let mut shown = state();
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
-            let now = state();
-            if now == shown {
-                continue;
-            }
-            shown = now;
+        // The sender is a static, so this ends only with the process.
+        while changes.changed().await.is_ok() {
+            let now = *changes.borrow_and_update();
             if let Ok(item) = watcher
                 .object_server()
                 .interface::<_, Item>("/StatusNotifierItem")
@@ -315,5 +312,25 @@ impl Menu {
 
     fn about_to_show_group(&self, _ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
         (Vec::new(), Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_a_changed_state_wakes_the_tray() {
+        let mut changes = super::STATE.subscribe();
+        super::set_state(true, true);
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(*changes.borrow_and_update(), 2);
+        super::set_state(true, true);
+        assert!(
+            !changes.has_changed().unwrap(),
+            "an unchanged state is not sent"
+        );
+        super::set_state(true, false);
+        assert_eq!(*changes.borrow_and_update(), 1);
+        super::set_state(false, true);
+        assert_eq!(*changes.borrow_and_update(), 0);
     }
 }

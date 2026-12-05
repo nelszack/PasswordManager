@@ -634,7 +634,7 @@ fn subscribed_status_keeps_watches_running_between_safety_checks() {
     app.workspace.otp.watch = Some(WatchTarget::selected(&app).unwrap());
     app.workspace.last_watch = now - Duration::from_secs(1);
     // Pushed status is current long after the last poll.
-    app.connection.subscribed = true;
+    app.connection.feed.subscribe();
     app.connection.last_status = now - Duration::from_secs(10);
     let _ = app.update(super::super::Message::Tick(now));
     assert!(
@@ -642,13 +642,21 @@ fn subscribed_status_keeps_watches_running_between_safety_checks() {
         "the watch polls without waiting for a status refresh"
     );
     assert!(!app.busy());
-    // A stale pushed status is refreshed before any watch request.
+    // A record pushed during a user operation applies before any watch request.
     app.request_state = RequestState::Idle;
-    app.connection.status_stale = true;
+    app.connection.running = true;
+    app.connection.feed.defer(Box::new(crate::gui::tests::reply(
+        ResponsePayload::Status(password_manager::protocol::ServerStatus::new(true, None)),
+        None,
+    )));
     app.workspace.last_watch = now - Duration::from_secs(5);
+    let serial = app.serial;
     let _ = app.update(super::super::Message::Tick(now + Duration::from_secs(1)));
-    assert!(app.polling());
-    assert!(!app.connection.status_stale, "the status refresh ran first");
+    assert!(
+        !app.connection.feed.deferred(),
+        "the pushed status applied first"
+    );
+    assert_eq!(app.serial, serial, "no watch request in the same tick");
 }
 
 #[test]

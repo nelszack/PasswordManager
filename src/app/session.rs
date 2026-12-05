@@ -35,6 +35,8 @@ impl<'a> SessionClient<'a> {
         let Some(session_id) = session_id else {
             return Err("server response is missing a valid unlock session".into());
         };
+        // Current servers refuse a request whose expected session ended, so
+        // this only guards against older daemons that ignore that field.
         if self
             .session_id
             .as_ref()

@@ -72,6 +72,17 @@ impl ClipboardState {
         Ok(())
     }
 
+    /// How long to wait for the next command before cleanup is due; `None`
+    /// when nothing is pending, so the manager sleeps until a command arrives.
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        self.pending.as_ref().map(|pending| {
+            pending
+                .deadline
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(100))
+        })
+    }
+
     fn expire(&mut self, clipboard: &mut impl ClipboardAccess, now: Instant) -> Result<(), String> {
         if self
             .pending
@@ -102,14 +113,13 @@ fn manager() -> Result<&'static mpsc::Sender<ClipboardCommand>, String> {
                     let mut clipboard: Option<Clipboard> = None;
                     let mut state = ClipboardState::default();
                     loop {
-                        let wait = state
-                            .pending
-                            .as_ref()
-                            .map_or(Duration::from_secs(60), |pending| {
-                                pending.deadline.saturating_duration_since(Instant::now())
-                            })
-                            .max(Duration::from_millis(100));
-                        match receiver.recv_timeout(wait) {
+                        let command = match state.wait(Instant::now()) {
+                            Some(wait) => receiver.recv_timeout(wait),
+                            None => receiver
+                                .recv()
+                                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                        };
+                        match command {
                             Ok(ClipboardCommand::Copy(secret, timeout, reply)) => {
                                 let result = (|| {
                                     if clipboard.is_none() {
@@ -337,6 +347,25 @@ mod test {
             self.value = None;
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_manager_waits_for_cleanup_only_while_a_copy_is_pending() {
+        let start = Instant::now();
+        let mut clipboard = FakeClipboard::default();
+        let mut state = ClipboardState::default();
+        assert_eq!(state.wait(start), None, "idle: block until a command");
+        state
+            .copy(&mut clipboard, Zeroizing::new("secret".into()), 5, start)
+            .unwrap();
+        assert_eq!(state.wait(start), Some(Duration::from_secs(5)));
+        assert_eq!(
+            state.wait(start + Duration::from_secs(9)),
+            Some(Duration::from_millis(100)),
+            "an overdue cleanup retries without spinning"
+        );
+        state.clear(&mut clipboard).unwrap();
+        assert_eq!(state.wait(start), None);
     }
 
     #[test]

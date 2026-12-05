@@ -34,7 +34,7 @@ impl App {
         }
         if matches!(action, workflows::Action::Respond(..)) {
             self.notice = if let ResponsePayload::Message(message) = &payload {
-                message.clone()
+                message.clone().into()
             } else {
                 "Duo response recorded.".into()
             };
@@ -50,9 +50,9 @@ impl App {
         }
         let first_result = self.workspace.result.is_none();
         self.notice = if let Some(warning) = audit_warning {
-            format!("Audit completed with incomplete breach checks: {warning}")
+            format!("Audit completed with incomplete breach checks: {warning}").into()
         } else if let ResponsePayload::Message(message) = &payload {
-            message.clone()
+            message.clone().into()
         } else {
             if self.tab == Tab::Vault {
                 ""

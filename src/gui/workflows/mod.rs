@@ -1257,10 +1257,7 @@ pub fn absolute(value: &str) -> Result<String, String> {
 }
 impl App {
     pub(super) fn stop_tool_watches(&mut self) {
-        if self.polling() {
-            self.serial += 1;
-            self.request_state = RequestState::Idle;
-        }
+        self.cancel_passive_read();
         self.workspace.hide_secrets();
         self.workspace.reset_duo();
     }
@@ -1482,8 +1479,7 @@ impl App {
                     | Event::Toggle(_, _)
             )
         {
-            self.serial += 1;
-            self.request_state = RequestState::Idle;
+            self.cancel_passive_read();
         }
         match event {
             Event::ResultPage(page) => {
@@ -1543,7 +1539,7 @@ impl App {
                             .otp_timeout(self.conf.clipboard.timeout);
                         if let Err(error) = timeout.as_ref() {
                             self.workspace.hide_secrets();
-                            self.notice = error.clone();
+                            self.notice = error.clone().into();
                             return Task::none();
                         }
                         if self.workspace.otp.copy && timeout.unwrap().is_none() {
@@ -1613,9 +1609,8 @@ impl App {
             Event::HasOtp(has_otp) => self.workspace.search.has_otp = has_otp,
             Event::Pick(field, save) => {
                 self.workspace.prepared = None;
-                self.serial += 1;
-                self.request_state = RequestState::Busy;
-                return file_picker::pick_workflow_file(self.serial, field, save);
+                let serial = self.begin_local(Job::PickFile(field));
+                return file_picker::pick_workflow_file(serial, field, save);
             }
             Event::ClearResult => {
                 self.workspace.show_results = false;
@@ -1625,7 +1620,7 @@ impl App {
             }
             Event::NotificationFinished(delivery) => {
                 if let Some(problem) = delivery.problem() {
-                    self.notice = format!("{problem} Review Duo requests on the account.");
+                    self.notice = format!("{problem} Review Duo requests on the account.").into();
                 }
             }
             Event::Cancel => {
@@ -1806,12 +1801,8 @@ impl App {
         self.workspace.request_epoch = self.workspace.secret_epoch;
         self.workspace.last_watch = Instant::now();
         let command = std::mem::replace(&mut prepared.command, ServerCommand::Status);
-        let passive = matches!(prepared.action, Action::WatchOtp | Action::Requests);
-        let task = self.request(Job::Workflow(prepared.action), command, prepared.revision);
-        if passive {
-            self.request_state = RequestState::Polling;
-        }
-        task
+        // Watches (WatchOtp, Requests) start as passive reads; see `launch`.
+        self.request(Job::Workflow(prepared.action), command, prepared.revision)
     }
 }
 pub fn show_result() -> Task<super::Message> {
