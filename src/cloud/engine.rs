@@ -93,45 +93,85 @@ async fn current<H: SyncHost>(host: &H, expected: Option<&str>) -> Result<Snapsh
     Ok(snap)
 }
 
-/// A comparison fetch is required before declaring a conflict: independently
-/// uploaded ciphertext may already be byte-for-byte equal to the local vault.
+/// Before uploading a changed local vault too large to risk a doomed
+/// transfer: whether to try the conditional upload (`Some(true)`), or skip it
+/// and compare with the cloud copy (`Some(false)`, the cloud moved past
+/// `base`). `None` means the cloud vault this one synced with is missing.
+fn upload_first(base: Option<&str>, remote: Option<&str>) -> Option<bool> {
+    match (base, remote) {
+        (Some(_), None) => None,
+        (base, Some(remote)) => Some(base == Some(remote)),
+        (None, None) => Some(true),
+    }
+}
+
+/// A fetched cloud copy against the local file. A comparison is required
+/// before declaring a conflict: independently uploaded ciphertext may already
+/// be byte-for-byte equal to the local vault.
 #[derive(Debug, PartialEq, Eq)]
-enum SyncDecision {
-    UpToDate,
-    Upload,
-    Download,
-    Compare,
+enum Comparison {
+    Same,
     Conflict,
-    RemoteMissing,
+    Download,
 }
 
-fn sync_decision(local_changed: bool, base: Option<&str>, remote: Option<&str>) -> SyncDecision {
-    let remote_changed = remote != base;
-    if !local_changed && !remote_changed {
-        return SyncDecision::UpToDate;
-    }
-    if remote.is_some() && (remote_changed || base.is_none()) {
-        return if local_changed {
-            SyncDecision::Compare
-        } else {
-            SyncDecision::Download
-        };
-    }
-    if base.is_some() && remote.is_none() {
-        SyncDecision::RemoteMissing
-    } else {
-        SyncDecision::Upload
-    }
-}
-
-fn compare_snapshot(local_changed: bool, same_contents: bool) -> SyncDecision {
+fn compare_snapshot(local_changed: bool, same_contents: bool) -> Comparison {
     if same_contents {
-        SyncDecision::UpToDate
+        Comparison::Same
     } else if local_changed {
-        SyncDecision::Conflict
+        Comparison::Conflict
     } else {
-        SyncDecision::Download
+        Comparison::Download
     }
+}
+
+/// Identity and size of a local file, to notice changes without reading it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl FileStamp {
+    pub(crate) fn of(path: &Path) -> std::io::Result<Self> {
+        let metadata = std::fs::metadata(path)?;
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                metadata.ino()
+            },
+        })
+    }
+}
+
+/// A successful sync and the local state it leaves synchronized, so a caller
+/// watching for local changes can treat exactly that state as processed.
+#[derive(Debug)]
+pub(crate) struct Synced {
+    pub message: String,
+    /// The checkpoint on disk after the sync.
+    pub binding: Binding,
+    pub local: Local,
+}
+
+/// What a successful sync did to the local vault file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Local {
+    /// Still the file the sync read; any later edit is not synchronized.
+    Unchanged,
+    /// Replaced by the cloud copy: the vault revision and file right after
+    /// the replacement (`file` is `None` if it could not be inspected).
+    Replaced {
+        revision: u64,
+        file: Option<FileStamp>,
+    },
 }
 
 /// Fails if the vault file or its checkpoint changed since `snapshot`.
@@ -176,6 +216,7 @@ impl From<&str> for SyncError {
 }
 
 const REMOTE_MISSING: &str = "Cloud vault is missing; local vault preserved";
+const UP_TO_DATE: &str = "Vault is up to date";
 const CONFLICT: &str = "Sync conflict: local and cloud vaults both changed. Both copies are \
                         preserved; review the conflicts before synchronizing again.";
 
@@ -186,6 +227,7 @@ pub(crate) async fn sync<H: SyncHost>(
 ) -> Result<String, String> {
     sync_checked(host, expected, bind)
         .await
+        .map(|synced| synced.message)
         .map_err(|error| error.message)
 }
 
@@ -196,7 +238,7 @@ pub(crate) async fn sync_checked<H: SyncHost>(
     host: &H,
     expected: Option<&str>,
     bind: Bind,
-) -> Result<String, SyncError> {
+) -> Result<Synced, SyncError> {
     let mut snap = current(host, expected).await?;
     let client = host.client().await?;
     let mut state = match snap.state.clone() {
@@ -221,6 +263,11 @@ pub(crate) async fn sync_checked<H: SyncHost>(
     }
     let local_digest = digest(&snap.bytes);
     let local_changed = state.digest.as_deref() != Some(&local_digest);
+    let in_place = |message: &str, binding: &Binding| Synced {
+        message: message.to_owned(),
+        binding: binding.clone(),
+        local: Local::Unchanged,
+    };
     let stuck = |remote: Option<&str>, message: String| SyncError {
         message,
         stuck: Some(Stuck {
@@ -232,10 +279,8 @@ pub(crate) async fn sync_checked<H: SyncHost>(
         // Large bodies check the version first instead of risking a doomed transfer.
         let attempt = if snap.bytes.len() > DIRECT_UPLOAD_BYTES {
             let remote = client.head(&snap.id).await?.map(|remote| remote.version);
-            match sync_decision(true, state.version.as_deref(), remote.as_deref()) {
-                SyncDecision::RemoteMissing => return Err(stuck(None, REMOTE_MISSING.into())),
-                decision => decision == SyncDecision::Upload,
-            }
+            upload_first(state.version.as_deref(), remote.as_deref())
+                .ok_or_else(|| stuck(None, REMOTE_MISSING.into()))?
         } else {
             true
         };
@@ -253,7 +298,7 @@ pub(crate) async fn sync_checked<H: SyncHost>(
                     state.version = Some(version);
                     state.digest = Some(local_digest.clone());
                     save_binding(&snap.path, &state)?;
-                    return Ok("Uploaded encrypted vault changes".into());
+                    return Ok(in_place("Uploaded encrypted vault changes", &state));
                 }
                 // The cloud changed or vanished: compare before declaring a conflict.
                 Uploaded::Stale => {}
@@ -264,9 +309,9 @@ pub(crate) async fn sync_checked<H: SyncHost>(
         client.fetch(&snap.id, state.version.as_deref()).await?
     };
     let (version, bytes) = match fetched {
-        Fetched::NotModified => return Ok("Vault is up to date".into()),
+        Fetched::NotModified => return Ok(in_place(UP_TO_DATE, &state)),
         Fetched::Missing if state.version.is_none() && !local_changed => {
-            return Ok("Vault is up to date".into());
+            return Ok(in_place(UP_TO_DATE, &state));
         }
         Fetched::Missing => return Err(stuck(None, REMOTE_MISSING.into())),
         Fetched::Snapshot { version, bytes } => (version, bytes),
@@ -275,14 +320,14 @@ pub(crate) async fn sync_checked<H: SyncHost>(
     // uploaded ciphertext may already be byte-for-byte equal to the local vault.
     let remote_digest = digest(&bytes);
     match compare_snapshot(local_changed, remote_digest == local_digest) {
-        SyncDecision::UpToDate => {
+        Comparison::Same => {
             state.version = Some(version);
             state.digest = Some(local_digest.clone());
             save_binding(&snap.path, &state)?;
-            return Ok("Vault is up to date".into());
+            return Ok(in_place(UP_TO_DATE, &state));
         }
-        SyncDecision::Conflict => return Err(stuck(Some(&version), CONFLICT.into())),
-        _ => {}
+        Comparison::Conflict => return Err(stuck(Some(&version), CONFLICT.into())),
+        Comparison::Download => {}
     }
     // The version arrived with these bytes, so a concurrent upload cannot mismatch them.
     state.version = Some(version.clone());
@@ -297,7 +342,16 @@ pub(crate) async fn sync_checked<H: SyncHost>(
             return Ok(Err(error));
         }
         save_binding(&path, &state)?;
-        Ok(Ok("Downloaded and applied cloud changes".to_owned()))
+        // Read under the vault owner, so no later edit can be mistaken for it.
+        let local = Local::Replaced {
+            revision: vault.vault_revision(),
+            file: FileStamp::of(&path).ok(),
+        };
+        Ok(Ok(Synced {
+            message: "Downloaded and applied cloud changes".to_owned(),
+            binding: state,
+            local,
+        }))
     })
     .await?;
     applied.map_err(|message| stuck(Some(&version), message))
@@ -549,25 +603,19 @@ mod tests {
 
     #[test]
     fn reconciliation_preserves_both_copies_until_a_comparison_is_known() {
-        use SyncDecision::*;
-        for (local_changed, base, remote, expected) in [
-            (false, Some("a"), Some("a"), UpToDate),
-            (true, Some("a"), Some("a"), Upload),
-            (true, None, None, Upload),
-            (false, Some("a"), Some("b"), Download),
-            (true, Some("a"), Some("b"), Compare),
-            (true, None, Some("a"), Compare),
-            (true, Some("a"), None, RemoteMissing),
-            (false, Some("a"), None, RemoteMissing),
+        // A changed local vault is uploaded only onto the version it synced with.
+        for (base, remote, expected) in [
+            (Some("a"), Some("a"), Some(true)),
+            (None, None, Some(true)),
+            (Some("a"), Some("b"), Some(false)),
+            (None, Some("a"), Some(false)),
+            (Some("a"), None, None),
         ] {
-            assert_eq!(
-                sync_decision(local_changed, base, remote),
-                expected,
-                "{local_changed} {base:?} {remote:?}"
-            );
+            assert_eq!(upload_first(base, remote), expected, "{base:?} {remote:?}");
         }
-        assert_eq!(compare_snapshot(true, true), UpToDate);
-        assert_eq!(compare_snapshot(true, false), Conflict);
-        assert_eq!(compare_snapshot(false, false), Download);
+        assert_eq!(compare_snapshot(true, true), Comparison::Same);
+        assert_eq!(compare_snapshot(false, true), Comparison::Same);
+        assert_eq!(compare_snapshot(true, false), Comparison::Conflict);
+        assert_eq!(compare_snapshot(false, false), Comparison::Download);
     }
 }

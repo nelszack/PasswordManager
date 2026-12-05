@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -404,7 +404,8 @@ impl Ticket {
 pub struct MobileVault {
     state: Arc<Mutex<MobileState>>,
     /// Serializes sync-engine operations that write checkpoints or files.
-    sync: Mutex<()>,
+    /// Async, so a waiting request wakes when it is released or cancelled.
+    sync: tokio::sync::Mutex<()>,
     cancellation: Option<&'static Cancellation>,
 }
 
@@ -414,12 +415,20 @@ struct MobileState {
     /// The same locked/unlocked capability the desktop worker owns. Its
     /// session ID keeps reviews and late network replies from crossing unlocks.
     session: VaultSession,
-    touched: Instant,
-    /// Counts opened sessions, so a cancelled request locks only its own session.
-    adoptions: u64,
-    /// True only when unlocked with the original password or key file, not biometrics.
-    primary_unlock: bool,
+    /// What belongs to the open session; see [`MobileState::opened`].
+    opened: Option<Opened>,
     settings: tools::MobileSettings,
+}
+
+/// State that lives exactly as long as one unlock session. It counts only
+/// while `epoch` is the session's, so however the session ends (lock, idle
+/// timeout, or a failed change that drops its credentials) none of it
+/// carries over to a later session.
+struct Opened {
+    epoch: [u8; 16],
+    touched: Instant,
+    /// True only when unlocked with the original password or key file, not biometrics.
+    primary: bool,
     /// The last import preview's review token (see `Vault::import_contents`),
     /// so an import must follow a preview in this session.
     import_review: Option<String>,
@@ -476,13 +485,10 @@ impl MobileVault {
             state: Arc::new(Mutex::new(MobileState {
                 directory,
                 session: VaultSession::Locked,
-                touched: Instant::now(),
-                adoptions: 0,
-                primary_unlock: false,
+                opened: None,
                 settings,
-                import_review: None,
             })),
-            sync: Mutex::new(()),
+            sync: tokio::sync::Mutex::new(()),
             cancellation: None,
         })
     }
@@ -505,31 +511,37 @@ impl MobileVault {
         self.state().session_id()
     }
 
+    /// The current unlock session and whether it was opened with the
+    /// original password or key file, read together (see [`envelope`]).
+    fn session_and_primary(&self) -> (Option<String>, bool) {
+        let state = self.state();
+        (state.session_id(), state.primary_unlock())
+    }
+
     /// Held for one sync-engine operation; never while holding the vault state.
     /// A background sync can hold it for a long upload and ignores the lock
     /// signal, so a request from the app stops waiting at the lock signal or
     /// after [`SYNC_TURN_WAIT`] instead of blocking its request thread. A
     /// background sync (`patient`) waits for the turn however long it takes.
-    fn sync_turn(&self, ticket: &Ticket, patient: bool) -> Result<MutexGuard<'_, ()>, String> {
-        let deadline = (!patient).then(|| Instant::now() + SYNC_TURN_WAIT);
-        loop {
-            match self.sync.try_lock() {
-                Ok(turn) => return Ok(turn),
-                Err(TryLockError::Poisoned(poisoned)) => {
-                    self.sync.clear_poison();
-                    return Ok(poisoned.into_inner());
-                }
-                Err(TryLockError::WouldBlock) => {
-                    if ticket.cancelled() {
-                        return Err(INTERRUPTED.into());
-                    }
-                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                        return Err(SYNC_BUSY.into());
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
+    /// Request threads are never runtime threads, so both waits may block.
+    fn sync_turn(
+        &self,
+        ticket: &Ticket,
+        patient: bool,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        if patient {
+            return Ok(self.sync.blocking_lock());
         }
+        mobile_runtime()?.block_on(async {
+            tokio::select! {
+                // A free turn is taken even after the lock signal, as before.
+                biased;
+                turn = tokio::time::timeout(SYNC_TURN_WAIT, self.sync.lock()) => {
+                    turn.map_err(|_| SYNC_BUSY.to_owned())
+                }
+                () = ticket.wait() => Err(INTERRUPTED.to_owned()),
+            }
+        })
     }
 
     /// JSON is only a process-local FFI envelope. Never log requests or results.
@@ -633,7 +645,7 @@ impl MobileVault {
             ticket
         };
         let opens_session = request.opens_session();
-        let adoptions = self.state().adoptions;
+        let epoch = self.state().session.epoch();
         drop(take_outgoing());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.dispatch(request, &ticket)
@@ -647,7 +659,7 @@ impl MobileVault {
             drop(outgoing);
             // A session another request opened after the app's `lock` is not ours to end.
             let mut state = self.state();
-            if opens_session || state.adoptions == adoptions {
+            if opens_session || state.session.epoch() == epoch {
                 state.lock();
             }
             return Err(INTERRUPTED.into());
@@ -878,8 +890,24 @@ const NOT_BOUND_HINT: &str =
 impl MobileState {
     fn lock(&mut self) {
         self.session.lock();
-        self.import_review = None;
-        self.primary_unlock = false;
+        self.opened = None;
+    }
+
+    /// The open session's own state; `None` while locked.
+    fn opened(&self) -> Option<&Opened> {
+        let epoch = self.session.epoch()?;
+        self.opened.as_ref().filter(|opened| opened.epoch == epoch)
+    }
+
+    fn opened_mut(&mut self) -> Option<&mut Opened> {
+        let epoch = self.session.epoch()?;
+        self.opened.as_mut().filter(|opened| opened.epoch == epoch)
+    }
+
+    /// Whether the open session was unlocked with the original password or
+    /// key file (not biometrics).
+    fn primary_unlock(&self) -> bool {
+        self.opened().is_some_and(|opened| opened.primary)
     }
 
     fn status_json(&self, unlocked: bool) -> Value {
@@ -894,7 +922,11 @@ impl MobileState {
     /// Applies the idle timeout without counting as activity, then requires
     /// an open vault.
     fn expire_idle(&mut self) -> Result<(), String> {
-        if self.touched.elapsed() >= Duration::from_secs(self.settings.unlock_seconds) {
+        let limit = Duration::from_secs(self.settings.unlock_seconds);
+        if self
+            .opened()
+            .is_none_or(|opened| opened.touched.elapsed() >= limit)
+        {
             self.lock();
         }
         self.vault().map(|_| ())
@@ -904,7 +936,9 @@ impl MobileState {
     /// request as activity.
     fn open(&mut self) -> Result<(), String> {
         self.expire_idle()?;
-        self.touched = Instant::now();
+        if let Some(opened) = self.opened_mut() {
+            opened.touched = Instant::now();
+        }
         Ok(())
     }
 
@@ -962,9 +996,12 @@ impl MobileState {
     ) -> Result<(), VaultError> {
         self.lock();
         self.session.install(vault, key)?;
-        self.primary_unlock = primary;
-        self.adoptions += 1;
-        self.touched = Instant::now();
+        self.opened = Some(Opened {
+            epoch: self.session.epoch().ok_or(VaultError::Locked)?,
+            touched: Instant::now(),
+            primary,
+            import_review: None,
+        });
         Ok(())
     }
 
@@ -1399,7 +1436,7 @@ impl MobileState {
     }
 
     fn biometric_material(&self) -> Result<Value, String> {
-        if !self.primary_unlock {
+        if !self.primary_unlock() {
             return Err(
                 "Unlock with the original password or key file before enabling biometrics".into(),
             );
@@ -1738,16 +1775,18 @@ fn error_code(message: &str) -> &'static str {
 
 /// The reply the app reads: `data`, or `error` with its `code`. `session`
 /// names the unlock session current after the request; the app sends it
-/// back as a command's `expected_session`.
+/// back as a command's `expected_session`. `primary` is true only while that
+/// session was opened with the original password or key file (not biometrics).
 pub fn envelope(vault: Option<&MobileVault>, result: Result<Value, String>) -> Value {
-    let session = vault.and_then(MobileVault::session);
+    let (session, primary) = vault.map_or((None, false), MobileVault::session_and_primary);
     match result {
-        Ok(data) => json!({ "ok": true, "data": data, "session": session }),
+        Ok(data) => json!({ "ok": true, "data": data, "session": session, "primary": primary }),
         Err(error) => json!({
             "ok": false,
             "code": error_code(&error),
             "error": error,
             "session": session,
+            "primary": primary,
         }),
     }
 }
@@ -1915,7 +1954,7 @@ mod tests {
         let api = MobileVault::new(temp.path().into()).unwrap();
         let flag: &'static Cancellation = Box::leak(Box::new(Cancellation::new()));
         // A background sync holds the turn through a long upload.
-        let _background = api.sync.lock().unwrap();
+        let _background = api.sync.try_lock().unwrap();
         let ticket = Ticket::new(Some(flag));
         let started = Instant::now();
         std::thread::scope(|scope| {
@@ -1929,6 +1968,59 @@ mod tests {
             );
         });
         assert!(started.elapsed() < SYNC_TURN_WAIT);
+    }
+
+    #[test]
+    fn a_waiting_sync_turn_is_granted_as_soon_as_it_is_released() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let api = MobileVault::new(temp.path().into()).unwrap();
+        let ticket = Ticket::new(None);
+        for patient in [false, true] {
+            let held = api.sync.try_lock().unwrap();
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    drop(held);
+                });
+                assert!(api.sync_turn(&ticket, patient).is_ok(), "{patient}");
+            });
+            let waited = started.elapsed();
+            assert!(waited >= Duration::from_millis(40), "{patient}");
+            assert!(waited < SYNC_TURN_WAIT, "{patient}");
+        }
+    }
+
+    #[test]
+    fn per_session_state_ends_with_its_session_however_it_ends() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let api = MobileVault::new(temp.path().into()).unwrap();
+        let created = api
+            .call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
+            .unwrap();
+        {
+            let mut state = api.state();
+            assert!(state.primary_unlock());
+            state.opened_mut().unwrap().import_review = Some("review".into());
+            // As when a failed change drops the session's credentials
+            // (`VaultSession::with_unlocked`), bypassing `MobileState::lock`.
+            state.session.lock();
+            assert!(!state.primary_unlock());
+            assert!(state.opened().is_none());
+        }
+        assert_eq!(envelope(Some(&api), Ok(json!({})))["primary"], json!(false));
+        let material = {
+            api.call(&json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"}).to_string())
+                .unwrap();
+            api.call(r#"{"op":"biometric_material"}"#).unwrap()
+        };
+        api.call(&json!({"op":"biometric_unlock","vault":created["vault"],"material":material["material"]}).to_string())
+            .unwrap();
+        let state = api.state();
+        let opened = state.opened().unwrap();
+        assert!(!opened.primary && opened.import_review.is_none());
     }
 
     #[test]
@@ -2611,11 +2703,22 @@ mod tests {
             "https://example.com",
         )
         .unwrap();
+        let primary = |api: &MobileVault| envelope(Some(api), Ok(json!({})))["primary"].clone();
+        assert_eq!(
+            primary(&api),
+            json!(true),
+            "a created vault is a primary unlock"
+        );
         let material = api.call(r#"{"op":"biometric_material"}"#).unwrap();
         api.lock();
+        assert_eq!(primary(&api), json!(false), "locked");
         assert!(list(&mut api).is_err());
         api.call(&json!({"op":"biometric_unlock","vault":created["vault"],"material":material["material"]}).to_string()).unwrap();
         assert_eq!(list(&mut api).unwrap()["total"], 1);
+        let reply = envelope(Some(&api), Err("refused".into()));
+        assert!(reply["session"].is_string());
+        assert_eq!(reply["primary"], json!(false), "biometric is not primary");
+        assert_eq!(envelope(None, Ok(json!({})))["primary"], json!(false));
         // Biometric sessions cannot re-export the key or replace/delete the vault.
         for request in [
             json!({"op":"biometric_material"}),
@@ -2631,6 +2734,7 @@ mod tests {
         assert!(api.call(&json!({"op":"biometric_unlock","vault":created["vault"],"material":passkey::encode(bad)}).to_string()).is_err());
         assert!(list(&mut api).is_err());
         api.call(&json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"}).to_string()).unwrap();
+        assert_eq!(primary(&api), json!(true), "password unlock is primary");
         assert_eq!(
             api.call(r#"{"op":"login","origin":"https://evil.com","id":1}"#)
                 .unwrap_err(),
@@ -2638,13 +2742,14 @@ mod tests {
         );
         // Passive status reads never extend the idle timeout; only `touch`
         // (real use of the app) and vault requests do.
-        api.state().touched = Instant::now() - Duration::from_secs(200);
+        let idle = |api: &MobileVault| api.state().opened().unwrap().touched.elapsed();
+        api.state().opened_mut().unwrap().touched = Instant::now() - Duration::from_secs(200);
         let status = api.call(r#"{"op":"status"}"#).unwrap();
         assert_eq!(status["unlocked"], true);
-        assert!(api.state().touched.elapsed() >= Duration::from_secs(200));
+        assert!(idle(&api) >= Duration::from_secs(200));
         api.call(r#"{"op":"touch"}"#).unwrap();
-        assert!(api.state().touched.elapsed() < Duration::from_secs(5));
-        api.state().touched = Instant::now() - Duration::from_secs(301);
+        assert!(idle(&api) < Duration::from_secs(5));
+        api.state().opened_mut().unwrap().touched = Instant::now() - Duration::from_secs(301);
         assert_eq!(api.call(r#"{"op":"status"}"#).unwrap()["unlocked"], false);
         assert!(list(&mut api).is_err());
     }
