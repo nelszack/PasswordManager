@@ -6,6 +6,8 @@ const PasswordManagerBackgroundNative = {
         protocol,
         contract = require("./command_contract.js"),
         onDisconnect,
+        // Runs when the list of operations to review gains or loses an entry.
+        onUnresolvedChange = () => {},
         setTimeout,
         clearTimeout,
         crypto = globalThis.crypto,
@@ -72,12 +74,16 @@ const PasswordManagerBackgroundNative = {
         }
         function remember(pending) {
             if (!pending.operationId) return;
+            const added = !unresolved.has(pending.operationId);
             unresolved.set(pending.operationId, { operationId: pending.operationId, action: pending.action });
             persist().catch(() => {});
+            if (added) onUnresolvedChange();
         }
         function forget(operationId) {
             observedUnknown.delete(operationId);
-            if (unresolved.delete(operationId)) persist().catch(() => {});
+            if (!unresolved.delete(operationId)) return;
+            persist().catch(() => {});
+            onUnresolvedChange();
         }
         function failure(pending, message) {
             const uncertain = pending.phase === "sent" && pending.policy.mutates;
@@ -150,7 +156,11 @@ const PasswordManagerBackgroundNative = {
                 try {
                     protocol.validateResponse(response, contract.protocolVersion, pending.operationId);
                     if (response.success) contract.validateResult(pending.action, response.data);
-                    if (response.uncertain) remember(pending);
+                    // A caller that timed out was already told the outcome is
+                    // uncertain and to review it: a late answer keeps the entry
+                    // listed until that review settles it, instead of silently
+                    // removing what the person was sent to look at.
+                    if (response.uncertain || pending.callerTimedOut) remember(pending);
                     else if (pending.operationId) forget(pending.operationId);
                     pending.resolve({
                         ...response,

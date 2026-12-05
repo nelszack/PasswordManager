@@ -33,15 +33,13 @@ const native = PasswordManagerBackgroundNative.create({
     setTimeout,
     clearTimeout,
     onDisconnect: () => invalidateAll(),
+    onUnresolvedChange: () => status.operationsChanged(),
 });
 // The one way to end every pending decision: on lock, disconnect, a lost
-// session or an unavailable vault.
+// session or an unavailable vault. Each decision service keeps its decisions in
+// a background_windows.js registry and says which survive (a save in flight).
 function invalidateAll() {
-    pickers.invalidate();
-    prompts.invalidate();
-    duo.invalidate();
-    passkeys.invalidate();
-    popup.invalidate();
+    for (const service of [pickers, prompts, duo, passkeys, popup]) service.invalidate();
 }
 const pendingCredentials = PasswordManagerBackgroundPending.create({
     chrome,
@@ -59,6 +57,7 @@ const duo = PasswordManagerBackgroundDuo.create({
     refreshStatus: () => status.recent(10_000),
     crypto,
     setTimeout,
+    clearTimeout,
 });
 const pickers = PasswordManagerBackgroundPickers.create({
     chrome,
@@ -67,6 +66,7 @@ const pickers = PasswordManagerBackgroundPickers.create({
     nativeRequest: native.request,
     crypto,
     setTimeout,
+    clearTimeout,
     onLoginSelected: duo.rememberLogin,
 });
 const prompts = PasswordManagerBackgroundPrompts.create({
@@ -80,14 +80,17 @@ const prompts = PasswordManagerBackgroundPrompts.create({
     refreshStatus: () => status.refresh(),
     crypto,
     setTimeout,
+    clearTimeout,
     onLoginContext: duo.rememberLogin,
 });
 const passkeys = PasswordManagerBackgroundPasskeys.create({
     chrome,
     security: PasswordManagerSecurity,
     nativeRequest: native.request,
+    currentStatus: () => status.current(),
     crypto,
     setTimeout,
+    clearTimeout,
 });
 const popup = PasswordManagerBackgroundPopup.create({
     chrome,
@@ -109,6 +112,7 @@ const status = PasswordManagerBackgroundStatus.create({
     setInterval,
     clearInterval,
     closeIdle: native.closeIdle,
+    pendingOperations: native.unresolved,
     invalidate: invalidateAll,
     cleanupExpired: () => {
         pendingCredentials.cleanup().catch(() => {});
@@ -145,6 +149,7 @@ const router = PasswordManagerBackgroundRouter.create({
     acknowledgeUnknown: native.acknowledgeUnknown,
     startup,
     refreshStatus: status.refresh,
+    currentStatus: status.current,
     invalidateAll,
     pickers,
     prompts,
@@ -153,9 +158,9 @@ const router = PasswordManagerBackgroundRouter.create({
     passkeys,
     popup,
 });
+// A window belongs to at most one decision registry.
 chrome.windows.onRemoved.addListener(windowId => {
-    if (!duo.windowRemoved(windowId) && !prompts.windowRemoved(windowId) && !passkeys.windowRemoved(windowId))
-        pickers.windowRemoved(windowId);
+    [duo, prompts, passkeys, pickers].some(service => service.windowRemoved(windowId));
 });
 status.start();
 // Per-site generator settings were retired; every site uses pmGenerator. Remove
@@ -725,7 +730,21 @@ module.exports = PasswordManagerSecurity;
 
 },
 "background_state.js": (module, exports, require) => {
+// One classification of the worker's status record, shared by the worker
+// (badge, invalidation, Duo, passkeys) and every extension page (popup,
+// decision windows). The record keeps its version fields and `error` as data;
+// what to show and allow follows `state`:
+//   missing       no native messaging host (not installed or not reachable)
+//   incompatible  a host of another native protocol answered
+//   stopped       the host answered but the desktop service did not
+//   attention     the service runs and reports a warning (`error`); the vault
+//                 may be locked or unlocked (`locked`)
+//   locked        the service runs with the vault locked
+//   unlocked      the service runs with the vault unlocked
 var PasswordManagerBackgroundState = (() => {
+    const STATES = Object.freeze(["missing", "incompatible", "stopped", "attention", "locked", "unlocked"]);
+    const INCOMPATIBLE = "Incompatible native protocol. Update the native host and extension together.";
+
     function parseServerStatus(value) {
         if (value && typeof value === "object" && !Array.isArray(value)) {
             if (
@@ -739,49 +758,76 @@ var PasswordManagerBackgroundState = (() => {
             return {
                 locked: value.locked,
                 serverVersion: value.version,
+                // The unlocked vault can confirm a passkey request in the desktop
+                // app (master password or passkey PIN). Always false while locked.
+                passkeyVerification: value.passkey_verification === true,
                 ...(value.warning ? { error: value.warning } : {}),
             };
         }
         throw new Error("Invalid server status");
     }
 
-    function versionError(status = {}) {
-        if (
-            !Number.isSafeInteger(status.protocolVersion) ||
-            status.protocolVersion !== status.extensionProtocolVersion
-        ) {
-            return "Incompatible native protocol. Update the native host and extension together.";
-        }
-        return null;
+    // The state of a record without one. A protocol mismatch is only known where
+    // it was caught (background_status.js), which sets "incompatible" itself.
+    function classify(status = {}) {
+        if (!status?.native) return "missing";
+        if (!status.running) return "stopped";
+        if (status.error) return "attention";
+        return status.locked ? "locked" : "unlocked";
+    }
+
+    // The record with its state.
+    function withState(status) {
+        return { ...status, state: classify(status) };
+    }
+
+    // The record's state; records from older versions, or built by hand, are classified.
+    function stateOf(status) {
+        return STATES.includes(status?.state) ? status.state : classify(status || {});
+    }
+
+    // The service answers requests (with or without a warning).
+    function serving(status) {
+        return ["attention", "locked", "unlocked"].includes(stateOf(status));
+    }
+
+    // Vault actions are possible: unlocked, or unlocked with a warning.
+    function unlocked(status) {
+        const current = stateOf(status);
+        return current === "unlocked" || (current === "attention" && !status.locked);
+    }
+
+    // Locked, with or without a warning: unlocking in the desktop app is the next step.
+    function locked(status) {
+        return serving(status) && Boolean(status.locked);
     }
 
     function badge(status) {
-        if (!status?.native) {
-            return { text: "?", color: "#f59e0b", title: "Password Manager: native messaging host not installed" };
+        switch (stateOf(status)) {
+            case "missing":
+                return { text: "?", color: "#f59e0b", title: "Password Manager: native messaging host not installed" };
+            case "incompatible":
+                return { text: "!", color: "#f59e0b", title: `Password Manager: ${INCOMPATIBLE}` };
+            case "stopped":
+                return { text: "N", color: "#6b7280", title: "Password Manager: server not running" };
+            case "attention":
+                return { text: "!", color: "#f59e0b", title: `Password Manager: ${status.error}` };
+            case "locked":
+                return { text: "L", color: "#ef4444", title: "Password Manager: vault locked" };
+            default:
+                return { text: "U", color: "#22c55e", title: "Password Manager: vault unlocked" };
         }
-        if (status.versionError) {
-            return { text: "!", color: "#f59e0b", title: `Password Manager: ${status.versionError}` };
-        }
-        if (!status.running) {
-            return { text: "N", color: "#6b7280", title: "Password Manager: server not running" };
-        }
-        if (status.error) {
-            return { text: "!", color: "#f59e0b", title: `Password Manager: ${status.error}` };
-        }
-        if (status.locked) {
-            return { text: "L", color: "#ef4444", title: "Password Manager: vault locked" };
-        }
-        return { text: "U", color: "#22c55e", title: "Password Manager: vault unlocked" };
     }
 
     function equal(left, right) {
         return (
+            stateOf(left) === stateOf(right) &&
             left?.native === right?.native &&
             left?.running === right?.running &&
             left?.locked === right?.locked &&
             left?.sessionId === right?.sessionId &&
             left?.error === right?.error &&
-            left?.versionError === right?.versionError &&
+            left?.passkeyVerification === right?.passkeyVerification &&
             left?.extensionVersion === right?.extensionVersion &&
             left?.nativeVersion === right?.nativeVersion &&
             left?.protocolVersion === right?.protocolVersion &&
@@ -789,7 +835,19 @@ var PasswordManagerBackgroundState = (() => {
         );
     }
 
-    return { parseServerStatus, versionError, badge, equal };
+    return {
+        STATES,
+        INCOMPATIBLE,
+        parseServerStatus,
+        classify,
+        withState,
+        stateOf,
+        serving,
+        unlocked,
+        locked,
+        badge,
+        equal,
+    };
 })();
 
 module.exports = PasswordManagerBackgroundState;
@@ -1175,6 +1233,8 @@ const PasswordManagerBackgroundNative = {
         protocol,
         contract = require("command_contract.js"),
         onDisconnect,
+        // Runs when the list of operations to review gains or loses an entry.
+        onUnresolvedChange = () => {},
         setTimeout,
         clearTimeout,
         crypto = globalThis.crypto,
@@ -1241,12 +1301,16 @@ const PasswordManagerBackgroundNative = {
         }
         function remember(pending) {
             if (!pending.operationId) return;
+            const added = !unresolved.has(pending.operationId);
             unresolved.set(pending.operationId, { operationId: pending.operationId, action: pending.action });
             persist().catch(() => {});
+            if (added) onUnresolvedChange();
         }
         function forget(operationId) {
             observedUnknown.delete(operationId);
-            if (unresolved.delete(operationId)) persist().catch(() => {});
+            if (!unresolved.delete(operationId)) return;
+            persist().catch(() => {});
+            onUnresolvedChange();
         }
         function failure(pending, message) {
             const uncertain = pending.phase === "sent" && pending.policy.mutates;
@@ -1319,7 +1383,11 @@ const PasswordManagerBackgroundNative = {
                 try {
                     protocol.validateResponse(response, contract.protocolVersion, pending.operationId);
                     if (response.success) contract.validateResult(pending.action, response.data);
-                    if (response.uncertain) remember(pending);
+                    // A caller that timed out was already told the outcome is
+                    // uncertain and to review it: a late answer keeps the entry
+                    // listed until that review settles it, instead of silently
+                    // removing what the person was sent to look at.
+                    if (response.uncertain || pending.callerTimedOut) remember(pending);
                     else if (pending.operationId) forget(pending.operationId);
                     pending.resolve({
                         ...response,
@@ -1586,6 +1654,9 @@ const PasswordManagerBackgroundStatus = {
         clearInterval = globalThis.clearInterval,
         closeIdle = () => {},
         protocolVersion,
+        // The operations that need review (background_native.js); every status
+        // broadcast carries them so open popups list them without asking.
+        pendingOperations = () => [],
         now = Date.now,
     }) {
         const STATUS_POLL_ALARM = "status-poll";
@@ -1599,6 +1670,9 @@ const PasswordManagerBackgroundStatus = {
         let statusRefresh = null;
         let liveTimer = null;
         let subscription = null;
+        // A subscription that has delivered a record: lastStatus is current and
+        // follows every change, so nothing needs to ask the service again.
+        let live = false;
         let retryEventsAt = -Infinity;
         let pollSawRunning = false;
         // Counts pushed records, so a poll already in flight cannot replace newer pushed status.
@@ -1615,6 +1689,7 @@ const PasswordManagerBackgroundStatus = {
                     stopPolling();
                     subscription?.close();
                     subscription = null;
+                    live = false;
                     closeIdle();
                 }
             });
@@ -1643,17 +1718,20 @@ const PasswordManagerBackgroundStatus = {
                     pushes++;
                     try {
                         publishStatus(statusFrom(response));
+                        live = true;
                     } catch (_) {
+                        live = false;
                         refreshStatus();
                     }
                 },
                 onEnd: ({ received }) => {
                     subscription = null;
+                    live = false;
                     if (!received) retryEventsAt = now() + EVENTS_RETRY_MS;
                     if (!views.size) return;
                     // The server may have stopped: show that now, then poll until it returns.
                     // Only a later not-running to running change resets the retry delay.
-                    pollSawRunning = Boolean(lastStatus?.running);
+                    pollSawRunning = state.serving(lastStatus);
                     refreshStatus();
                     startPolling();
                 },
@@ -1662,14 +1740,14 @@ const PasswordManagerBackgroundStatus = {
 
         function poll() {
             refreshStatus().then(status => {
-                if (!status.running) {
+                if (!state.serving(status)) {
                     pollSawRunning = false;
                     return;
                 }
                 // A server that just started gets a fresh subscription attempt.
                 if (!pollSawRunning) retryEventsAt = -Infinity;
                 pollSawRunning = true;
-                if (!status.versionError && subscribeStatus && now() >= retryEventsAt) startLive();
+                if (subscribeStatus && now() >= retryEventsAt) startLive();
             });
         }
         chrome.runtime.onInstalled.addListener(() => {
@@ -1696,7 +1774,8 @@ const PasswordManagerBackgroundStatus = {
         chrome.alarms.onAlarm.addListener(alarm => {
             if (alarm.name === STATUS_POLL_ALARM) {
                 cleanupExpired();
-                refreshStatus();
+                // A live subscription already reports every change.
+                if (!live) refreshStatus();
             }
         });
 
@@ -1711,8 +1790,13 @@ const PasswordManagerBackgroundStatus = {
             return state.equal(left, right);
         }
 
-        function available(status) {
-            return Boolean(status?.native && status.running && !status.locked);
+        const available = status => state.unlocked(status);
+
+        function broadcast(status) {
+            chrome.runtime.sendMessage(
+                { action: "statusChanged", status: { ...status, pendingOperations: pendingOperations() } },
+                () => void chrome.runtime.lastError
+            );
         }
 
         function publishStatus(status) {
@@ -1733,7 +1817,13 @@ const PasswordManagerBackgroundStatus = {
             cachedStatus = status;
             setBadge(status);
             chrome.storage.local.set({ pmStatus: status });
-            chrome.runtime.sendMessage({ action: "statusChanged", status }, () => void chrome.runtime.lastError);
+            broadcast(status);
+        }
+
+        // The list of operations to review changed: open views hear it with the
+        // current status, as they hear a status change.
+        function operationsChanged() {
+            if (cachedStatus) broadcast(cachedStatus);
         }
 
         // A successful status response, polled or pushed.
@@ -1748,7 +1838,7 @@ const PasswordManagerBackgroundStatus = {
                 extensionProtocolVersion: protocolVersion,
                 ...state.parseServerStatus(response.data),
             };
-            return { ...status, versionError: state.versionError(status) };
+            return state.withState(status);
         }
 
         async function serverStatus() {
@@ -1765,31 +1855,31 @@ const PasswordManagerBackgroundStatus = {
                         protocolVersion: response.protocolVersion,
                         extensionProtocolVersion: protocolVersion,
                     };
-                    return { ...status, versionError: state.versionError(status) };
+                    return state.withState(status);
                 }
                 return statusFrom(response);
             } catch (error) {
                 // The host answered with another protocol version: it is installed
                 // and reachable but unusable until both sides are updated.
                 if (error.code === "protocol_mismatch") {
-                    const status = {
+                    return {
                         native: true,
                         running: false,
                         locked: false,
+                        state: "incompatible",
                         extensionVersion: version,
                         nativeVersion: error.nativeVersion,
                         protocolVersion: error.protocolVersion,
                         extensionProtocolVersion: protocolVersion,
                     };
-                    return { ...status, versionError: state.versionError(status) };
                 }
-                return {
+                return state.withState({
                     native: false,
                     running: false,
                     locked: false,
                     error: error.message,
                     extensionVersion: version,
-                };
+                });
             }
         }
 
@@ -1814,11 +1904,17 @@ const PasswordManagerBackgroundStatus = {
 
         // Reuse a recent result for frequent background checks, such as Duo page polls.
         function recentStatus(maxAgeMs) {
-            if (lastStatus && now() - lastStatusAt < maxAgeMs) return Promise.resolve(lastStatus);
+            if (lastStatus && (live || now() - lastStatusAt < maxAgeMs)) return Promise.resolve(lastStatus);
             return refreshStatus();
         }
 
-        return { refresh: refreshStatus, recent: recentStatus, start };
+        // The current status: the pushed record while a subscription is live,
+        // otherwise a fresh answer from the service.
+        function currentStatus() {
+            return live && lastStatus ? Promise.resolve(lastStatus) : refreshStatus();
+        }
+
+        return { refresh: refreshStatus, recent: recentStatus, current: currentStatus, operationsChanged, start };
     },
 };
 
@@ -1945,14 +2041,26 @@ module.exports = PasswordManagerBackgroundPending;
 // Own state per worker instance; browser services are supplied by background.js.
 const vaultItems = require("vault_items.js");
 const PasswordManagerBackgroundPickers = {
-    create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, onLoginSelected }) {
-        const pendingPickers = new Map();
-        const pickerWindows = require("background_windows.js").create({
+    create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, clearTimeout, onLoginSelected }) {
+        // Pending pickers by token; a picker ends by completing (its fill is
+        // delivered), failing to open, or being discarded, which tells the page.
+        const pickers = require("background_windows.js").create({
             chrome,
             security,
             page: "picker.html",
             setTimeout,
+            clearTimeout,
             unavailable: "Could not open secure picker",
+            onEnd: (pending, outcome, token) => {
+                if (outcome === "completed" || outcome === "failed") return;
+                chrome.tabs
+                    .sendMessage(
+                        pending.tabId,
+                        { action: "securePickerResult", token, payload: null },
+                        { documentId: pending.documentId }
+                    )
+                    .catch(() => {});
+            },
         });
         const filledLogins = new Map();
         const filledLoginLifetime = 10 * 60_000;
@@ -1997,7 +2105,7 @@ const PasswordManagerBackgroundPickers = {
             }, filledLoginLifetime);
         }
 
-        const pickerSenderAllowed = pickerWindows.owns;
+        const pickerSenderAllowed = pickers.owns;
 
         async function loadSecurePickerItems(kind, domain) {
             let items, response;
@@ -2017,7 +2125,7 @@ const PasswordManagerBackgroundPickers = {
         // discarded or replaced in the meantime is ignored.
         function startLoading(token, pending, before = Promise.resolve()) {
             Object.assign(pending, { loading: true, error: null, items: [], sessionId: null });
-            const current = () => pendingPickers.get(token) === pending && pending.expiresAt > Date.now();
+            const current = () => pickers.current(token) === pending;
             pending.load = before
                 .then(() => loadSecurePickerItems(pending.kind, pending.domain))
                 .then(
@@ -2025,7 +2133,7 @@ const PasswordManagerBackgroundPickers = {
                         if (current()) Object.assign(pending, result, { loading: false });
                     },
                     error => {
-                        if (pendingPickers.get(token) !== pending) return;
+                        if (pickers.get(token) !== pending) return;
                         pending.loading = false;
                         pending.error = error.message || "Vault items unavailable";
                     }
@@ -2033,30 +2141,18 @@ const PasswordManagerBackgroundPickers = {
             return pending.load;
         }
 
-        function discardPicker(token, closeWindow = true) {
-            const pending = pendingPickers.get(token);
-            if (!pending) return;
-            pendingPickers.delete(token);
-            chrome.tabs
-                .sendMessage(
-                    pending.tabId,
-                    { action: "securePickerResult", token, payload: null },
-                    { documentId: pending.documentId }
-                )
-                .catch(() => {});
-            if (!Number.isInteger(pending.windowId)) return;
-            pickerWindows.release(pending.windowId);
-            if (closeWindow) pickerWindows.close(pending.windowId);
+        function discardPicker(token) {
+            pickers.end(token, "discarded");
         }
 
         function invalidateSecurePickers() {
             generation++;
-            for (const token of pendingPickers.keys()) discardPicker(token);
+            pickers.invalidate();
             filledLogins.clear();
         }
 
         function requirePendingPicker(token, pending) {
-            if (pendingPickers.get(token) !== pending || pending.expiresAt <= Date.now()) {
+            if (pickers.current(token) !== pending) {
                 discardPicker(token);
                 throw new Error("Secure picker expired");
             }
@@ -2070,11 +2166,7 @@ const PasswordManagerBackgroundPickers = {
                 discardPicker(token);
                 throw new Error("Secure picker expired; the destination is unavailable");
             }
-            if (
-                pendingPickers.get(token) !== pending ||
-                pending.expiresAt <= Date.now() ||
-                security.urlOrigin(tab.url) !== pending.topOrigin
-            ) {
+            if (pickers.current(token) !== pending || security.urlOrigin(tab.url) !== pending.topOrigin) {
                 discardPicker(token);
                 throw new Error("Secure picker expired; the destination changed");
             }
@@ -2112,35 +2204,29 @@ const PasswordManagerBackgroundPickers = {
                 topOrigin,
                 crossOrigin: domain !== topOrigin,
                 expiresAt: Date.now() + 60_000,
-                windowId: null,
             };
-            pendingPickers.set(token, pending);
+            pickers.add(token, pending, { expiresAt: pending.expiresAt });
             // Load accounts while the browser opens the window rather than after.
             startLoading(token, pending);
 
             let windowId;
             try {
-                windowId = await pickerWindows.open(token, token, {
-                    isCurrent: () => pendingPickers.get(token) === pending && pending.expiresAt > Date.now(),
-                    expiresAt: pending.expiresAt,
-                    onExpire: () => discardPicker(token),
-                });
+                windowId = await pickers.show(token);
             } catch (error) {
-                pendingPickers.delete(token);
+                pickers.end(token, "failed");
                 throw error;
             }
             if (windowId === null) {
                 discardPicker(token);
                 throw new Error("Secure picker expired");
             }
-            pending.windowId = windowId;
             return { success: true, token };
         }
 
         async function completeSecurePicker(request, sender) {
             if (!pickerSenderAllowed(sender)) throw new Error("Invalid picker sender");
-            const pending = pendingPickers.get(request?.token);
-            if (!pending || pending.expiresAt <= Date.now()) {
+            const pending = pickers.current(request?.token);
+            if (!pending) {
                 discardPicker(request?.token);
                 throw new Error("Secure picker expired");
             }
@@ -2202,8 +2288,8 @@ const PasswordManagerBackgroundPickers = {
                 // Keep this guard in the continuation that releases the secret;
                 // cancellation can run between an async check and its caller.
                 requirePendingPicker(request.token, pending);
-                pendingPickers.delete(request.token);
-                pickerWindows.release(pending.windowId);
+                // The picker page closes its own window once the fill is delivered.
+                pickers.end(request.token, "completed", { closeWindow: false });
                 const key = filledLoginKey(pending);
                 if (filledLogin) {
                     // Remember only a fingerprint of the explicitly selected secret,
@@ -2236,17 +2322,11 @@ const PasswordManagerBackgroundPickers = {
 
         function data(request, sender) {
             if (!pickerSenderAllowed(sender)) return { success: false, error: "Invalid picker sender" };
-            const pending = pendingPickers.get(request.token);
-            if (
-                request.retry === true &&
-                pending &&
-                pending.expiresAt > Date.now() &&
-                !pending.loading &&
-                !pending.completing
-            ) {
+            const pending = pickers.current(request.token);
+            if (request.retry === true && pending && !pending.loading && !pending.completing) {
                 startLoading(request.token, pending, requireCurrentDestination(request.token, pending));
             }
-            return pending && pending.expiresAt > Date.now()
+            return pending
                 ? {
                       success: true,
                       kind: pending.kind,
@@ -2262,16 +2342,13 @@ const PasswordManagerBackgroundPickers = {
         // Answer once the accounts are available instead of making the picker poll.
         async function dataWhenLoaded(request, sender) {
             const response = data(request, sender);
-            const pending = pendingPickers.get(request?.token);
+            const pending = pickers.get(request?.token);
             if (!response.loading || !pending?.load) return response;
             await pending.load;
             return data({ token: request.token }, sender);
         }
-        function windowRemoved(windowId) {
-            const token = pickerWindows.release(windowId);
-            if (!token) return;
-            discardPicker(token, false);
-        }
+        // A closed picker window discards its picker (default registry behaviour).
+        const windowRemoved = pickers.windowRemoved;
 
         return {
             open: openSecurePicker,
@@ -2320,22 +2397,85 @@ function roleOf(sender, deps) {
     return PAGES[pageOf(sender, deps)]?.role || null;
 }
 
-// Each decision window shows one pending decision identified by a token. This
-// owns opening the window, the window-to-decision registry and the expiry
-// timer; services own their state.
-function create({ chrome, security, page, setTimeout, unavailable = "Could not open window" }) {
+// The decisions one page shows (pickers, save prompts, Duo, passkeys), each
+// identified by a token. This registry owns what the services share: the
+// token map, expiry, the decision's window and its expiry timer, ending a
+// decision (closing its window, clearing its timer), invalidation and the
+// browser closing a window. Each service owns its decision's contents and says
+// what ending means through `onEnd(value, outcome, token)`; `onWindowRemoved`
+// replaces the default (end with outcome "closed") when a closed window must not
+// end the decision.
+function create({
+    chrome,
+    security,
+    page,
+    setTimeout,
+    clearTimeout = globalThis.clearTimeout,
+    unavailable = "Could not open window",
+    onEnd = () => {},
+    onWindowRemoved = null,
+    now = () => Date.now(),
+}) {
     const { width, height } = PAGES[page].window;
-    const registry = new Map();
+    // token -> { value, expiresAt, windowId, timer }
+    const decisions = new Map();
+    // windowId -> token
+    const windows = new Map();
 
     function close(windowId) {
         if (Number.isInteger(windowId)) chrome.windows.remove(windowId, () => void chrome.runtime.lastError);
     }
 
-    // Resolves with the new window's ID once it is registered for `value`, or
-    // with null when isCurrent() reports that the decision ended while the
+    // Register a decision; it is current until it ends or expiresAt passes.
+    function add(token, value, { expiresAt = Infinity } = {}) {
+        decisions.set(token, { value, expiresAt, windowId: null, timer: null });
+        return value;
+    }
+
+    // The decision, whether or not it has expired (null once it ended).
+    function get(token) {
+        return decisions.get(token)?.value ?? null;
+    }
+
+    // The decision while it is current: registered and not expired.
+    function current(token) {
+        const entry = decisions.get(token);
+        return entry && entry.expiresAt > now() ? entry.value : null;
+    }
+
+    function detach(entry, closeWindow) {
+        if (!Number.isInteger(entry.windowId)) return;
+        windows.delete(entry.windowId);
+        if (closeWindow) close(entry.windowId);
+        entry.windowId = null;
+    }
+
+    // End a decision: forget it, stop its expiry timer, close its window (unless
+    // the browser already did) and tell the service. Returns the decision, or
+    // null when it had already ended.
+    function end(token, outcome, { closeWindow = true } = {}) {
+        const entry = decisions.get(token);
+        if (!entry) return null;
+        decisions.delete(token);
+        clearTimeout(entry.timer);
+        entry.timer = null;
+        detach(entry, closeWindow);
+        onEnd(entry.value, outcome, token);
+        return entry.value;
+    }
+
+    // End every decision except those `keep(value, token)` keeps (lock,
+    // disconnect, a lost session or an unavailable vault).
+    function invalidate(keep = () => false, outcome = "invalidated") {
+        for (const [token, entry] of [...decisions]) if (!keep(entry.value, token)) end(token, outcome);
+    }
+
+    // Open the decision's window. Resolves with the window's ID once it is
+    // registered, or with null when the decision ended (or expired) while the
     // browser opened it (that window is closed). Rejects when no window opened.
-    // onExpire runs at expiresAt.
-    function open(token, value, { isCurrent, expiresAt, onExpire }) {
+    // A decision with an expiry ends with outcome "expired" at expiresAt.
+    function show(token) {
+        const entry = decisions.get(token);
         return new Promise((resolve, reject) => {
             chrome.windows.create(
                 {
@@ -2351,24 +2491,36 @@ function create({ chrome, security, page, setTimeout, unavailable = "Could not o
                         reject(new Error(error || unavailable));
                         return;
                     }
-                    if (!isCurrent()) {
+                    if (!entry || decisions.get(token) !== entry || entry.expiresAt <= now()) {
                         close(window.id);
                         resolve(null);
                         return;
                     }
-                    registry.set(window.id, value);
-                    if (onExpire) setTimeout(onExpire, Math.max(0, expiresAt - Date.now()));
+                    entry.windowId = window.id;
+                    windows.set(window.id, token);
+                    if (Number.isFinite(entry.expiresAt))
+                        entry.timer = setTimeout(() => end(token, "expired"), Math.max(0, entry.expiresAt - now()));
                     resolve(window.id);
                 }
             );
         });
     }
 
-    // Stop tracking a window; returns the decision it showed, if any.
-    function release(windowId) {
-        const value = registry.get(windowId);
-        registry.delete(windowId);
-        return value;
+    // The window showing a decision, or null.
+    function windowOf(token) {
+        return decisions.get(token)?.windowId ?? null;
+    }
+
+    // The browser closed a window. Returns whether it showed one of these decisions.
+    function windowRemoved(windowId) {
+        const token = windows.get(windowId);
+        if (token === undefined) return false;
+        windows.delete(windowId);
+        const entry = decisions.get(token);
+        entry.windowId = null;
+        if (onWindowRemoved) onWindowRemoved(entry.value, token);
+        else end(token, "closed", { closeWindow: false });
+        return true;
     }
 
     // Whether a message came from this decision page (any of its windows).
@@ -2376,7 +2528,17 @@ function create({ chrome, security, page, setTimeout, unavailable = "Could not o
         return security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL(page));
     }
 
-    return { open, close, release, owns, has: windowId => registry.has(windowId) };
+    return {
+        add,
+        get,
+        current,
+        end,
+        invalidate,
+        show,
+        windowOf,
+        windowRemoved,
+        owns,
+    };
 }
 
 module.exports = { PAGES, DECISION_PAGES, pageOf, roleOf, create };
@@ -2400,18 +2562,34 @@ const PasswordManagerBackgroundPrompts = {
         refreshStatus,
         crypto,
         setTimeout,
+        clearTimeout,
         onLoginContext,
     }) {
-        const pendingCredentialPrompts = new Map();
-        const credentialPromptWindows = require("background_windows.js").create({
+        // Pending save prompts by token. A prompt ends with the action the page
+        // hears ("save", "update", "cancel", "skipped"), or "failed" when its
+        // window never opened (the page hears the error instead).
+        const prompts = require("background_windows.js").create({
             chrome,
             security,
             page: "credential_prompt.html",
             setTimeout,
+            clearTimeout,
             unavailable: "Could not open credential prompt",
+            onEnd: (pending, outcome, token) => {
+                pending.state = { phase: "closed" };
+                if (outcome === "failed") return;
+                const dismissed = outcome === "expired" || outcome === "closed";
+                notifyCredentialPrompt(token, pending, dismissed ? "cancel" : outcome);
+            },
+            // A closed window does not end a save in flight: its outcome is still
+            // reconciled and the page still hears it.
+            onWindowRemoved: (pending, token) => {
+                if (!saving(pending)) prompts.end(token, "cancel", { closeWindow: false });
+            },
         });
         let generation = 0;
-        const credentialPromptSenderAllowed = credentialPromptWindows.owns;
+        const credentialPromptSenderAllowed = prompts.owns;
+        const saving = pending => ["saving", "invalidatedSaving"].includes(pending.state.phase);
 
         function notifyCredentialPrompt(token, pending, action) {
             chrome.tabs.sendMessage(
@@ -2423,14 +2601,7 @@ const PasswordManagerBackgroundPrompts = {
         }
 
         function discardCredentialPrompt(token, action = "cancel", closeWindow = true) {
-            const pending = pendingCredentialPrompts.get(token);
-            if (!pending) return;
-            pendingCredentialPrompts.delete(token);
-            pending.state = { phase: "closed" };
-            notifyCredentialPrompt(token, pending, action);
-            if (!Number.isInteger(pending.windowId)) return;
-            credentialPromptWindows.release(pending.windowId);
-            if (closeWindow) credentialPromptWindows.close(pending.windowId);
+            prompts.end(token, action, { closeWindow });
         }
 
         // Origins where the user chose "Never for this site". Missing storage
@@ -2458,13 +2629,14 @@ const PasswordManagerBackgroundPrompts = {
             }
         }
 
+        // Saves in flight and outcomes under review survive: their result still
+        // has to reach the person. A save in flight forgets its password.
         function invalidateCredentialPrompts() {
             generation++;
-            for (const [token, pending] of pendingCredentialPrompts) {
-                if (pending.state.phase === "reviewingOutcome") continue;
+            prompts.invalidate(pending => {
                 if (pending.state.phase === "saving") pending.state = { phase: "invalidatedSaving" };
-                else if (pending.state.phase !== "invalidatedSaving") discardCredentialPrompt(token, "skipped");
-            }
+                return ["reviewingOutcome", "invalidatedSaving"].includes(pending.state.phase);
+            }, "skipped");
         }
 
         async function openCredentialPrompt(request, sender) {
@@ -2540,39 +2712,31 @@ const PasswordManagerBackgroundPrompts = {
                 searchResults: new Map(),
                 data: promptState.describe(accounts, username, domain),
                 expiresAt: Date.now() + 2 * 60_000,
-                windowId: null,
             };
-            pendingCredentialPrompts.set(token, pending);
+            prompts.add(token, pending, { expiresAt: pending.expiresAt });
 
             let windowId;
             try {
-                windowId = await credentialPromptWindows.open(token, token, {
-                    isCurrent: () => pendingCredentialPrompts.get(token) === pending && pending.expiresAt > Date.now(),
-                    expiresAt: pending.expiresAt,
-                    onExpire: () => discardCredentialPrompt(token),
-                });
+                windowId = await prompts.show(token);
             } catch (error) {
-                pendingCredentialPrompts.delete(token);
-                pending.state = { phase: "closed" };
+                prompts.end(token, "failed");
                 throw error;
             }
             if (windowId === null) {
                 discardCredentialPrompt(token, "skipped");
                 return { success: true, skipped: true };
             }
-            pending.windowId = windowId;
             return { success: true, token };
         }
 
         async function completeCredentialPrompt(request, sender) {
             if (!credentialPromptSenderAllowed(sender)) throw new Error("Invalid credential prompt sender");
-            const pending = pendingCredentialPrompts.get(request?.token);
-            if (!pending || pending.expiresAt <= Date.now()) {
+            const pending = prompts.current(request?.token);
+            if (!pending) {
                 discardCredentialPrompt(request?.token);
                 throw new Error("Credential prompt expired");
             }
-            if (["saving", "invalidatedSaving"].includes(pending.state.phase))
-                throw new Error("Credential operation is already in progress");
+            if (saving(pending)) throw new Error("Credential operation is already in progress");
             if (request.selection?.action === "cancel") {
                 discardCredentialPrompt(request.token, "cancel", false);
                 return { success: true };
@@ -2602,7 +2766,8 @@ const PasswordManagerBackgroundPrompts = {
                     throw error;
                 }
             } catch (error) {
-                if (error.uncertain && pending.windowId !== null) {
+                const shown = prompts.windowOf(request.token) !== null;
+                if (error.uncertain && shown) {
                     // An accepted operation is now an outcome review, not a secret
                     // decision. It can survive transport recovery without its password.
                     pending.state = {
@@ -2611,7 +2776,7 @@ const PasswordManagerBackgroundPrompts = {
                         operationAction: operation.action,
                         error: error.message,
                     };
-                } else if (pending.state.phase !== "saving" || pending.windowId === null) {
+                } else if (pending.state.phase !== "saving" || !shown) {
                     discardCredentialPrompt(request.token, "skipped");
                 } else {
                     pending.state = { phase: "ready", password: pending.state.password };
@@ -2625,7 +2790,7 @@ const PasswordManagerBackgroundPrompts = {
 
         async function review(request, sender) {
             if (!credentialPromptSenderAllowed(sender)) throw new Error("Invalid credential prompt sender");
-            const pending = pendingCredentialPrompts.get(request?.token);
+            const pending = prompts.get(request?.token);
             if (!pending || pending.state.phase !== "reviewingOutcome")
                 throw new Error("Credential operation is unavailable");
             const response = await reconcile(pending.state.operationId);
@@ -2645,10 +2810,8 @@ const PasswordManagerBackgroundPrompts = {
         function data(request, sender) {
             if (!credentialPromptSenderAllowed(sender))
                 return { success: false, error: "Invalid credential prompt sender" };
-            const pending = pendingCredentialPrompts.get(request.token);
-            return pending &&
-                !["invalidatedSaving", "closed"].includes(pending.state.phase) &&
-                pending.expiresAt > Date.now()
+            const pending = prompts.current(request.token);
+            return pending && !["invalidatedSaving", "closed"].includes(pending.state.phase)
                 ? {
                       success: true,
                       data: { ...pending.data, passwordLength: pending.state.password?.length || 0 },
@@ -2658,9 +2821,8 @@ const PasswordManagerBackgroundPrompts = {
         }
         function readyPrompt(request, sender) {
             if (!credentialPromptSenderAllowed(sender)) throw new Error("Invalid credential prompt sender");
-            const pending = pendingCredentialPrompts.get(request?.token);
-            if (!pending || pending.state.phase !== "ready" || pending.expiresAt <= Date.now())
-                throw new Error("Credential prompt expired");
+            const pending = prompts.current(request?.token);
+            if (!pending || pending.state.phase !== "ready") throw new Error("Credential prompt expired");
             return pending;
         }
 
@@ -2696,19 +2858,12 @@ const PasswordManagerBackgroundPrompts = {
         function reveal(request, sender) {
             if (!credentialPromptSenderAllowed(sender))
                 return { success: false, error: "Invalid credential prompt sender" };
-            const pending = pendingCredentialPrompts.get(request?.token);
-            if (!pending || pending.state.phase !== "ready" || pending.expiresAt <= Date.now())
+            const pending = prompts.current(request?.token);
+            if (!pending || pending.state.phase !== "ready")
                 return { success: false, error: "Credential prompt expired" };
             return { success: true, password: pending.state.password };
         }
-        function windowRemoved(windowId) {
-            const token = credentialPromptWindows.release(windowId);
-            if (!token) return false;
-            const pending = pendingCredentialPrompts.get(token);
-            if (pending && ["saving", "invalidatedSaving"].includes(pending.state.phase)) pending.windowId = null;
-            else discardCredentialPrompt(token, "cancel", false);
-            return true;
-        }
+        const windowRemoved = prompts.windowRemoved;
 
         return {
             review,
@@ -2767,6 +2922,8 @@ const PasswordManagerBackgroundRouter = {
         acknowledgeUnknown,
         startup = Promise.resolve(),
         refreshStatus,
+        // Status for the popup: pushed status while it is live, else a fresh answer.
+        currentStatus = refreshStatus,
         invalidateAll,
         pickers,
         prompts,
@@ -2902,7 +3059,7 @@ const PasswordManagerBackgroundRouter = {
                 return true;
             }
             if (request.action === "getStatus") {
-                refreshStatus()
+                currentStatus()
                     .then(status => sendResponse({ ...status, pendingOperations: pendingOperations() }))
                     .catch(error =>
                         sendResponse({
@@ -2992,16 +3149,24 @@ module.exports = (function () {
 },
 "background_duo.js": (module, exports, require) => {
 const vaultItems = require("vault_items.js");
+const vaultStatus = require("background_state.js");
 const PasswordManagerBackgroundDuo = {
-    create({ chrome, security, protocol, detection, nativeRequest, refreshStatus, crypto, setTimeout }) {
+    create({ chrome, security, protocol, detection, nativeRequest, refreshStatus, crypto, setTimeout, clearTimeout }) {
+        // Sessions are keyed by document (tab, frame, document); a session holds a
+        // window token only while its Duo window is open. Ending that window's
+        // decision leaves the session, whose requests then count as dismissed.
         const sessions = new Map(),
-            tokens = new Map(),
             windows = require("background_windows.js").create({
                 chrome,
                 security,
                 page: "duo_prompt.html",
                 setTimeout,
+                clearTimeout,
                 unavailable: "Could not open Duo window",
+                onEnd: session => {
+                    session.token = null;
+                },
+                onWindowRemoved: session => dismiss(session),
             }),
             recentLogins = new Map(),
             observers = new Map(),
@@ -3036,13 +3201,7 @@ const PasswordManagerBackgroundDuo = {
         }
         function dismiss(session) {
             for (const r of session.requests) session.dismissed.add(requestKey(r));
-            if (session.token) tokens.delete(session.token);
-            session.token = null;
-            if (Number.isInteger(session.windowId)) {
-                windows.release(session.windowId);
-                windows.close(session.windowId);
-            }
-            session.windowId = null;
+            if (session.token) windows.end(session.token, "dismissed");
         }
         function discard(session) {
             dismiss(session);
@@ -3053,7 +3212,7 @@ const PasswordManagerBackgroundDuo = {
             for (const session of sessions.values()) dismiss(session);
             sessions.clear();
             recentLogins.clear();
-            tokens.clear();
+            windows.invalidate();
             unenrolled.clear();
         }
         async function current(session) {
@@ -3132,7 +3291,7 @@ const PasswordManagerBackgroundDuo = {
             if (unenrolled.get(key) > Date.now()) return { success: true };
             const epoch = generation;
             const status = await refreshStatus();
-            if (epoch !== generation || !status.native || !status.running || status.locked) return { success: true };
+            if (epoch !== generation || !vaultStatus.unlocked(status)) return { success: true };
             for (const other of sessions.values()) {
                 if (
                     other.tabId === sender.tab.id &&
@@ -3162,7 +3321,6 @@ const PasswordManagerBackgroundDuo = {
                     requests: [],
                     dismissed: new Set(),
                     token: null,
-                    windowId: null,
                     expiresAt: Date.now() + lifetime,
                 };
                 sessions.set(key, session);
@@ -3202,17 +3360,13 @@ const PasswordManagerBackgroundDuo = {
                 if (!session.token && requests.some(r => !session.dismissed.has(requestKey(r)))) {
                     const token = crypto.randomUUID();
                     session.token = token;
-                    tokens.set(token, session);
-                    let windowId;
+                    windows.add(token, session);
                     try {
-                        windowId = await windows.open(token, session, {
-                            isCurrent: () => tokens.get(token) === session,
-                        });
+                        await windows.show(token);
                     } catch (error) {
                         dismiss(session);
                         throw error;
                     }
-                    if (windowId !== null) session.windowId = windowId;
                 }
                 // Never expose tokens, account names, requests or fingerprints to a page.
                 return { success: true };
@@ -3239,14 +3393,14 @@ const PasswordManagerBackgroundDuo = {
         }
         function authorize(request, sender) {
             if (!trusted(sender)) throw new Error("Invalid Duo window sender");
-            const session = tokens.get(request.token);
+            const session = windows.get(request.token);
             if (!session || session.expiresAt <= Date.now()) throw new Error("Duo window expired");
             return session;
         }
         async function data(request, sender) {
             const session = authorize(request, sender);
             if (session.decision.phase !== "deciding") await poll(session);
-            if (tokens.get(request.token) !== session) throw new Error("Duo window expired");
+            if (windows.get(request.token) !== session) throw new Error("Duo window expired");
             return {
                 success: true,
                 origin: session.origin,
@@ -3280,7 +3434,7 @@ const PasswordManagerBackgroundDuo = {
                 throw new Error("Enter the verification code shown on the login page");
             session.decision = { phase: "deciding" };
             try {
-                if (!(await current(session)) || tokens.get(request.token) !== session) {
+                if (!(await current(session)) || windows.get(request.token) !== session) {
                     discard(session);
                     throw new Error("Duo login page is no longer active");
                 }
@@ -3300,7 +3454,7 @@ const PasswordManagerBackgroundDuo = {
             } catch (error) {
                 // A timeout may have answered the request. Show the error, remove
                 // decision controls, and require a new page/review before retrying.
-                if (tokens.get(request.token) === session) {
+                if (windows.get(request.token) === session) {
                     session.decision = {
                         phase: "failed",
                         error: `${error.message || "Duo decision failed"}. Check the login before retrying.`,
@@ -3313,13 +3467,7 @@ const PasswordManagerBackgroundDuo = {
                 if (session.decision.phase === "deciding") session.decision = { phase: "reviewing" };
             }
         }
-        function windowRemoved(windowId) {
-            const session = windows.release(windowId);
-            if (!session) return false;
-            session.windowId = null;
-            dismiss(session);
-            return true;
-        }
+        const windowRemoved = windows.windowRemoved;
         return { observe, data, complete, rememberLogin, invalidate, windowRemoved };
     },
 };
@@ -3333,29 +3481,51 @@ module.exports = PasswordManagerBackgroundDuo;
 // vault checks the relying party against it again. Requests this vault cannot
 // serve are returned to the browser's own WebAuthn.
 const { lockedError } = require("native_protocol.js");
+const vaultStatus = require("background_state.js");
+// A request's phases: "prechecking" (looking up choices and status, no window
+// yet), "ready" (the window shows it), "confirming" (asking the desktop app and
+// the vault), then it ends and leaves the registry. It is registered before any
+// native I/O, so cancelling the page's request or invalidating (lock,
+// disconnect) during a lookup ends it, and nothing opens afterwards.
 const PasswordManagerBackgroundPasskeys = {
-    create({ chrome, security, nativeRequest, crypto, setTimeout, lifetimeMs = 180_000 }) {
+    create({
+        chrome,
+        security,
+        nativeRequest,
+        // The worker's status record (background_status.js current()): pushed
+        // status while it is live, else a fresh answer.
+        currentStatus,
+        crypto,
+        setTimeout,
+        clearTimeout,
+        lifetimeMs = 180_000,
+    }) {
+        const FALLBACK = Object.freeze({ fallback: true });
+        const ENDINGS = {
+            expired: { error: "NotAllowedError", message: "The passkey request timed out." },
+            closed: { error: "NotAllowedError" },
+            invalidated: { error: "NotAllowedError" },
+        };
         const decisions = require("background_windows.js").create({
             chrome,
             security,
             page: "passkey_prompt.html",
             setTimeout,
+            clearTimeout,
             unavailable: "Could not open passkey prompt",
+            onEnd: (record, outcome, token) => {
+                if (byTab.get(record.tabId) === token) byTab.delete(record.tabId);
+                record.phase = "finished";
+                record.resolve(typeof outcome === "string" ? ENDINGS[outcome] : outcome);
+            },
         });
-        const pending = new Map();
-        const FALLBACK = Object.freeze({ fallback: true });
+        // One request per tab: tab ID -> token.
+        const byTab = new Map();
 
         const promptSender = decisions.owns;
 
         function finish(token, result) {
-            const record = pending.get(token);
-            if (!record) return;
-            pending.delete(token);
-            if (Number.isInteger(record.windowId)) {
-                decisions.release(record.windowId);
-                decisions.close(record.windowId);
-            }
-            record.resolve(result);
+            decisions.end(token, result);
         }
 
         // WebAuthn's default is "preferred".
@@ -3408,42 +3578,12 @@ const PasswordManagerBackgroundPasskeys = {
             }
             if (!supported(message.kind, options)) return FALLBACK;
             // One decision per tab; a second concurrent request is refused.
-            const busy = () => [...pending.values()].some(record => record.tabId === tabId);
-            const refused = { error: "NotAllowedError", message: "Another passkey request is waiting." };
-            if (busy()) return refused;
-            let choices = [];
-            let sessionId = null;
-            let locked = false;
-            // Whether the desktop app can confirm it is you: the vault has a
-            // master password or a passkey PIN on this device.
-            let canConfirm = false;
-            const lookup =
-                message.kind === "get"
-                    ? await nativeRequest("getPasskeys", { domain: origin, passkeyRequest: message.options })
-                    : await nativeRequest("status");
-            if (!lookup.success) {
-                locked = lockedError(lookup.error);
-                if (!locked) return FALLBACK;
-            } else if (message.kind === "get") {
-                choices = lookup.data;
-                sessionId = lookup.sessionId;
-                // Nothing saved for this site: the browser may have one.
-                if (!choices.length) return FALLBACK;
-            } else {
-                locked = lookup.data?.locked === true;
-                sessionId = lookup.sessionId || null;
-                canConfirm = lookup.data?.passkey_verification === true;
-            }
-            if (message.kind === "get" && !locked) {
-                const status = await nativeRequest("status");
-                canConfirm = status.success === true && status.data?.passkey_verification === true;
-            }
-            // Another request may have started during the lookup.
-            if (busy()) return refused;
+            if (byTab.has(tabId)) return { error: "NotAllowedError", message: "Another passkey request is waiting." };
             const token = crypto.randomUUID();
             return new Promise(resolve => {
                 const record = {
                     token,
+                    phase: "prechecking",
                     tabId,
                     documentId: sender.documentId,
                     requestId: message.requestId,
@@ -3453,60 +3593,99 @@ const PasswordManagerBackgroundPasskeys = {
                     rp: message.kind === "create" ? options.rp.id : options.rpId,
                     verification: requestedVerification(message.kind, options),
                     user: message.kind === "create" ? options.user.name : "",
-                    choices,
-                    sessionId,
-                    locked,
-                    canConfirm,
+                    choices: [],
+                    sessionId: null,
+                    locked: false,
+                    // Whether the desktop app can confirm it is you: the vault has a
+                    // master password or a passkey PIN on this device.
+                    canConfirm: false,
                     resolve,
-                    windowId: null,
-                    expiresAt: Date.now() + lifetimeMs,
                 };
-                pending.set(token, record);
-                decisions
-                    .open(token, record, {
-                        isCurrent: () => pending.get(token) === record,
-                        expiresAt: record.expiresAt,
-                        onExpire: () => finish(token, { error: "NotAllowedError", message: "The passkey request timed out." }),
-                    })
-                    .then(
-                        windowId => {
-                            if (pending.get(token) === record) record.windowId = windowId;
-                        },
-                        () => finish(token, FALLBACK)
-                    );
+                decisions.add(token, record, { expiresAt: Date.now() + lifetimeMs });
+                byTab.set(tabId, token);
+                // A failed lookup or window hands the request back to the browser.
+                prepare(record).catch(() => finish(token, FALLBACK));
             });
+        }
+
+        // Whether the request is still the one registered under its token: every
+        // continuation after native I/O checks this before acting.
+        function live(record) {
+            return decisions.get(record.token) === record;
+        }
+
+        // Look up what the prompt shows, then open it.
+        async function prepare(record) {
+            if (record.kind === "get") {
+                const lookup = await nativeRequest("getPasskeys", {
+                    domain: record.origin,
+                    passkeyRequest: record.options,
+                });
+                if (!live(record)) return;
+                if (!lookup.success) {
+                    if (!lockedError(lookup.error)) return finish(record.token, FALLBACK);
+                    record.locked = true;
+                } else {
+                    // Nothing saved for this site: the browser may have one.
+                    if (!lookup.data.length) return finish(record.token, FALLBACK);
+                    record.choices = lookup.data;
+                    record.sessionId = lookup.sessionId;
+                }
+            }
+            if (record.kind === "create" || !record.locked) {
+                const status = await currentStatus();
+                if (!live(record)) return;
+                if (record.kind === "get") record.canConfirm = canConfirm(status);
+                else if (!vaultStatus.serving(status)) {
+                    if (!lockedError(status.error)) return finish(record.token, FALLBACK);
+                    record.locked = true;
+                } else {
+                    record.locked = status.locked === true;
+                    record.sessionId = status.sessionId || null;
+                    record.canConfirm = canConfirm(status);
+                }
+            }
+            record.phase = "ready";
+            await decisions.show(record.token);
+        }
+
+        function canConfirm(status) {
+            return vaultStatus.serving(status) && status.passkeyVerification === true;
         }
 
         function current(message, sender) {
             if (!promptSender(sender)) throw new Error("Invalid passkey prompt");
-            const record = pending.get(message?.token);
-            if (!record || record.expiresAt <= Date.now()) throw new Error("Passkey request expired");
+            const record = decisions.current(message?.token);
+            if (!record || record.phase === "prechecking") throw new Error("Passkey request expired");
             return record;
         }
 
         // After the vault unlocks elsewhere, a locked request looks up its choices again.
         async function refreshLocked(record) {
             if (!record.locked) return;
-            const lookup =
-                record.kind === "get"
-                    ? await nativeRequest("getPasskeys", { domain: record.origin, passkeyRequest: record.options })
-                    : await nativeRequest("status");
-            if (!lookup.success) return;
             if (record.kind === "get") {
+                const lookup = await nativeRequest("getPasskeys", {
+                    domain: record.origin,
+                    passkeyRequest: record.options,
+                });
+                if (!lookup.success || !live(record)) return;
                 // As on first lookup: with no passkey for this site, the browser's own
                 // passkey options take over instead of an empty prompt.
                 if (!Array.isArray(lookup.data) || !lookup.data.length) {
                     finish(record.token, FALLBACK);
                     return;
                 }
+                const status = await currentStatus();
+                if (!live(record)) return;
                 record.choices = lookup.data;
                 record.sessionId = lookup.sessionId;
-                const status = await nativeRequest("status");
-                record.canConfirm = status.success === true && status.data?.passkey_verification === true;
+                record.canConfirm = canConfirm(status);
                 record.locked = false;
-            } else if (lookup.data?.locked !== true) {
-                record.sessionId = lookup.sessionId || null;
-                record.canConfirm = lookup.data?.passkey_verification === true;
+            } else {
+                const status = await currentStatus();
+                if (!live(record) || !vaultStatus.serving(status) || status.locked) return;
+                record.sessionId = status.sessionId || null;
+                record.canConfirm = canConfirm(status);
                 record.locked = false;
             }
         }
@@ -3538,7 +3717,7 @@ const PasswordManagerBackgroundPasskeys = {
         // The page that asked must still be showing the same site.
         async function requireDestination(record) {
             const tab = await chrome.tabs.get(record.tabId).catch(() => null);
-            if (pending.get(record.token) !== record || security.urlOrigin(tab?.url) !== record.origin) {
+            if (!live(record) || security.urlOrigin(tab?.url) !== record.origin) {
                 finish(record.token, { error: "NotAllowedError", message: "The page changed." });
                 throw new Error("The page changed; the passkey request was cancelled");
             }
@@ -3555,6 +3734,7 @@ const PasswordManagerBackgroundPasskeys = {
                 finish(record.token, { error: "NotAllowedError" });
                 return { success: true };
             }
+            if (record.phase !== "ready") throw new Error("This passkey request is already being confirmed.");
             if (record.locked) throw new Error("Unlock the vault in the desktop app, then try again.");
             const wantsProof = record.verification !== "discouraged" && message.selection?.confirmInDesktop === true;
             if (record.verification === "required" && !record.canConfirm) {
@@ -3569,6 +3749,17 @@ const PasswordManagerBackgroundPasskeys = {
             const choice =
                 record.kind === "get" ? record.choices.find(candidate => candidate.id === message.selection.id) : null;
             if (record.kind === "get" && !choice) throw new Error("Choose one of the listed passkeys");
+            record.phase = "confirming";
+            try {
+                return await confirm(record, choice, wantsProof);
+            } finally {
+                // Still open (not confirmed, or a check failed): it can be tried again.
+                if (record.phase === "confirming") record.phase = "ready";
+            }
+        }
+
+        async function confirm(record, choice, wantsProof) {
+            const ended = { success: false, error: "The passkey request ended." };
             await requireDestination(record);
             let verification = {};
             if (wantsProof) {
@@ -3577,7 +3768,7 @@ const PasswordManagerBackgroundPasskeys = {
                     domain: record.origin,
                     expectedSession: record.sessionId,
                 });
-                if (pending.get(record.token) !== record) return { success: false, error: "The passkey request ended." };
+                if (!live(record)) return ended;
                 // Not confirmed: the window stays open to try again or cancel.
                 if (!confirmed.success) return { success: false, error: confirmed.error || "Not confirmed" };
                 verification = { verificationToken: confirmed.data };
@@ -3601,6 +3792,7 @@ const PasswordManagerBackgroundPasskeys = {
                     ...verification,
                 });
             }
+            if (!live(record)) return ended;
             if (!response.success) {
                 const excluded = /CredentialExcluded/.test(response.error || "");
                 finish(record.token, {
@@ -3613,31 +3805,23 @@ const PasswordManagerBackgroundPasskeys = {
             return { success: true };
         }
 
+        // The page aborted its request, in any phase, including the lookup.
         function cancel(message, sender) {
-            for (const record of pending.values()) {
-                if (
-                    record.tabId === sender?.tab?.id &&
-                    record.documentId === sender?.documentId &&
-                    record.requestId === message?.requestId
-                ) {
-                    finish(record.token, { error: "AbortError" });
-                }
-            }
+            const token = byTab.get(sender?.tab?.id);
+            const record = token === undefined ? null : decisions.get(token);
+            if (record && record.documentId === sender?.documentId && record.requestId === message?.requestId)
+                finish(token, { error: "AbortError" });
             return { success: true };
         }
 
-        function windowRemoved(windowId) {
-            const record = decisions.release(windowId);
-            if (!record) return false;
-            finish(record.token, { error: "NotAllowedError" });
-            return true;
-        }
-
-        function invalidate() {
-            for (const token of [...pending.keys()]) finish(token, { error: "NotAllowedError" });
-        }
-
-        return { request, data, complete, cancel, windowRemoved, invalidate };
+        return {
+            request,
+            data,
+            complete,
+            cancel,
+            windowRemoved: decisions.windowRemoved,
+            invalidate: () => decisions.invalidate(),
+        };
     },
 };
 

@@ -15,18 +15,34 @@ const PasswordManagerBackgroundPrompts = {
         refreshStatus,
         crypto,
         setTimeout,
+        clearTimeout,
         onLoginContext,
     }) {
-        const pendingCredentialPrompts = new Map();
-        const credentialPromptWindows = require("./background_windows.js").create({
+        // Pending save prompts by token. A prompt ends with the action the page
+        // hears ("save", "update", "cancel", "skipped"), or "failed" when its
+        // window never opened (the page hears the error instead).
+        const prompts = require("./background_windows.js").create({
             chrome,
             security,
             page: "credential_prompt.html",
             setTimeout,
+            clearTimeout,
             unavailable: "Could not open credential prompt",
+            onEnd: (pending, outcome, token) => {
+                pending.state = { phase: "closed" };
+                if (outcome === "failed") return;
+                const dismissed = outcome === "expired" || outcome === "closed";
+                notifyCredentialPrompt(token, pending, dismissed ? "cancel" : outcome);
+            },
+            // A closed window does not end a save in flight: its outcome is still
+            // reconciled and the page still hears it.
+            onWindowRemoved: (pending, token) => {
+                if (!saving(pending)) prompts.end(token, "cancel", { closeWindow: false });
+            },
         });
         let generation = 0;
-        const credentialPromptSenderAllowed = credentialPromptWindows.owns;
+        const credentialPromptSenderAllowed = prompts.owns;
+        const saving = pending => ["saving", "invalidatedSaving"].includes(pending.state.phase);
 
         function notifyCredentialPrompt(token, pending, action) {
             chrome.tabs.sendMessage(
@@ -38,14 +54,7 @@ const PasswordManagerBackgroundPrompts = {
         }
 
         function discardCredentialPrompt(token, action = "cancel", closeWindow = true) {
-            const pending = pendingCredentialPrompts.get(token);
-            if (!pending) return;
-            pendingCredentialPrompts.delete(token);
-            pending.state = { phase: "closed" };
-            notifyCredentialPrompt(token, pending, action);
-            if (!Number.isInteger(pending.windowId)) return;
-            credentialPromptWindows.release(pending.windowId);
-            if (closeWindow) credentialPromptWindows.close(pending.windowId);
+            prompts.end(token, action, { closeWindow });
         }
 
         // Origins where the user chose "Never for this site". Missing storage
@@ -73,13 +82,14 @@ const PasswordManagerBackgroundPrompts = {
             }
         }
 
+        // Saves in flight and outcomes under review survive: their result still
+        // has to reach the person. A save in flight forgets its password.
         function invalidateCredentialPrompts() {
             generation++;
-            for (const [token, pending] of pendingCredentialPrompts) {
-                if (pending.state.phase === "reviewingOutcome") continue;
+            prompts.invalidate(pending => {
                 if (pending.state.phase === "saving") pending.state = { phase: "invalidatedSaving" };
-                else if (pending.state.phase !== "invalidatedSaving") discardCredentialPrompt(token, "skipped");
-            }
+                return ["reviewingOutcome", "invalidatedSaving"].includes(pending.state.phase);
+            }, "skipped");
         }
 
         async function openCredentialPrompt(request, sender) {
@@ -155,39 +165,31 @@ const PasswordManagerBackgroundPrompts = {
                 searchResults: new Map(),
                 data: promptState.describe(accounts, username, domain),
                 expiresAt: Date.now() + 2 * 60_000,
-                windowId: null,
             };
-            pendingCredentialPrompts.set(token, pending);
+            prompts.add(token, pending, { expiresAt: pending.expiresAt });
 
             let windowId;
             try {
-                windowId = await credentialPromptWindows.open(token, token, {
-                    isCurrent: () => pendingCredentialPrompts.get(token) === pending && pending.expiresAt > Date.now(),
-                    expiresAt: pending.expiresAt,
-                    onExpire: () => discardCredentialPrompt(token),
-                });
+                windowId = await prompts.show(token);
             } catch (error) {
-                pendingCredentialPrompts.delete(token);
-                pending.state = { phase: "closed" };
+                prompts.end(token, "failed");
                 throw error;
             }
             if (windowId === null) {
                 discardCredentialPrompt(token, "skipped");
                 return { success: true, skipped: true };
             }
-            pending.windowId = windowId;
             return { success: true, token };
         }
 
         async function completeCredentialPrompt(request, sender) {
             if (!credentialPromptSenderAllowed(sender)) throw new Error("Invalid credential prompt sender");
-            const pending = pendingCredentialPrompts.get(request?.token);
-            if (!pending || pending.expiresAt <= Date.now()) {
+            const pending = prompts.current(request?.token);
+            if (!pending) {
                 discardCredentialPrompt(request?.token);
                 throw new Error("Credential prompt expired");
             }
-            if (["saving", "invalidatedSaving"].includes(pending.state.phase))
-                throw new Error("Credential operation is already in progress");
+            if (saving(pending)) throw new Error("Credential operation is already in progress");
             if (request.selection?.action === "cancel") {
                 discardCredentialPrompt(request.token, "cancel", false);
                 return { success: true };
@@ -217,7 +219,8 @@ const PasswordManagerBackgroundPrompts = {
                     throw error;
                 }
             } catch (error) {
-                if (error.uncertain && pending.windowId !== null) {
+                const shown = prompts.windowOf(request.token) !== null;
+                if (error.uncertain && shown) {
                     // An accepted operation is now an outcome review, not a secret
                     // decision. It can survive transport recovery without its password.
                     pending.state = {
@@ -226,7 +229,7 @@ const PasswordManagerBackgroundPrompts = {
                         operationAction: operation.action,
                         error: error.message,
                     };
-                } else if (pending.state.phase !== "saving" || pending.windowId === null) {
+                } else if (pending.state.phase !== "saving" || !shown) {
                     discardCredentialPrompt(request.token, "skipped");
                 } else {
                     pending.state = { phase: "ready", password: pending.state.password };
@@ -240,7 +243,7 @@ const PasswordManagerBackgroundPrompts = {
 
         async function review(request, sender) {
             if (!credentialPromptSenderAllowed(sender)) throw new Error("Invalid credential prompt sender");
-            const pending = pendingCredentialPrompts.get(request?.token);
+            const pending = prompts.get(request?.token);
             if (!pending || pending.state.phase !== "reviewingOutcome")
                 throw new Error("Credential operation is unavailable");
             const response = await reconcile(pending.state.operationId);
@@ -260,10 +263,8 @@ const PasswordManagerBackgroundPrompts = {
         function data(request, sender) {
             if (!credentialPromptSenderAllowed(sender))
                 return { success: false, error: "Invalid credential prompt sender" };
-            const pending = pendingCredentialPrompts.get(request.token);
-            return pending &&
-                !["invalidatedSaving", "closed"].includes(pending.state.phase) &&
-                pending.expiresAt > Date.now()
+            const pending = prompts.current(request.token);
+            return pending && !["invalidatedSaving", "closed"].includes(pending.state.phase)
                 ? {
                       success: true,
                       data: { ...pending.data, passwordLength: pending.state.password?.length || 0 },
@@ -273,9 +274,8 @@ const PasswordManagerBackgroundPrompts = {
         }
         function readyPrompt(request, sender) {
             if (!credentialPromptSenderAllowed(sender)) throw new Error("Invalid credential prompt sender");
-            const pending = pendingCredentialPrompts.get(request?.token);
-            if (!pending || pending.state.phase !== "ready" || pending.expiresAt <= Date.now())
-                throw new Error("Credential prompt expired");
+            const pending = prompts.current(request?.token);
+            if (!pending || pending.state.phase !== "ready") throw new Error("Credential prompt expired");
             return pending;
         }
 
@@ -311,19 +311,12 @@ const PasswordManagerBackgroundPrompts = {
         function reveal(request, sender) {
             if (!credentialPromptSenderAllowed(sender))
                 return { success: false, error: "Invalid credential prompt sender" };
-            const pending = pendingCredentialPrompts.get(request?.token);
-            if (!pending || pending.state.phase !== "ready" || pending.expiresAt <= Date.now())
+            const pending = prompts.current(request?.token);
+            if (!pending || pending.state.phase !== "ready")
                 return { success: false, error: "Credential prompt expired" };
             return { success: true, password: pending.state.password };
         }
-        function windowRemoved(windowId) {
-            const token = credentialPromptWindows.release(windowId);
-            if (!token) return false;
-            const pending = pendingCredentialPrompts.get(token);
-            if (pending && ["saving", "invalidatedSaving"].includes(pending.state.phase)) pending.windowId = null;
-            else discardCredentialPrompt(token, "cancel", false);
-            return true;
-        }
+        const windowRemoved = prompts.windowRemoved;
 
         return {
             review,

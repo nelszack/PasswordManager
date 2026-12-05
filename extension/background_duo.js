@@ -1,14 +1,22 @@
 const vaultItems = require("./vault_items.js");
+const vaultStatus = require("./background_state.js");
 const PasswordManagerBackgroundDuo = {
-    create({ chrome, security, protocol, detection, nativeRequest, refreshStatus, crypto, setTimeout }) {
+    create({ chrome, security, protocol, detection, nativeRequest, refreshStatus, crypto, setTimeout, clearTimeout }) {
+        // Sessions are keyed by document (tab, frame, document); a session holds a
+        // window token only while its Duo window is open. Ending that window's
+        // decision leaves the session, whose requests then count as dismissed.
         const sessions = new Map(),
-            tokens = new Map(),
             windows = require("./background_windows.js").create({
                 chrome,
                 security,
                 page: "duo_prompt.html",
                 setTimeout,
+                clearTimeout,
                 unavailable: "Could not open Duo window",
+                onEnd: session => {
+                    session.token = null;
+                },
+                onWindowRemoved: session => dismiss(session),
             }),
             recentLogins = new Map(),
             observers = new Map(),
@@ -43,13 +51,7 @@ const PasswordManagerBackgroundDuo = {
         }
         function dismiss(session) {
             for (const r of session.requests) session.dismissed.add(requestKey(r));
-            if (session.token) tokens.delete(session.token);
-            session.token = null;
-            if (Number.isInteger(session.windowId)) {
-                windows.release(session.windowId);
-                windows.close(session.windowId);
-            }
-            session.windowId = null;
+            if (session.token) windows.end(session.token, "dismissed");
         }
         function discard(session) {
             dismiss(session);
@@ -60,7 +62,7 @@ const PasswordManagerBackgroundDuo = {
             for (const session of sessions.values()) dismiss(session);
             sessions.clear();
             recentLogins.clear();
-            tokens.clear();
+            windows.invalidate();
             unenrolled.clear();
         }
         async function current(session) {
@@ -139,7 +141,7 @@ const PasswordManagerBackgroundDuo = {
             if (unenrolled.get(key) > Date.now()) return { success: true };
             const epoch = generation;
             const status = await refreshStatus();
-            if (epoch !== generation || !status.native || !status.running || status.locked) return { success: true };
+            if (epoch !== generation || !vaultStatus.unlocked(status)) return { success: true };
             for (const other of sessions.values()) {
                 if (
                     other.tabId === sender.tab.id &&
@@ -169,7 +171,6 @@ const PasswordManagerBackgroundDuo = {
                     requests: [],
                     dismissed: new Set(),
                     token: null,
-                    windowId: null,
                     expiresAt: Date.now() + lifetime,
                 };
                 sessions.set(key, session);
@@ -209,17 +210,13 @@ const PasswordManagerBackgroundDuo = {
                 if (!session.token && requests.some(r => !session.dismissed.has(requestKey(r)))) {
                     const token = crypto.randomUUID();
                     session.token = token;
-                    tokens.set(token, session);
-                    let windowId;
+                    windows.add(token, session);
                     try {
-                        windowId = await windows.open(token, session, {
-                            isCurrent: () => tokens.get(token) === session,
-                        });
+                        await windows.show(token);
                     } catch (error) {
                         dismiss(session);
                         throw error;
                     }
-                    if (windowId !== null) session.windowId = windowId;
                 }
                 // Never expose tokens, account names, requests or fingerprints to a page.
                 return { success: true };
@@ -246,14 +243,14 @@ const PasswordManagerBackgroundDuo = {
         }
         function authorize(request, sender) {
             if (!trusted(sender)) throw new Error("Invalid Duo window sender");
-            const session = tokens.get(request.token);
+            const session = windows.get(request.token);
             if (!session || session.expiresAt <= Date.now()) throw new Error("Duo window expired");
             return session;
         }
         async function data(request, sender) {
             const session = authorize(request, sender);
             if (session.decision.phase !== "deciding") await poll(session);
-            if (tokens.get(request.token) !== session) throw new Error("Duo window expired");
+            if (windows.get(request.token) !== session) throw new Error("Duo window expired");
             return {
                 success: true,
                 origin: session.origin,
@@ -287,7 +284,7 @@ const PasswordManagerBackgroundDuo = {
                 throw new Error("Enter the verification code shown on the login page");
             session.decision = { phase: "deciding" };
             try {
-                if (!(await current(session)) || tokens.get(request.token) !== session) {
+                if (!(await current(session)) || windows.get(request.token) !== session) {
                     discard(session);
                     throw new Error("Duo login page is no longer active");
                 }
@@ -307,7 +304,7 @@ const PasswordManagerBackgroundDuo = {
             } catch (error) {
                 // A timeout may have answered the request. Show the error, remove
                 // decision controls, and require a new page/review before retrying.
-                if (tokens.get(request.token) === session) {
+                if (windows.get(request.token) === session) {
                     session.decision = {
                         phase: "failed",
                         error: `${error.message || "Duo decision failed"}. Check the login before retrying.`,
@@ -320,13 +317,7 @@ const PasswordManagerBackgroundDuo = {
                 if (session.decision.phase === "deciding") session.decision = { phase: "reviewing" };
             }
         }
-        function windowRemoved(windowId) {
-            const session = windows.release(windowId);
-            if (!session) return false;
-            session.windowId = null;
-            dismiss(session);
-            return true;
-        }
+        const windowRemoved = windows.windowRemoved;
         return { observe, data, complete, rememberLogin, invalidate, windowRemoved };
     },
 };

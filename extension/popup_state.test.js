@@ -26,9 +26,17 @@ test("popup renders disconnected, stopped, locked, and unlocked states", () => {
         { tone: "warning", text: "Needs attention", canLock: true }
     );
     assert.deepEqual(
-        presentation({ native: true, running: true, locked: false, versionError: "Versions differ" }),
-        { tone: "warning", text: "Update needed", canLock: true }
+        presentation({ native: true, running: true, locked: true, error: "Automatic lock failed" }),
+        { tone: "warning", text: "Needs attention", canLock: false }
     );
+    // Only a host of another protocol version is "incompatible"; it never runs the vault.
+    assert.deepEqual(
+        presentation({ native: true, running: false, locked: false, state: "incompatible" }),
+        { tone: "warning", text: "Update needed", canLock: false }
+    );
+    assert.deepEqual(presentation({ transportError: true, native: true, running: true }), {
+        tone: "warning", text: "Reconnecting…", canLock: false
+    });
 });
 
 test("popup hints and the desktop button name the next step for each state", () => {
@@ -38,12 +46,13 @@ test("popup hints and the desktop button name the next step for each state", () 
     assert.match(hint(locked), /Unlock/);
     assert.equal(hint({ native: true, running: true }), "");
     assert.match(hint({ native: true, running: true, error: "Automatic lock failed" }), /Automatic lock failed/);
-    assert.match(hint({ native: true, versionError: "Versions differ." }), /Update the desktop app/);
+    assert.match(hint({ native: true, state: "incompatible" }), /Incompatible native protocol\. .*Update the desktop app/);
     assert.match(hint({ transportError: "gone" }), /reconnecting automatically/);
     // While locked, the button sends you to the desktop app to unlock.
     assert.equal(desktopLabel(locked), "Unlock in desktop app");
     assert.equal(desktopLabel({ ...locked, locked: false }), "Open desktop app");
-    assert.equal(desktopLabel({ ...locked, versionError: "mismatch" }), "Open desktop app");
+    assert.equal(desktopLabel({ ...locked, error: "Automatic lock failed" }), "Unlock in desktop app");
+    assert.equal(desktopLabel({ native: true, running: false, locked: true, state: "incompatible" }), "Open desktop app");
     assert.equal(desktopLabel(), "Open desktop app");
 });
 
@@ -97,4 +106,25 @@ test("popup generator settings merge into stored settings", () => {
     assert.deepEqual(generatorSettings({ mode: "passphrase" }, { passphrase: false }), { mode: "password" });
     assert.deepEqual(neverSaveSites(["https://a.test", 4, ""]), ["https://a.test"]);
     assert.deepEqual(neverSaveSites("x"), []);
+});
+
+test("popup actions follow the shared status state", () => {
+    const { usable, canCopyLocally, connected, stateOf } = require("./popup_state.js");
+    const unlocked = { native: true, running: true, locked: false };
+    assert.equal(usable(unlocked), true);
+    assert.equal(usable({ ...unlocked, error: "Automatic lock failed" }), true, "a warning does not lock the vault");
+    assert.equal(usable({ ...unlocked, locked: true }), false);
+    assert.equal(usable({ ...unlocked, transportError: true }), false);
+    assert.equal(usable({ native: true, running: false, state: "incompatible" }), false);
+    // Only an unreachable service lets the popup copy without the desktop app.
+    assert.equal(canCopyLocally(unlocked), false);
+    assert.equal(canCopyLocally({ ...unlocked, locked: true }), false);
+    assert.equal(canCopyLocally({ native: true }), true);
+    assert.equal(canCopyLocally({ native: true, running: false, state: "incompatible" }), true);
+    assert.equal(canCopyLocally({ ...unlocked, transportError: true }), true);
+    assert.equal(connected(unlocked), true);
+    assert.equal(connected({ native: false }), false);
+    assert.equal(connected({ ...unlocked, transportError: "gone" }), false);
+    assert.equal(stateOf({ ...unlocked, transportError: "gone" }), "transport");
+    assert.equal(stateOf(), "missing");
 });

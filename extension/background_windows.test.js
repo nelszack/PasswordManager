@@ -3,16 +3,20 @@ const assert = require("node:assert/strict");
 const windows = require("./background_windows.js");
 const security = require("./background_security.js");
 
-function environment(result) {
+function environment(result, options = {}) {
     const created = [],
         removed = [],
-        timers = [];
+        timers = new Map(),
+        ended = [];
+    let next = 0;
+    const clock = { now: 1_000 };
     const chrome = {
         runtime: { lastError: null, getURL: path => `chrome-extension://id/${path}` },
         windows: {
             create(options, callback) {
                 created.push(options);
                 chrome.runtime.lastError = result.error ? { message: result.error } : null;
+                result.before?.();
                 callback(result.window);
                 chrome.runtime.lastError = null;
             },
@@ -26,21 +30,23 @@ function environment(result) {
         chrome,
         security,
         page: "picker.html",
-        setTimeout: (callback, delay) => timers.push({ callback, delay }),
+        setTimeout: (callback, delay) => (timers.set(++next, { callback, delay }), next),
+        clearTimeout: id => timers.delete(id),
         unavailable: "Could not open secure picker",
+        onEnd: (value, outcome, token) => ended.push([value, outcome, token]),
+        now: () => clock.now,
+        ...options,
     });
-    return { service, created, removed, timers };
+    return { service, created, removed, timers, ended, clock };
 }
 
-test("decision windows register the token's window and its expiry", async () => {
+test("a decision registers its window and ends once, at expiry, closing that window", async () => {
     const env = environment({ window: { id: 42 } });
-    let expired = 0;
-    const id = await env.service.open("to ken", "value", {
-        isCurrent: () => true,
-        expiresAt: Date.now() + 60_000,
-        onExpire: () => expired++,
-    });
-    assert.equal(id, 42);
+    const value = { name: "picker" };
+    env.service.add("to ken", value, { expiresAt: 61_000 });
+    assert.equal(env.service.current("to ken"), value);
+    assert.equal(env.service.windowOf("to ken"), null);
+    assert.equal(await env.service.show("to ken"), 42);
     assert.deepEqual(env.created, [
         {
             url: "chrome-extension://id/picker.html?token=to%20ken",
@@ -50,35 +56,85 @@ test("decision windows register the token's window and its expiry", async () => 
             focused: true,
         },
     ]);
-    assert.equal(env.timers.length, 1);
-    assert.ok(env.timers[0].delay > 59_000 && env.timers[0].delay <= 60_000);
-    env.timers[0].callback();
-    assert.equal(expired, 1);
-    assert.equal(env.service.has(42), true);
-    assert.equal(env.service.release(42), "value");
-    assert.equal(env.service.release(42), undefined);
-    env.service.close(42);
-    env.service.close(null);
+    assert.equal(env.service.windowOf("to ken"), 42);
+    const [[id, timer]] = env.timers.entries();
+    assert.equal(timer.delay, 60_000);
+    // Past its expiry, a decision is no longer current, but still known until it ends.
+    env.clock.now = 61_000;
+    assert.equal(env.service.current("to ken"), null);
+    assert.equal(env.service.get("to ken"), value);
+    timer.callback();
+    assert.deepEqual(env.ended, [[value, "expired", "to ken"]]);
     assert.deepEqual(env.removed, [42]);
+    assert.equal(env.timers.has(id), false, "the timer is cleared when the decision ends");
+    assert.equal(env.service.get("to ken"), null);
+    assert.equal(env.service.end("to ken", "again"), null, "a decision ends once");
+    assert.equal(env.service.windowRemoved(42), false, "its window is no longer tracked");
+    assert.equal(env.ended.length, 1);
 });
 
-test("a decision that ends while its window opens closes that window", async () => {
+test("ending early clears the expiry timer, and the browser closing a window ends its decision", async () => {
     const env = environment({ window: { id: 7 } });
-    assert.equal(await env.service.open("token", "value", { isCurrent: () => false }), null);
+    env.service.add("a", "A", { expiresAt: 10_000 });
+    await env.service.show("a");
+    assert.equal(env.timers.size, 1);
+    assert.equal(env.service.end("a", "done", { closeWindow: false }), "A");
+    assert.equal(env.timers.size, 0);
+    assert.deepEqual(env.removed, [], "a window that closes itself is not closed again");
+
+    env.service.add("b", "B");
+    await env.service.show("b");
+    assert.equal(env.timers.size, 0, "a decision without an expiry has no timer");
+    assert.equal(env.service.windowRemoved(7), true);
+    assert.deepEqual(env.ended.at(-1), ["B", "closed", "b"]);
+    assert.deepEqual(env.removed, []);
+    assert.equal(env.service.windowRemoved(7), false);
+});
+
+test("a service can keep a decision whose window closed", async () => {
+    const kept = [];
+    const env = environment({ window: { id: 9 } }, { onWindowRemoved: (value, token) => kept.push([value, token]) });
+    env.service.add("t", "V");
+    await env.service.show("t");
+    assert.equal(env.service.windowRemoved(9), true);
+    assert.deepEqual(kept, [["V", "t"]]);
+    assert.equal(env.service.get("t"), "V");
+    assert.equal(env.service.windowOf("t"), null);
+    env.service.end("t", "later");
+    assert.deepEqual(env.removed, [], "no window left to close");
+});
+
+test("invalidation ends every decision a service does not keep", () => {
+    const env = environment({ window: { id: 1 } });
+    for (const token of ["a", "b", "c"]) env.service.add(token, token.toUpperCase());
+    env.service.invalidate(value => value === "B", "skipped");
+    assert.deepEqual(env.ended, [["A", "skipped", "a"], ["C", "skipped", "c"]]);
+    assert.equal(env.service.get("b"), "B");
+    env.service.invalidate();
+    assert.deepEqual(env.ended.at(-1), ["B", "invalidated", "b"]);
+});
+
+test("a decision that ends or expires while its window opens closes that window", async () => {
+    const env = environment({ window: { id: 7 }, before: () => env.service.end("token", "cancelled") });
+    env.service.add("token", "value");
+    assert.equal(await env.service.show("token"), null);
     assert.deepEqual(env.removed, [7]);
-    assert.equal(env.service.has(7), false);
-    assert.equal(env.timers.length, 0);
+    assert.equal(env.timers.size, 0);
+    const expiring = environment({ window: { id: 8 }, before: () => (expiring.clock.now = 5_000) });
+    expiring.service.add("token", "value", { expiresAt: 2_000 });
+    assert.equal(await expiring.service.show("token"), null);
+    assert.deepEqual(expiring.removed, [8]);
+    // A token that was never registered opens nothing either.
+    assert.equal(await environment({ window: { id: 3 } }).service.show("unknown"), null);
 });
 
 test("window creation failures reject with the browser's or the caller's message", async () => {
-    await assert.rejects(
-        environment({ error: "Too many windows" }).service.open("t", "v", { isCurrent: () => true }),
-        /Too many windows/
-    );
-    await assert.rejects(
-        environment({ window: {} }).service.open("t", "v", { isCurrent: () => true }),
-        /Could not open secure picker/
-    );
+    const failing = environment({ error: "Too many windows" });
+    failing.service.add("t", "v");
+    await assert.rejects(failing.service.show("t"), /Too many windows/);
+    const empty = environment({ window: {} });
+    empty.service.add("t", "v");
+    await assert.rejects(empty.service.show("t"), /Could not open secure picker/);
 });
 
 test("one page registry names every extension page's contract role and window size", () => {

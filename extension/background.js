@@ -28,15 +28,13 @@ const native = PasswordManagerBackgroundNative.create({
     setTimeout,
     clearTimeout,
     onDisconnect: () => invalidateAll(),
+    onUnresolvedChange: () => status.operationsChanged(),
 });
 // The one way to end every pending decision: on lock, disconnect, a lost
-// session or an unavailable vault.
+// session or an unavailable vault. Each decision service keeps its decisions in
+// a background_windows.js registry and says which survive (a save in flight).
 function invalidateAll() {
-    pickers.invalidate();
-    prompts.invalidate();
-    duo.invalidate();
-    passkeys.invalidate();
-    popup.invalidate();
+    for (const service of [pickers, prompts, duo, passkeys, popup]) service.invalidate();
 }
 const pendingCredentials = PasswordManagerBackgroundPending.create({
     chrome,
@@ -54,6 +52,7 @@ const duo = PasswordManagerBackgroundDuo.create({
     refreshStatus: () => status.recent(10_000),
     crypto,
     setTimeout,
+    clearTimeout,
 });
 const pickers = PasswordManagerBackgroundPickers.create({
     chrome,
@@ -62,6 +61,7 @@ const pickers = PasswordManagerBackgroundPickers.create({
     nativeRequest: native.request,
     crypto,
     setTimeout,
+    clearTimeout,
     onLoginSelected: duo.rememberLogin,
 });
 const prompts = PasswordManagerBackgroundPrompts.create({
@@ -75,14 +75,17 @@ const prompts = PasswordManagerBackgroundPrompts.create({
     refreshStatus: () => status.refresh(),
     crypto,
     setTimeout,
+    clearTimeout,
     onLoginContext: duo.rememberLogin,
 });
 const passkeys = PasswordManagerBackgroundPasskeys.create({
     chrome,
     security: PasswordManagerSecurity,
     nativeRequest: native.request,
+    currentStatus: () => status.current(),
     crypto,
     setTimeout,
+    clearTimeout,
 });
 const popup = PasswordManagerBackgroundPopup.create({
     chrome,
@@ -104,6 +107,7 @@ const status = PasswordManagerBackgroundStatus.create({
     setInterval,
     clearInterval,
     closeIdle: native.closeIdle,
+    pendingOperations: native.unresolved,
     invalidate: invalidateAll,
     cleanupExpired: () => {
         pendingCredentials.cleanup().catch(() => {});
@@ -140,6 +144,7 @@ const router = PasswordManagerBackgroundRouter.create({
     acknowledgeUnknown: native.acknowledgeUnknown,
     startup,
     refreshStatus: status.refresh,
+    currentStatus: status.current,
     invalidateAll,
     pickers,
     prompts,
@@ -148,9 +153,9 @@ const router = PasswordManagerBackgroundRouter.create({
     passkeys,
     popup,
 });
+// A window belongs to at most one decision registry.
 chrome.windows.onRemoved.addListener(windowId => {
-    if (!duo.windowRemoved(windowId) && !prompts.windowRemoved(windowId) && !passkeys.windowRemoved(windowId))
-        pickers.windowRemoved(windowId);
+    [duo, prompts, passkeys, pickers].some(service => service.windowRemoved(windowId));
 });
 status.start();
 // Per-site generator settings were retired; every site uses pmGenerator. Remove

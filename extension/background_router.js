@@ -11,6 +11,8 @@ const PasswordManagerBackgroundRouter = {
         acknowledgeUnknown,
         startup = Promise.resolve(),
         refreshStatus,
+        // Status for the popup: pushed status while it is live, else a fresh answer.
+        currentStatus = refreshStatus,
         invalidateAll,
         pickers,
         prompts,
@@ -146,7 +148,7 @@ const PasswordManagerBackgroundRouter = {
                 return true;
             }
             if (request.action === "getStatus") {
-                refreshStatus()
+                currentStatus()
                     .then(status => sendResponse({ ...status, pendingOperations: pendingOperations() }))
                     .catch(error =>
                         sendResponse({

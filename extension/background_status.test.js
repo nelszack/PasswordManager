@@ -154,7 +154,7 @@ test("a host of another protocol version is reported as needing an update, not a
     assert.equal(status.native, true);
     assert.equal(status.running, false);
     assert.equal(status.nativeVersion, "0.0.9");
-    assert.match(status.versionError, /Incompatible native protocol/);
+    assert.equal(status.state, "incompatible");
     assert.equal(state.badge(status).text, "!");
     assert.match(state.badge(status).title, /Update the native host/);
     const popup = require("./popup_state.js");
@@ -163,7 +163,7 @@ test("a host of another protocol version is reported as needing an update, not a
     // A host that is not installed at all is still "not connected".
     const missing = await service.refresh();
     assert.equal(missing.native, false);
-    assert.equal(missing.versionError, undefined);
+    assert.equal(missing.state, "missing");
 });
 
 test("worker restarts keep an existing status alarm instead of restarting its period", () => {
@@ -229,4 +229,82 @@ test("open views follow pushed status, fall back to polling, and retry a failed 
     disconnect();
     assert.ok(subscriptions[2].closed);
     assert.equal(intervals.size, 0);
+});
+
+test("a live subscription answers status and alarms without asking the service again", async () => {
+    let onConnect, onAlarm, requests = 0, cleanups = 0;
+    const subscriptions = [], messages = [];
+    const event = capture => ({ addListener: capture || (() => {}) });
+    let operations = [];
+    const response = (locked, extra = {}) => ({
+        success: true, sessionId: locked ? null : "a".repeat(64), nativeVersion: "0.1.0", protocolVersion: 1,
+        data: { locked, version: "0.1.0", warning: null, ...extra },
+    });
+    const service = status.create({ chrome: {
+        runtime: { onInstalled: event(), onStartup: event(), onConnect: event(fn => onConnect = fn), sendMessage(m) { messages.push(m); } },
+        alarms: { create() {}, onAlarm: event(fn => onAlarm = fn) },
+        action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} }, storage: { local: { set() {} } }
+    }, nativeRequest: async () => { requests++; return response(true); },
+        subscribeStatus(handlers) { const s = { ...handlers, close() {} }; subscriptions.push(s); return s; },
+        pendingOperations: () => operations,
+        state, version: "0.1.0", protocolVersion: 1, invalidate() {}, cleanupExpired() { cleanups++; },
+        setInterval() { return 1; }, clearInterval() {}
+    });
+    // No view, no stream: status asks the service, and so does the alarm.
+    await service.current();
+    assert.equal(requests, 1);
+    onAlarm({ name: "status-poll" }); await new Promise(setImmediate);
+    assert.equal(requests, 2);
+    let disconnect;
+    onConnect({ name: "pm-ui", onDisconnect: event(fn => disconnect = fn) });
+    await new Promise(setImmediate);
+    const asked = requests;
+    // Subscribed but nothing delivered yet: still not live.
+    await service.current();
+    assert.equal(requests, asked + 1);
+    subscriptions[0].onStatus(response(false, { passkey_verification: true }));
+    const current = await service.current();
+    assert.equal(current.state, "unlocked");
+    assert.equal(current.passkeyVerification, true, "passkey confirmation is part of the status record");
+    assert.equal(await service.recent(0), current);
+    onAlarm({ name: "status-poll" }); await new Promise(setImmediate);
+    assert.equal(requests, asked + 1, "the pushed record answers; no native status request");
+    assert.equal(cleanups, 2, "the alarm still expires stored credentials");
+    // Broadcasts carry the operations to review, and a change to them is broadcast too.
+    assert.deepEqual(messages.at(-1).status.pendingOperations, []);
+    operations = [{ operationId: "op-1", action: "saveCredentials" }];
+    service.operationsChanged();
+    assert.equal(messages.at(-1).action, "statusChanged");
+    assert.equal(messages.at(-1).status.state, "unlocked");
+    assert.deepEqual(messages.at(-1).status.pendingOperations, operations);
+    // The stream ends: status asks the service again.
+    subscriptions[0].onEnd({ error: "stopped", received: 1 });
+    await new Promise(setImmediate);
+    const ended = requests;
+    await service.current();
+    assert.equal(requests, ended + 1);
+    disconnect();
+    // A record that cannot be parsed makes the stream not live.
+    onConnect({ name: "pm-ui", onDisconnect: event(fn => disconnect = fn) });
+    await new Promise(setImmediate);
+    subscriptions.at(-1).onStatus(response(false));
+    subscriptions.at(-1).onStatus({ success: true, data: { locked: "no" } });
+    await new Promise(setImmediate);
+    const broken = requests;
+    await service.current();
+    assert.equal(requests, broken + 1);
+    disconnect();
+});
+
+test("operation changes before any status are not broadcast", () => {
+    const messages = [];
+    const event = { addListener() {} };
+    const service = status.create({ chrome: {
+        runtime: { onInstalled: event, onStartup: event, onConnect: event, sendMessage(m) { messages.push(m); } },
+        alarms: { create() {}, onAlarm: event },
+        action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} }, storage: { local: { set() {} } }
+    }, nativeRequest: async () => ({ success: false, error: "x" }), state, version: "0.1.0", protocolVersion: 1,
+        invalidate() {}, cleanupExpired() {}, setInterval() {} });
+    service.operationsChanged();
+    assert.equal(messages.length, 0);
 });

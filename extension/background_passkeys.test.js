@@ -4,6 +4,7 @@ const vm = require("node:vm");
 const { loadScript } = require("./test_harness.cjs");
 const security = require("./background_security.js");
 const Passkeys = require("./background_passkeys.js");
+const state = require("./background_state.js");
 
 const EXTENSION = "abcdefghijklmnopabcdefghijklmnop";
 const ORIGIN = "https://login.example.com";
@@ -15,7 +16,8 @@ const unlocked = (data = {}) => ({ success: true, data: { locked: false, ...data
 const confirmable = () => unlocked({ passkey_verification: true });
 const alice = { id: 3, revision: 1, rp_id: "example.com", user_name: "alice", display_name: "alice" };
 
-function environment({ responses = {}, tabUrl = ORIGIN + "/signin", windowFails = false } = {}) {
+function environment(options = {}) {
+    const { responses = {}, tabUrl = ORIGIN + "/signin", windowFails = false } = options;
     const requests = [];
     const created = [];
     const removed = [];
@@ -43,13 +45,28 @@ function environment({ responses = {}, tabUrl = ORIGIN + "/signin", windowFails 
         const response = responses[action];
         return typeof response === "function" ? response(fields) : response ?? { success: false, error: "unavailable" };
     };
+    // The worker's status record, built as background_status.js builds it from
+    // the service's status reply.
+    const currentStatus = async () => {
+        const reply = await nativeRequest("status");
+        return reply.success
+            ? state.withState({
+                  native: true,
+                  running: true,
+                  sessionId: reply.sessionId || null,
+                  ...state.parseServerStatus({ version: "0.1.0", ...reply.data }),
+              })
+            : state.withState({ native: true, running: false, locked: false, error: reply.error });
+    };
     let token = 0;
     const service = Passkeys.create({
         chrome,
         security,
         nativeRequest,
+        currentStatus: options.currentStatus || currentStatus,
         crypto: { randomUUID: () => `token-${++token}` },
-        setTimeout: () => 0,
+        setTimeout: options.setTimeout || (() => 0),
+        clearTimeout: options.clearTimeout || (() => {}),
     });
     const sender = { tab: { id: 7 }, frameId: 0, documentId: "doc-1", origin: ORIGIN, url: ORIGIN + "/signin" };
     const prompt = { id: EXTENSION, url: chrome.runtime.getURL("passkey_prompt.html?token=x") };
@@ -474,4 +491,106 @@ test("vaults that cannot confirm still work for sites that do not require proof"
     await tick();
     assert.equal(signInEnv.service.data({ token: "token-1" }, signInEnv.prompt).canConfirm, true);
     signInEnv.service.invalidate();
+});
+
+test("a request cancelled or invalidated during its lookup never opens a prompt", async () => {
+    for (const end of ["cancel", "invalidate"]) {
+        let answer;
+        const env = environment({
+            responses: { getPasskeys: () => new Promise(resolve => (answer = resolve)), status: confirmable() },
+        });
+        const pending = env.service.request({ kind: "get", requestId: "r1", options: signIn() }, env.sender);
+        await tick();
+        // A second request from the same tab is refused while the first is still looking up.
+        assert.deepEqual(
+            { ...(await env.service.request({ kind: "get", requestId: "r2", options: signIn() }, env.sender)) },
+            { error: "NotAllowedError", message: "Another passkey request is waiting." }
+        );
+        // Another document's cancel does not end it.
+        env.service.cancel({ requestId: "r1" }, { ...env.sender, documentId: "other-document" });
+        if (end === "cancel") env.service.cancel({ requestId: "r1" }, env.sender);
+        else env.service.invalidate();
+        assert.equal((await pending).error, end === "cancel" ? "AbortError" : "NotAllowedError");
+        answer({ success: true, data: [alice], sessionId: SESSION });
+        await tick();
+        await tick();
+        assert.equal(env.created.length, 0, `${end}: no window opens after the lookup`);
+        assert.equal(env.requests.some(r => r.action === "status"), false, "nothing more is asked");
+        // The tab is free again.
+        const next = env.service.request({ kind: "get", requestId: "r3", options: signIn() }, env.sender);
+        answer({ success: true, data: [alice], sessionId: SESSION });
+        await tick();
+        await tick();
+        assert.equal(env.created.length, 1);
+        env.service.invalidate();
+        await next;
+    }
+});
+
+test("confirmation uses the worker's status record and cannot run twice at once", async () => {
+    let statusAsked = 0;
+    let answer;
+    const env = environment({
+        responses: {
+            getPasskeys: { success: true, data: [alice], sessionId: SESSION },
+            getPasskeyAssertion: () => new Promise(resolve => (answer = resolve)),
+        },
+        currentStatus: async () => {
+            statusAsked++;
+            return state.withState({ native: true, running: true, locked: false, sessionId: SESSION, passkeyVerification: true });
+        },
+    });
+    const result = env.service.request({ kind: "get", requestId: "r", options: signIn() }, env.sender);
+    await tick();
+    assert.equal(statusAsked, 1);
+    assert.equal(env.requests.some(r => r.action === "status"), false, "no second native status request");
+    assert.equal(env.service.data({ token: "token-1" }, env.prompt).canConfirm, true);
+    const first = env.service.complete({ token: "token-1", selection: { action: "confirm", id: 3 } }, env.prompt);
+    await tick();
+    await assert.rejects(
+        env.service.complete({ token: "token-1", selection: { action: "confirm", id: 3 } }, env.prompt),
+        /already being confirmed/
+    );
+    answer({ success: true, data: credential });
+    assert.equal((await first).success, true);
+    assert.equal((await result).credential.id, "Bw");
+    assert.equal(env.requests.filter(r => r.action === "getPasskeyAssertion").length, 1);
+});
+
+test("a lookup that fails outright or a stopped service hands the request back to the browser", async () => {
+    const broken = environment({ responses: { getPasskeys: () => Promise.reject(new Error("host gone")) } });
+    assert.equal((await broken.service.request({ kind: "get", requestId: "r", options: signIn() }, broken.sender)).fallback, true);
+    const stopped = environment({ currentStatus: async () => state.withState({ native: false, running: false, locked: false }) });
+    assert.equal(
+        (await stopped.service.request({ kind: "create", requestId: "r", options: registration() }, stopped.sender)).fallback,
+        true
+    );
+    assert.equal(stopped.created.length, 0);
+});
+
+test("a prompt that expires ends its request, and ending it early clears its timer", async () => {
+    const timers = new Map();
+    let next = 0;
+    const env = environment({
+        responses: { status: unlocked() },
+        setTimeout: (fn, ms) => (timers.set(++next, { fn, ms }), next),
+        clearTimeout: id => timers.delete(id),
+    });
+    const result = env.service.request({ kind: "create", requestId: "r", options: registration() }, env.sender);
+    await tick();
+    assert.equal(timers.size, 1);
+    const [{ fn, ms }] = timers.values();
+    assert.ok(ms > 179_000 && ms <= 180_000);
+    // A refresh of an unlocked request changes nothing.
+    assert.equal((await env.service.data({ token: "token-1", refresh: true }, env.prompt)).locked, false);
+    fn();
+    assert.deepEqual({ ...(await result) }, { error: "NotAllowedError", message: "The passkey request timed out." });
+    assert.deepEqual(env.removed, [50], "the expired prompt's window closes");
+
+    const early = env.service.request({ kind: "create", requestId: "r2", options: registration() }, env.sender);
+    await tick();
+    assert.equal(timers.size, 1);
+    await env.service.complete({ token: "token-2", selection: { action: "cancel" } }, env.prompt);
+    assert.equal((await early).error, "NotAllowedError");
+    assert.equal(timers.size, 0, "the ended request's expiry timer is cleared");
 });

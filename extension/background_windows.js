@@ -28,22 +28,85 @@ function roleOf(sender, deps) {
     return PAGES[pageOf(sender, deps)]?.role || null;
 }
 
-// Each decision window shows one pending decision identified by a token. This
-// owns opening the window, the window-to-decision registry and the expiry
-// timer; services own their state.
-function create({ chrome, security, page, setTimeout, unavailable = "Could not open window" }) {
+// The decisions one page shows (pickers, save prompts, Duo, passkeys), each
+// identified by a token. This registry owns what the services share: the
+// token map, expiry, the decision's window and its expiry timer, ending a
+// decision (closing its window, clearing its timer), invalidation and the
+// browser closing a window. Each service owns its decision's contents and says
+// what ending means through `onEnd(value, outcome, token)`; `onWindowRemoved`
+// replaces the default (end with outcome "closed") when a closed window must not
+// end the decision.
+function create({
+    chrome,
+    security,
+    page,
+    setTimeout,
+    clearTimeout = globalThis.clearTimeout,
+    unavailable = "Could not open window",
+    onEnd = () => {},
+    onWindowRemoved = null,
+    now = () => Date.now(),
+}) {
     const { width, height } = PAGES[page].window;
-    const registry = new Map();
+    // token -> { value, expiresAt, windowId, timer }
+    const decisions = new Map();
+    // windowId -> token
+    const windows = new Map();
 
     function close(windowId) {
         if (Number.isInteger(windowId)) chrome.windows.remove(windowId, () => void chrome.runtime.lastError);
     }
 
-    // Resolves with the new window's ID once it is registered for `value`, or
-    // with null when isCurrent() reports that the decision ended while the
+    // Register a decision; it is current until it ends or expiresAt passes.
+    function add(token, value, { expiresAt = Infinity } = {}) {
+        decisions.set(token, { value, expiresAt, windowId: null, timer: null });
+        return value;
+    }
+
+    // The decision, whether or not it has expired (null once it ended).
+    function get(token) {
+        return decisions.get(token)?.value ?? null;
+    }
+
+    // The decision while it is current: registered and not expired.
+    function current(token) {
+        const entry = decisions.get(token);
+        return entry && entry.expiresAt > now() ? entry.value : null;
+    }
+
+    function detach(entry, closeWindow) {
+        if (!Number.isInteger(entry.windowId)) return;
+        windows.delete(entry.windowId);
+        if (closeWindow) close(entry.windowId);
+        entry.windowId = null;
+    }
+
+    // End a decision: forget it, stop its expiry timer, close its window (unless
+    // the browser already did) and tell the service. Returns the decision, or
+    // null when it had already ended.
+    function end(token, outcome, { closeWindow = true } = {}) {
+        const entry = decisions.get(token);
+        if (!entry) return null;
+        decisions.delete(token);
+        clearTimeout(entry.timer);
+        entry.timer = null;
+        detach(entry, closeWindow);
+        onEnd(entry.value, outcome, token);
+        return entry.value;
+    }
+
+    // End every decision except those `keep(value, token)` keeps (lock,
+    // disconnect, a lost session or an unavailable vault).
+    function invalidate(keep = () => false, outcome = "invalidated") {
+        for (const [token, entry] of [...decisions]) if (!keep(entry.value, token)) end(token, outcome);
+    }
+
+    // Open the decision's window. Resolves with the window's ID once it is
+    // registered, or with null when the decision ended (or expired) while the
     // browser opened it (that window is closed). Rejects when no window opened.
-    // onExpire runs at expiresAt.
-    function open(token, value, { isCurrent, expiresAt, onExpire }) {
+    // A decision with an expiry ends with outcome "expired" at expiresAt.
+    function show(token) {
+        const entry = decisions.get(token);
         return new Promise((resolve, reject) => {
             chrome.windows.create(
                 {
@@ -59,24 +122,36 @@ function create({ chrome, security, page, setTimeout, unavailable = "Could not o
                         reject(new Error(error || unavailable));
                         return;
                     }
-                    if (!isCurrent()) {
+                    if (!entry || decisions.get(token) !== entry || entry.expiresAt <= now()) {
                         close(window.id);
                         resolve(null);
                         return;
                     }
-                    registry.set(window.id, value);
-                    if (onExpire) setTimeout(onExpire, Math.max(0, expiresAt - Date.now()));
+                    entry.windowId = window.id;
+                    windows.set(window.id, token);
+                    if (Number.isFinite(entry.expiresAt))
+                        entry.timer = setTimeout(() => end(token, "expired"), Math.max(0, entry.expiresAt - now()));
                     resolve(window.id);
                 }
             );
         });
     }
 
-    // Stop tracking a window; returns the decision it showed, if any.
-    function release(windowId) {
-        const value = registry.get(windowId);
-        registry.delete(windowId);
-        return value;
+    // The window showing a decision, or null.
+    function windowOf(token) {
+        return decisions.get(token)?.windowId ?? null;
+    }
+
+    // The browser closed a window. Returns whether it showed one of these decisions.
+    function windowRemoved(windowId) {
+        const token = windows.get(windowId);
+        if (token === undefined) return false;
+        windows.delete(windowId);
+        const entry = decisions.get(token);
+        entry.windowId = null;
+        if (onWindowRemoved) onWindowRemoved(entry.value, token);
+        else end(token, "closed", { closeWindow: false });
+        return true;
     }
 
     // Whether a message came from this decision page (any of its windows).
@@ -84,7 +159,17 @@ function create({ chrome, security, page, setTimeout, unavailable = "Could not o
         return security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL(page));
     }
 
-    return { open, close, release, owns, has: windowId => registry.has(windowId) };
+    return {
+        add,
+        get,
+        current,
+        end,
+        invalidate,
+        show,
+        windowOf,
+        windowRemoved,
+        owns,
+    };
 }
 
 module.exports = { PAGES, DECISION_PAGES, pageOf, roleOf, create };
