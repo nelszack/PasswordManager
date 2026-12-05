@@ -166,7 +166,7 @@ class AutofillDirectFillTest {
                 listOf(origin),
             )
         )
-        Vault.autofillSession.grant(scope)
+        Vault.grantAutofill(Vault.session, scope)
         withSyntheticForm(
             signup = false,
             isSuggestion = { node ->
@@ -185,7 +185,7 @@ class AutofillDirectFillTest {
                 3,
                 clientCheck(),
             )
-            assertTrue(Vault.autofillSession.allows(scope))
+            assertTrue(Vault.autofillAllows(scope))
         }
     }
 
