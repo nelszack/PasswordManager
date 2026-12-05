@@ -3,17 +3,17 @@ use super::*;
 impl App {
     pub(super) fn update_editor(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Edit if self.editor.is_none() && self.writes_allowed() => {
-                self.ui.undo_trash = None;
+            Message::Edit if self.vault.editor.is_none() && self.writes_allowed() => {
+                self.vault.undo_trash = None;
                 self.notice.clear();
-                if let Some(item) = &self.item {
+                if let Some(item) = &self.vault.item {
                     self.ui.editor_advanced = item.fields.iter().any(|field| {
                         !model::profile(item.kind)
                             .suggested
                             .iter()
                             .any(|(name, _)| field.name.eq_ignore_ascii_case(name))
                     });
-                    self.editor = Editor::new(Draft::from_item(item));
+                    self.vault.editor = Editor::new(Draft::from_item(item));
                     self.workspace.prepared = None;
                     self.workspace.clear_inputs();
                     self.hide_secrets();
@@ -22,25 +22,25 @@ impl App {
                 }
             }
             Message::Name(value) => {
-                if let Some(draft) = self.editor.as_mut() {
+                if let Some(draft) = self.vault.editor.as_mut() {
                     draft.name = value;
                     draft.dirty = true;
                 }
             }
             Message::Tags(value) => {
-                if let Some(draft) = self.editor.as_mut() {
+                if let Some(draft) = self.vault.editor.as_mut() {
                     draft.tags = value;
                     draft.dirty = true;
                 }
             }
             Message::Favorite(value) => {
-                if let Some(draft) = self.editor.as_mut() {
+                if let Some(draft) = self.vault.editor.as_mut() {
                     draft.favorite = value;
                     draft.dirty = true;
                 }
             }
             Message::TemplateValue(name, secret, value) => {
-                if let Some(draft) = self.editor.as_mut() {
+                if let Some(draft) = self.vault.editor.as_mut() {
                     if let Some(field) = draft
                         .fields
                         .iter_mut()
@@ -64,7 +64,7 @@ impl App {
                 }
             }
             Message::AddField => {
-                if let Some(draft) = self.editor.as_mut() {
+                if let Some(draft) = self.vault.editor.as_mut() {
                     draft.fields.push(model::FieldDraft::default());
                     draft.dirty = true;
                     return iced::widget::operation::focus(format!(
@@ -74,7 +74,7 @@ impl App {
                 }
             }
             Message::FieldName(index, value) => {
-                if let Some(draft) = self.editor.as_mut()
+                if let Some(draft) = self.vault.editor.as_mut()
                     && let Some(field) = draft.fields.get_mut(index)
                 {
                     field.name = value;
@@ -83,7 +83,7 @@ impl App {
                 }
             }
             Message::FieldValue(index, value) => {
-                if let Some(draft) = self.editor.as_mut()
+                if let Some(draft) = self.vault.editor.as_mut()
                     && let Some(field) = draft.fields.get_mut(index)
                 {
                     field.value = value;
@@ -93,7 +93,7 @@ impl App {
                 }
             }
             Message::FieldSecret(index, value) => {
-                if let Some(draft) = self.editor.as_mut()
+                if let Some(draft) = self.vault.editor.as_mut()
                     && let Some(field) = draft.fields.get_mut(index)
                 {
                     field.secret = value;
@@ -102,7 +102,7 @@ impl App {
                 }
             }
             Message::RemoveField(index) => {
-                if let Some(draft) = self.editor.as_mut()
+                if let Some(draft) = self.vault.editor.as_mut()
                     && let Some(field) = draft.fields.get_mut(index)
                 {
                     field.removed = true;
@@ -118,12 +118,12 @@ impl App {
                     return iced::widget::operation::focus("item-name");
                 }
             }
-            Message::ShowEditorSecret(value) if self.editor.is_some() => {
+            Message::ShowEditorSecret(value) if self.vault.editor.is_some() => {
                 self.ui.editor_show_secret = value;
             }
             Message::MultilineSecret(value) => {
                 self.ui.editor_show_secret = false;
-                if let Some(draft) = self.editor.as_mut() {
+                if let Some(draft) = self.vault.editor.as_mut() {
                     draft.multiline = value;
                     draft.secret_editor = if value {
                         text_editor::Content::with_text(draft.password.expose())
@@ -133,7 +133,7 @@ impl App {
                 }
             }
             Message::SecretEdit(action) => {
-                if let Some(draft) = self.editor.as_mut()
+                if let Some(draft) = self.vault.editor.as_mut()
                     && draft.multiline
                     && (draft.id.is_none() || draft.replace_password)
                 {
@@ -147,13 +147,13 @@ impl App {
                 }
             }
             Message::Username(value) => {
-                if let Some(draft) = self.editor.as_mut() {
+                if let Some(draft) = self.vault.editor.as_mut() {
                     draft.username = value;
                     draft.dirty = true;
                 }
             }
             Message::Kind(value) => {
-                if let Some(draft) = self.editor.as_mut() {
+                if let Some(draft) = self.vault.editor.as_mut() {
                     draft.kind = value;
                     draft.dirty = true;
                     self.ui.editor_advanced = draft.fields.iter().any(|field| {
@@ -166,20 +166,20 @@ impl App {
                 }
             }
             Message::Password(value) => {
-                if let Some(draft) = self.editor.as_mut() {
+                if let Some(draft) = self.vault.editor.as_mut() {
                     draft.set_password(value);
                     draft.replace_password = true;
                     draft.dirty = true;
                 }
             }
             Message::CopyPolicy(policy) => {
-                if let Some(draft) = self.editor.as_mut() {
+                if let Some(draft) = self.vault.editor.as_mut() {
                     draft.copy_policy = policy;
                 }
             }
             Message::ReplacePassword(value) => {
                 self.ui.editor_show_secret = false;
-                if let Some(draft) = self.editor.as_mut() {
+                if let Some(draft) = self.vault.editor.as_mut() {
                     draft.replace_password = value;
                     if !value {
                         draft.clear_password();
@@ -189,7 +189,7 @@ impl App {
                 }
             }
             Message::Url(index, value) => {
-                if let Some(draft) = self.editor.as_mut()
+                if let Some(draft) = self.vault.editor.as_mut()
                     && let Some(url) = draft.urls.get_mut(index)
                 {
                     *url = value;
@@ -197,7 +197,7 @@ impl App {
                 }
             }
             Message::AddUrl => {
-                if let Some(draft) = self.editor.as_mut() {
+                if let Some(draft) = self.vault.editor.as_mut() {
                     draft.urls.push(String::new());
                     draft.dirty = true;
                     return iced::widget::operation::focus(format!(
@@ -207,7 +207,7 @@ impl App {
                 }
             }
             Message::RemoveUrl(index) => {
-                if let Some(draft) = self.editor.as_mut()
+                if let Some(draft) = self.vault.editor.as_mut()
                     && index < draft.urls.len()
                 {
                     draft.urls.remove(index);
@@ -220,7 +220,7 @@ impl App {
                 }
             }
             Message::Notes(action) => {
-                if let Some(draft) = self.editor.as_mut() {
+                if let Some(draft) = self.vault.editor.as_mut() {
                     if action.is_edit() {
                         draft.notes_changed = true;
                         draft.dirty = true;
@@ -241,6 +241,7 @@ impl App {
         copy: bool,
     ) -> Result<(ServerCommand, u64), String> {
         let item = self
+            .vault
             .item
             .as_ref()
             .filter(|item| item.id == target.id && item.revision == target.revision)
@@ -269,7 +270,7 @@ impl App {
             );
             return Task::none();
         }
-        if let Some(item) = &self.item {
+        if let Some(item) = &self.vault.item {
             return self.request(
                 Job::UsernameValue,
                 ServerCommand::ManagementItem {
@@ -287,7 +288,7 @@ impl App {
             self.notice = "Copying is disabled because the clipboard timeout is zero.".into();
             return Task::none();
         }
-        if let Some(item) = &self.item {
+        if let Some(item) = &self.vault.item {
             return self.request(
                 Job::Copy,
                 ServerCommand::ManagementCopy {
@@ -301,11 +302,11 @@ impl App {
     }
 
     pub(super) fn save_item(&mut self, job: Job) -> Task<Message> {
-        if self.editor.conflicted() {
+        if self.vault.editor.conflicted() {
             self.report_error("Review and reapply your edits to the latest item before saving.");
             return Task::none();
         }
-        if let Some(draft) = self.editor.as_ref() {
+        if let Some(draft) = self.vault.editor.as_ref() {
             match draft.command() {
                 Ok(mut command) => {
                     draft.apply_copy_policy(&mut command, &self.conf);

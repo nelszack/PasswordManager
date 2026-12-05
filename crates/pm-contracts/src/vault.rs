@@ -196,6 +196,10 @@ pub struct ImportReport {
     /// what was previewed (same file, duplicate policy and vault state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<String>,
+    /// From an import into a new vault: the vault file it created, so the
+    /// client selects exactly that vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_file: Option<String>,
 }
 
 /// The largest encrypted vault any client stores, backs up, or syncs. The

@@ -299,8 +299,8 @@ fn handle_command(
                 };
                 let mut credentials = VaultCredentials::from(key);
                 let mut vault = None;
-                create_vault(&mut vault, &mut credentials, false).and_then(|_| {
-                    vault
+                create_vault(&mut vault, &mut credentials, false).and_then(|vault_file| {
+                    let mut report = vault
                         .as_mut()
                         .ok_or(crate::vault::VaultError::Locked)?
                         .import_with_options(
@@ -310,7 +310,10 @@ fn handle_command(
                             args.review.as_deref(),
                             args.password_history_limit,
                             &mut credentials,
-                        )
+                        )?;
+                    // The created file, so the client selects exactly it.
+                    report.vault_file = Some(vault_file);
+                    Ok(report)
                 })
             };
             match result {

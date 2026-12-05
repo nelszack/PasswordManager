@@ -97,14 +97,64 @@ struct ChoiceCache {
     names: std::collections::BTreeMap<String, String>,
     choices: Vec<vault_names::Choice>,
 }
-pub(super) struct State {
-    choices: std::cell::RefCell<ChoiceCache>,
+/// Everything shown for one vault session: the item list, its filters and
+/// caches, the open item with its editor and confirmations, the selection,
+/// and PINs typed for that session. Locking, switching vaults or losing the
+/// service replaces it whole, so nothing outlives the session it belongs to.
+#[derive(Default)]
+pub(super) struct VaultView {
+    pub items: Vec<ItemSummary>,
+    /// The vault revision the item list was read at.
+    pub items_revision: Option<u64>,
+    pub query: String,
+    pub item_page: usize,
+    pub kind: Option<ItemKind>,
+    pub tag: Option<String>,
+    /// The open item. Closing it also closes its editor and confirmations
+    /// ([`VaultView::close_item`]).
+    pub item: Option<ItemDetail>,
+    pub editor: Editor,
+    pub delete_confirm: bool,
+    /// The attachment awaiting removal confirmation on the open item.
+    pub remove_attachment: Option<AttachmentRemoval>,
+    /// When revealed secrets are hidden again.
+    pub reveal_until: Option<Instant>,
+    /// Selection mode in the item list; `None` outside it.
+    pub selection: Option<super::Selection>,
+    /// The item just moved to trash and the session it can be restored in.
+    pub undo_trash: Option<(usize, String)>,
+    /// The vault file and session this window unlocked.
+    pub active_vault: Option<(String, String)>,
+    /// The master password or passkey PIN typed to confirm the first request.
+    pub passkey_secret: SecretString,
+    /// New passkey PIN and its confirmation in Settings → Security.
+    pub pin_new: SecretString,
+    pub pin_confirm: SecretString,
     matching: std::cell::RefCell<Option<MatchingItems>>,
     /// Distinct tags of the loaded items, sorted; rebuilt when the items change.
     tags: std::cell::RefCell<Option<Vec<String>>>,
     search_text: std::cell::RefCell<std::collections::HashMap<usize, SearchText>>,
+}
+
+impl Drop for VaultView {
+    fn drop(&mut self) {
+        self.query.zeroize();
+    }
+}
+
+impl VaultView {
+    /// Close the open item, its editor and any confirmation shown on it.
+    pub fn close_item(&mut self) {
+        self.item = None;
+        self.editor = Editor::Closed;
+        self.delete_confirm = false;
+        self.remove_attachment = None;
+    }
+}
+
+pub(super) struct State {
+    choices: std::cell::RefCell<ChoiceCache>,
     pub reverse_items: bool,
-    pub item_page: usize,
     /// Where closing the window stands.
     pub close: CloseFlow,
     pub transfer_generated: bool,
@@ -118,20 +168,13 @@ pub(super) struct State {
     pub shortcuts: bool,
     pub troubleshooting: bool,
     pub settings_section: SettingsSection,
-    pub kind: Option<ItemKind>,
-    pub tag: Option<String>,
     pub favorites_only: bool,
     /// SSH agent signatures waiting for a decision.
     pub ssh_requests: Vec<password_manager::protocol::SshRequest>,
     /// Browser passkey requests waiting for the person to confirm.
     pub passkey_requests: Vec<password_manager::protocol::PasskeyRequest>,
-    /// The master password or passkey PIN typed to confirm the first request.
-    pub passkey_secret: SecretString,
     /// A passkey PIN is set for the unlocked vault on this device.
     pub passkey_pin: bool,
-    /// New passkey PIN and its confirmation in Settings → Security.
-    pub pin_new: SecretString,
-    pub pin_confirm: SecretString,
     /// A one-time notice from the service, such as a vault format upgrade.
     pub format_notice: Option<String>,
     pub notice_error: bool,
@@ -142,19 +185,8 @@ pub(super) struct State {
     pub open_after_unlock: Option<usize>,
     /// Saved settings only apply after the service restarts.
     pub restart_needed: bool,
-    pub active_vault: Option<(String, String)>,
-    pub undo_trash: Option<(usize, String)>,
     pub vault_name: String,
     pub master_error: Option<&'static str>,
-    /// Selection mode in the item list, and the chosen item IDs.
-    pub selecting: bool,
-    pub selected: std::collections::BTreeSet<usize>,
-    /// The tag typed for "Add tag" in selection mode.
-    pub bulk_tag: String,
-    /// A bulk move to trash waiting for confirmation.
-    pub bulk_confirm: bool,
-    /// A bulk change in progress: one request at a time.
-    pub bulk: Option<super::Bulk>,
     /// The master password is shown while typing.
     pub master_visible: bool,
     /// The last unlock or create failure, shown under the password field.
@@ -207,11 +239,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             choices: std::cell::RefCell::default(),
-            matching: std::cell::RefCell::default(),
-            tags: std::cell::RefCell::default(),
-            search_text: std::cell::RefCell::default(),
             reverse_items: false,
-            item_page: 0,
             close: CloseFlow::Open,
             transfer_generated: false,
             width: 1060.0,
@@ -224,15 +252,10 @@ impl Default for State {
             shortcuts: false,
             troubleshooting: false,
             settings_section: SettingsSection::default(),
-            kind: None,
-            tag: None,
             favorites_only: false,
             ssh_requests: Vec::new(),
             passkey_requests: Vec::new(),
-            passkey_secret: SecretString::default(),
             passkey_pin: false,
-            pin_new: SecretString::default(),
-            pin_confirm: SecretString::default(),
             format_notice: None,
             notice_error: false,
             notes_visible: false,
@@ -243,15 +266,8 @@ impl Default for State {
             system_light: false,
             unlock_error: None,
             master_visible: false,
-            selecting: false,
-            selected: std::collections::BTreeSet::new(),
-            bulk_tag: String::new(),
-            bulk_confirm: false,
-            bulk: None,
             master_strength: None,
             suggested_master: None,
-            active_vault: None,
-            undo_trash: None,
             vault_name: "Personal vault".into(),
         }
     }
@@ -396,7 +412,7 @@ impl App {
         &mut self,
         changes: &password_manager::vault::ItemChanges,
     ) -> bool {
-        if self.items_revision != Some(changes.base_revision)
+        if self.vault.items_revision != Some(changes.base_revision)
             || changes.revision <= changes.base_revision
         {
             return false;
@@ -407,7 +423,7 @@ impl App {
             .copied()
             .chain(changes.items.iter().map(|item| item.id))
             .collect();
-        self.items.retain(|item| !replaced.contains(&item.id));
+        self.vault.items.retain(|item| !replaced.contains(&item.id));
         // Merge the changed items into the sorted list in one pass, rather
         // than shifting the rest of the list once per inserted item.
         let mut incoming: Vec<_> = changes
@@ -416,7 +432,7 @@ impl App {
             .map(|item| (item.name.to_lowercase(), item))
             .collect();
         incoming.sort_by(|(a, x), (b, y)| (a, x.id).cmp(&(b, y.id)));
-        let mut retained = std::mem::take(&mut self.items).into_iter();
+        let mut retained = std::mem::take(&mut self.vault.items).into_iter();
         let mut merged = Vec::with_capacity(retained.len() + incoming.len());
         for (key, item) in &incoming {
             let before = retained.as_slice().partition_point(|existing| {
@@ -426,31 +442,32 @@ impl App {
             merged.push((*item).clone());
         }
         merged.extend(retained);
-        self.items = merged;
-        self.ui.matching.get_mut().take();
-        self.ui.tags.get_mut().take();
+        self.vault.items = merged;
+        self.vault.matching.get_mut().take();
+        self.vault.tags.get_mut().take();
         for id in replaced {
-            self.ui.search_text.get_mut().remove(&id);
+            self.vault.search_text.get_mut().remove(&id);
         }
         self.vault_revision = Some(changes.revision);
-        self.items_revision = Some(changes.revision);
+        self.vault.items_revision = Some(changes.revision);
         true
     }
 
     pub(super) fn replace_items(&mut self, items: Vec<ItemSummary>) {
-        self.ui.matching.get_mut().take();
-        self.ui.tags.get_mut().take();
-        self.ui.search_text.get_mut().clear();
-        self.items = items;
+        self.vault.matching.get_mut().take();
+        self.vault.tags.get_mut().take();
+        self.vault.search_text.get_mut().clear();
+        self.vault.items = items;
     }
 
     /// Distinct tags across the loaded items (the first spelling of each,
     /// ignoring ASCII case), sorted case-insensitively. Views ask for this on
     /// every redraw, so it is computed once per change to the items.
     pub(super) fn available_tags(&self) -> std::cell::Ref<'_, Vec<String>> {
-        if self.ui.tags.borrow().is_none() {
+        if self.vault.tags.borrow().is_none() {
             let mut seen = std::collections::HashSet::new();
             let mut tags: Vec<String> = self
+                .vault
                 .items
                 .iter()
                 .flat_map(|item| &item.tags)
@@ -458,31 +475,32 @@ impl App {
                 .cloned()
                 .collect();
             tags.sort_by_cached_key(|tag| tag.to_lowercase());
-            *self.ui.tags.borrow_mut() = Some(tags);
+            *self.vault.tags.borrow_mut() = Some(tags);
         }
-        std::cell::Ref::map(self.ui.tags.borrow(), |tags| tags.as_ref().unwrap())
+        std::cell::Ref::map(self.vault.tags.borrow(), |tags| tags.as_ref().unwrap())
     }
 
     pub(super) fn matching_items(&self) -> std::cell::Ref<'_, Vec<usize>> {
-        let mut cache = self.ui.matching.borrow_mut();
+        let mut cache = self.vault.matching.borrow_mut();
         if cache.as_ref().is_none_or(|cached| {
-            cached.query.as_str() != self.query
-                || cached.kind != self.ui.kind
-                || cached.tag != self.ui.tag
+            cached.query.as_str() != self.vault.query
+                || cached.kind != self.vault.kind
+                || cached.tag != self.vault.tag
                 || cached.favorites_only != self.ui.favorites_only
-                || cached.source_len != self.items.len()
+                || cached.source_len != self.vault.items.len()
         }) {
-            let query = zeroize::Zeroizing::new(self.query.trim().to_lowercase());
+            let query = zeroize::Zeroizing::new(self.vault.query.trim().to_lowercase());
             let finder = memchr::memmem::Finder::new(query.as_bytes());
-            let mut search_text = self.ui.search_text.borrow_mut();
+            let mut search_text = self.vault.search_text.borrow_mut();
             let indices = self
+                .vault
                 .items
                 .iter()
                 .enumerate()
                 .filter_map(|(index, item)| {
-                    (self.ui.kind.is_none_or(|kind| kind == item.kind)
+                    (self.vault.kind.is_none_or(|kind| kind == item.kind)
                         && (!self.ui.favorites_only || item.favorite)
-                        && self.ui.tag.as_ref().is_none_or(|tag| {
+                        && self.vault.tag.as_ref().is_none_or(|tag| {
                             item.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
                         })
                         && (query.is_empty() || {
@@ -500,16 +518,16 @@ impl App {
                 })
                 .collect();
             *cache = Some(MatchingItems {
-                query: zeroize::Zeroizing::new(self.query.clone()),
-                kind: self.ui.kind,
-                tag: self.ui.tag.clone(),
+                query: zeroize::Zeroizing::new(self.vault.query.clone()),
+                kind: self.vault.kind,
+                tag: self.vault.tag.clone(),
                 favorites_only: self.ui.favorites_only,
-                source_len: self.items.len(),
+                source_len: self.vault.items.len(),
                 indices,
             });
         }
         drop(cache);
-        std::cell::Ref::map(self.ui.matching.borrow(), |cached| {
+        std::cell::Ref::map(self.vault.matching.borrow(), |cached| {
             &cached.as_ref().unwrap().indices
         })
     }
@@ -601,10 +619,10 @@ mod tests {
             has_duo: false,
         };
         app.replace_items(vec![item(1, "Alpha"), item(2, "ÉCOLE")]);
-        app.items_revision = Some(1);
-        app.query = "École".into();
+        app.vault.items_revision = Some(1);
+        app.vault.query = "École".into();
         assert_eq!(&*app.matching_items(), &[1]);
-        let unchanged = app.ui.search_text.borrow()[&2].values[0].as_ptr();
+        let unchanged = app.vault.search_text.borrow()[&2].values[0].as_ptr();
         let mut changed = item(1, "Zulu");
         changed.revision = 2;
         assert!(
@@ -616,15 +634,15 @@ mod tests {
             })
         );
         assert_eq!(
-            app.ui.search_text.borrow()[&2].values[0].as_ptr(),
+            app.vault.search_text.borrow()[&2].values[0].as_ptr(),
             unchanged
         );
-        assert!(!app.ui.search_text.borrow().contains_key(&1));
-        assert_eq!(app.items[app.matching_items()[0]].id, 2);
-        app.query = "alpha".into();
+        assert!(!app.vault.search_text.borrow().contains_key(&1));
+        assert_eq!(app.vault.items[app.matching_items()[0]].id, 2);
+        app.vault.query = "alpha".into();
         assert!(app.matching_items().is_empty());
-        app.query = "zulu".into();
-        assert_eq!(app.items[app.matching_items()[0]].id, 1);
+        app.vault.query = "zulu".into();
+        assert_eq!(app.vault.items[app.matching_items()[0]].id, 1);
         assert!(
             app.apply_item_changes(&password_manager::vault::ItemChanges {
                 base_revision: 2,
@@ -633,9 +651,9 @@ mod tests {
                 removed: vec![2],
             })
         );
-        assert!(!app.ui.search_text.borrow().contains_key(&2));
+        assert!(!app.vault.search_text.borrow().contains_key(&2));
         app.clear_vault();
-        assert!(app.ui.search_text.borrow().is_empty());
+        assert!(app.vault.search_text.borrow().is_empty());
     }
     #[test]
     fn several_changed_items_merge_into_name_order() {
@@ -653,7 +671,7 @@ mod tests {
             has_duo: false,
         };
         app.replace_items(vec![item(1, "bravo"), item(2, "delta"), item(3, "Foxtrot")]);
-        app.items_revision = Some(1);
+        app.vault.items_revision = Some(1);
         assert!(
             app.apply_item_changes(&password_manager::vault::ItemChanges {
                 base_revision: 1,
@@ -669,7 +687,7 @@ mod tests {
                 removed: vec![3],
             })
         );
-        let order: Vec<_> = app.items.iter().map(|item| item.id).collect();
+        let order: Vec<_> = app.vault.items.iter().map(|item| item.id).collect();
         assert_eq!(order, [2, 1, 5, 4, 6, 7]);
     }
     #[test]
@@ -721,7 +739,7 @@ mod tests {
             item(1, 1, &["work", "Bank"]),
             item(2, 1, &["WORK", "école"]),
         ]);
-        app.items_revision = Some(1);
+        app.vault.items_revision = Some(1);
         // First spelling wins; the order ignores case.
         assert_eq!(*app.available_tags(), ["Bank", "work", "école"]);
         assert!(

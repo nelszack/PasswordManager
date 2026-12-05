@@ -122,7 +122,7 @@ pub(super) fn view(app: &App) -> Element<'_, Message> {
         "Offline".to_owned()
     } else if app.connection.session.is_some() {
         if let Some((id, _)) = app
-            .ui
+            .vault
             .active_vault
             .as_ref()
             .filter(|(_, session)| app.connection.session.as_ref() == Some(session))
@@ -181,7 +181,7 @@ pub(super) fn view(app: &App) -> Element<'_, Message> {
     // Keep dynamic banners inside a stable child so edits do not replace the
     // main content's widget state (focus, cursor, and scroll positions).
     let mut chrome = column![navigation(app)].spacing(12);
-    if app.editor.as_ref().is_some_and(|draft| draft.dirty) {
+    if app.vault.editor.as_ref().is_some_and(|draft| draft.dirty) {
         chrome = chrome.push(text("Unsaved item changes · Locking discards this draft.").size(13));
     }
     if matches!(app.ui.close, presentation::CloseFlow::ConfirmDiscard(_)) {
@@ -227,7 +227,7 @@ pub(super) fn view(app: &App) -> Element<'_, Message> {
             .spacing(10),
         ));
     }
-    if app.editor.deferred().is_some() {
+    if app.vault.editor.deferred().is_some() {
         chrome = chrome.push(panel(
             column![
                 text("Keep your unsaved changes?").size(18),
@@ -335,7 +335,7 @@ pub(super) fn view(app: &App) -> Element<'_, Message> {
                     } else {
                         "Master password"
                     },
-                    app.ui.passkey_secret.expose(),
+                    app.vault.passkey_secret.expose(),
                 )
                 .id("passkey-secret")
                 .secure(true)
@@ -361,7 +361,7 @@ pub(super) fn view(app: &App) -> Element<'_, Message> {
             .spacing(8),
         ));
     }
-    if let Some(target) = app.workspace.duo.watch.as_ref() {
+    if let Some(target) = app.workspace.watch.duo_target() {
         chrome = chrome.push(
             row![
                 text(format!("Watching Duo · {}", target.choice))
@@ -403,7 +403,7 @@ pub(super) fn view(app: &App) -> Element<'_, Message> {
     } else {
         page = page.push(container(content).width(Fill).height(Fill));
     }
-    if app.editor.is_some() && app.tab != Tab::Vault {
+    if app.vault.editor.is_some() && app.tab != Tab::Vault {
         page = page.push(action(
             "Return to item draft",
             Message::Tab(Tab::Vault),
@@ -576,12 +576,12 @@ fn feedback(app: &App) -> Element<'_, Message> {
         .spacing(10)
         .align_y(Alignment::Center);
     if app
-        .ui
+        .vault
         .undo_trash
         .as_ref()
         .is_some_and(|(_, session)| app.connection.session.as_ref() == Some(session))
         && app.tab == Tab::Vault
-        && app.editor.is_none()
+        && app.vault.editor.is_none()
     {
         line = line.push(action(
             "Undo deletion",
@@ -987,7 +987,7 @@ fn unlock(app: &App) -> Element<'_, Message> {
 fn vault(app: &App) -> Element<'_, Message> {
     let entries = item_entries(app);
     let count = app.matching_items().len();
-    let window = presentation::Page::items(app.ui.item_page, count);
+    let window = presentation::Page::items(app.vault.item_page, count);
     let (pages, page) = (window.pages, window.index);
     let mut kinds = vec!["All types".to_owned()];
     kinds.extend(
@@ -996,7 +996,7 @@ fn vault(app: &App) -> Element<'_, Message> {
             .map(|kind| model::profile(*kind).title.to_owned()),
     );
     let selected_kind = app
-        .ui
+        .vault
         .kind
         .map(|kind| model::profile(kind).title.to_owned())
         .unwrap_or_else(|| "All types".into());
@@ -1015,7 +1015,7 @@ fn vault(app: &App) -> Element<'_, Message> {
         .spacing(8)
         .align_y(Alignment::Center),
         row![
-            text_input("Search items", &app.query)
+            text_input("Search items", &app.vault.query)
                 .accessibility_label("Search by name, username, website, or tag")
                 .id("vault-search")
                 .padding(10)
@@ -1035,9 +1035,9 @@ fn vault(app: &App) -> Element<'_, Message> {
         tag_filters(app),
         row![
             text(if app.compact() {
-                format!("{count} / {}", app.items.len())
+                format!("{count} / {}", app.vault.items.len())
             } else {
-                format!("{count} of {} items", app.items.len())
+                format!("{count} of {} items", app.vault.items.len())
             })
             .size(13)
             .width(Fill),
@@ -1060,9 +1060,13 @@ fn vault(app: &App) -> Element<'_, Message> {
             )
             .padding([7, 8]),
             action(
-                if app.ui.selecting { "Done" } else { "Select" },
+                if app.vault.selection.is_some() {
+                    "Done"
+                } else {
+                    "Select"
+                },
                 Message::ToggleSelecting,
-                !app.busy() && !app.items.is_empty()
+                !app.busy() && !app.vault.items.is_empty()
             )
             .padding([7, 8]),
         ]
@@ -1077,17 +1081,17 @@ fn vault(app: &App) -> Element<'_, Message> {
     if pages > 1 {
         sidebar = item_pager(sidebar, app, page, pages);
     }
-    let detail = if let Some(draft) = app.editor.as_ref() {
+    let detail = if let Some(draft) = app.vault.editor.as_ref() {
         editor(app, draft)
-    } else if let Some(item) = &app.item {
+    } else if let Some(item) = &app.vault.item {
         details(app, item)
     } else {
         vault_welcome(app)
     };
     let panes: Element<'_, Message> = if app.compact() {
-        if app.editor.is_some() {
+        if app.vault.editor.is_some() {
             detail
-        } else if app.item.is_some() {
+        } else if app.vault.item.is_some() {
             column![
                 action(
                     "Back to items",
@@ -1118,10 +1122,10 @@ fn vault(app: &App) -> Element<'_, Message> {
 
 /// Selection mode: what is chosen, and what to do with it.
 fn bulk_bar(app: &App) -> Element<'_, Message> {
-    if !app.ui.selecting {
+    let Some(selection) = &app.vault.selection else {
         return column![].into();
-    }
-    let count = app.ui.selected.len();
+    };
+    let count = selection.ids.len();
     let enabled = app.writes_allowed() && count > 0;
     let mut bar = column![
         row![
@@ -1158,7 +1162,7 @@ fn bulk_bar(app: &App) -> Element<'_, Message> {
         .spacing(6)
         .wrap(),
         row![
-            text_input("Tag to add", &app.ui.bulk_tag)
+            text_input("Tag to add", &selection.tag)
                 .accessibility_label("Tag to add to the selected items")
                 .padding(8)
                 .width(Fill)
@@ -1167,7 +1171,7 @@ fn bulk_bar(app: &App) -> Element<'_, Message> {
             action(
                 "Add tag",
                 Message::BulkStart(BulkOp::Tag(String::new())),
-                enabled && !app.ui.bulk_tag.trim().is_empty()
+                enabled && !selection.tag.trim().is_empty()
             )
             .padding([6, 8]),
         ]
@@ -1175,12 +1179,13 @@ fn bulk_bar(app: &App) -> Element<'_, Message> {
         .align_y(Alignment::Center),
     ]
     .spacing(6);
-    if app.ui.bulk_confirm {
+    if selection.confirming_trash() {
         // Name what will move, so the confirmation is reviewable.
         let names: Vec<&str> = app
+            .vault
             .items
             .iter()
-            .filter(|item| app.ui.selected.contains(&item.id))
+            .filter(|item| selection.ids.contains(&item.id))
             .map(|item| item.name.as_str())
             .collect();
         let shown = names.iter().take(5).copied().collect::<Vec<_>>().join(", ");
@@ -1220,13 +1225,13 @@ fn vault_welcome(app: &App) -> Element<'_, Message> {
     column![
         panel(
             column![
-                text(if app.items.is_empty() {
+                text(if app.vault.items.is_empty() {
                     "Add your first item"
                 } else {
                     "Select an item"
                 })
                 .size(27),
-                text(if app.items.is_empty() {
+                text(if app.vault.items.is_empty() {
                     "Save a login, private note, card, or another secret. You can also import \
                          your passwords."
                 } else {
@@ -1234,7 +1239,7 @@ fn vault_welcome(app: &App) -> Element<'_, Message> {
                          change."
                 })
                 .size(16),
-                if app.items.is_empty() {
+                if app.vault.items.is_empty() {
                     row![
                         primary(
                             "Add your first item",
@@ -1271,7 +1276,7 @@ fn vault_welcome(app: &App) -> Element<'_, Message> {
                 text("Keep your vault in good shape").size(19),
                 text(format!(
                     "{} items · Encrypted on this device",
-                    app.items.len()
+                    app.vault.items.len()
                 ))
                 .size(14),
                 row![
@@ -1348,6 +1353,7 @@ fn attachments_section<'a>(app: &'a App, item: &'a ItemDetail) -> Element<'a, Me
         )]
         .spacing(8);
         if app
+            .vault
             .remove_attachment
             .as_ref()
             .is_some_and(|removal| removal.shown_on(item, &attachment.name))
@@ -1400,13 +1406,13 @@ fn tag_filters(app: &App) -> Element<'_, Message> {
     let favorites = checkbox(app.ui.favorites_only)
         .label("Favorites only")
         .on_toggle(Message::FilterFavorites);
-    if tags.is_empty() && app.ui.tag.is_none() {
+    if tags.is_empty() && app.vault.tag.is_none() {
         return favorites.into();
     }
     let mut choices = vec![ALL.to_owned()];
     choices.extend(tags.iter().cloned());
     drop(tags);
-    let selected = app.ui.tag.clone().unwrap_or_else(|| ALL.into());
+    let selected = app.vault.tag.clone().unwrap_or_else(|| ALL.into());
     row![
         pick_list(choices, Some(selected), |choice| Message::FilterTag(
             (choice != ALL).then_some(choice)
@@ -1426,19 +1432,25 @@ fn item_entries(app: &App) -> Column<'_, Message> {
     let mut entries = Column::new().spacing(6);
     let matching = app.matching_items();
     let count = matching.len();
-    let window = presentation::Page::items(app.ui.item_page, count);
+    let window = presentation::Page::items(app.vault.item_page, count);
+    let selecting = app.vault.selection.is_some();
     for offset in window.range {
         let index = if app.ui.reverse_items {
             count - 1 - offset
         } else {
             offset
         };
-        let item = &app.items[matching[index]];
+        let item = &app.vault.items[matching[index]];
         // In selection mode a row shows whether it is chosen; otherwise, which is open.
-        let picked = app.ui.selecting && app.ui.selected.contains(&item.id);
+        let picked = app
+            .vault
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.ids.contains(&item.id));
         let selected = picked
-            || !app.ui.selecting
+            || !selecting
                 && app
+                    .vault
                     .item
                     .as_ref()
                     .is_some_and(|selected| selected.id == item.id);
@@ -1454,7 +1466,7 @@ fn item_entries(app: &App) -> Column<'_, Message> {
         if !item.tags.is_empty() {
             subtitle = format!("{subtitle} · {}", item.tags.join(", "));
         }
-        let title = match (app.ui.selecting, picked, item.favorite) {
+        let title = match (selecting, picked, item.favorite) {
             (true, true, _) => format!("✓ {}", item.name),
             (_, _, true) => format!("★ {}", item.name),
             _ => item.name.clone(),
@@ -1495,7 +1507,7 @@ fn item_entries(app: &App) -> Column<'_, Message> {
                     }
                     style
                 })
-                .on_press_maybe((!app.busy()).then_some(if app.ui.selecting {
+                .on_press_maybe((!app.busy()).then_some(if selecting {
                     Message::SelectItem(item.id)
                 } else {
                     Message::Navigate(Navigate::Select(item.id))
@@ -1503,17 +1515,17 @@ fn item_entries(app: &App) -> Column<'_, Message> {
         );
     }
     if count == 0 {
-        if app.items.is_empty() {
+        if app.vault.items.is_empty() {
             entries = entries.push(text("Your first item starts here.").size(15));
         } else {
             let mut active = Vec::new();
-            if !app.query.trim().is_empty() {
-                active.push(format!("search “{}”", app.query.trim()));
+            if !app.vault.query.trim().is_empty() {
+                active.push(format!("search “{}”", app.vault.query.trim()));
             }
-            if let Some(kind) = app.ui.kind {
+            if let Some(kind) = app.vault.kind {
                 active.push(format!("type {}", model::profile(kind).title));
             }
-            if let Some(tag) = &app.ui.tag {
+            if let Some(tag) = &app.vault.tag {
                 active.push(format!("tag {tag}"));
             }
             if app.ui.favorites_only {
@@ -1567,7 +1579,7 @@ fn details<'a>(app: &'a App, item: &'a ItemDetail) -> Element<'a, Message> {
         .align_y(Alignment::Center)
     ]
     .spacing(10);
-    if app.delete_confirm {
+    if app.vault.delete_confirm {
         content = content
             .push(rule::horizontal(1))
             .push(text("Move this item to encrypted trash?"))
@@ -1632,7 +1644,7 @@ fn details<'a>(app: &'a App, item: &'a ItemDetail) -> Element<'a, Message> {
                     ))
                     .width(Fill),
                     action(
-                        if app.reveal_until.is_some() {
+                        if app.vault.reveal_until.is_some() {
                             "Hide secrets"
                         } else {
                             "Reveal for 15 seconds"
@@ -1868,7 +1880,7 @@ fn editor<'a>(app: &'a App, draft: &'a Draft) -> Element<'a, Message> {
         row![name, kind].spacing(12).into()
     };
     let mut form = column![identity, credentials].spacing(8);
-    if app.editor.conflicted() {
+    if app.vault.editor.conflicted() {
         let mut conflict = column![
             text("This item changed in another client").size(19),
             text(
@@ -1879,7 +1891,7 @@ fn editor<'a>(app: &'a App, draft: &'a Draft) -> Element<'a, Message> {
             action("Review latest version", Message::ReviewConflict, enabled)
         ]
         .spacing(8);
-        if let Some(latest) = app.editor.latest() {
+        if let Some(latest) = app.vault.editor.latest() {
             conflict = conflict
                 .push(
                     text(format!(
@@ -1905,7 +1917,7 @@ fn editor<'a>(app: &'a App, draft: &'a Draft) -> Element<'a, Message> {
                     Message::ReapplyConflict,
                     enabled,
                 ));
-            if let Some(original) = &app.item {
+            if let Some(original) = &app.vault.item {
                 for comparison in draft.conflict_summary(original, latest) {
                     conflict = conflict.push(text(comparison).size(14));
                 }
@@ -2015,7 +2027,9 @@ fn editor_footer<'a>(
             primary(
                 "Save item",
                 Message::Save,
-                app.writes_allowed() && !app.editor.conflicted() && validation.error.is_none()
+                app.writes_allowed()
+                    && !app.vault.editor.conflicted()
+                    && validation.error.is_none()
             ),
             action("Cancel", Message::Navigate(Navigate::Close), enabled),
             text(if draft.dirty {
@@ -2475,7 +2489,7 @@ fn generator(app: &App) -> Element<'_, Message> {
     if app.ui.transfer_generated && !app.generation.value.is_empty() {
         body = body.push(panel(
             column![
-                text(if app.editor.is_some() {
+                text(if app.vault.editor.is_some() {
                     "Use this password in your current draft?"
                 } else {
                     "Create an item with this password?"
@@ -2529,7 +2543,7 @@ fn generator(app: &App) -> Element<'_, Message> {
                 .spacing(16)
                 .wrap(),
                 action(
-                    if app.editor.is_some() {
+                    if app.vault.editor.is_some() {
                         "Use in current item draft…"
                     } else {
                         "Create item with this secret…"
@@ -2806,13 +2820,13 @@ fn passkey_pin_settings(app: &App) -> Column<'_, Message> {
             .size(14),
         )
         .push(
-            text_input("New passkey PIN", app.ui.pin_new.expose())
+            text_input("New passkey PIN", app.vault.pin_new.expose())
                 .secure(true)
                 .padding(12)
                 .on_input_maybe(enabled.then_some(|value: String| Message::PinNew(value.into()))),
         )
         .push(
-            text_input("Enter it again", app.ui.pin_confirm.expose())
+            text_input("Enter it again", app.vault.pin_confirm.expose())
                 .accessibility_label("Confirm passkey PIN")
                 .secure(true)
                 .padding(12)
@@ -2827,7 +2841,7 @@ fn passkey_pin_settings(app: &App) -> Column<'_, Message> {
             "Set PIN"
         },
         Message::SavePasskeyPin(true),
-        enabled && !app.ui.pin_new.expose().is_empty(),
+        enabled && !app.vault.pin_new.expose().is_empty(),
     )]
     .spacing(8);
     if app.ui.passkey_pin {
@@ -3275,7 +3289,7 @@ fn cloud_settings(app: &App) -> Element<'_, Message> {
             ready
                 && complete
                 && app.writes_allowed()
-                && !app.editor.as_ref().is_some_and(|d| d.dirty),
+                && !app.vault.editor.as_ref().is_some_and(|d| d.dirty),
         ));
     }
     panel(form).into()

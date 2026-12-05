@@ -12,7 +12,6 @@ pub(super) struct State {
     pub(super) key_path: SecretString,
     pub(super) unlock_timeout: String,
     pub(super) creating: bool,
-    pub(super) select_created_vault: bool,
     pub(super) creation: Option<Creation>,
     /// The last status check: a reply, or a pushed record.
     pub(super) last_status: Instant,
@@ -122,14 +121,6 @@ impl App {
     }
 
     pub(super) fn apply_vaults(&mut self, vaults: Vec<String>) {
-        if self.connection.select_created_vault {
-            self.connection.vault = vaults
-                .iter()
-                .find(|vault| !self.connection.vaults.contains(vault))
-                .cloned()
-                .or_else(|| self.connection.vault.clone());
-            self.connection.select_created_vault = false;
-        }
         self.connection.vaults = vaults;
         // Discovery must not disturb an active session or a valid selection.
         if self.connection.session.is_none()
@@ -195,7 +186,6 @@ impl App {
 
         self.warning = None;
         self.service_stopped();
-        self.connection.select_created_vault = false;
         self.connection.client.port = port;
         self.connection.connection_port = port.to_string();
         self.connection.last_status = Instant::now();
@@ -285,9 +275,9 @@ impl App {
                 self.ui.notice_error = false;
                 return iced::widget::operation::focus("master-password");
             }
-            Message::PasskeySecret(value) => self.ui.passkey_secret = value,
+            Message::PasskeySecret(value) => self.vault.passkey_secret = value,
             Message::PasskeyDecision(id, confirm) if self.connection.running => {
-                let secret = std::mem::take(&mut self.ui.passkey_secret);
+                let secret = std::mem::take(&mut self.vault.passkey_secret);
                 if confirm && secret.expose().is_empty() {
                     self.report_error("Enter your master password or passkey PIN to confirm.");
                     return Task::none();
@@ -301,11 +291,11 @@ impl App {
                     None,
                 );
             }
-            Message::PinNew(value) => self.ui.pin_new = value,
-            Message::PinConfirm(value) => self.ui.pin_confirm = value,
+            Message::PinNew(value) => self.vault.pin_new = value,
+            Message::PinConfirm(value) => self.vault.pin_confirm = value,
             Message::SavePasskeyPin(set) if self.connection.session.is_some() => {
-                let pin = std::mem::take(&mut self.ui.pin_new);
-                let confirm = std::mem::take(&mut self.ui.pin_confirm);
+                let pin = std::mem::take(&mut self.vault.pin_new);
+                let confirm = std::mem::take(&mut self.vault.pin_confirm);
                 if set && pin.expose() != confirm.expose() {
                     self.report_error("The passkey PINs do not match.");
                     return Task::none();
@@ -425,54 +415,21 @@ impl App {
             let changed = self.connection.session != next_session;
             if changed {
                 let known = self
-                    .ui
+                    .vault
                     .active_vault
                     .take()
                     .filter(|(_, session)| next_session.as_ref() == Some(session));
                 self.clear_vault();
-                self.ui.active_vault = known;
+                self.vault.active_vault = known;
             }
             self.ui.ssh_requests = status.ssh_requests;
             if status.passkey_requests.is_empty() {
-                self.ui.passkey_secret = SecretString::default();
+                self.vault.passkey_secret = SecretString::default();
             }
             self.ui.passkey_requests = status.passkey_requests;
             self.ui.passkey_pin = status.passkey_pin;
             self.connection.session = next_session;
             if status.locked {
-                if self.recovery.id().is_some() {
-                    self.connection.creation = None;
-                }
-                if self.connection.creation.is_some() && self.connection.select_created_vault {
-                    let new: Vec<_> = vaults
-                        .iter()
-                        .filter(|id| !self.connection.vaults.contains(id))
-                        .cloned()
-                        .collect();
-                    if new.len() == 1 {
-                        let creation = self.connection.creation.take().unwrap();
-                        let id = new[0].clone();
-                        self.connection.vault = Some(id.clone());
-                        self.connection.vaults = vaults;
-                        self.connection.select_created_vault = false;
-                        let client = self.connection.client.clone();
-                        let timeout = self.conf.unlock.timeout;
-                        return self.launch(Job::Unlock, move || {
-                            backend::open_created(&client, id, creation.name, creation.key, timeout)
-                        });
-                    }
-                    self.connection.creation = None;
-                    self.notice = "Your vault was created. Select the new vault and unlock it to \
-                                   continue."
-                        .into();
-                }
-                if self.connection.select_created_vault {
-                    self.connection.vault = vaults
-                        .iter()
-                        .find(|vault| !self.connection.vaults.contains(vault))
-                        .cloned();
-                    self.connection.select_created_vault = false;
-                }
                 self.connection.vaults = vaults;
                 if self
                     .connection
@@ -492,13 +449,13 @@ impl App {
                     return self.load_items();
                 }
                 if revision_changed {
-                    if self.editor.is_some() || self.recovery.id().is_some() {
+                    if self.vault.editor.is_some() || self.recovery.id().is_some() {
                         self.notice = "The vault changed on another client or device. Your draft \
                                        is preserved; reopen the item before saving if it changed."
                             .into();
                     } else {
                         self.notice = "Vault updated from another client or device.".into();
-                        if let Some(id) = self.item.as_ref().map(|item| item.id) {
+                        if let Some(id) = self.vault.item.as_ref().map(|item| item.id) {
                             return self.refresh_item(id, ItemIntent::View, false);
                         }
                         return self.load_items();
@@ -553,7 +510,7 @@ mod tests {
         app.warning = Some("old-warning".into());
         app.connection.master = "secret".into();
         app.generation.value = "generated".into();
-        app.workspace.otp.watch = Some(workflows::WatchTarget {
+        app.workspace.watch = workflows::ActiveWatch::otp(workflows::WatchTarget {
             choice: workflows::Choice {
                 id: 1,
                 label: "Old item".into(),
@@ -561,7 +518,7 @@ mod tests {
             session: "old-session".into(),
             revision: 1,
         });
-        app.workspace.duo.watch = Some(workflows::WatchTarget {
+        app.workspace.watch = workflows::ActiveWatch::duo(workflows::WatchTarget {
             choice: workflows::Choice {
                 id: 1,
                 label: "Old item".into(),
@@ -569,7 +526,6 @@ mod tests {
             session: "old-session".into(),
             revision: 1,
         });
-        app.connection.select_created_vault = true;
         app.request_state = RequestState::Polling;
         let serial = app.serial;
         // Merely construct the Task. Do not execute an actual server request.
@@ -586,9 +542,8 @@ mod tests {
         assert!(!app.connection.running);
         assert!(app.connection.master.is_empty());
         assert!(app.generation.value.is_empty());
-        assert!(app.workspace.otp.watch.is_none());
-        assert!(app.workspace.duo.watch.is_none());
-        assert!(!app.connection.select_created_vault);
+        assert!(app.workspace.watch.otp_target().is_none());
+        assert!(app.workspace.watch.duo_target().is_none());
 
         let mut response = password_manager::protocol::RpcResponse::success(
             ResponsePayload::Status(password_manager::protocol::ServerStatus::new(false, None)),

@@ -243,6 +243,52 @@ struct Bulk {
     reload: bool,
 }
 
+/// Selection mode in the item list: the chosen items, the tag typed for
+/// "Add tag", and what is being done with them. Leaving selection mode drops
+/// all of it.
+#[derive(Clone, Debug, Default)]
+struct Selection {
+    ids: std::collections::BTreeSet<usize>,
+    tag: String,
+    phase: SelectionPhase,
+}
+
+#[derive(Clone, Debug, Default)]
+enum SelectionPhase {
+    #[default]
+    Choosing,
+    /// A bulk move to trash waits for confirmation.
+    ConfirmTrash,
+    /// A bulk change in progress: one request at a time.
+    Running(Bulk),
+}
+
+impl Selection {
+    fn confirming_trash(&self) -> bool {
+        matches!(self.phase, SelectionPhase::ConfirmTrash)
+    }
+    fn bulk(&self) -> Option<&Bulk> {
+        match &self.phase {
+            SelectionPhase::Running(bulk) => Some(bulk),
+            _ => None,
+        }
+    }
+    fn bulk_mut(&mut self) -> Option<&mut Bulk> {
+        match &mut self.phase {
+            SelectionPhase::Running(bulk) => Some(bulk),
+            _ => None,
+        }
+    }
+    /// End a running bulk change, keeping the chosen items.
+    fn stop(&mut self) -> Option<Bulk> {
+        self.bulk()?;
+        match std::mem::take(&mut self.phase) {
+            SelectionPhase::Running(bulk) => Some(bulk),
+            _ => None,
+        }
+    }
+}
+
 /// Work that must use freshly reloaded preferences, so a setting changed by the
 /// CLI or another window applies to the very next action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,7 +302,9 @@ enum Then {
     CopyField(FieldTarget),
     Workflow(workflows::Action),
     WatchOtp,
-    CopyWatchedOtp,
+    /// Copy the watched code seen with this secret epoch, unless secrets
+    /// were hidden since.
+    CopyWatchedOtp(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -590,14 +638,8 @@ struct App {
     ui: presentation::State,
     conf: Config,
     tab: Tab,
-    items: Vec<ItemSummary>,
-    query: String,
-    item: Option<ItemDetail>,
-    editor: Editor,
-    delete_confirm: bool,
-    /// The attachment awaiting removal confirmation on the open item.
-    remove_attachment: Option<AttachmentRemoval>,
-    reveal_until: Option<Instant>,
+    /// The item list, open item and selection of the vault session on screen.
+    vault: presentation::VaultView,
     serial: u64,
     request_state: RequestState,
     notice: Notice,
@@ -605,7 +647,6 @@ struct App {
     recovery: Recovery,
     settings: SettingsDraft,
     vault_revision: Option<u64>,
-    items_revision: Option<u64>,
     confirm_reset_settings: bool,
     workspace: workflows::State,
 }
@@ -625,7 +666,6 @@ impl App {
                 key_path: SecretString::default(),
                 unlock_timeout: conf.unlock.timeout.to_string(),
                 creating: false,
-                select_created_vault: false,
                 creation: None,
                 last_status: Instant::now(),
                 feed: connection::StatusFeed::Polling,
@@ -651,16 +691,9 @@ impl App {
             names: vault_names::Names::default(),
             settings: SettingsDraft::from(&conf),
             vault_revision: None,
-            items_revision: None,
             conf,
             tab: Tab::Vault,
-            items: vec![],
-            query: String::new(),
-            item: None,
-            editor: Editor::Closed,
-            delete_confirm: false,
-            remove_attachment: None,
-            reveal_until: None,
+            vault: presentation::VaultView::default(),
             serial: 0,
             request_state: RequestState::Idle,
             notice: "Connecting to the vault server…".into(),
@@ -792,11 +825,10 @@ impl App {
     fn tick_interval(&self) -> Duration {
         let timed = self.busy()
             || self.connection.feed.deferred()
-            || self.reveal_until.is_some()
+            || self.vault.reveal_until.is_some()
             || self.generation.value.deadline().is_some()
             || self.workspace.result_until.is_some()
-            || self.workspace.otp.watch.is_some()
-            || self.workspace.duo.watch.is_some()
+            || self.workspace.watch.is_active()
             || self.workspace.duo.result.is_some();
         if timed {
             Duration::from_secs(1)
@@ -906,16 +938,21 @@ impl App {
         match job {
             Job::Save | Job::SaveEditor => "Saving item…".into(),
             Job::Favorite(_) => "Updating favorites…".into(),
-            Job::Bulk => self.ui.bulk.as_ref().map_or_else(
-                || "Updating items…".into(),
-                |bulk| {
-                    format!(
-                        "Updating item {} of {}…",
-                        bulk.total - bulk.queue.len(),
-                        bulk.total
-                    )
-                },
-            ),
+            Job::Bulk => self
+                .vault
+                .selection
+                .as_ref()
+                .and_then(Selection::bulk)
+                .map_or_else(
+                    || "Updating items…".into(),
+                    |bulk| {
+                        format!(
+                            "Updating item {} of {}…",
+                            bulk.total - bulk.queue.len(),
+                            bulk.total
+                        )
+                    },
+                ),
             Job::Attachment(_) => "Updating attachments…".into(),
             Job::Unlock => "Unlocking vault…".into(),
             Job::Create => "Creating encrypted vault…".into(),
@@ -958,7 +995,7 @@ impl App {
             Then::WatchOtp => {
                 self.workflow(workflows::Event::Toggle(workflows::Toggle::WatchOtp, true))
             }
-            Then::CopyWatchedOtp => self.copy_watched_otp(),
+            Then::CopyWatchedOtp(secret_epoch) => self.copy_watched_otp(secret_epoch),
         }
     }
 
@@ -998,7 +1035,7 @@ impl App {
         self.ui.editor_show_secret = false;
         self.ui.notes_visible = false;
         self.workspace.hide_secrets();
-        if let Some(draft) = self.editor.as_mut() {
+        if let Some(draft) = self.vault.editor.as_mut() {
             // Multiline input is deliberately visible while editing. Focus
             // loss and Escape must mask it just like a revealed stored secret.
             draft.multiline = false;
@@ -1007,9 +1044,9 @@ impl App {
         // Focus loss/Escape can arrive before a reveal or OTP settings
         // preflight completes. Neither may dispatch new secret work later.
         self.cancel_if(|state| *state == RequestState::Revealing);
-        self.reveal_until = None;
+        self.vault.reveal_until = None;
         self.generation.value.set_visible(false);
-        if let Some(item) = self.item.as_mut() {
+        if let Some(item) = self.vault.item.as_mut() {
             item.password = None;
             for field in &mut item.fields {
                 if field.secret {
@@ -1027,37 +1064,15 @@ impl App {
         // The next status record applies in full, even if it repeats the last.
         self.connection.status_record = None;
         self.workspace.clear_vault();
-        self.replace_items(Vec::new());
-        self.items_revision = None;
-        self.query.zeroize();
-        self.ui.item_page = 0;
-        self.ui.kind = None;
-        self.ui.undo_trash = None;
-        self.ui.active_vault = None;
-        // Item IDs belong to one vault: selections and bulk work never carry over.
-        self.ui.selecting = false;
-        self.ui.selected.clear();
-        self.ui.bulk_confirm = false;
-        self.ui.bulk_tag.clear();
-        self.ui.bulk = None;
-
-        // Tags and pending confirmations belong to this vault's items.
-        self.ui.tag = None;
-        self.remove_attachment = None;
-
+        // Items, filters, the open item, selections, confirmations and PINs
+        // belong to one session: none of them carry over.
+        self.vault = presentation::VaultView::default();
         self.ui.transfer_generated = false;
         self.ui.confirm_stop = false;
-        self.item = None;
-        self.editor = Editor::Closed;
-        self.delete_confirm = false;
         self.connection.creation = None;
         self.connection.master.zeroize();
         self.connection.confirmation.zeroize();
         self.ui.master_error = None;
-        // Passkey PINs and confirmation secrets typed for the old session.
-        self.ui.pin_new.zeroize();
-        self.ui.pin_confirm.zeroize();
-        self.ui.passkey_secret.zeroize();
         self.ui.suggested_master = None;
         self.ui.master_strength = None;
         self.connection.key_path.zeroize();
@@ -1085,7 +1100,7 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        if edits_draft(&message) && self.editor.is_some() && !self.busy() {
+        if edits_draft(&message) && self.vault.editor.is_some() && !self.busy() {
             self.workspace.prepared = None;
         }
         match message {
@@ -1129,10 +1144,10 @@ impl App {
                     self.ui.shortcuts = false;
                 } else if self.ui.close.asking() {
                     self.ui.close.cancel();
-                } else if self.delete_confirm {
-                    self.delete_confirm = false;
-                } else if self.remove_attachment.is_some() {
-                    self.remove_attachment = None;
+                } else if self.vault.delete_confirm {
+                    self.vault.delete_confirm = false;
+                } else if self.vault.remove_attachment.is_some() {
+                    self.vault.remove_attachment = None;
                 } else if self.ui.confirm_stop {
                     self.ui.confirm_stop = false;
                 }
@@ -1207,7 +1222,7 @@ impl App {
                 return raise.chain(focus);
             }
             Message::DismissNotice => {
-                self.ui.undo_trash = None;
+                self.vault.undo_trash = None;
                 self.notice.clear();
                 self.ui.notice_error = false;
             }
@@ -1301,7 +1316,7 @@ impl App {
             Message::OpenItemTools(id) => return self.open_item_tools(id),
             Message::ToggleNotes => self.ui.notes_visible = !self.ui.notes_visible,
             Message::SearchEverything => {
-                self.workspace.search.query = self.query.clone();
+                self.workspace.search.query = self.vault.query.clone();
                 return self.open_tools(workflows::Event::Section(workflows::Section::Search));
             }
             Message::OpenSettings(section) => {
@@ -1311,8 +1326,8 @@ impl App {
             }
             Message::CopyOtp
                 if self.tab == Tab::Vault
-                    && self.editor.is_none()
-                    && self.item.as_ref().is_some_and(|item| item.has_totp) =>
+                    && self.vault.editor.is_none()
+                    && self.vault.item.as_ref().is_some_and(|item| item.has_totp) =>
             {
                 return self.update(Message::Workflow(workflows::Event::Run(
                     workflows::Action::ShowOtp(true),
@@ -1343,14 +1358,14 @@ impl App {
             | Message::Restart) => return self.update_connection(message),
             Message::Tab(tab) => return self.switch_tab(tab),
             Message::Discard => {
-                let destination = self.editor.take_deferred();
-                self.editor = Editor::Closed;
+                let destination = self.vault.editor.take_deferred();
+                self.vault.editor = Editor::Closed;
                 if let Some(destination) = destination {
                     return self.navigate(destination);
                 }
             }
             Message::KeepEditing => {
-                self.editor.take_deferred();
+                self.vault.editor.take_deferred();
             }
             Message::VaultName(value) => self.ui.vault_name = value,
             Message::RenameVault if self.writes_allowed() => {
@@ -1385,7 +1400,11 @@ impl App {
             | Message::Notes(..)) => return self.update_editor(message),
             Message::SaveAndEdit
                 if self.writes_allowed()
-                    && self.editor.as_ref().is_some_and(|draft| draft.id.is_some()) =>
+                    && self
+                        .vault
+                        .editor
+                        .as_ref()
+                        .is_some_and(|draft| draft.id.is_some()) =>
             {
                 self.workspace.prepared = None;
                 return self.reload_then(Then::SaveEditor);
@@ -1394,7 +1413,9 @@ impl App {
                 return self.update(Message::SaveSettings);
             }
             Message::Save
-                if self.writes_allowed() && self.tab == Tab::Vault && self.editor.is_some() =>
+                if self.writes_allowed()
+                    && self.tab == Tab::Vault
+                    && self.vault.editor.is_some() =>
             {
                 self.workspace.prepared = None;
                 return self.reload_then(Then::Save);
@@ -1427,7 +1448,7 @@ impl App {
             return Task::none();
         }
         if self.busy()
-            || self.editor.as_ref().is_some_and(|draft| draft.dirty)
+            || self.vault.editor.as_ref().is_some_and(|draft| draft.dirty)
             || self.settings.is_dirty()
         {
             self.ui.close = presentation::CloseFlow::ConfirmDiscard(id);
@@ -1514,14 +1535,9 @@ impl App {
     /// Apply a request that failed before the server answered it.
     fn fail(&mut self, job: Job, error: Failure) -> Task<Message> {
         if job == Job::Bulk
-            && let Some(bulk) = self.ui.bulk.take()
+            && let Some(task) = self.stop_bulk(&error.message)
         {
-            let done = bulk.total - bulk.queue.len() - 1;
-            self.report_error(format!(
-                "Stopped after {done} of {} items: {}",
-                bulk.total, error.message
-            ));
-            return self.load_items();
+            return task;
         }
         let at_field = matches!(job, Job::Create | Job::Unlock);
         if at_field {
@@ -1546,7 +1562,7 @@ impl App {
                 " The change may have completed. Check its outcome before making \
                  another change.",
             );
-            self.editor = Editor::Closed;
+            self.vault.editor = Editor::Closed;
             self.hide_secrets();
         }
         if matches!(job, Job::Connect | Job::Attach | Job::Status) {
@@ -1562,7 +1578,7 @@ impl App {
     /// Open an item asked for while another request ran (`pm gui --open`
     /// or the extension), once the vault is unlocked, listed and idle.
     fn open_requested_item(&mut self) -> Task<Message> {
-        if self.busy() || self.connection.session.is_none() || self.items_revision.is_none() {
+        if self.busy() || self.connection.session.is_none() || self.vault.items_revision.is_none() {
             return Task::none();
         }
         let Some(id) = self.ui.open_after_unlock.take() else {
@@ -1673,7 +1689,11 @@ impl App {
             self.workspace.result = None;
             self.workspace.result_until = None;
         }
-        if self.reveal_until.is_some_and(|deadline| now >= deadline) {
+        if self
+            .vault
+            .reveal_until
+            .is_some_and(|deadline| now >= deadline)
+        {
             self.hide_secrets();
         }
         if self.generation.value.expire(now) {
@@ -1740,7 +1760,7 @@ impl App {
     fn focus_search(&mut self) -> Task<Message> {
         self.tab = Tab::Vault;
         self.hide_secrets();
-        if self.compact() && (self.editor.is_some() || self.item.is_some()) {
+        if self.compact() && (self.vault.editor.is_some() || self.vault.item.is_some()) {
             return self
                 .navigate(Navigate::Close)
                 .chain(iced::widget::operation::focus("vault-search"));
@@ -1750,7 +1770,7 @@ impl App {
 
     /// Leave the current screen for a Tools section or file operation.
     fn open_tools(&mut self, event: workflows::Event) -> Task<Message> {
-        self.ui.undo_trash = None;
+        self.vault.undo_trash = None;
         self.hide_secrets();
         self.cancel_passive_read();
         self.tab = Tab::Tools;
@@ -1759,19 +1779,20 @@ impl App {
 
     /// Open password recovery for one item.
     fn open_item_tools(&mut self, id: usize) -> Task<Message> {
-        self.ui.undo_trash = None;
+        self.vault.undo_trash = None;
         self.hide_secrets();
         self.cancel_passive_read();
         self.tab = Tab::Tools;
         self.workspace.section = workflows::Section::Recovery;
-        self.workspace.selected =
-            self.items
-                .iter()
-                .find(|item| item.id == id)
-                .map(|item| workflows::Choice {
-                    id,
-                    label: item.name.clone(),
-                });
+        self.workspace.selected = self
+            .vault
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| workflows::Choice {
+                id,
+                label: item.name.clone(),
+            });
         self.workspace.result = None;
         self.workspace.prepared = None;
         workflows::show_form()
@@ -1780,7 +1801,7 @@ impl App {
     /// Switching tabs hides secrets and cancels reads for the old tab.
     fn switch_tab(&mut self, tab: Tab) -> Task<Message> {
         if tab != self.tab {
-            self.ui.undo_trash = None;
+            self.vault.undo_trash = None;
         }
         self.hide_secrets();
         self.cancel_passive_read();
@@ -1789,8 +1810,8 @@ impl App {
         if tab == Tab::Generator && self.generation.value.is_empty() {
             self.preview_generated();
         }
-        if tab == Tab::Vault && self.editor.is_none() {
-            if let Some(item) = &self.item {
+        if tab == Tab::Vault && self.vault.editor.is_none() {
+            if let Some(item) = &self.vault.item {
                 self.workspace.selected = Some(workflows::Choice {
                     id: item.id,
                     label: item.name.clone(),
@@ -1919,7 +1940,9 @@ impl App {
                     }
                 }
                 Reply::Local(message) if job == Job::Local => self.notice = message.into(),
-                Reply::Local(message) => self.workspace.receive(ResponsePayload::Message(message)),
+                Reply::Local(message) => self
+                    .workspace
+                    .receive(ResponsePayload::Message(message), None),
                 _ => {}
             }
             return Task::none();
@@ -1968,10 +1991,10 @@ impl App {
                 self.workspace.prepared = None;
                 if self.connection.session.is_some()
                     && self.connection.session == response.session_id
-                    && self.editor.is_some()
-                    && self.item.is_some()
+                    && self.vault.editor.is_some()
+                    && self.vault.item.is_some()
                 {
-                    self.editor.require_review();
+                    self.vault.editor.require_review();
                     self.notice.push_str(
                         " Your unsaved edits are kept. Review the latest item before reapplying \
                          them.",
@@ -1986,6 +2009,12 @@ impl App {
                 self.service_stopped();
                 self.clear_vault();
                 return Task::none();
+            }
+            // A refused bulk step ends the run like a lost one: say how far it got.
+            if job == Job::Bulk
+                && let Some(task) = self.stop_bulk(&response.error_message())
+            {
+                return task;
             }
             return self.status();
         }
@@ -2039,7 +2068,7 @@ impl App {
         if matches!(job, Job::List | Job::SavedList | Job::RefreshItem(..))
             && matches!(response.payload, ResponsePayload::ItemPage(_))
         {
-            self.items_revision = response.vault_revision;
+            self.vault.items_revision = response.vault_revision;
             self.vault_revision = response.vault_revision.or(self.vault_revision);
         }
         match (job, response.payload) {
@@ -2144,43 +2173,19 @@ impl App {
                     None
                 };
                 self.clear_vault();
-                self.connection.creation = creation;
-                self.ui.active_vault = known;
+                self.vault.active_vault = known;
                 self.connection.creating = false;
+                self.notice = String::new().into();
                 if job == Job::Create {
-                    // The server names the file it created: name and open
-                    // exactly that vault, as `pm vaults create` does.
-                    if let ResponsePayload::Vault(reference) = &payload {
-                        let id = reference.vault_file.clone();
-                        self.connection.vault = Some(id.clone());
-                        if let Some(creation) = self.connection.creation.take() {
-                            self.notice = "Opening your new vault…".into();
-                            let client = self.connection.client.clone();
-                            let timeout = self.conf.unlock.timeout;
-                            return self.launch(Job::Unlock, move || {
-                                backend::open_created(
-                                    &client,
-                                    id,
-                                    creation.name,
-                                    creation.key,
-                                    timeout,
-                                )
-                            });
+                    // The server names the file it created.
+                    if let ResponsePayload::Vault(reference) = payload {
+                        if let Some(creation) = creation {
+                            return self.open_created_vault(reference.vault_file, creation);
                         }
-                    } else {
-                        self.connection.vault = None;
-                        self.connection.select_created_vault = true;
+                        self.connection.vault = Some(reference.vault_file);
                     }
+                    self.notice = "Vault created. Select it and unlock to continue.".into();
                 }
-                self.notice = if job == Job::Create {
-                    if self.connection.creation.is_some() {
-                        "Opening your new vault…".into()
-                    } else {
-                        "Vault created. Select it and unlock to continue.".into()
-                    }
-                } else {
-                    String::new().into()
-                };
                 return self.status();
             }
             _ => {
@@ -2189,6 +2194,18 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    /// Name and open exactly the vault the server just created, with the
+    /// credentials it was created with, as `pm vaults create` does.
+    fn open_created_vault(&mut self, id: String, creation: Creation) -> Task<Message> {
+        self.connection.vault = Some(id.clone());
+        self.notice = "Opening your new vault…".into();
+        let client = self.connection.client.clone();
+        let timeout = self.conf.unlock.timeout;
+        self.launch(Job::Unlock, move || {
+            backend::open_created(&client, id, creation.name, creation.key, timeout)
+        })
     }
 
     /// Iced's update: apply `message`, then tell the tray about the

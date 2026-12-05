@@ -55,7 +55,7 @@ impl App {
                 }
             }
             Message::ResolveCloud => {
-                if !self.writes_allowed() || self.editor.as_ref().is_some_and(|d| d.dirty) {
+                if !self.writes_allowed() || self.vault.editor.as_ref().is_some_and(|d| d.dirty) {
                     self.notice = "Save or discard pending item edits before resolving sync \
                                    conflicts."
                         .into();
@@ -112,9 +112,9 @@ impl App {
             (Job::CloudResolve, ResponsePayload::Message(message)) => {
                 self.notice = message.into();
                 self.workspace.clear_vault();
-                self.item = None;
-                self.editor = Editor::Closed;
-                self.ui.undo_trash = None;
+                self.vault.item = None;
+                self.vault.editor = Editor::Closed;
+                self.vault.undo_trash = None;
                 return self.load_items();
             }
             (Job::Cloud, ResponsePayload::Message(message)) => {
