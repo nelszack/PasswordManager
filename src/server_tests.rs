@@ -1711,6 +1711,7 @@ async fn in_session(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn passkey_proof_waits_for_a_desktop_confirmation_with_the_pin() {
+    let _file = crate::vault::passkey_pin::TEST_FILE.lock().await;
     init_test_data_dir();
     let state = test_connection_state();
     // A key-file session: no master password to check.

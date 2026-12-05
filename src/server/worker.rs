@@ -866,6 +866,7 @@ mod tests {
 
     #[test]
     fn passkey_pin_file_is_read_only_when_the_session_key_or_pin_changes() {
+        let _file = crate::vault::passkey_pin::TEST_FILE.blocking_lock();
         crate::file::init_test_data_dir();
         let dir = crate::file::data_dir();
         let mut owner = Owner::new(live());
