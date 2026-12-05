@@ -36,28 +36,6 @@ impl Vault {
             .collect()
     }
 
-    /// IDs of the items `mobile_browser_choices` would offer, without building
-    /// a summary or origin label for each.
-    pub(super) fn mobile_browser_ids(
-        &self,
-        origin: &str,
-        hostname_only: bool,
-        otp_only: bool,
-    ) -> Vec<usize> {
-        let Some(requested) = mobile_request(origin) else {
-            return vec![];
-        };
-        self.active_items()
-            .filter(|item| {
-                mobile_candidate(item, otp_only)
-                    && mobile_matches(item, &requested, hostname_only)
-                        .next()
-                        .is_some()
-            })
-            .map(|item| item.entry.id)
-            .collect()
-    }
-
     /// Whether `mobile_browser_choices` would offer item `id` for this origin.
     pub(super) fn mobile_browser_offers(
         &self,

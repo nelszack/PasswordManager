@@ -2,12 +2,13 @@ package dev.nelszack.passwordmanager
 
 import android.view.ViewGroup
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import org.json.JSONArray
+import org.json.JSONObject
 
-/** Metadata only; password comparison stays in Rust's saved_logins request. */
+/** Metadata only; Rust's login_save_review request compares the password. */
 internal data class SavedLoginCandidate(
     val id: Long,
     val name: String,
+    /** The login's saved username, which an update keeps. */
     val username: String,
     val origin: String?,
 )
@@ -15,28 +16,33 @@ internal data class SavedLoginCandidate(
 internal data class LoginSavePlan(
     val alreadySaved: SavedLoginCandidate?,
     val updatable: List<SavedLoginCandidate>,
-    val preferUpdate: Boolean,
+    /** The login to offer first when the new password most likely belongs to it. */
+    val preferred: SavedLoginCandidate?,
 )
 
-/** The same account-selection policy for Autofill and Credential Manager saves. */
+/**
+ * Turns Rust's add-or-update decision (`login_save_review`, shared with the browser extension)
+ * into the choices Autofill and Credential Manager saves show. Rust matches usernames, ignoring
+ * case and surrounding whitespace as sites commonly do for emails.
+ */
 internal object LoginSavePolicy {
-    fun review(
+    fun plan(
         username: String,
-        entries: List<SavedLoginCandidate>,
-        saved: List<SavedLoginCandidate>,
+        alreadySaved: SavedLoginCandidate?,
+        candidates: List<SavedLoginCandidate>,
+        usernameMatches: Set<Long>,
+        target: SavedLoginCandidate?,
+        preferUpdate: Boolean,
     ): LoginSavePlan {
-        if (saved.isNotEmpty()) return LoginSavePlan(saved.first(), emptyList(), false)
-        // Change-password forms often omit the username. Otherwise, sites commonly treat email
-        // usernames as case-insensitive and ignore surrounding whitespace.
-        val captured = username.trim()
-        return LoginSavePlan(
-            null,
-            entries.filter {
-                captured.isEmpty() || it.username.trim().equals(captured, ignoreCase = true)
-            },
-            captured.isEmpty() && entries.size == 1,
-        )
+        if (alreadySaved != null) return LoginSavePlan(alreadySaved, emptyList(), null)
+        // Change-password forms often omit the username: then every saved login may be the one.
+        val updatable =
+            if (username.isBlank()) candidates else candidates.filter { it.id in usernameMatches }
+        return LoginSavePlan(null, updatable, target?.takeIf { preferUpdate && it in updatable })
     }
+
+    /** An update keeps the login's saved username rather than renaming it to the captured one. */
+    fun updateUsername(candidate: SavedLoginCandidate): String? = candidate.username.ifEmpty { null }
 
     fun checkUpdateOrigin(previousOrigin: String?, savedOrigin: String) {
         check(previousOrigin == null || previousOrigin == savedOrigin) {
@@ -51,16 +57,26 @@ internal class LoginSaveReview(
     private val container: ViewGroup,
     private val guarded: (() -> Unit) -> Unit,
 ) {
-    private fun candidates(entries: JSONArray): List<SavedLoginCandidate> =
-        (0 until entries.length()).map { index ->
-            val entry = entries.getJSONObject(index)
-            SavedLoginCandidate(
-                entry.getLong("id"),
-                entry.getString("name"),
-                entry.opt("username") as? String ?: "",
-                entry.opt("origin") as? String,
-            )
-        }
+    private fun candidate(entry: JSONObject) =
+        SavedLoginCandidate(
+            entry.getLong("id"),
+            entry.getString("name"),
+            entry.opt("username") as? String ?: "",
+            entry.opt("origin") as? String,
+        )
+
+    private fun plan(username: String, review: JSONObject): LoginSavePlan {
+        val candidates = review.getJSONArray("candidates")
+        val matches = review.getJSONArray("usernameMatches")
+        return LoginSavePolicy.plan(
+            username,
+            review.optJSONObject("alreadySaved")?.let(::candidate),
+            (0 until candidates.length()).map { candidate(candidates.getJSONObject(it)) },
+            (0 until matches.length()).map(matches::getLong).toSet(),
+            review.optJSONObject("target")?.let(::candidate),
+            review.optBoolean("preferUpdate"),
+        )
+    }
 
     private fun reviewButton(title: String, primary: Boolean, action: () -> Unit) =
         MobileUi.button(host, title, primary = primary) { guarded(action) }.also(container::addView)
@@ -73,18 +89,16 @@ internal class LoginSaveReview(
         done: () -> Unit,
     ) {
         host.task({
-            val entries =
-                Vault.request(if (hostnameOnly) "hostname_logins" else "logins", "origin" to origin)
-                    as JSONArray
-            val saved =
+            // One request, so the duplicate check and the candidates share a snapshot.
+            val review =
                 Vault.request(
-                    "saved_logins",
+                    "login_save_review",
                     "origin" to origin,
                     "hostname_only" to hostnameOnly,
                     "username" to username,
                     "password" to password,
-                ) as JSONArray
-            LoginSavePolicy.review(username, candidates(entries), candidates(saved))
+                ) as JSONObject
+            plan(username, review)
         }) { plan ->
             with(host) {
                 val existing = plan.alreadySaved
@@ -126,12 +140,12 @@ internal class LoginSaveReview(
                             if (candidate == null)
                                 VaultCommands.add(title, username, password, listOf(savedOrigin))
                             else
-                                // No captured username keeps the saved one. Preserve the Autofill
-                                // command's default expected revision and confirmation arguments.
+                                // Preserve the Autofill command's default expected revision and
+                                // confirmation arguments.
                                 VaultCommands.update(
                                     candidate.id,
                                     title,
-                                    username.ifBlank { null },
+                                    LoginSavePolicy.updateUsername(candidate),
                                     password,
                                     listOf(savedOrigin),
                                 )
@@ -149,22 +163,24 @@ internal class LoginSaveReview(
                             "\n$previousOrigin"
                     controls += reviewButton(title, primary) {
                         MaterialAlertDialogBuilder(host)
-                            .setMessage("Replace the password for ${candidate.name} at $previousOrigin?")
+                            .setMessage(
+                                "Replace the password for ${candidate.name} at $previousOrigin?" +
+                                    if (username.isNotBlank() && username.trim() != candidate.username)
+                                        "\nIts saved username “${candidate.username}” stays as it is."
+                                    else ""
+                            )
                             .setNegativeButton("Cancel", null)
                             .setPositiveButton("Update") { _, _ -> guarded { save(candidate) } }
                             .show()
                     }
                 }
-                if (plan.preferUpdate) {
-                    label(
-                        "Update the saved password for “${plan.updatable[0].name}”, or save a new login."
-                    )
-                    updateButton(plan.updatable[0], primary = true)
-                    controls += button("Save new login") { save() }
-                } else {
-                    controls += button("Save new login") { save() }
-                    plan.updatable.forEach { updateButton(it, primary = false) }
+                val preferred = plan.preferred
+                if (preferred != null) {
+                    label("Update the saved password for “${preferred.name}”, or save a new login.")
+                    updateButton(preferred, primary = true)
                 }
+                controls += button("Save new login") { save() }
+                plan.updatable.filter { it != preferred }.forEach { updateButton(it, primary = false) }
                 controls += button("Cancel") { finish() }
             }
         }

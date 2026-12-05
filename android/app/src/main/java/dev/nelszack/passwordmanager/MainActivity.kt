@@ -682,16 +682,16 @@ open class MainActivity : ManagementActivity() {
         val chosen = MobileUi.text(this, "", 14f, muted = true)
         lateinit var tagChosen: android.widget.Button
         lateinit var trashChosen: android.widget.Button
-        var recoveringSelection = false
-        var selectionCheckRevision: Long? = null
-        var recoveryAttempts = 0
         lateinit var recoverSelection: (String) -> Unit
-        lateinit var checkSelection: () -> Unit
+        // Every load, page and refresh goes through it and ends in its finish().
+        val loader = ListLoader()
         fun updateChosen() {
             val n = filters.selectedIds.size
             chosen.text = if (n == 0) "Tap items to select them" else "$n selected"
-            tagChosen.isEnabled = n in 1..MAX_BULK_SELECTION && !recoveringSelection
-            trashChosen.isEnabled = n in 1..MAX_BULK_SELECTION && !recoveringSelection
+            // A first page also re-checks the selection; act on it once it has landed.
+            val ready = n in 1..MAX_BULK_SELECTION && loader.phase != ListLoader.Phase.LoadingFirst
+            tagChosen.isEnabled = ready
+            trashChosen.isEnabled = ready
             trashChosen.text = if (n == 0) "Move to trash" else "Move $n to trash"
         }
         if (filters.selecting) {
@@ -838,14 +838,12 @@ open class MainActivity : ManagementActivity() {
                 { entry ->
                     val id = entry.getLong("id")
                     if (filters.selecting) {
-                        if (!recoveringSelection) {
-                            if (!toggleVaultSelection(filters.selectedIds, id)) {
-                                showFailure(
-                                    IllegalStateException("Select up to 1,000 items at a time."),
-                                )
-                            }
-                            updateChosen()
+                        if (!toggleVaultSelection(filters.selectedIds, id)) {
+                            showFailure(
+                                IllegalStateException("Select up to 1,000 items at a time."),
+                            )
                         }
+                        updateChosen()
                     } else guarded { detail(id) }
                 },
                 { entry -> guarded { quickCopy(entry) } },
@@ -867,8 +865,6 @@ open class MainActivity : ManagementActivity() {
             )
         var vaultSize: Int? = null
         var lastNativeMillis: Long? = null
-        // Every load, page and refresh goes through it and ends in its finish().
-        val loader = ListLoader()
         lateinit var screen: ListScreen
         fun active() = listScreen === screen && recycler.parent != null
         lateinit var load: (Int) -> Unit
@@ -1016,12 +1012,19 @@ open class MainActivity : ManagementActivity() {
             val tag = filters.tag
             val favorites = filters.favorites
             val first = loader.restart(ListLoader.Phase.LoadingFirst)
+            if (filters.selecting) updateChosen()
             fetchPage = fetch@{ token, offset, cursor, targetCount ->
                 if (!loader.isCurrent(token) || !active()) {
                     loader.finish(token, ok = true)
                     return@fetch
                 }
                 more.isEnabled = false
+                // A new first page also reports which selected items are still active, from the
+                // same snapshot, so the selection always matches the revision bulk actions send.
+                val checked =
+                    if (filters.selecting && offset == 0 && cursor == null)
+                        filters.selectedIds.toList()
+                    else null
                 task({
                     if (!loader.isCurrent(token)) null
                     else
@@ -1049,7 +1052,7 @@ open class MainActivity : ManagementActivity() {
                                         includeFacets = offset == 0,
                                         cacheResults = offset == 0,
                                     )
-                            Vault.commandJson(command) to
+                            Vault.commandJson(command, selected = checked) to
                                 (android.os.SystemClock.elapsedRealtime() - started)
                         }
                 }) { measured ->
@@ -1057,6 +1060,7 @@ open class MainActivity : ManagementActivity() {
                     // Ended either way; a superseded load changes nothing.
                     if (measured == null || !loader.finish(token, error == null) || !active())
                         return@task
+                    if (filters.selecting) updateChosen()
                     if (error != null) {
                         more.isEnabled = true
                         if (
@@ -1075,17 +1079,13 @@ open class MainActivity : ManagementActivity() {
                         return@task
                     }
                     if (offset == 0) screen.key = key
-                    if (filters.selecting && recoveringSelection && offset == 0) {
-                        if (selectionCheckRevision == model.revision) {
-                            recoveringSelection = false
-                        } else if (recoveryAttempts < 3) {
-                            checkSelection()
-                            return@task
-                        } else {
-                            status.text =
-                                "Your vault keeps changing. Use Refresh to review the selection."
-                            status.visibility = android.view.View.VISIBLE
-                        }
+                    if (checked != null) {
+                        val survivors = result.getJSONArray("selected")
+                        dropInactiveSelection(
+                            filters.selectedIds,
+                            checked,
+                            (0 until survivors.length()).map(survivors::getLong),
+                        )
                         updateChosen()
                     }
                     draw {
@@ -1108,41 +1108,12 @@ open class MainActivity : ManagementActivity() {
             }
             fetchPage(first, 0, null, restoreCount)
         }
-        checkSelection = {
-            val token = loader.restart(ListLoader.Phase.Refreshing)
-            val ids = filters.selectedIds.toList()
-            recoveryAttempts++
-            task({ runCatching { Vault.commandJson(VaultCommands.selection(ids)) } }) { result ->
-                if (loader.finish(token, result.isSuccess) && active()) {
-                    result.fold(
-                        { state ->
-                            val activeIds = state.getJSONArray("ids")
-                            filters.selectedIds.retainAll(
-                                (0 until activeIds.length()).map { activeIds.getLong(it) }.toSet(),
-                            )
-                            selectionCheckRevision = state.getLong("revision")
-                            load(model.rows.size)
-                        },
-                        { error ->
-                            status.text =
-                                "Selection could not be refreshed. Use Refresh to try again."
-                            status.visibility = android.view.View.VISIBLE
-                            showFailure(error)
-                        },
-                    )
-                }
-            }
-        }
         recoverSelection = { info ->
             pendingSearch?.let(pageScope::cancel)
             pendingSearch = null
-            recoveringSelection = true
-            selectionCheckRevision = null
-            recoveryAttempts = 0
             status.text = info
             status.visibility = android.view.View.VISIBLE
-            updateChosen()
-            checkSelection()
+            load(model.rows.size)
         }
         val restoreChrome = {
             pinned.forEach(::pinHeader)

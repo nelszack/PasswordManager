@@ -138,23 +138,17 @@ enum Request {
         /// The user confirmed an irreversible command (see `confirmation`).
         #[serde(default)]
         confirmed: bool,
+        /// With a `list` command only: item IDs the app has selected. The
+        /// reply's `selected` lists those still active in the same snapshot
+        /// as the page, so the selection and the page's revision agree.
+        #[serde(default)]
+        selected: Option<Vec<usize>>,
     },
     Logins {
         origin: String,
     },
     HostnameLogins {
         origin: String,
-    },
-    /// Logins for the site that already hold this password and, when one was
-    /// captured, this username, so saving an unchanged sign-in adds no
-    /// duplicate. The comparison happens here; only summaries are returned.
-    SavedLogins {
-        origin: String,
-        #[serde(default)]
-        hostname_only: bool,
-        #[serde(default)]
-        username: String,
-        password: SecretString,
     },
     /// Whether a captured sign-in is already saved and which login an update
     /// would change, from one snapshot (`LoginSaveReview`). `candidates` are
@@ -451,6 +445,8 @@ struct PreparedCommand {
     deferred: Deferred,
     existing_update: bool,
     session: Option<String>,
+    /// The requested selection's surviving IDs, read with the list.
+    selected: Option<Vec<usize>>,
 }
 
 impl Drop for MobileState {
@@ -694,12 +690,14 @@ impl MobileVault {
                 expected_revision,
                 expected_session,
                 confirmed,
+                selected,
             } => self.run_command(
                 ticket,
                 *command,
                 expected_revision,
                 expected_session,
                 confirmed,
+                selected,
             ),
             request @ (Request::CloudList { .. }
             | Request::CloudDownload { .. }
@@ -834,24 +832,31 @@ impl MobileVault {
         expected_revision: Option<u64>,
         expected_session: Option<String>,
         confirmed: bool,
+        selected: Option<Vec<usize>>,
     ) -> Result<Value, String> {
         let PreparedCommand {
             mut reply,
             deferred,
             existing_update,
             session,
+            selected,
         } = self.state().prepare_command(
             command,
             expected_revision,
             expected_session,
             confirmed,
+            selected,
         )?;
         let host = self.host(ticket, None);
         block_on(
             ticket,
             operations::finish_deferred(deferred, &host, session, &mut reply),
         )?;
-        response_value(reply, existing_update)
+        let mut value = response_value(reply, existing_update)?;
+        if let (Some(ids), Some(page)) = (selected, value.as_object_mut()) {
+            page.insert("selected".into(), json!(ids));
+        }
+        Ok(value)
     }
 
     /// Lends the vault state to the shared sync engine or deferred work.
@@ -1064,7 +1069,6 @@ impl MobileState {
             | Request::MobilePolicy) => self.settings_request(request),
             request @ (Request::Logins { .. }
             | Request::HostnameLogins { .. }
-            | Request::SavedLogins { .. }
             | Request::LoginSaveReview { .. }
             | Request::OtpLogins { .. }
             | Request::Login { .. }
@@ -1186,29 +1190,6 @@ impl MobileState {
                 Ok(json!(logins))
             }
             Request::HostnameLogins { origin } => self.browser_choices(&origin, true, false),
-            Request::SavedLogins {
-                origin,
-                hostname_only,
-                username,
-                password,
-            } => {
-                let vault = self.vault()?;
-                let ids: std::collections::BTreeSet<usize> = if hostname_only {
-                    vault
-                        .mobile_browser_ids(&origin, true, false)
-                        .into_iter()
-                        .collect()
-                } else {
-                    self.login_ids(&origin).into_iter().collect()
-                };
-                let saved: Vec<_> = ids
-                    .into_iter()
-                    .filter_map(|id| vault.item(id))
-                    .filter(|item| super::browser::login_holds(item, &username, &password))
-                    .map(|item| vault.summary(item))
-                    .collect();
-                Ok(json!(saved))
-            }
             Request::LoginSaveReview {
                 origin,
                 hostname_only,
@@ -1371,11 +1352,16 @@ impl MobileState {
         expected_revision: Option<u64>,
         expected_session: Option<String>,
         confirmed: bool,
+        selected: Option<Vec<usize>>,
     ) -> Result<PreparedCommand, String> {
         self.open()?;
         if let Err(error) = mobile_command(&command) {
             command.zeroize();
             return Err(error.into());
+        }
+        if selected.is_some() && !matches!(command, ServerCommand::List(_)) {
+            command.zeroize();
+            return Err("Only a list request can check selected items".into());
         }
         let history_limit = self.settings.history_limit;
         let session = self.session_id();
@@ -1385,6 +1371,7 @@ impl MobileState {
         }
         let mut reply = None;
         let mut existing_update = false;
+        let mut survivors = None;
         let ran = self.session.with_unlocked(|vault, credentials| {
             if let Some(required) = confirmation(vault, &command)
                 && !confirmed
@@ -1399,6 +1386,10 @@ impl MobileState {
             {
                 command.zeroize();
                 return Err(VaultError::Conflict(ITEM_CHANGED.into()));
+            }
+            // A list leaves the vault as it is, so this is the page's snapshot.
+            if let Some(ids) = &selected {
+                survivors = Some(vault.selection(ids)?.ids);
             }
             Ok(operations::execute_unlocked(
                 &mut reply,
@@ -1424,6 +1415,7 @@ impl MobileState {
             deferred,
             existing_update,
             session,
+            selected: survivors,
         })
     }
 
@@ -1662,7 +1654,6 @@ fn mobile_command(command: &ServerCommand) -> Result<(), &'static str> {
     use ServerCommand as C;
     let allowed = match command {
         C::List(_)
-        | C::Selection { .. }
         | C::RefreshList { .. }
         | C::Bulk { .. }
         | C::ManagementItem { .. }
@@ -2512,87 +2503,6 @@ mod tests {
     }
 
     #[test]
-    fn saved_logins_match_unchanged_sign_ins_without_returning_secrets() {
-        use super::*;
-        let temp = tempfile::tempdir().unwrap();
-        let mut api = MobileVault::new(temp.path().into()).unwrap();
-        let ids = |api: &MobileVault, request: &str| -> Vec<u64> {
-            api.call(request)
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|entry| {
-                    assert!(!entry.to_string().contains("synthetic-secret"));
-                    entry["id"].as_u64().unwrap()
-                })
-                .collect()
-        };
-        let exact = r#"{"op":"saved_logins","origin":"https://example.com","username":" Alex@Example.com ","password":"synthetic-secret"}"#;
-        assert!(api.call(exact).is_err(), "requires an unlocked vault");
-        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
-        save(
-            &mut api,
-            "Site",
-            "alex@example.com",
-            "synthetic-secret",
-            "https://example.com",
-        )
-        .unwrap();
-        save(
-            &mut api,
-            "Other",
-            "sam@example.com",
-            "synthetic-secret",
-            "https://example.com",
-        )
-        .unwrap();
-        save(
-            &mut api,
-            "Port",
-            "alex@example.com",
-            "synthetic-secret",
-            "https://example.com:8443",
-        )
-        .unwrap();
-        save(
-            &mut api,
-            "Elsewhere",
-            "alex@example.com",
-            "synthetic-secret",
-            "https://other.test",
-        )
-        .unwrap();
-        // Username case and surrounding space are ignored; port and host still apply.
-        assert_eq!(ids(&api, exact), vec![1]);
-        // A changed password is not "already saved".
-        assert!(
-            ids(
-                &api,
-                &exact.replace("synthetic-secret", "synthetic-secret2")
-            )
-            .is_empty()
-        );
-        // Without a captured username, any login holding the password matches.
-        assert_eq!(
-            ids(
-                &api,
-                r#"{"op":"saved_logins","origin":"https://example.com","password":"synthetic-secret"}"#
-            ),
-            vec![1, 2]
-        );
-        // Chrome's hostname-only forms consider every port on the host.
-        assert_eq!(
-            ids(
-                &api,
-                r#"{"op":"saved_logins","origin":"https://example.com","hostname_only":true,"username":"alex@example.com","password":"synthetic-secret"}"#
-            ),
-            vec![1, 3]
-        );
-    }
-
-    #[test]
     fn login_save_review_decides_add_or_update_from_one_snapshot() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
@@ -2627,12 +2537,33 @@ mod tests {
         );
         api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
             .unwrap();
-        for (name, username, origin) in [
-            ("Site", "alex@example.com", "https://example.com"),
-            ("Other", "Sam@Example.com", "https://example.com"),
-            ("Port", "alex@example.com", "https://example.com:8443"),
+        for (name, username, password, origin) in [
+            (
+                "Site",
+                "alex@example.com",
+                "synthetic-secret",
+                "https://example.com",
+            ),
+            (
+                "Other",
+                "Sam@Example.com",
+                "synthetic-secret",
+                "https://example.com",
+            ),
+            (
+                "Port",
+                "alex@example.com",
+                "synthetic-secret-port",
+                "https://example.com:8443",
+            ),
+            (
+                "Elsewhere",
+                "alex@example.com",
+                "synthetic-secret",
+                "https://other.test",
+            ),
         ] {
-            save(&mut api, name, username, "synthetic-secret", origin).unwrap();
+            save(&mut api, name, username, password, origin).unwrap();
         }
         // Unchanged sign-in, username case and space ignored.
         let saved = review(
@@ -2645,6 +2576,27 @@ mod tests {
             ),
         );
         assert_eq!(saved["alreadySaved"]["id"], 1);
+        // Without a captured username, any listed login holding the password
+        // is already saved; hostname-only forms also see other ports.
+        let password_only = review(
+            &api,
+            &request("https://example.com", false, "", "synthetic-secret"),
+        );
+        assert_eq!(password_only["alreadySaved"]["id"], 1);
+        let port_secret = |hostname_only| {
+            review(
+                &api,
+                &request(
+                    "https://example.com",
+                    hostname_only,
+                    "alex@example.com",
+                    "synthetic-secret-port",
+                ),
+            )["alreadySaved"]
+                .clone()
+        };
+        assert!(port_secret(false).is_null());
+        assert_eq!(port_secret(true)["id"], 3);
         // A new password for an existing username targets that login, keeping
         // its saved username.
         let update = review(
@@ -2675,6 +2627,48 @@ mod tests {
         );
         assert_eq!(port["target"]["id"], 3);
         assert_eq!(port["preferUpdate"], true);
+    }
+
+    #[test]
+    fn list_reports_surviving_selected_ids_from_the_same_snapshot() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let mut api = MobileVault::new(temp.path().into()).unwrap();
+        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
+            .unwrap();
+        for name in ["One", "Two", "Three"] {
+            save(
+                &mut api,
+                name,
+                "alex",
+                "synthetic-secret",
+                "https://example.com",
+            )
+            .unwrap();
+        }
+        delete(&mut api, 2).unwrap();
+        let call = |api: &MobileVault, command: ServerCommand, selected: Value| {
+            api.call(
+                &json!({ "op": "vault", "command": command, "selected": selected }).to_string(),
+            )
+        };
+        let all = || ServerCommand::List(SearchFilter::default());
+        let page = call(&api, all(), json!([3, 2, 1, 99])).unwrap();
+        // Trashed and unknown IDs drop out; order follows the request.
+        assert_eq!(page["selected"], json!([3, 1]));
+        assert!(page["revision"].is_u64());
+        assert_eq!(page["total"], 2);
+        // Without a selection the page is unchanged.
+        assert!(list(&mut api).unwrap().get("selected").is_none());
+        assert!(
+            call(&api, all(), json!([1, 1])).is_err(),
+            "duplicates are refused like the selection command"
+        );
+        assert!(call(&api, all(), json!((0..1001).collect::<Vec<_>>())).is_err());
+        assert!(
+            call(&api, ServerCommand::Trash, json!([1])).is_err(),
+            "only a list checks a selection"
+        );
     }
 
     use super::*;

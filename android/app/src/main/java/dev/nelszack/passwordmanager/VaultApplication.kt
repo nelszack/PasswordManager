@@ -9,6 +9,7 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONArray
 import org.json.JSONObject
 
 object NativeBridge {
@@ -244,12 +245,14 @@ object Vault {
      * refused if the item changed since it was read; from a screen task, it is also refused if the
      * vault was locked and unlocked since the task started, as on the desktop. Irreversible
      * commands (purging trash, advancing an HOTP counter) also need [confirmed], set only after the
-     * user confirms.
+     * user confirms. A list command given [selected] item IDs also returns, as `selected`, those
+     * still active in the same snapshot as the page.
      */
     fun command(
         command: JSONObject,
         expectedRevision: Long? = null,
         confirmed: Boolean = false,
+        selected: Collection<Long>? = null,
     ): Any =
         request(
             "vault",
@@ -257,13 +260,15 @@ object Vault {
             "expected_revision" to expectedRevision,
             "expected_session" to taskSession.get(),
             "confirmed" to confirmed.takeIf { it },
+            "selected" to selected?.let { JSONArray(it) },
         )
 
     fun commandJson(
         command: JSONObject,
         expectedRevision: Long? = null,
         confirmed: Boolean = false,
-    ) = command(command, expectedRevision, confirmed) as JSONObject
+        selected: Collection<Long>? = null,
+    ) = command(command, expectedRevision, confirmed, selected) as JSONObject
 
     /**
      * Queues one sync after a change, coalescing changes made while it waits. Rust snapshots the
