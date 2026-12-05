@@ -5,21 +5,6 @@ use super::outcome::{
 use super::*;
 use crate::vault::unlock_selected_vault;
 
-fn combined_lock_warning(
-    background: &Mutex<Option<String>>,
-    monitor: Option<&system_lock::Monitor>,
-) -> Option<String> {
-    let warnings = [
-        background.blocking_lock().clone(),
-        monitor.and_then(system_lock::Monitor::warning),
-        super::ssh_agent::UNAVAILABLE.get().cloned(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
-    (!warnings.is_empty()).then(|| warnings.join("; "))
-}
-
 /// Installs an unlocked vault, then purges expired trash best-effort. Unlock
 /// succeeds even when the purge cannot be saved; the failure (or uncertain
 /// durability of a committed purge) is reported as a status warning instead.
@@ -155,7 +140,11 @@ fn handle_command(
             }
         }
         ServerCommand::SshDecision { id, allow } => {
-            if state.ssh_approvals.decide(&id, allow) {
+            // Only a request from this unlock session can be answered here.
+            if state
+                .ssh_approvals
+                .decide(&id, session.session_id().as_deref(), |_, _| allow)
+            {
                 respond(
                     if allow {
                         "SSH signature allowed."
@@ -178,12 +167,15 @@ fn handle_command(
                 return;
             }
             // Only a request from this unlock session can be answered here.
-            if state.passkey_approvals.session_of(&id) != session.session_id() {
+            let current = session.session_id();
+            if !state.passkey_approvals.waiting(&id, current.as_deref()) {
                 respond_failure("That passkey request is no longer waiting.", reply);
                 return;
             }
             let Some(secret) = secret else {
-                state.passkey_approvals.decide(&id, false);
+                state
+                    .passkey_approvals
+                    .decide(&id, current.as_deref(), false);
                 respond("Passkey request refused.", reply);
                 return;
             };
@@ -195,7 +187,10 @@ fn handle_command(
             record_attempt(&state, confirmed);
             if !confirmed {
                 respond_failure("That master password or passkey PIN is incorrect.", reply);
-            } else if state.passkey_approvals.decide(&id, true) {
+            } else if state
+                .passkey_approvals
+                .decide(&id, current.as_deref(), true)
+            {
                 respond("Passkey request confirmed.", reply);
             } else {
                 respond_failure("That passkey request is no longer waiting.", reply);
@@ -211,18 +206,10 @@ fn handle_command(
                 Err(error) => respond_failure(&error, reply),
             }
         }
-        ServerCommand::Status => {
-            let warning =
-                combined_lock_warning(&state.background_error, state.system_lock.as_deref());
-            let mut status = crate::protocol::ServerStatus::new(session.is_locked(), warning);
-            status.ssh_requests = state.ssh_approvals.list();
-            status.passkey_pin = session.passkey_pin(&crate::file::data_dir());
-            status.passkey_verification = status.passkey_pin || session.password_check();
-            status.passkey_requests = state
-                .passkey_approvals
-                .list_for(session.session_id().as_deref());
-            respond_ok(ResponsePayload::Status(status), reply);
-        }
+        ServerCommand::Status => respond_failure(
+            "Status is answered from published state outside the vault worker",
+            reply,
+        ),
         ServerCommand::Cloud(_) => {
             respond_failure("Sync commands are handled outside the vault worker", reply)
         }

@@ -24,6 +24,8 @@ struct Operation {
     fingerprint: [u8; 32],
     receipt: OperationReceipt,
     reply: Option<RpcResponse>,
+    /// The unlock session `reply` was produced in; it is kept only there.
+    epoch: Option<[u8; 16]>,
 }
 impl Drop for Operation {
     fn drop(&mut self) {
@@ -33,10 +35,19 @@ impl Drop for Operation {
     }
 }
 
+/// Whether a passkey PIN is set, for one unlock session and vault key.
+struct PinCache {
+    epoch: [u8; 16],
+    scope: [u8; 32],
+    set: bool,
+}
+
 pub(super) struct Owner {
     pub session: VaultSession,
     operations: VecDeque<Operation>,
     fingerprint_key: Zeroizing<[u8; 32]>,
+    /// Avoids reading the PIN file after every job; see [`Owner::published`].
+    pin: Option<PinCache>,
 }
 impl Owner {
     fn new(session: VaultSession) -> Self {
@@ -44,16 +55,46 @@ impl Owner {
             session,
             operations: VecDeque::new(),
             fingerprint_key: Zeroizing::new(rand::random()),
+            pin: None,
         }
     }
     fn clear_results(&mut self) {
         // Keep nonsecret receipts for reconciliation, but never retain unlocked
         // response material after a lock or a change of unlock session.
+        let epoch = self.session.epoch();
         for operation in &mut self.operations {
-            if let Some(response) = operation.reply.as_mut() {
+            if operation.epoch != epoch
+                && let Some(mut response) = operation.reply.take()
+            {
                 response.zeroize();
             }
-            operation.reply = None;
+        }
+    }
+    /// The nonsecret state published after a job. Whether a passkey PIN is set
+    /// is read from disk only when the unlock session or vault key changed,
+    /// or after the PIN itself was set or removed.
+    fn published(&mut self, warning: Option<String>) -> Published {
+        let session = &self.session;
+        let pin_set = match (session.epoch(), session.passkey_pin_scope()) {
+            (Some(epoch), Some(scope)) => match &self.pin {
+                Some(cached) if cached.epoch == epoch && cached.scope == scope => cached.set,
+                _ => {
+                    let set = session.passkey_pin(&crate::file::data_dir());
+                    self.pin = Some(PinCache { epoch, scope, set });
+                    set
+                }
+            },
+            _ => {
+                self.pin = None;
+                false
+            }
+        };
+        Published {
+            session: session.session_id(),
+            revision: session.vault().map(Vault::vault_revision),
+            can_confirm: pin_set || session.password_check(),
+            pin_set,
+            warning,
         }
     }
     fn receipt(&self, id: &str) -> OperationReceipt {
@@ -96,6 +137,7 @@ impl Owner {
                 OperationState::Failed
             };
             operation.receipt.revision = revision;
+            operation.epoch = self.session.epoch();
             // Retain small mutation results, particularly consumed HOTP codes.
             // Details/reports can be large and are recoverable through reads;
             // retain their receipt rather than multiplying secret snapshots.
@@ -200,6 +242,7 @@ impl Owner {
                 fingerprint,
                 receipt,
                 reply: None,
+                epoch: self.session.epoch(),
             }) {
                 return one(RpcResponse::message(ResponseCode::Conflict, error));
             }
@@ -227,6 +270,9 @@ impl Owner {
             return rejected;
         }
         let mutating = request.command.is_mutation();
+        if matches!(request.command, ServerCommand::SetPasskeyPin(_)) {
+            self.pin = None;
+        }
         if mutating {
             let _ = self.session.with_unlocked(|vault, _| {
                 vault.metadata.changes = None;
@@ -242,9 +288,6 @@ impl Owner {
                 || before_revision == self.session.vault().map(Vault::vault_revision),
             "read-only command changed the vault revision"
         );
-        if before != self.session.epoch() || self.session.is_locked() {
-            self.clear_results();
-        }
         result.session_id = self.session.session_id();
         if let Some(response) = result.reply.as_mut() {
             response.session_id = result.session_id.clone();
@@ -279,13 +322,34 @@ fn one(response: RpcResponse) -> outcome::CommandOutcome {
     }
 }
 
-/// Passkey confirmation flags published with each session change.
-fn passkey_flags_of(session: &VaultSession) -> u8 {
-    if session.is_locked() {
-        return 0;
+/// Nonsecret worker state, published after every job and read as one
+/// snapshot by status, the SSH agent, passkey waits, and deferred work.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Published {
+    pub session: Option<String>,
+    pub revision: Option<u64>,
+    /// The unlocked vault can confirm a person for a passkey request: it has
+    /// a master password or a passkey PIN on this device.
+    pub can_confirm: bool,
+    /// A passkey PIN is set for the unlocked vault on this device.
+    pub pin_set: bool,
+    /// Background warning, such as a lock cleanup or trash purge failure.
+    pub warning: Option<String>,
+}
+
+/// The worker task's senders. Only the task writes them, so subscribers see
+/// the channels close when the worker ends.
+struct Publisher {
+    published: watch::Sender<Published>,
+    sessions: watch::Sender<Option<String>>,
+    revisions: watch::Sender<Option<u64>>,
+}
+impl Publisher {
+    fn publish(&self, state: Published) {
+        publish(&self.sessions, state.session.clone());
+        publish(&self.revisions, state.revision);
+        publish(&self.published, state);
     }
-    let pin = session.passkey_pin(&crate::file::data_dir());
-    u8::from(pin || session.password_check()) | (u8::from(pin) << 1)
 }
 
 /// Stores `value` and wakes receivers only when it differs from the current one.
@@ -299,65 +363,112 @@ fn publish<T: PartialEq>(sender: &watch::Sender<T>, value: T) {
     });
 }
 
+type Warning = Arc<Mutex<Option<String>>>;
+
+/// The one lock path behind the inactivity deadline, OS lock events, and
+/// [`VaultWorker::lock`]. With `warning`, a cleanup failure is recorded under
+/// its label; locking an open session also retires an older warning, while a
+/// lock that finds the vault already locked leaves unrelated warnings alone.
+/// The worker's common post-job path then discards retained results and
+/// publishes the locked state.
+fn lock_action(warning: Option<(Warning, &'static str)>) -> Action {
+    Box::new(move |owner| {
+        let was_locked = owner.session.is_locked();
+        let result = lock_session(&mut owner.session);
+        if let Some((background, label)) = warning {
+            let mut current = background.blocking_lock();
+            match &result {
+                Err(error) => *current = Some(format!("{label}: {error}")),
+                Ok(()) if !was_locked => *current = None,
+                Ok(()) => {}
+            }
+        }
+        one(match result {
+            Ok(()) => RpcResponse::message(ResponseCode::Success, "Vault locked."),
+            Err(error) => RpcResponse::message(ResponseCode::Failure, error.to_string()),
+        })
+    })
+}
+
+/// A job nobody waits for, such as an automatic lock.
+fn unattended(action: Action) -> Job {
+    Job {
+        action,
+        reply: oneshot::channel().0,
+        activity: false,
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct VaultWorker {
     normal: mpsc::Sender<Job>,
     control: mpsc::Sender<Job>,
-    locked: watch::Receiver<Option<String>>,
-    revision: watch::Receiver<Option<u64>>,
-    cloud_warning: Arc<Mutex<Option<String>>>,
-    /// Passkey confirmation for the unlocked vault: bit 0 means it can
-    /// confirm the person, bit 1 means a passkey PIN is set.
-    passkey_flags: Arc<std::sync::atomic::AtomicU8>,
+    published: watch::Receiver<Published>,
+    sessions: watch::Receiver<Option<String>>,
+    revisions: watch::Receiver<Option<u64>>,
+    background: Warning,
+    cloud_warning: Arc<watch::Sender<Option<String>>>,
 }
 impl VaultWorker {
     /// Session and vault-revision receivers. The worker notifies only when a
-    /// value changes; warnings are observed by subscribers' periodic checks.
+    /// value changes. [`Self::subscribe`] covers all published state.
     pub(super) fn changes(
         &self,
     ) -> (
         watch::Receiver<Option<String>>,
         watch::Receiver<Option<u64>>,
     ) {
-        (self.locked.clone(), self.revision.clone())
+        (self.sessions.clone(), self.revisions.clone())
     }
-    pub fn start(
-        session: VaultSession,
-        timeout: Arc<AtomicU64>,
-        background: Arc<Mutex<Option<String>>>,
-    ) -> Self {
+    /// Every published change, including the background warning.
+    pub(super) fn subscribe(&self) -> watch::Receiver<Published> {
+        self.published.clone()
+    }
+    /// Cloud sync warning changes.
+    pub(super) fn cloud_warnings(&self) -> watch::Receiver<Option<String>> {
+        self.cloud_warning.subscribe()
+    }
+    /// The current published state; locked once the worker has stopped.
+    pub(super) fn published(&self) -> Published {
+        self.read(Published::clone)
+    }
+    fn read<T>(&self, read: impl FnOnce(&Published) -> T) -> T {
+        if self.published.has_changed().is_err() {
+            read(&Published::default())
+        } else {
+            read(&self.published.borrow())
+        }
+    }
+    pub fn start(session: VaultSession, timeout: Arc<AtomicU64>, background: Warning) -> Self {
         let (normal_tx, mut normal) = mpsc::channel::<Job>(QUEUE_CAPACITY);
         let (control_tx, mut control) = mpsc::channel::<Job>(CONTROL_CAPACITY);
-        let (locked_tx, locked) = watch::channel(session.session_id());
-        let passkey_flags = Arc::new(std::sync::atomic::AtomicU8::new(passkey_flags_of(&session)));
-        let flags = passkey_flags.clone();
-        let (revision_tx, revision) = watch::channel(session.vault().map(Vault::vault_revision));
+        let mut owner = Owner::new(session);
+        let initial = owner.published(background.try_lock().ok().and_then(|w| w.clone()));
+        let (sessions_tx, sessions) = watch::channel(initial.session.clone());
+        let (revisions_tx, revisions) = watch::channel(initial.revision);
+        let (published_tx, published) = watch::channel(initial);
+        let publisher = Publisher {
+            published: published_tx,
+            sessions: sessions_tx,
+            revisions: revisions_tx,
+        };
+        let task_background = background.clone();
         tokio::spawn(async move {
-            let mut owner = Some(Owner::new(session));
+            let mut owner = Some(owner);
             let mut deadline: Option<tokio::time::Instant> = None;
             loop {
                 let far_future =
                     tokio::time::Instant::now() + Duration::from_secs(365 * 24 * 60 * 60);
                 let job = tokio::select! {
                     biased;
-                    _=tokio::time::sleep_until(deadline.unwrap_or(far_future)),if deadline.is_some()=>{
-                        let mut current=owner.take().expect("worker owns its session between jobs");
-                        let result=tokio::task::spawn_blocking(move || {
-                            let result=lock_session(&mut current.session);
-                            current.clear_results();
-                            (current,result)
-                        }).await;
-                        let Ok((returned,result))=result else { publish(&locked_tx, None); break };
-                        owner=Some(returned);
-                        let warning=result.err().map(|e|format!("Automatic lock cleanup warning: {e}"));
-                        *background.lock().await=warning;
-                        flags.store(0, Ordering::Release);
-                        publish(&locked_tx, None);
-                        deadline=None;
-                        continue;
-                    },
-                    job=control.recv()=>match job {Some(job)=>job,None=>break},
-                    job=normal.recv()=>match job {Some(job)=>job,None=>break},
+                    () = tokio::time::sleep_until(deadline.unwrap_or(far_future)), if deadline.is_some() => {
+                        unattended(lock_action(Some((
+                            task_background.clone(),
+                            "Automatic lock cleanup warning",
+                        ))))
+                    }
+                    job = control.recv() => match job { Some(job) => job, None => break },
+                    job = normal.recv() => match job { Some(job) => job, None => break },
                 };
                 let Job {
                     action,
@@ -365,26 +476,27 @@ impl VaultWorker {
                     activity,
                 } = job;
                 let mut current = owner.take().expect("worker owns its session between jobs");
+                let background = task_background.clone();
                 let result = tokio::task::spawn_blocking(move || {
+                    let epoch = current.session.epoch();
                     let outcome = action(&mut current);
-                    (current, outcome)
+                    if current.session.epoch() != epoch {
+                        current.clear_results();
+                    }
+                    let state = current.published(background.blocking_lock().clone());
+                    (current, outcome, state)
                 })
                 .await;
-                let Ok((returned, outcome)) = result else {
+                let Ok((returned, outcome, state)) = result else {
                     let _ = reply.send(one(RpcResponse::message(
                         ResponseCode::Failure,
                         "Vault worker failed; session discarded",
                     )));
-                    publish(&locked_tx, None);
+                    publisher.publish(Published::default());
                     break;
                 };
-                publish(
-                    &revision_tx,
-                    returned.session.vault().map(Vault::vault_revision),
-                );
-                let locked = returned.session.is_locked();
-                flags.store(passkey_flags_of(&returned.session), Ordering::Release);
-                publish(&locked_tx, returned.session.session_id());
+                let locked = state.session.is_none();
+                publisher.publish(state);
                 owner = Some(returned);
                 if locked {
                     deadline = None;
@@ -409,44 +521,57 @@ impl VaultWorker {
         Self {
             normal: normal_tx,
             control: control_tx,
-            locked,
-            revision,
-            cloud_warning: Arc::new(Mutex::new(None)),
-            passkey_flags,
+            published,
+            sessions,
+            revisions,
+            background,
+            cloud_warning: Arc::new(watch::Sender::new(None)),
         }
     }
     /// (can confirm a passkey request, a passkey PIN is set) for the unlocked vault.
     pub fn passkey_confirmation(&self) -> (bool, bool) {
-        let flags = if self.session_id().is_some() {
-            self.passkey_flags.load(Ordering::Acquire)
-        } else {
-            0
-        };
-        (flags & 1 != 0, flags & 2 != 0)
+        self.read(|state| (state.can_confirm, state.pin_set))
     }
     pub fn vault_revision(&self) -> Option<u64> {
-        if self.session_id().is_none() {
-            None
-        } else {
-            *self.revision.borrow()
-        }
+        self.read(|state| state.revision)
     }
     pub async fn cloud_warning(&self) -> Option<String> {
-        self.cloud_warning.lock().await.clone()
+        self.cloud_warning.borrow().clone()
     }
     pub async fn set_cloud_warning(&self, warning: Option<String>) {
-        *self.cloud_warning.lock().await = warning;
+        publish(&self.cloud_warning, warning);
     }
     #[cfg(test)]
     pub fn is_locked(&self) -> bool {
         self.session_id().is_none()
     }
     pub fn session_id(&self) -> Option<String> {
-        if self.locked.has_changed().is_err() {
-            None
-        } else {
-            self.locked.borrow().clone()
+        self.read(|state| state.session.clone())
+    }
+    /// Resolves once `session` is no longer open or, when `revision` is
+    /// given, the vault is no longer at that revision (or the worker stopped).
+    pub(super) fn invalidated(
+        &self,
+        session: Option<String>,
+        revision: Option<u64>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut published = self.published.clone();
+        async move {
+            let _ = published
+                .wait_for(|state| {
+                    session.is_none()
+                        || state.session != session
+                        || revision.is_some_and(|revision| state.revision != Some(revision))
+                })
+                .await;
         }
+    }
+    /// Resolves once unlock `session` ends.
+    pub(super) fn session_ended(
+        &self,
+        session: String,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.invalidated(Some(session), None)
     }
     async fn submit(
         &self,
@@ -549,47 +674,26 @@ impl VaultWorker {
         .await
     }
     pub async fn lock(&self) -> outcome::CommandOutcome {
-        self.submit(
-            true,
-            false,
-            Box::new(|owner| {
-                let result = lock_session(&mut owner.session);
-                owner.clear_results();
-                match result {
-                    Ok(()) => one(RpcResponse::message(ResponseCode::Success, "Vault locked.")),
-                    Err(error) => one(RpcResponse::message(
-                        ResponseCode::Failure,
-                        error.to_string(),
-                    )),
-                }
-            }),
-        )
-        .await
+        self.submit(true, false, lock_action(None)).await
     }
-    pub fn system_lock_handler(
-        &self,
-        background: Arc<Mutex<Option<String>>>,
-    ) -> Arc<dyn Fn() + Send + Sync> {
-        let handle = self.clone();
+    /// Locks from an OS event, recording a cleanup failure as the background
+    /// warning. A lock that finds the vault already locked changes nothing
+    /// but repeats the clipboard cleanup.
+    pub fn system_lock_handler(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let control = self.control.clone();
+        let background = self.background.clone();
         Arc::new(move || {
-            let (reply, _) = oneshot::channel();
-            let background = background.clone();
-            let action = Box::new(move |owner: &mut Owner| {
-                let result = lock_session(&mut owner.session);
-                owner.clear_results();
-                *background.blocking_lock() = result
-                    .err()
-                    .map(|e| format!("System lock cleanup warning: {e}"));
-                outcome::CommandOutcome::default()
-            });
+            let action = lock_action(Some((background.clone(), "System lock cleanup warning")));
             // OS callbacks are blocking monitor threads. Use a bounded control
             // mailbox and never take ownership of the session from this thread.
-            let _ = handle.control.blocking_send(Job {
-                action,
-                reply,
-                activity: false,
-            });
+            let _ = control.blocking_send(unattended(action));
         })
+    }
+    /// Whether a session is open, for OS monitors that poll: they idle while
+    /// locked. It is published state, so it never waits for the worker.
+    pub fn unlocked_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let handle = self.clone();
+        Arc::new(move || handle.read(|state| state.session.is_some()))
     }
 }
 
@@ -690,6 +794,100 @@ mod tests {
         assert!(worker.is_locked());
     }
     #[tokio::test]
+    async fn inactivity_lock_takes_the_common_path_and_publishes_everything() {
+        let background: Warning = Arc::new(Mutex::new(None));
+        let worker =
+            VaultWorker::start(live(), Arc::new(AtomicU64::new(1)), Arc::clone(&background));
+        let (mut sessions, mut revisions) = worker.changes();
+        let mut published = worker.subscribe();
+        sessions.mark_unchanged();
+        revisions.mark_unchanged();
+        published.mark_unchanged();
+        // A small retained mutation result from the unlocked session.
+        worker
+            .submit(
+                false,
+                true,
+                Box::new(|owner| {
+                    owner
+                        .remember(Operation {
+                            id: "hotp".into(),
+                            vault_id: None,
+                            fingerprint: [0; 32],
+                            receipt: OperationReceipt {
+                                operation_id: "hotp".into(),
+                                state: OperationState::Pending,
+                                revision: None,
+                            },
+                            reply: None,
+                            epoch: None,
+                        })
+                        .unwrap();
+                    let mut reply = Some(RpcResponse::message(
+                        ResponseCode::Success,
+                        "synthetic result",
+                    ));
+                    owner.complete("hotp", &mut reply, false);
+                    assert!(owner.operations[0].reply.is_some());
+                    outcome::CommandOutcome::default()
+                }),
+            )
+            .await;
+        *background.lock().await = Some("stale warning".into());
+        tokio::time::timeout(Duration::from_secs(5), sessions.changed())
+            .await
+            .expect("the deadline locks")
+            .unwrap();
+        assert!(
+            revisions.has_changed().unwrap(),
+            "the deadline lock publishes the revision too"
+        );
+        assert_eq!(*revisions.borrow_and_update(), None);
+        let state = published.borrow_and_update().clone();
+        assert_eq!(state, Published::default(), "a clean lock retires warnings");
+        assert_eq!(*background.lock().await, None);
+        let retained = worker
+            .with_session(|session| session.is_locked())
+            .await
+            .unwrap();
+        assert!(retained);
+        let reply = worker
+            .submit(
+                false,
+                false,
+                Box::new(|owner| {
+                    assert!(owner.operations[0].reply.is_none(), "results cleared");
+                    outcome::CommandOutcome::default()
+                }),
+            )
+            .await;
+        assert!(reply.reply.is_none());
+    }
+
+    #[test]
+    fn passkey_pin_file_is_read_only_when_the_session_key_or_pin_changes() {
+        crate::file::init_test_data_dir();
+        let dir = crate::file::data_dir();
+        let mut owner = Owner::new(live());
+        assert!(!owner.published(None).pin_set);
+        let (id, key) = (owner.session.vault().unwrap().vault_id(), [42u8; 32]);
+        // Written behind the cache's back: still the cached answer.
+        crate::vault::passkey_pin::set(&dir, &id, &key, Some("246810")).unwrap();
+        let cached = owner.published(None);
+        assert!(!cached.pin_set);
+        // SetPasskeyPin drops the cache, as does a new session or key.
+        owner.pin = None;
+        let state = owner.published(None);
+        assert!(state.pin_set && state.can_confirm);
+        crate::vault::passkey_pin::set(&dir, &id, &key, None).unwrap();
+        owner.session = live();
+        assert!(!owner.published(None).pin_set, "a new session rereads");
+        owner.session.lock();
+        assert_eq!(owner.published(None), Published::default());
+        assert!(owner.pin.is_none());
+    }
+
+    #[tokio::test]
     async fn queued_control_is_processed_before_ordinary_work() {
         let worker = worker();
         let (started, ready) = oneshot::channel();
@@ -764,6 +962,7 @@ mod tests {
                 reply: Some(RpcResponse::success(ResponsePayload::Secret(
                     "synthetic-code".into(),
                 ))),
+                epoch: owner.session.epoch(),
             })
             .unwrap();
         owner.session.lock();
@@ -787,6 +986,7 @@ mod tests {
                         revision: None,
                     },
                     reply: None,
+                    epoch: None,
                 })
                 .unwrap();
         }
@@ -801,7 +1001,8 @@ mod tests {
                         state: OperationState::Pending,
                         revision: None
                     },
-                    reply: None
+                    reply: None,
+                    epoch: None,
                 })
                 .is_err()
         );

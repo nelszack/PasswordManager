@@ -767,13 +767,22 @@ async fn operation_outcomes_are_explicitly_unknown_after_worker_restart() {
 async fn os_lock_discards_session_and_inactivity_does_not_need_a_writable_store() {
     let state = test_connection_state();
     let worker = test_worker(session(sample_vault()), &state);
-    let callback = worker.system_lock_handler(Arc::clone(&state.background_error));
-    tokio::task::spawn_blocking(move || callback())
-        .await
-        .unwrap();
+    let callback = worker.system_lock_handler();
+    let event = callback.clone();
+    tokio::task::spawn_blocking(move || event()).await.unwrap();
     // An item-lane barrier proves the earlier control message finished.
     assert!(worker.with_session(|s| s.is_locked()).await.unwrap());
     assert!(worker.is_locked());
+    // Another OS event while locked must not wipe an unrelated warning.
+    *state.background_error.lock().await = Some("Could not purge expired trash".into());
+    tokio::task::spawn_blocking(move || callback())
+        .await
+        .unwrap();
+    worker.with_session(|_| ()).await.unwrap();
+    assert_eq!(
+        state.background_error.lock().await.as_deref(),
+        Some("Could not purge expired trash")
+    );
     let vault = Vault::from_entries(
         vec![VaultEntry {
             id: 1,
@@ -1515,6 +1524,52 @@ async fn status_subscribers_receive_lock_changes_and_end_when_the_client_leaves(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_subscribers_receive_warning_changes_without_polling() {
+    let state = test_connection_state();
+    let worker = test_worker(session(sample_vault()), &state);
+    let (client, _root, _accepted) = serve_authenticated_clients(&state, worker.clone()).await;
+    let (records_tx, mut records) = tokio::sync::mpsc::unbounded_channel();
+    let reader = tokio::task::spawn_blocking(move || {
+        let mut events = client.status_events().unwrap();
+        for _ in 0..3 {
+            let ResponsePayload::Status(status) = events.recv().unwrap().payload else {
+                panic!("expected status");
+            };
+            if records_tx.send(status).is_err() {
+                return;
+            }
+        }
+    });
+    let wait = Duration::from_millis(1000);
+    let initial = records.recv().await.unwrap();
+    assert_eq!((initial.warning, initial.cloud_warning), (None, None));
+
+    worker
+        .set_cloud_warning(Some("Cloud sync: synthetic".into()))
+        .await;
+    let pushed = tokio::time::timeout(wait, records.recv())
+        .await
+        .expect("a cloud warning is pushed at once")
+        .unwrap();
+    assert_eq!(
+        pushed.cloud_warning.as_deref(),
+        Some("Cloud sync: synthetic")
+    );
+
+    let background = Arc::clone(&state.background_error);
+    worker
+        .with_session(move |_| *background.blocking_lock() = Some("synthetic warning".into()))
+        .await
+        .unwrap();
+    let pushed = tokio::time::timeout(wait, records.recv())
+        .await
+        .expect("a background warning is pushed at once")
+        .unwrap();
+    assert_eq!(pushed.warning.as_deref(), Some("synthetic warning"));
+    reader.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_host_streams_pushed_status_until_the_browser_closes_the_port() {
     use std::io::Write;
     // Collects frames; the second flush fails, as writing to a closed port does.
@@ -1858,23 +1913,29 @@ async fn reads_preserve_incremental_list_changes_without_replaying_mutation_delt
         .unwrap();
     assert_eq!(response.code, ResponseCode::Success as i32);
     assert!(response.changes.is_some());
-    for command in [
-        ServerCommand::Status,
-        ServerCommand::ManagementItem {
-            id: 1,
-            reveal: false,
-        },
-    ] {
-        let response = worker
-            .execute(state.clone(), RequestEnvelope::new(command))
-            .await
-            .reply
-            .unwrap();
-        assert!(
-            response.changes.is_none(),
-            "reads must not replay the previous mutation"
-        );
-    }
+    let response = worker
+        .execute(
+            state.clone(),
+            RequestEnvelope::new(ServerCommand::ManagementItem {
+                id: 1,
+                reveal: false,
+            }),
+        )
+        .await
+        .reply
+        .unwrap();
+    assert!(
+        response.changes.is_none(),
+        "reads must not replay the previous mutation"
+    );
+    // Status is answered from published state, never by the worker.
+    let status = worker
+        .execute(state.clone(), RequestEnvelope::new(ServerCommand::Status))
+        .await
+        .reply
+        .unwrap();
+    assert_eq!(status.code, ResponseCode::Failure as i32);
+    assert!(status.changes.is_none());
     let response = worker
         .execute(
             state,

@@ -2,15 +2,20 @@
 //! session through its control mailbox, using the explicit-lock cleanup path.
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
+use tokio::sync::watch;
 
 type Lock = Arc<dyn Fn() + Send + Sync>;
+/// Whether a vault session is open, so polling sources can idle while locked.
+type Unlocked = Arc<dyn Fn() -> bool + Send + Sync>;
+/// Monitoring problems by source; a watch so status subscribers see changes.
+type Warnings = Arc<watch::Sender<BTreeMap<&'static str, String>>>;
 
 pub(super) struct Monitor {
     stopped: Arc<AtomicBool>,
-    warnings: Arc<Mutex<BTreeMap<&'static str, String>>>,
+    warnings: Warnings,
 }
 
 /// Handed to a platform backend; platforms without one only record a warning.
@@ -18,8 +23,9 @@ pub(super) struct Monitor {
 #[derive(Clone)]
 struct Watch {
     stopped: Arc<AtomicBool>,
-    warnings: Arc<Mutex<BTreeMap<&'static str, String>>>,
+    warnings: Warnings,
     lock: Lock,
+    unlocked: Unlocked,
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -36,30 +42,35 @@ impl Watch {
     }
     fn ready(&self, source: &'static str) {
         self.warnings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(source);
+            .send_if_modified(|warnings| warnings.remove(source).is_some());
     }
     fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
+    /// Polling sources skip their work while no vault session is open. A lock
+    /// already in progress still runs; the next poll repeats it if needed.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn unlocked(&self) -> bool {
+        (self.unlocked)()
+    }
 }
 
 impl Monitor {
-    pub(super) fn start(lock: Lock) -> Arc<Self> {
+    pub(super) fn start(lock: Lock, unlocked: Unlocked) -> Arc<Self> {
         let monitor = Arc::new(Self {
             stopped: Arc::new(AtomicBool::new(false)),
-            warnings: Arc::new(Mutex::new(BTreeMap::new())),
+            warnings: Arc::new(watch::Sender::new(BTreeMap::new())),
         });
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         platform_start(Watch {
             stopped: monitor.stopped.clone(),
             warnings: monitor.warnings.clone(),
             lock,
+            unlocked,
         });
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
-            drop(lock);
+            drop((lock, unlocked));
             record_warning(
                 &monitor.warnings,
                 "platform",
@@ -69,8 +80,12 @@ impl Monitor {
         monitor
     }
     pub(super) fn warning(&self) -> Option<String> {
-        let warnings = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
+        let warnings = self.warnings.borrow();
         (!warnings.is_empty()).then(|| warnings.values().cloned().collect::<Vec<_>>().join("; "))
+    }
+    /// Changes whenever a monitoring warning appears or clears.
+    pub(super) fn subscribe(&self) -> watch::Receiver<BTreeMap<&'static str, String>> {
+        self.warnings.subscribe()
     }
     pub(super) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
@@ -102,41 +117,55 @@ fn platform_start(watch: Watch) {
 
 #[cfg(any(test, not(target_os = "macos")))]
 fn record_warning(
-    warnings: &Mutex<BTreeMap<&'static str, String>>,
+    warnings: &watch::Sender<BTreeMap<&'static str, String>>,
     source: &'static str,
     error: impl std::fmt::Display,
 ) {
-    warnings.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        source,
-        format!("System lock monitoring ({source}): {error}"),
-    );
+    let warning = format!("System lock monitoring ({source}): {error}");
+    warnings.send_if_modified(|warnings| {
+        let changed = warnings.get(source) != Some(&warning);
+        if changed {
+            warnings.insert(source, warning);
+        }
+        changed
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn stopped_watch_cannot_lock_a_later_session_and_warnings_are_retained() {
+    fn stopped_watch_cannot_lock_a_later_session_and_warnings_are_signalled() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = calls.clone();
         let monitor = Monitor {
             stopped: Arc::new(AtomicBool::new(false)),
-            warnings: Arc::new(Mutex::new(BTreeMap::new())),
+            warnings: Arc::new(watch::Sender::new(BTreeMap::new())),
         };
+        let mut changes = monitor.subscribe();
         let watch = Watch {
             stopped: monitor.stopped.clone(),
             warnings: monitor.warnings.clone(),
             lock: Arc::new(move || {
                 count.fetch_add(1, Ordering::Relaxed);
             }),
+            unlocked: Arc::new(|| true),
         };
         watch.lock();
         watch.warning("test", "unavailable");
         assert!(monitor.warning().unwrap().contains("unavailable"));
+        assert!(changes.has_changed().unwrap(), "a new warning is signalled");
+        changes.mark_unchanged();
+        watch.warning("test", "unavailable");
+        assert!(!changes.has_changed().unwrap(), "a repeated warning is not");
         monitor.stop();
         watch.lock();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         watch.ready("test");
         assert!(monitor.warning().is_none());
+        assert!(
+            changes.has_changed().unwrap(),
+            "a cleared warning is signalled"
+        );
     }
 }

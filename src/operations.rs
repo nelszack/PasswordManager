@@ -40,6 +40,22 @@ pub(crate) trait VaultHost: Sync {
     /// owner, so long work can poll it.
     fn staleness(&self, session: Option<String>, revision: Option<u64>) -> Stale;
 
+    /// Resolves once [`Self::staleness`] would turn true, so network work can
+    /// stop as soon as its result no longer matters. Hosts with a change
+    /// signal override this; the default polls the predicate.
+    fn invalidated(
+        &self,
+        session: Option<String>,
+        revision: Option<u64>,
+    ) -> impl Future<Output = ()> + Send {
+        let stale = self.staleness(session, revision);
+        async move {
+            while !stale() {
+                tokio::time::sleep(STALE_POLL).await;
+            }
+        }
+    }
+
     /// Runs CPU-heavy work outside the owner; None if it could not run. The
     /// future is boxed: an opaque one trips rustc's higher-ranked `Send` check
     /// in the server's connection task.
@@ -49,6 +65,9 @@ pub(crate) trait VaultHost: Sync {
 
 /// See [`VaultHost::blocking`].
 pub(crate) type Blocking<T> = std::pin::Pin<Box<dyn Future<Output = Option<T>> + Send>>;
+
+/// How often the default [`VaultHost::invalidated`] checks staleness.
+const STALE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// See [`VaultHost::staleness`].
 pub(crate) type Stale = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
@@ -1089,7 +1108,8 @@ pub(crate) async fn finish_deferred(
         Deferred::Audit(pending, check_breaches) => {
             // Check the captured session/revision between scores so locking and
             // edits remain responsive.
-            let stale = host.staleness(session.clone(), Some(pending.revision));
+            let revision = pending.revision;
+            let stale = host.staleness(session.clone(), Some(revision));
             let check = stale.clone();
             // `ok()` keeps borrowed error types out of the blocking result.
             let scored = host.blocking(move || pending.finish(|| check()).ok()).await;
@@ -1100,13 +1120,18 @@ pub(crate) async fn finish_deferred(
                 );
                 return;
             };
-            let audit = snapshot.audit(check_breaches).await;
-            // Breach lookups take network time; an edit or sync meanwhile would
-            // make this report describe passwords that are no longer stored.
-            if stale() {
+            // Breach lookups take network time; an edit, sync, or lock meanwhile
+            // would make this report describe passwords that are no longer
+            // stored, so stop the lookups (and free the audit slot) at once.
+            let audit = tokio::select! {
+                biased;
+                () = host.invalidated(session.clone(), Some(revision)) => None,
+                audit = snapshot.audit(check_breaches) => Some(audit),
+            };
+            let Some(audit) = audit.filter(|_| !stale()) else {
                 respond_conflict("Vault changed while the audit ran; run it again", reply);
                 return;
-            }
+            };
             let code = if audit.incomplete {
                 ResponseCode::Failure
             } else {
@@ -1161,6 +1186,59 @@ mod tests {
         let mut reply = None;
         report_beside_result(&crate::vault::VaultError::Locked, &mut reply);
         assert_eq!(reply.unwrap().code, ResponseCode::Failure as i32);
+    }
+
+    /// A host whose session ends while deferred work is in flight: the
+    /// predicate checked afterwards no longer sees it, only the signal does.
+    struct EndedHost;
+    impl VaultHost for EndedHost {
+        #[allow(clippy::manual_async_fn)]
+        fn with_session<T: Send + 'static>(
+            &self,
+            _: Option<String>,
+            _: impl FnOnce(&mut Vault, &mut VaultCredentials) -> Result<T, crate::vault::VaultError>
+            + Send
+            + 'static,
+        ) -> impl Future<Output = Result<Result<T, crate::vault::VaultError>, String>> + Send
+        {
+            async { Err("unused".to_owned()) }
+        }
+        fn staleness(&self, _: Option<String>, _: Option<u64>) -> Stale {
+            std::sync::Arc::new(|| false)
+        }
+        fn invalidated(
+            &self,
+            _: Option<String>,
+            _: Option<u64>,
+        ) -> impl Future<Output = ()> + Send {
+            std::future::ready(())
+        }
+        fn blocking<T: Send + 'static>(
+            &self,
+            work: impl FnOnce() -> T + Send + 'static,
+        ) -> Blocking<T> {
+            let result = work();
+            Box::pin(async move { Some(result) })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ended_session_stops_breach_checks_instead_of_reporting() {
+        let pending = Vault::memory().prepare_audit(&AuditOptions {
+            check_breaches: true,
+            ..Default::default()
+        });
+        let mut reply = None;
+        finish_deferred(
+            Deferred::Audit(pending, true),
+            &EndedHost,
+            Some("session".into()),
+            &mut reply,
+        )
+        .await;
+        let reply = reply.unwrap();
+        assert_eq!(reply.code, ResponseCode::Conflict as i32);
+        assert!(reply.error_message().contains("run it again"));
     }
 
     #[test]

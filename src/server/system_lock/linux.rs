@@ -38,29 +38,42 @@ pub(super) fn start(watch: Watch) {
         use std::os::unix::fs::MetadataExt;
         let uid = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
         while !watch.stopped() {
-            if let Ok(processes) = std::fs::read_dir("/proc") {
-                let locked = processes.flatten().any(|process| {
-                    process
-                        .metadata()
-                        .ok()
-                        .is_some_and(|m| Some(m.uid()) == uid)
-                        && std::fs::read_link(process.path().join("exe"))
-                            .ok()
-                            .and_then(|p| p.file_name().map(|name| name.to_owned()))
-                            .is_some_and(|name| {
-                                matches!(
-                                    name.to_str(),
-                                    Some("hyprlock" | "swaylock" | "i3lock" | "xsecurelock")
-                                )
-                            })
-                });
-                if locked {
-                    watch.lock();
-                }
-            }
+            locker_tick(&watch, || locker_running(uid));
             std::thread::sleep(Duration::from_millis(250));
         }
     });
+}
+
+/// One poll of the locker fallback. It scans only while a session is open,
+/// and locks on every poll that finds a locker, so a vault unlocked while the
+/// screen locker still runs is locked again at the next poll.
+fn locker_tick(watch: &Watch, locker_running: impl FnOnce() -> bool) {
+    if watch.unlocked() && locker_running() {
+        watch.lock();
+    }
+}
+
+/// Whether a known screen locker runs as this user.
+fn locker_running(uid: Option<u32>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    processes.flatten().any(|process| {
+        process
+            .metadata()
+            .ok()
+            .is_some_and(|m| Some(m.uid()) == uid)
+            && std::fs::read_link(process.path().join("exe"))
+                .ok()
+                .and_then(|p| p.file_name().map(|name| name.to_owned()))
+                .is_some_and(|name| {
+                    matches!(
+                        name.to_str(),
+                        Some("hyprlock" | "swaylock" | "i3lock" | "xsecurelock")
+                    )
+                })
+    })
 }
 
 fn inhibitor(manager: &Proxy<'_>) -> zbus::Result<OwnedFd> {
@@ -262,6 +275,36 @@ fn desktop(watch: &Watch) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    #[test]
+    fn locker_fallback_idles_while_locked_and_relocks_while_a_locker_runs() {
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let locks = Arc::new(AtomicUsize::new(0));
+        let watch = Watch {
+            stopped: Arc::new(AtomicBool::new(false)),
+            warnings: Arc::new(watch::Sender::new(BTreeMap::new())),
+            lock: {
+                let locks = locks.clone();
+                Arc::new(move || {
+                    locks.fetch_add(1, Ordering::Relaxed);
+                })
+            },
+            unlocked: {
+                let unlocked = unlocked.clone();
+                Arc::new(move || unlocked.load(Ordering::Relaxed))
+            },
+        };
+        locker_tick(&watch, || panic!("no process scan while locked"));
+        assert_eq!(locks.load(Ordering::Relaxed), 0);
+        unlocked.store(true, Ordering::Relaxed);
+        locker_tick(&watch, || false);
+        assert_eq!(locks.load(Ordering::Relaxed), 0);
+        // Not edge-triggered: each poll that still finds a locker locks again.
+        locker_tick(&watch, || true);
+        locker_tick(&watch, || true);
+        assert_eq!(locks.load(Ordering::Relaxed), 2);
+    }
 
     fn method_error(name: &str) -> zbus::Error {
         let call = zbus::Message::method_call("/org/freedesktop/login1", "GetSessionByPID")
