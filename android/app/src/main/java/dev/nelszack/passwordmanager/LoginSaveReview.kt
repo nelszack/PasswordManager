@@ -62,9 +62,8 @@ internal class LoginSaveReview(
             )
         }
 
-    private fun reviewButton(title: String, primary: Boolean, action: () -> Unit) {
-        container.addView(MobileUi.button(host, title, primary = primary) { guarded(action) })
-    }
+    private fun reviewButton(title: String, primary: Boolean, action: () -> Unit) =
+        MobileUi.button(host, title, primary = primary) { guarded(action) }.also(container::addView)
 
     fun show(
         origin: String,
@@ -110,6 +109,9 @@ internal class LoginSaveReview(
                     runCatching { java.net.URI(origin).host?.removePrefix("www.") }.getOrNull()
                         ?: origin
                 val name = edit("Login name", suggested)
+                // One save at a time: every choice is disabled while a save runs.
+                val submission = Submission()
+                val controls = mutableListOf<android.view.View>()
                 fun save(candidate: SavedLoginCandidate? = null) {
                     val savedOrigin =
                         address?.let {
@@ -119,7 +121,7 @@ internal class LoginSaveReview(
                         candidate?.let { if (hostnameOnly) requireNotNull(it.origin) else origin }
                     LoginSavePolicy.checkUpdateOrigin(previousOrigin, savedOrigin)
                     val title = candidate?.name ?: name.text.toString()
-                    task({
+                    submit(submission, controls, {
                         Vault.command(
                             if (candidate == null)
                                 VaultCommands.add(title, username, password, listOf(savedOrigin))
@@ -145,7 +147,7 @@ internal class LoginSaveReview(
                         "Update ${candidate.name}" +
                             (account?.let { " ($it)" } ?: "") +
                             "\n$previousOrigin"
-                    reviewButton(title, primary) {
+                    controls += reviewButton(title, primary) {
                         MaterialAlertDialogBuilder(host)
                             .setMessage("Replace the password for ${candidate.name} at $previousOrigin?")
                             .setNegativeButton("Cancel", null)
@@ -158,12 +160,12 @@ internal class LoginSaveReview(
                         "Update the saved password for “${plan.updatable[0].name}”, or save a new login."
                     )
                     updateButton(plan.updatable[0], primary = true)
-                    button("Save new login") { save() }
+                    controls += button("Save new login") { save() }
                 } else {
-                    button("Save new login") { save() }
+                    controls += button("Save new login") { save() }
                     plan.updatable.forEach { updateButton(it, primary = false) }
                 }
-                button("Cancel") { finish() }
+                controls += button("Cancel") { finish() }
             }
         }
     }

@@ -22,21 +22,31 @@ abstract class VaultActivity : SecureActivity() {
 
     private var picked: ((ByteArray) -> Unit)? = null
     private var pickedLimit = 1024 * 1024
-    private var unlockContinuation: (() -> Unit)? = null
-    private var offeredBiometrics = false
-    private var originalUnlockOnly = false
+    /** The unlock the form on screen belongs to; cleared on cancel, completion and page changes. */
+    private var pendingUnlock: UnlockRequest? = null
 
-    protected open fun automaticBiometrics() = false
+    /** Callbacks the current page scheduled; cancelled when the page is replaced or locks. */
+    internal var pageScope = newPageScope()
+        private set
+
+    private fun newPageScope() =
+        PageScope({ task, delay -> ui.postDelayed(task, delay) }, ui::removeCallbacks)
+
+    private fun replacePageScope() {
+        pageScope.dispose()
+        pageScope = newPageScope()
+    }
+
+    /**
+     * Whether this screen may use a session the autofill sheet opened. Only the sheet itself
+     * may; the app's own screens lock and unlock again first.
+     */
+    protected open fun acceptsAutofillUnlock() = false
 
     /** Cancel on the unlock form; screens inside the app return instead of closing. */
     protected open fun onUnlockCancelled() {
         setResult(RESULT_CANCELED)
         finish()
-    }
-
-    /** Offer fingerprint unlock again, for example when the app is opened. */
-    protected fun allowAutomaticBiometrics() {
-        offeredBiometrics = false
     }
 
     protected open fun contentScroller(): ScrollView = ScrollView(this)
@@ -65,6 +75,8 @@ abstract class VaultActivity : SecureActivity() {
 
     internal fun page(title: String) {
         screenRevision++
+        replacePageScope()
+        pendingUnlock = null
         layout.removeAllViews()
         if (modernUi) {
             onPageChanged(title)
@@ -129,30 +141,51 @@ abstract class VaultActivity : SecureActivity() {
         if (DeviceKeys.enabled(this, vault)) "Biometric unlock: Enabled on this device"
         else "Biometric unlock: Disabled on this device"
 
-    internal fun unlockOriginal(done: () -> Unit) {
-        originalUnlockOnly = true
-        unlock(done, fresh = true)
+    /** Unlocks again with the original password or key file only (never biometrics). */
+    internal fun unlockOriginal(done: () -> Unit) = unlock(done, fresh = true, originalOnly = true)
+
+    /**
+     * Runs [done] once the vault is unlocked, showing the unlock form if needed. [fresh] locks
+     * first, so this screen unlocks a session of its own; [autoBiometric] lets the form start the
+     * biometric prompt by itself once; [originalOnly] refuses biometrics.
+     */
+    internal fun unlock(
+        done: () -> Unit,
+        fresh: Boolean = false,
+        autoBiometric: Boolean = false,
+        originalOnly: Boolean = false,
+    ) {
+        val request = UnlockRequest(done, originalOnly, autoBiometric)
+        val relock =
+            fresh ||
+                (!acceptsAutofillUnlock() &&
+                    Vault.autofillSession.unlockedFor == UnlockedFor.Autofill)
+        val after: (Boolean) -> Unit = { unlocked ->
+            if (unlocked) complete(request) else unlockForm(request)
+        }
+        if (relock) {
+            // This screen ends the session itself; its own lock must not tear it down.
+            releaseSession()
+            sessionChangingTask(
+                {
+                    Vault.request("lock")
+                    Vault.json("status").getBoolean("unlocked")
+                },
+                after,
+            )
+        } else task({ Vault.json("status").getBoolean("unlocked") }, after)
     }
 
-    internal fun unlock(done: () -> Unit, fresh: Boolean = false) {
-        val complete = {
-            unlockContinuation = null
-            originalUnlockOnly = false
-            done()
-        }
-        task({
-            if (fresh) Vault.request("lock")
-            Vault.json("status").getBoolean("unlocked")
-        }) { unlocked ->
-            if (unlocked) complete() else unlockForm(complete)
-        }
+    private fun complete(request: UnlockRequest) {
+        if (pendingUnlock === request) pendingUnlock = null
+        request.done()
     }
 
-    private fun unlockForm(done: () -> Unit) {
-        unlockContinuation = done
+    private fun unlockForm(request: UnlockRequest) {
         task({ Vault.request("vaults") as JSONArray }) { vaults ->
             page("Unlock vault")
-            if (originalUnlockOnly)
+            pendingUnlock = request
+            if (request.originalOnly)
                 label("Use your original password or key file for this operation.")
             if (vaults.length() == 0) {
                 label("Open Password Manager and import or download your encrypted vault first.")
@@ -186,7 +219,7 @@ abstract class VaultActivity : SecureActivity() {
                 val supplied = password.text.toString()
                 password.text.clear()
                 task({ Vault.request("unlock", "vault" to name, "password" to supplied) }) {
-                    done()
+                    complete(request)
                 }
             }
             // The keyboard's Done key unlocks, like the button.
@@ -213,7 +246,7 @@ abstract class VaultActivity : SecureActivity() {
                             bytes.fill(0)
                         }
                     }) {
-                        done()
+                        complete(request)
                     }
                 }
             }
@@ -232,14 +265,14 @@ abstract class VaultActivity : SecureActivity() {
                                 material.fill(0)
                             }
                         }) {
-                            done()
+                            complete(request)
                         }
                     }
                 }
             fun refreshBiometricStatus() {
                 val name = names[spinner.selectedItemPosition]
                 biometricStatus.text = biometricStatusText(name)
-                biometricUnlock.isEnabled = !originalUnlockOnly && DeviceKeys.enabled(this, name)
+                biometricUnlock.isEnabled = !request.originalOnly && DeviceKeys.enabled(this, name)
             }
             spinner.onItemSelectedListener =
                 object : AdapterView.OnItemSelectedListener {
@@ -255,15 +288,16 @@ abstract class VaultActivity : SecureActivity() {
                     override fun onNothingSelected(parent: AdapterView<*>?) {}
                 }
             refreshBiometricStatus()
-            button("Cancel") { onUnlockCancelled() }
+            button("Cancel") {
+                pendingUnlock = null
+                onUnlockCancelled()
+            }
             if (
-                !originalUnlockOnly &&
-                    automaticBiometrics() &&
-                    !offeredBiometrics &&
+                !request.originalOnly &&
                     selectedVault in names &&
-                    DeviceKeys.enabled(this, selectedVault)
+                    DeviceKeys.enabled(this, selectedVault) &&
+                    request.takeAutoBiometric()
             ) {
-                offeredBiometrics = true
                 val begin = sessionCallback<Unit> { biometricUnlock.performClick() }
                 layout.post { begin(Unit) }
             }
@@ -300,8 +334,9 @@ abstract class VaultActivity : SecureActivity() {
             ) { bytes ->
                 guarded { callback?.invoke(bytes) }
             }
-        } else if (requestCode == 1 && unlockContinuation != null) {
-            unlockForm(requireNotNull(unlockContinuation))
+        } else if (requestCode == 1) {
+            // A cancelled key-file choice returns to the unlock form it came from.
+            pendingUnlock?.let(::unlockForm)
         }
     }
 
@@ -311,26 +346,65 @@ abstract class VaultActivity : SecureActivity() {
             "token" to DeviceKeys.token(this),
         )
 
-    /** Syncs after an in-app change and describes the outcome. Run on a task thread. */
-    protected fun syncAfterChange(): String {
+    /**
+     * After an in-app change is saved locally: queues one coalesced background sync instead of
+     * making the screen wait for the network, and describes the save. A sync that fails later is
+     * reported on this screen while it is open. Run on a task thread.
+     */
+    protected fun queueSyncAfterChange(): String {
         if (settings.getString("server", "").isNullOrBlank()) return "Saved locally"
-        return runCatching {
-                // Rust reports a disabled vault itself, so no separate status read is needed.
-                val result = Vault.json("sync", *syncArgs(), "if_enabled" to true)
-                if (result.optBoolean("disabled")) "Saved locally (sync disabled)"
-                else "Saved and synchronized"
+        Vault.queueSync { outcome ->
+            val error = outcome.exceptionOrNull() ?: return@queueSync
+            ui.post {
+                if (!isFinishing && !isDestroyed)
+                    showFailure(
+                        IllegalStateException("Saved locally. Sync pending: ${friendlyError(error)}")
+                    )
             }
-            .getOrElse { "Saved locally. Sync pending: ${it.message}" }
+        }
+        return "Saved. Syncing in the background."
+    }
+
+    /**
+     * Runs a decision the person submitted at most once at a time: [controls] are disabled while
+     * it runs and enabled again only if it fails, so a double tap never saves twice. A failure is
+     * shown and never retried by itself.
+     */
+    internal fun <T> submit(
+        submission: Submission,
+        controls: List<View>,
+        action: () -> T,
+        onFailed: () -> Unit = {},
+        done: (T) -> Unit,
+    ) {
+        if (!submission.begin()) return
+        controls.forEach { it.isEnabled = false }
+        task({ runCatching(action) }) { result ->
+            result.fold(
+                {
+                    submission.finished()
+                    done(it)
+                },
+                { error ->
+                    submission.failed()
+                    controls.forEach { it.isEnabled = true }
+                    onFailed()
+                    showFailure(error)
+                },
+            )
+        }
     }
 
     override fun onDestroy() {
         picked = null
-        unlockContinuation = null
+        pendingUnlock = null
         super.onDestroy()
     }
 
     override fun clearSecrets() {
         screenRevision++
+        replacePageScope()
+        pendingUnlock = null
         if (::layout.isInitialized) layout.removeAllViews()
     }
 }

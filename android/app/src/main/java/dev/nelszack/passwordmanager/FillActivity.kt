@@ -13,7 +13,8 @@ class FillActivity : VaultActivity() {
     // The same Material fields and buttons as the app, in the compact sheet.
     override val materialWidgets = true
 
-    override fun automaticBiometrics() = true
+    // The sheet itself fills from a session it unlocked; the app's own screens never reuse it.
+    override fun acceptsAutofillUnlock() = true
 
     override fun contentScroller(): android.widget.ScrollView =
         object : android.widget.ScrollView(this) {
@@ -87,7 +88,7 @@ class FillActivity : VaultActivity() {
             window.attributes = window.attributes.apply { dimAmount = 0f }
         }
         when (intent.getStringExtra("mode")) {
-            "save" -> unlock({ save() }, fresh = true)
+            "save" -> unlock({ save() }, fresh = true, autoBiometric = true)
             "typed" -> prepareTyped()
             "generate" -> fillGenerated()
             else -> prepareFill()
@@ -148,7 +149,7 @@ class FillActivity : VaultActivity() {
             Triple(form, scope, reuse)
         }) { (form, scope, reuse) ->
             showSheet()
-            unlock({ chooseTyped(form, scope) }, fresh = !reuse)
+            unlock({ chooseTyped(form, scope) }, fresh = !reuse, autoBiometric = true)
         }
     }
 
@@ -255,7 +256,7 @@ class FillActivity : VaultActivity() {
         }) { (form, scope, reuse) ->
             Log.d("PMAutofill", "Unlock decision: reuse=$reuse code_only=${form.codeOnly}")
             if (!reuse || !intent.hasExtra("selected_id")) showSheet()
-            unlock({ fill(form, scope) }, fresh = !reuse)
+            unlock({ fill(form, scope) }, fresh = !reuse, autoBiometric = true)
         }
     }
 

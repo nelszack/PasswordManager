@@ -19,9 +19,25 @@ class AutofillSessionTest {
         assertTrue(session.allows(scope))
         now++
         assertFalse(session.allows(scope))
-        assertFalse(session.hasGrant())
         session.grant(scope)
-        session.clear()
+        session.endSession()
         assertFalse(session.allows(scope))
+    }
+
+    @Test
+    fun anAutofillUnlockOutlivesTheReuseWindowUntilTheSessionEnds() {
+        var now = 0L
+        val session = AutofillSession { now }
+        val scope = AutofillScope("com.android.chrome", "https://accounts.example.com", false)
+        assertEquals(UnlockedFor.App, session.unlockedFor)
+        session.grant(scope)
+        assertEquals(UnlockedFor.Autofill, session.unlockedFor)
+        // A fill request after the window used to clear the grant, so the app then opened the
+        // autofill-only session without locking first.
+        now += 10 * 60 * 1000L
+        assertFalse(session.allows(scope))
+        assertEquals(UnlockedFor.Autofill, session.unlockedFor)
+        session.endSession()
+        assertEquals(UnlockedFor.App, session.unlockedFor)
     }
 }
