@@ -555,9 +555,9 @@ fn native_policy_rejects_cross_operation_fields_and_requires_reviewed_revisions(
 }
 
 #[test]
-fn saved_login_checks_need_a_site_and_password_and_keep_them_secret() {
+fn login_save_reviews_need_a_site_and_password_and_keep_them_secret() {
     let mut request: NativeRequest = serde_json::from_value(json!({
-        "id":1,"action":"checkSavedLogin","domain":"https://example.com",
+        "id":1,"action":"reviewLoginSave","domain":"https://example.com",
         "username":"alice","password":"captured-secret"
     }))
     .unwrap();
@@ -565,13 +565,13 @@ fn saved_login_checks_need_a_site_and_password_and_keep_them_secret() {
     let command = command_for_request(&mut request).unwrap();
     assert!(matches!(
         &command,
-        ServerCommand::BrowserLoginSaved { domain, username, password }
+        ServerCommand::BrowserLoginSaveReview { domain, username, password }
             if domain == "https://example.com" && username == "alice" && password.expose() == "captured-secret"
     ));
     assert!(!command.is_mutation());
     assert!(!format!("{command:?}").contains("captured-secret"));
     for missing in ["domain", "password"] {
-        let mut value = json!({"id":1,"action":"checkSavedLogin","domain":"https://example.com","password":"p"});
+        let mut value = json!({"id":1,"action":"reviewLoginSave","domain":"https://example.com","password":"p"});
         value.as_object_mut().unwrap().remove(missing);
         let mut request: NativeRequest = serde_json::from_value(value).unwrap();
         assert!(

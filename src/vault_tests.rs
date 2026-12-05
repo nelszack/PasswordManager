@@ -895,25 +895,82 @@ fn browser_login_selection_and_typed_autofill_are_separate_and_secret_scoped() {
     );
 }
 #[test]
-fn saved_login_check_matches_site_username_and_password_without_releasing_secrets() {
+fn login_save_review_matches_site_username_and_password_without_releasing_secrets() {
     let vault = memory();
-    let ids = |domain: &str, username: &str, password: &str| -> Vec<usize> {
+    let saved = |domain: &str, username: &str, password: &str| {
         vault
-            .browser_saved_logins(domain, username, password)
-            .iter()
+            .browser_login_save_review(domain, username, password)
+            .already_saved
             .map(|summary| summary.id)
-            .collect()
     };
-    assert_eq!(ids("https://example.com", "alice", "secret"), [1]);
+    assert_eq!(saved("https://example.com", "alice", "secret"), Some(1));
     // Sites treat emails and usernames case-insensitively and trim them.
-    assert_eq!(ids("https://example.com", " ALICE ", "other-secret"), [2]);
+    assert_eq!(
+        saved("https://example.com", " ALICE ", "other-secret"),
+        Some(2)
+    );
     // A password-only step matches on the password alone.
-    assert_eq!(ids("https://example.com", "", "secret"), [1]);
-    assert!(ids("https://example.com", "alice", "changed").is_empty());
-    assert!(ids("https://example.com", "bob", "secret").is_empty());
-    assert!(ids("https://example.com", "alice", "Secret").is_empty());
-    assert!(ids("https://other.example", "alice", "secret").is_empty());
-    assert!(ids("not a url", "alice", "secret").is_empty());
+    assert_eq!(saved("https://example.com", "", "secret"), Some(1));
+    assert_eq!(saved("https://example.com", "alice", "changed"), None);
+    assert_eq!(saved("https://example.com", "bob", "secret"), None);
+    assert_eq!(saved("https://example.com", "alice", "Secret"), None);
+    assert_eq!(saved("https://other.example", "alice", "secret"), None);
+    assert_eq!(saved("not a url", "alice", "secret"), None);
+    let review = vault.browser_login_save_review("https://example.com", "alice", "secret");
+    // Metadata only: the serialized review carries no saved password.
+    let json = serde_json::to_string(&review).unwrap();
+    assert!(!json.contains("secret\"") && !json.contains("other-secret"));
+    assert!(json.contains("\"alreadySaved\"") && json.contains("\"preferUpdate\""));
+}
+#[test]
+fn login_save_review_picks_the_update_target_from_one_rule() {
+    let mut bob = entry(2, "work", "work-secret");
+    bob.username = Some("Bob@Example.com".into());
+    let mut solo = entry(3, "solo", "solo-secret");
+    solo.url = Some("https://solo.example".into());
+    let vault = Vault::from_entries(vec![entry(1, "home", "secret"), bob, solo], None);
+    let review = |domain: &str, username: &str| {
+        let review = vault.browser_login_save_review(domain, username, "new-secret");
+        assert!(review.already_saved.is_none());
+        (
+            review.candidates.iter().map(|c| c.id).collect::<Vec<_>>(),
+            review.username_matches,
+            review.target.map(|t| (t.id, t.username)),
+            review.prefer_update,
+        )
+    };
+    // The captured username matches a saved one regardless of case and space,
+    // and that login is the target even when it is not listed first.
+    assert_eq!(
+        review("https://example.com", " bob@example.COM "),
+        (
+            vec![1, 2],
+            vec![2],
+            Some((2, Some("Bob@Example.com".into()))),
+            false
+        )
+    );
+    // No saved username matches: the first login is offered for update.
+    let (_, matches, target, prefer) = review("https://example.com", "carol");
+    assert!(matches.is_empty() && !prefer);
+    assert_eq!(target.map(|t| t.0), Some(1));
+    // No username and several logins: nothing is preferred.
+    let (_, matches, target, prefer) = review("https://example.com", "  ");
+    assert!(matches.is_empty() && !prefer);
+    assert_eq!(target.map(|t| t.0), Some(1));
+    // A change-password form for a site with exactly one login.
+    let (candidates, _, target, prefer) = review("https://solo.example", "");
+    assert_eq!(
+        (candidates, target.map(|t| t.0), prefer),
+        (vec![3], Some(3), true)
+    );
+    // A captured username never prefers updating, even for one login.
+    assert!(!review("https://solo.example", "alice").3);
+    // A new site: nothing to update.
+    assert_eq!(
+        review("https://new.example", "alice"),
+        (vec![], vec![], None, false)
+    );
 }
 #[test]
 fn validated_timestamp_and_nonzero_fixed_width_identity_reject_invalid_documents() {

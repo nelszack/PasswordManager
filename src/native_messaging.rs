@@ -892,7 +892,7 @@ fn command_for_request(request: &mut NativeRequest) -> Result<ServerCommand, Str
             "domain",
             2048,
         )?)),
-        NativeAction::CheckSavedLogin => Ok(ServerCommand::BrowserLoginSaved {
+        NativeAction::ReviewLoginSave => Ok(ServerCommand::BrowserLoginSaveReview {
             domain: domain(request)?,
             username: optional_text(request.username.take(), "username", 4096)?,
             password: required(

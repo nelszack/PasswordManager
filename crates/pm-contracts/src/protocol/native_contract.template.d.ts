@@ -5,6 +5,7 @@ export type OperationState = "pending" | "committed" | "committed_durability_unk
 export interface OperationReceipt { operationId: string; state: OperationState; revision: number | null; }
 export interface ItemSummary { id: number; revision: number; name: string; username: string | null; kind: ItemKind; urls: string[]; has_totp: boolean; has_duo: boolean; }
 export interface ItemPage { items: ItemSummary[]; total: number; }
+export interface LoginSaveReview { alreadySaved: ItemSummary | null; candidates: ItemSummary[]; usernameMatches: number[]; target: ItemSummary | null; preferUpdate: boolean; }
 export interface CustomField { name: string; value: string; secret: boolean; }
 export interface BrowserLogin { id: number; revision: number; name: string; username: string | null; password: string; has_totp: boolean; }
 export interface AutofillItem { id: number; revision: number; name: string; kind: ItemKind; username: string | null; values: Readonly<Record<string, string>>; }

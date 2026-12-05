@@ -180,22 +180,6 @@ module.exports = (function () {
     "use strict";
     const protocolVersion = 7;
     const operations = Object.freeze({
-  "checkSavedLogin": {
-    "mutates": false,
-    "lane": "work",
-    "timeoutMs": 15000,
-    "allowedSenders": [
-      "background"
-    ],
-    "requiredFields": [
-      "domain",
-      "password"
-    ],
-    "optionalFields": [
-      "username"
-    ],
-    "resultShape": "summaryArray"
-  },
   "copyGenerated": {
     "mutates": false,
     "lane": "work",
@@ -451,6 +435,22 @@ module.exports = (function () {
     "optionalFields": [],
     "resultShape": "receipt"
   },
+  "reviewLoginSave": {
+    "mutates": false,
+    "lane": "work",
+    "timeoutMs": 15000,
+    "allowedSenders": [
+      "background"
+    ],
+    "requiredFields": [
+      "domain",
+      "password"
+    ],
+    "optionalFields": [
+      "username"
+    ],
+    "resultShape": "loginSaveReview"
+  },
   "saveCredentials": {
     "mutates": true,
     "lane": "work",
@@ -666,6 +666,7 @@ module.exports = (function () {
             case "duoArray": valid = Array.isArray(data) && data.every(duoRequest); break;
             case "receipt": valid = receipt(data); break;
             case "passkeyArray": valid = Array.isArray(data) && data.every(choice => object(choice) && positive(choice.id) && integer(choice.revision) && text(choice.rp_id) && typeof choice.user_name === "string" && typeof choice.display_name === "string"); break;
+            case "loginSaveReview": valid = object(data) && (data.alreadySaved === null || summary(data.alreadySaved)) && Array.isArray(data.candidates) && data.candidates.every(summary) && Array.isArray(data.usernameMatches) && data.usernameMatches.every(positive) && (data.target === null || summary(data.target)) && typeof data.preferUpdate === "boolean"; break;
             case "itemPage": valid = object(data) && Array.isArray(data.items) && data.items.every(summary) && integer(data.total); break;
             case "passkeyCredential": valid = object(data) && text(data.id) && data.rawId === data.id && data.type === "public-key" && object(data.response) && text(data.response.clientDataJSON) && object(data.clientExtensionResults); break;
         }
@@ -863,17 +864,36 @@ module.exports = (function () {
         return account?.username ? String(account.username) : "";
     }
 
-    // The logins saved for the site; an empty list is the new-site state.
-    function accountsFromLookup(response) {
-        return vaultItems.list(response);
+    // The service's save review (reviewLoginSave), decided from one vault
+    // snapshot: the logins saved for the site as vault_items.js summaries,
+    // whether one already holds the captured sign-in, and which one an update
+    // would change. The matching rule (usernames ignore case and surrounding
+    // space) is the vault's, shared with Android; this only reads it.
+    function reviewFromLookup(response) {
+        if (!response?.success) throw new Error(response?.error || "Vault items unavailable");
+        const data = response.data;
+        if (!data || typeof data !== "object" || !Array.isArray(data.candidates))
+            throw new Error("Invalid vault item response");
+        const accounts = vaultItems.list({ success: true, data: data.candidates });
+        const matches = new Set(Array.isArray(data.usernameMatches) ? data.usernameMatches : []);
+        const target = accounts.find(account => account.id === data.target?.id) || null;
+        return {
+            accounts,
+            alreadySaved: Boolean(data.alreadySaved),
+            // Saved logins with the captured username; none when none was captured.
+            sameUsername: accounts.filter(account => matches.has(account.id)),
+            target,
+            // No username was captured and the site has one login: the new
+            // password almost certainly belongs to it (change-password forms).
+            preferUpdate: data.preferUpdate === true && target !== null,
+        };
     }
 
-    function describe(accounts, username, domain) {
-        const validAccounts = Array.isArray(accounts)
-            ? accounts.filter(account => Number.isSafeInteger(account?.id) && account.id > 0)
-            : [];
-        const existing = validAccounts.find(account => accountUsername(account) === username) || null;
-        const updateTarget = existing || validAccounts[0] || null;
+    function describe(review, username, domain) {
+        const accounts = review.accounts;
+        const updateTarget = review.target;
+        const existing = updateTarget && review.sameUsername.includes(updateTarget) ? updateTarget : null;
+        const preferUpdate = review.preferUpdate;
         let site = String(domain || "");
         let suggestedName = String(updateTarget?.name || "").trim();
         try {
@@ -888,14 +908,11 @@ module.exports = (function () {
                 suggestedName = "";
             }
         }
-        // Change-password forms rarely show the username. With one saved login
-        // for the site, the new password almost certainly belongs to it.
-        const preferUpdate = !username && validAccounts.length === 1;
         const message = existing
             ? "An account with this username already exists. Update it or save a new account."
             : preferUpdate
               ? `Update the saved password for “${String(updateTarget.name || accountUsername(updateTarget) || "this login")}”, or save a new account.`
-              : validAccounts.length
+              : accounts.length
               ? "No saved account has this username. Update an existing account or save a new one."
               : "Would you like to save these credentials?";
         const targetUsername = updateTarget ? accountUsername(updateTarget) : "";
@@ -903,7 +920,7 @@ module.exports = (function () {
         return {
             message,
             site,
-            hasAccounts: validAccounts.length > 0,
+            hasAccounts: accounts.length > 0,
             suggestedName,
             username: String(username || ""),
             askForUsername: !username,
@@ -1004,7 +1021,7 @@ module.exports = (function () {
         return { action, fields };
     }
 
-    return { accountUsername, accountsFromLookup, chooseTarget, describe, operation };
+    return { accountUsername, reviewFromLookup, chooseTarget, describe, operation };
 })();
 
 },
@@ -2616,19 +2633,6 @@ const PasswordManagerBackgroundPrompts = {
             });
         }
 
-        // Whether the vault already holds this sign-in for the site. The desktop
-        // service compares and answers with summaries only, so no saved secret
-        // reaches the browser. Hosts without the command answer with an error,
-        // which keeps the prompt.
-        async function alreadySaved(domain, username, password) {
-            try {
-                const response = await nativeRequest("checkSavedLogin", { domain, username, password });
-                return response?.success === true && Array.isArray(response.data) && response.data.length > 0;
-            } catch (_) {
-                return false;
-            }
-        }
-
         // Saves in flight and outcomes under review survive: their result still
         // has to reach the person. A save in flight forgets its password.
         function invalidateCredentialPrompts() {
@@ -2670,11 +2674,13 @@ const PasswordManagerBackgroundPrompts = {
 
             // The background owns this request across page navigation. Only open an
             // automatic prompt after an authenticated lookup confirms that the vault
-            // is available; a new site answers with an empty list.
-            let accounts, sessionId;
+            // is available; a new site answers with no candidates. The desktop
+            // service compares the captured sign-in with the site's logins and
+            // answers with summaries only, so no saved secret reaches the browser.
+            let review, sessionId;
             try {
-                const response = await nativeRequest("getLoginItems", { domain });
-                accounts = promptState.accountsFromLookup(response);
+                const response = await nativeRequest("reviewLoginSave", { domain, username, password });
+                review = promptState.reviewFromLookup(response);
                 sessionId = response.sessionId;
                 if (typeof sessionId !== "string" || !/^[a-fA-F0-9]{64}$/.test(sessionId))
                     return { success: true, skipped: true };
@@ -2688,17 +2694,10 @@ const PasswordManagerBackgroundPrompts = {
             if (epoch !== generation) return { success: true, skipped: true };
             onLoginContext?.({
                 sender,
-                accounts: (username ? accounts.filter(account => account.username === username) : accounts).map(
-                    account => ({ ...account, sessionId })
-                ),
+                accounts: (username ? review.sameUsername : review.accounts).map(account => ({ ...account, sessionId })),
             });
-            if (matched) {
-                return { success: true, skipped: true };
-            }
             // Typed, reloaded or filled by the browser: still unchanged if saved.
-            if (accounts.length && (await alreadySaved(domain, username, password)))
-                return { success: true, skipped: true };
-            if (epoch !== generation) return { success: true, skipped: true };
+            if (matched || review.alreadySaved) return { success: true, skipped: true };
             const token = crypto.randomUUID();
             const pending = {
                 tabId,
@@ -2708,9 +2707,9 @@ const PasswordManagerBackgroundPrompts = {
                 domain,
                 username,
                 state: { phase: "ready", password },
-                accounts,
+                accounts: review.accounts,
                 searchResults: new Map(),
-                data: promptState.describe(accounts, username, domain),
+                data: promptState.describe(review, username, domain),
                 expiresAt: Date.now() + 2 * 60_000,
             };
             prompts.add(token, pending, { expiresAt: pending.expiresAt });

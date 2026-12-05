@@ -156,6 +156,17 @@ enum Request {
         username: String,
         password: SecretString,
     },
+    /// Whether a captured sign-in is already saved and which login an update
+    /// would change, from one snapshot (`LoginSaveReview`). `candidates` are
+    /// the `logins` (or, with `hostname_only`, `hostname_logins`) choices.
+    LoginSaveReview {
+        origin: String,
+        #[serde(default)]
+        hostname_only: bool,
+        #[serde(default)]
+        username: String,
+        password: SecretString,
+    },
     OtpLogins {
         origin: String,
         #[serde(default)]
@@ -1054,6 +1065,7 @@ impl MobileState {
             request @ (Request::Logins { .. }
             | Request::HostnameLogins { .. }
             | Request::SavedLogins { .. }
+            | Request::LoginSaveReview { .. }
             | Request::OtpLogins { .. }
             | Request::Login { .. }
             | Request::SiteOtp { .. }
@@ -1197,6 +1209,12 @@ impl MobileState {
                     .collect();
                 Ok(json!(saved))
             }
+            Request::LoginSaveReview {
+                origin,
+                hostname_only,
+                username,
+                password,
+            } => self.login_save_review(&origin, hostname_only, &username, &password),
             Request::OtpLogins {
                 origin,
                 hostname_only,
@@ -1478,6 +1496,61 @@ impl MobileState {
                 .item(id)
                 .is_some_and(|item| item.active() && login_matches(vault, item, origin))
         })
+    }
+
+    /// The shared save rule over the logins the app would list for `origin`.
+    /// With `hostname_only`, a login is listed once per matching saved origin
+    /// and each candidate (and the target) names its `origin`, as
+    /// `hostname_logins` does; the rule itself sees each login once.
+    fn login_save_review(
+        &self,
+        origin: &str,
+        hostname_only: bool,
+        username: &str,
+        password: &str,
+    ) -> Result<Value, String> {
+        let vault = self.vault()?;
+        let entries: Vec<(usize, Option<String>)> = if hostname_only {
+            vault
+                .mobile_browser_choices(origin, true, false)
+                .into_iter()
+                .map(|(item, origin)| (item.id, Some(origin)))
+                .collect()
+        } else {
+            self.login_ids(origin)
+                .into_iter()
+                .map(|id| (id, None))
+                .collect()
+        };
+        let mut items: Vec<&Item> = Vec::new();
+        for (id, _) in &entries {
+            if !items.iter().any(|item| item.entry.id == *id)
+                && let Some(item) = vault.item(*id)
+            {
+                items.push(item);
+            }
+        }
+        let review = vault.login_save_review(&items, username, password);
+        let mut reply = json!(&review);
+        if hostname_only {
+            let entry = |id: usize, origin: &Option<String>| {
+                let mut value = json!(vault.summary(vault.item(id)?));
+                value["origin"] = json!(origin);
+                Some(value)
+            };
+            reply["candidates"] = entries
+                .iter()
+                .filter_map(|(id, origin)| entry(*id, origin))
+                .collect();
+            if let Some(target) = &review.target {
+                reply["target"] = entries
+                    .iter()
+                    .find(|(id, _)| *id == target.id)
+                    .and_then(|(id, origin)| entry(*id, origin))
+                    .into();
+            }
+        }
+        Ok(reply)
     }
 
     fn browser_choices(
@@ -2517,6 +2590,91 @@ mod tests {
             ),
             vec![1, 3]
         );
+    }
+
+    #[test]
+    fn login_save_review_decides_add_or_update_from_one_snapshot() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let mut api = MobileVault::new(temp.path().into()).unwrap();
+        let request = |origin: &str, hostname_only: bool, username: &str, password: &str| {
+            json!({
+                "op": "login_save_review",
+                "origin": origin,
+                "hostname_only": hostname_only,
+                "username": username,
+                "password": password,
+            })
+            .to_string()
+        };
+        let review = |api: &MobileVault, request: &str| {
+            let reply = api.call(request).unwrap();
+            assert!(!reply.to_string().contains("synthetic-secret"));
+            reply
+        };
+        let ids = |value: &Value| -> Vec<u64> {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.get("id").unwrap_or(entry).as_u64().unwrap())
+                .collect()
+        };
+        assert!(
+            api.call(&request("https://example.com", false, "", "x"))
+                .is_err(),
+            "requires an unlocked vault"
+        );
+        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
+            .unwrap();
+        for (name, username, origin) in [
+            ("Site", "alex@example.com", "https://example.com"),
+            ("Other", "Sam@Example.com", "https://example.com"),
+            ("Port", "alex@example.com", "https://example.com:8443"),
+        ] {
+            save(&mut api, name, username, "synthetic-secret", origin).unwrap();
+        }
+        // Unchanged sign-in, username case and space ignored.
+        let saved = review(
+            &api,
+            &request(
+                "https://example.com",
+                false,
+                " ALEX@example.com ",
+                "synthetic-secret",
+            ),
+        );
+        assert_eq!(saved["alreadySaved"]["id"], 1);
+        // A new password for an existing username targets that login, keeping
+        // its saved username.
+        let update = review(
+            &api,
+            &request("https://example.com", false, "sam@example.com", "changed"),
+        );
+        assert!(update["alreadySaved"].is_null());
+        assert_eq!(ids(&update["candidates"]), vec![1, 2]);
+        assert_eq!(ids(&update["usernameMatches"]), vec![2]);
+        assert_eq!(update["target"]["id"], 2);
+        assert_eq!(update["target"]["username"], "Sam@Example.com");
+        assert!(update["target"]["revision"].is_u64());
+        assert_eq!(update["preferUpdate"], false);
+        // Hostname-only: each candidate names its saved origin, as
+        // hostname_logins does, and the target carries one too.
+        let hostname = review(&api, &request("https://example.com", true, "", "changed"));
+        assert_eq!(ids(&hostname["candidates"]), vec![1, 2, 3]);
+        assert_eq!(
+            hostname["candidates"][2]["origin"],
+            "https://example.com:8443"
+        );
+        assert_eq!(hostname["target"]["origin"], "https://example.com");
+        assert_eq!(hostname["preferUpdate"], false);
+        // One login and no username: prefer updating it.
+        let port = review(
+            &api,
+            &request("https://example.com:8443", false, "", "changed"),
+        );
+        assert_eq!(port["target"]["id"], 3);
+        assert_eq!(port["preferUpdate"], true);
     }
 
     use super::*;

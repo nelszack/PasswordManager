@@ -22,6 +22,8 @@ function baseNativeFields(action) {
         case "getLoginItems":
         case "getDuoItems":
             return { domain: "https://shop.example" };
+        case "reviewLoginSave":
+            return { domain: "https://shop.example", username: "alice", password: "synthetic" };
         case "getLoginItem":
             return { domain: "https://shop.example", entryId: 1 };
         case "saveCredentials":
@@ -66,6 +68,8 @@ function nativeData(action) {
         case "getLoginItems":
         case "getDuoItems":
             return [summary()];
+        case "reviewLoginSave":
+            return { alreadySaved: null, candidates: [summary()], usernameMatches: [1], target: summary(), preferUpdate: false };
         case "getAutofillItems":
             return [summary({ id: 2, name: "Visa", kind: "payment-card" })];
         case "getLoginItem":

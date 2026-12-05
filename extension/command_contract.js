@@ -3,22 +3,6 @@ module.exports = (function () {
     "use strict";
     const protocolVersion = 7;
     const operations = Object.freeze({
-  "checkSavedLogin": {
-    "mutates": false,
-    "lane": "work",
-    "timeoutMs": 15000,
-    "allowedSenders": [
-      "background"
-    ],
-    "requiredFields": [
-      "domain",
-      "password"
-    ],
-    "optionalFields": [
-      "username"
-    ],
-    "resultShape": "summaryArray"
-  },
   "copyGenerated": {
     "mutates": false,
     "lane": "work",
@@ -274,6 +258,22 @@ module.exports = (function () {
     "optionalFields": [],
     "resultShape": "receipt"
   },
+  "reviewLoginSave": {
+    "mutates": false,
+    "lane": "work",
+    "timeoutMs": 15000,
+    "allowedSenders": [
+      "background"
+    ],
+    "requiredFields": [
+      "domain",
+      "password"
+    ],
+    "optionalFields": [
+      "username"
+    ],
+    "resultShape": "loginSaveReview"
+  },
   "saveCredentials": {
     "mutates": true,
     "lane": "work",
@@ -489,6 +489,7 @@ module.exports = (function () {
             case "duoArray": valid = Array.isArray(data) && data.every(duoRequest); break;
             case "receipt": valid = receipt(data); break;
             case "passkeyArray": valid = Array.isArray(data) && data.every(choice => object(choice) && positive(choice.id) && integer(choice.revision) && text(choice.rp_id) && typeof choice.user_name === "string" && typeof choice.display_name === "string"); break;
+            case "loginSaveReview": valid = object(data) && (data.alreadySaved === null || summary(data.alreadySaved)) && Array.isArray(data.candidates) && data.candidates.every(summary) && Array.isArray(data.usernameMatches) && data.usernameMatches.every(positive) && (data.target === null || summary(data.target)) && typeof data.preferUpdate === "boolean"; break;
             case "itemPage": valid = object(data) && Array.isArray(data.items) && data.items.every(summary) && integer(data.total); break;
             case "passkeyCredential": valid = object(data) && text(data.id) && data.rawId === data.id && data.type === "public-key" && object(data.response) && text(data.response.clientDataJSON) && object(data.clientExtensionResults); break;
         }

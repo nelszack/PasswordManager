@@ -6,8 +6,8 @@ const promptState = require("./credential_prompt_state.js");
 const records = require("./pending_credentials.js");
 
 function environment(stored) {
-    const calls = [], deliveries = [], destinations = [], removed = [], timers = [];
-    let saveError, lookupError, windowError, remembered, held, resolveSave, matched = false, saved;
+    const calls = [], deliveries = [], destinations = [], removed = [], timers = [], contexts = [];
+    let saveError, lookupError, windowError, remembered, held, resolveSave, matched = false, saved, review;
     let holdLookup, resolveLookup, holdMatch, resolveMatch, holdWindow, createWindow, searchResponse;
     const chrome = { runtime: { id: "abcdefghijklmnopabcdefghijklmnop", getURL: path => `chrome-extension://abcdefghijklmnopabcdefghijklmnop/${path}` },
         tabs: { sendMessage(tab, message, options, callback) { deliveries.push(message); destinations.push(options); callback(); } },
@@ -29,19 +29,19 @@ function environment(stored) {
         } },
         matchesFilledLogin: async () => holdMatch ? new Promise(resolve => { resolveMatch = resolve; }) : matched,
         refreshStatus() {}, crypto: require("node:crypto").webcrypto,
-        setTimeout(fn) { timers.push(fn); }, onLoginContext() {},
+        setTimeout(fn) { timers.push(fn); }, onLoginContext(context) { contexts.push(context); },
         async nativeRequest(action, fields) {
             calls.push({ action, fields });
-            if (action === "getLoginItems") {
+            if (action === "reviewLoginSave") {
                 if (lookupError) throw new Error(lookupError);
                 if (holdLookup) await new Promise(resolve => { resolveLookup = resolve; });
-                return { success: true, sessionId: "a".repeat(64), data: [{"revision": 1, "id": 7, "name": "Example", "username": "alice"}] };
+                if (review) return review;
+                const login = { revision: 1, id: 7, name: "Example", username: "alice" };
+                return { success: true, sessionId: "a".repeat(64), data: {
+                    alreadySaved: saved || null, candidates: [login], usernameMatches: [7], target: login, preferUpdate: false
+                } };
             }
             if (action === "searchItems") return searchResponse;
-            if (action === "checkSavedLogin") {
-                if (saved instanceof Error) throw saved;
-                return saved || { success: false, error: "Unsupported native action" };
-            }
             if (held) return new Promise(resolve => { resolveSave = resolve; });
             if (saveError) throw saveError;
             return { success: true, data: "Saved" };
@@ -51,10 +51,10 @@ function environment(stored) {
     const popup = { id: chrome.runtime.id, url: chrome.runtime.getURL("credential_prompt.html") };
     const open = (request = {}) => service.open({ username: "alice", password: "synthetic", ...request }, sender);
     const complete = (token, action = "add") => service.complete({ token, selection: { action, name: "Example" } }, popup);
-    return { service, sender, popup, calls, deliveries, destinations, removed, timers, open, complete,
+    return { service, sender, popup, calls, contexts, deliveries, destinations, removed, timers, open, complete,
         failSave(error) { saveError = error; }, failLookup(error) { lookupError = error; },
         failWindow(error) { windowError = error; }, remember(record) { remembered = record; }, match() { matched = true; },
-        saved(response) { saved = response; },
+        saved(summary) { saved = summary; }, review(response) { review = response; },
         searchReturns(response) { searchResponse = response; },
         hold() { held = true; }, release(response) { resolveSave(response); },
         holdLookup() { holdLookup = true; }, releaseLookup() { resolveLookup(); },
@@ -184,7 +184,7 @@ test("never-save sites skip prompts, and choosing Never records the site once", 
     assert.deepEqual(stored.pmNeverSave, ["https://other.test", "https://example.com"]);
     assert.equal(env.deliveries.at(-1).result.action, "cancel");
     assert.equal((await env.open()).skipped, true);
-    assert.equal(env.calls.filter(call => call.action === "getLoginItems").length, 1, "no vault lookup");
+    assert.equal(env.calls.filter(call => call.action === "reviewLoginSave").length, 1, "no vault lookup");
     stored.pmNeverSave = "corrupt";
     const again = await env.open();
     assert.ok(again.token);
@@ -195,21 +195,48 @@ test("never-save sites skip prompts, and choosing Never records the site once", 
 
 test("an unchanged sign-in the vault already holds never prompts", async () => {
     const env = environment();
-    env.saved({ success: true, sessionId: "a".repeat(64), data: [{ id: 7, revision: 1, name: "Example", username: "alice" }] });
+    env.saved({ id: 7, revision: 1, name: "Example", username: "alice" });
     assert.deepEqual({ ...(await env.open()) }, { success: true, skipped: true });
-    const check = env.calls.find(call => call.action === "checkSavedLogin");
-    assert.deepEqual(check.fields, { domain: "https://example.com", username: "alice", password: "synthetic" });
-    assert.equal(env.calls.some(call => call.action === "getLoginItem"), false, "no saved secret is fetched");
+    // One request decides from one vault snapshot; no saved secret is fetched.
+    assert.deepEqual(env.calls.map(call => call.action), ["reviewLoginSave"]);
+    assert.deepEqual(env.calls[0].fields, { domain: "https://example.com", username: "alice", password: "synthetic" });
 
-    for (const [label, response] of [
-        ["changed password", { success: true, data: [] }],
-        ["host without the command", { success: false, error: "Unsupported native action" }],
-        ["transport failure", new Error("Native host disconnected")],
-    ]) {
-        const other = environment();
-        other.saved(response);
-        assert.equal(typeof (await other.open()).token, "string", label);
-    }
+    // A changed password still prompts.
+    assert.equal(typeof (await environment().open()).token, "string");
+    // A host that cannot review the save answers with an error: no prompt opens.
+    const unsupported = environment();
+    unsupported.review({ success: false, error: "Unsupported native operation" });
+    assert.equal((await unsupported.open()).skipped, true);
+});
+
+test("the service's review decides the update target and the Duo login context", async () => {
+    const env = environment();
+    const logins = [
+        { id: 7, revision: 1, name: "Home", username: "bob", kind: "login", urls: [], has_totp: false, has_duo: false },
+        { id: 8, revision: 4, name: "Work", username: "Alice@Example.com", kind: "login", urls: [], has_totp: false, has_duo: true }
+    ];
+    // The vault matched the captured "alice@example.com" to "Alice@Example.com".
+    env.review({ success: true, sessionId: "a".repeat(64), data: {
+        alreadySaved: null, candidates: logins, usernameMatches: [8], target: logins[1], preferUpdate: false
+    } });
+    const { token } = await env.open({ username: "alice@example.com" });
+    assert.deepEqual(env.contexts.at(-1).accounts.map(account => [account.id, account.sessionId]), [[8, "a".repeat(64)]]);
+    const { data } = env.service.data({ token }, env.popup);
+    assert.equal(data.updateTarget.id, 8);
+    assert.match(data.message, /already exists/);
+    await env.service.complete({ token, selection: { action: "update", name: "Work", username: "alice@example.com" } }, env.popup);
+    const update = env.calls.at(-1);
+    assert.equal(update.action, "updateCredentials");
+    assert.deepEqual([update.fields.entryId, update.fields.expectedRevision, update.fields.username], [8, 4, "Alice@Example.com"],
+        "updating keeps the saved username");
+
+    // Without a captured username every site login is context.
+    const anonymous = environment();
+    anonymous.review({ success: true, sessionId: "a".repeat(64), data: {
+        alreadySaved: null, candidates: logins, usernameMatches: [], target: logins[0], preferUpdate: false
+    } });
+    await anonymous.open({ username: "" });
+    assert.deepEqual(anonymous.contexts.at(-1).accounts.map(account => account.id), [7, 8]);
 });
 
 test("a prompt can search the vault and update a login saved for another site", async () => {

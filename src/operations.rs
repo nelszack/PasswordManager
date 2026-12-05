@@ -272,7 +272,7 @@ pub(crate) fn execute_unlocked(
         | ServerCommand::BrowserDuoItems(..)
         | ServerCommand::BrowserLogins(..)
         | ServerCommand::BrowserLogin { .. }
-        | ServerCommand::BrowserLoginSaved { .. }
+        | ServerCommand::BrowserLoginSaveReview { .. }
         | ServerCommand::BrowserAutofillItem(..)) => {
             browser_command(reply, msg, vault);
             Deferred::None
@@ -857,12 +857,16 @@ fn browser_command(reply: &mut Option<RpcResponse>, msg: ServerCommand, vault: &
             ResponsePayload::Summaries(vault.browser_logins(&origin)),
             reply,
         ),
-        ServerCommand::BrowserLoginSaved {
+        ServerCommand::BrowserLoginSaveReview {
             domain,
             username,
             password,
         } => respond_ok(
-            ResponsePayload::Summaries(vault.browser_saved_logins(&domain, &username, &password)),
+            ResponsePayload::LoginSaveReview(vault.browser_login_save_review(
+                &domain,
+                &username,
+                password.expose(),
+            )),
             reply,
         ),
         ServerCommand::BrowserLogin { domain, id } => respond_found(

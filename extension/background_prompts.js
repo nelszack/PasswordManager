@@ -69,19 +69,6 @@ const PasswordManagerBackgroundPrompts = {
             });
         }
 
-        // Whether the vault already holds this sign-in for the site. The desktop
-        // service compares and answers with summaries only, so no saved secret
-        // reaches the browser. Hosts without the command answer with an error,
-        // which keeps the prompt.
-        async function alreadySaved(domain, username, password) {
-            try {
-                const response = await nativeRequest("checkSavedLogin", { domain, username, password });
-                return response?.success === true && Array.isArray(response.data) && response.data.length > 0;
-            } catch (_) {
-                return false;
-            }
-        }
-
         // Saves in flight and outcomes under review survive: their result still
         // has to reach the person. A save in flight forgets its password.
         function invalidateCredentialPrompts() {
@@ -123,11 +110,13 @@ const PasswordManagerBackgroundPrompts = {
 
             // The background owns this request across page navigation. Only open an
             // automatic prompt after an authenticated lookup confirms that the vault
-            // is available; a new site answers with an empty list.
-            let accounts, sessionId;
+            // is available; a new site answers with no candidates. The desktop
+            // service compares the captured sign-in with the site's logins and
+            // answers with summaries only, so no saved secret reaches the browser.
+            let review, sessionId;
             try {
-                const response = await nativeRequest("getLoginItems", { domain });
-                accounts = promptState.accountsFromLookup(response);
+                const response = await nativeRequest("reviewLoginSave", { domain, username, password });
+                review = promptState.reviewFromLookup(response);
                 sessionId = response.sessionId;
                 if (typeof sessionId !== "string" || !/^[a-fA-F0-9]{64}$/.test(sessionId))
                     return { success: true, skipped: true };
@@ -141,17 +130,10 @@ const PasswordManagerBackgroundPrompts = {
             if (epoch !== generation) return { success: true, skipped: true };
             onLoginContext?.({
                 sender,
-                accounts: (username ? accounts.filter(account => account.username === username) : accounts).map(
-                    account => ({ ...account, sessionId })
-                ),
+                accounts: (username ? review.sameUsername : review.accounts).map(account => ({ ...account, sessionId })),
             });
-            if (matched) {
-                return { success: true, skipped: true };
-            }
             // Typed, reloaded or filled by the browser: still unchanged if saved.
-            if (accounts.length && (await alreadySaved(domain, username, password)))
-                return { success: true, skipped: true };
-            if (epoch !== generation) return { success: true, skipped: true };
+            if (matched || review.alreadySaved) return { success: true, skipped: true };
             const token = crypto.randomUUID();
             const pending = {
                 tabId,
@@ -161,9 +143,9 @@ const PasswordManagerBackgroundPrompts = {
                 domain,
                 username,
                 state: { phase: "ready", password },
-                accounts,
+                accounts: review.accounts,
                 searchResults: new Map(),
-                data: promptState.describe(accounts, username, domain),
+                data: promptState.describe(review, username, domain),
                 expiresAt: Date.now() + 2 * 60_000,
             };
             prompts.add(token, pending, { expiresAt: pending.expiresAt });

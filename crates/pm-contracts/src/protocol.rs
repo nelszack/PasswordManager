@@ -320,6 +320,7 @@ pub enum ResponsePayload {
     Selection(crate::vault::ItemSelection),
     Item(crate::vault::ItemDetail),
     Summaries(Vec<crate::vault::ItemSummary>),
+    LoginSaveReview(crate::vault::LoginSaveReview),
     Login(crate::vault::BrowserLogin),
     Autofill(crate::vault::AutofillItem),
     Operation(OperationReceipt),
@@ -354,6 +355,9 @@ impl ResponsePayload {
             Self::Item(value) => serde_json::to_value(value).expect("item is serializable"),
             Self::Summaries(value) => {
                 serde_json::to_value(value).expect("summaries are serializable")
+            }
+            Self::LoginSaveReview(value) => {
+                serde_json::to_value(value).expect("login save review serializes")
             }
             Self::Login(value) => serde_json::to_value(value).expect("login is serializable"),
             Self::Autofill(value) => serde_json::to_value(value).expect("autofill is serializable"),

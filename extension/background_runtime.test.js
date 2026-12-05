@@ -16,9 +16,9 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
     let holdLogin = false, heldLoginResponse;
     let holdCredentials = false, heldCredentialResponse;
     let holdSave = false, heldSaveResponse, removedWindowListener;
-    let credentialResponse = { success: true, data: [
-        summary()
-    ] };
+    let credentialResponse = { success: true, data: {
+        alreadySaved: null, candidates: [summary()], usernameMatches: [1], target: summary(), preferUpdate: false
+    } };
     const requests = [], deliveries = [], removed = [], removedTabs = [], created = [], badge = [], responses = new Map();
     const installed = [], storageRemoved = [];
     const sessionData = {};
@@ -44,12 +44,12 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
                         const response = { id: request.id, protocolVersion: require("./command_contract.js").protocolVersion, sessionId: "a".repeat(64), success: true, nativeVersion: "0.1.0" };
                         if (request.action === "status") response.data = { locked, version: "0.1.0", warning: null };
                         else if (locked) Object.assign(response, { success: false, error: "Vault locked." });
-                        else if (request.action === "getLoginItems") Object.assign(response, credentialResponse);
+                        else if (request.action === "reviewLoginSave") Object.assign(response, credentialResponse);
                         else response.data = nativeData(request.action);
                         if (responses.has(request.action)) Object.assign(response, responses.get(request.action));
                         if (request.operationId && response.success) response.operation = { operationId: request.operationId, state: "committed", revision: null };
                         if (holdLogin && request.action === "getLoginItem") heldLoginResponse = response;
-                        else if (holdCredentials && request.action === "getLoginItems") heldCredentialResponse = response;
+                        else if (holdCredentials && request.action === "reviewLoginSave") heldCredentialResponse = response;
                         else if (holdSave && ["saveCredentials", "updateCredentials"].includes(request.action)) heldSaveResponse = response;
                         else queueMicrotask(() => portListener(response));
                     }
@@ -302,7 +302,8 @@ test("automatic prompts wait for lookup and open only with an available vault", 
         { name: "successful delayed lookup", hold: true, opens: true },
         { name: "stopped server", response: { success: false, error: "Server is not running" } },
         { name: "invalid JSON", response: { success: true, data: "not-json" } },
-        { name: "invalid item list", response: { success: true, data: {} } },
+        { name: "invalid review", response: { success: true, data: {} } },
+        { name: "summary list from an older host", response: { success: true, data: [summary()] } },
         { name: "locked vault", locked: true }
     ];
     for (const scenario of cases) {
@@ -332,18 +333,17 @@ test("automatic prompts use summaries and never compare unselected vault passwor
         assert.ok(result.token);
         assert.equal(result.matched, undefined);
         assert.equal(env.created.length, 1);
-        // Only summaries and the service-side "already saved?" check; never a secret.
-        assert.equal(
-            env.requests.filter(r => r.action !== "status").every(r => ["getLoginItems", "checkSavedLogin"].includes(r.action)),
-            true
-        );
+        // Only the service-side save review, which answers with summaries; never a secret.
+        assert.deepEqual(env.requests.filter(r => r.action !== "status").map(r => r.action), ["reviewLoginSave"]);
         const sender = { id: env.pickerSender.id, url: env.pickerSender.url.replace("picker.html", "credential_prompt.html") };
         const data = await env.message({ action: "getCredentialPromptData", token: result.token }, sender);
         assert.equal(JSON.stringify(data).includes(password), false);
         assert.deepEqual(JSON.parse(JSON.stringify(data.data.updateTarget)), { id: 1, revision: 1, name: "Personal", username: "alice" });
     }
-    // A site with nothing saved answers with an empty list, as the native host does.
-    for (const response of [{ success: true, data: [] }]) {
+    // A site with nothing saved answers with no candidates, as the native host does.
+    for (const response of [{ success: true, data: {
+        alreadySaved: null, candidates: [], usernameMatches: [], target: null, preferUpdate: false
+    } }]) {
         const env = securityEnvironment(); env.setCredentialResponse(response);
         const result = await env.message({ action: "openCredentialPrompt", username: "alice", password: "new-secret" });
         assert.ok(result.token); assert.equal(env.created.length, 1);

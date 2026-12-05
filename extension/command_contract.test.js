@@ -36,6 +36,20 @@ test("generated result decoders distinguish summaries, details, authenticator mo
     for (const invalid of ["[]", [summary({ revision: undefined })], [{ id: 1, password: "wrong-shaped-data" }]]) {
         assert.throws(() => contract.validateResult("getLoginItems", invalid));
     }
+    const review = { alreadySaved: null, candidates: [summary()], usernameMatches: [1], target: summary(), preferUpdate: false };
+    assert.equal(contract.validateResult("reviewLoginSave", review), review);
+    assert.ok(contract.validateResult("reviewLoginSave", { ...review, alreadySaved: summary(), target: null, usernameMatches: [] }));
+    for (const invalid of [
+        [summary()],
+        { ...review, candidates: undefined },
+        { ...review, target: undefined },
+        { ...review, alreadySaved: { id: 1, password: "wrong-shaped-data" } },
+        { ...review, usernameMatches: [0] },
+        { ...review, preferUpdate: "yes" }
+    ]) assert.throws(() => contract.validateResult("reviewLoginSave", invalid));
+    assert.ok(contract.validateRequest("reviewLoginSave", { domain: "https://example.com", username: "", password: "p" }));
+    assert.throws(() => contract.validateRequest("reviewLoginSave", { domain: "https://example.com", username: "a" }));
+    assert.equal(contract.operations.checkSavedLogin, undefined);
     assert.throws(() => contract.validateResult("getTotp", { mode: "hotp", code: "123456", expires_in: 24, counter: 1 }));
     assert.equal(contract.validateResult("getTotp", { mode: "totp", code: "123456", expires_in: 24, counter: null }).mode, "totp");
     assert.throws(() => contract.validateResult("operationStatus", { state: "committed", revision: 1 }));

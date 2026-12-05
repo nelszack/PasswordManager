@@ -26,7 +26,7 @@ pub enum NativeAction {
     CopyGenerated,
     SearchItems,
     CopyItem,
-    CheckSavedLogin,
+    ReviewLoginSave,
     /// A stream, not a request: one status message per pushed server record,
     /// on a port of its own, until either side closes it.
     StatusEvents,
@@ -66,7 +66,7 @@ impl NativeAction {
         Self::CopyGenerated,
         Self::SearchItems,
         Self::CopyItem,
-        Self::CheckSavedLogin,
+        Self::ReviewLoginSave,
         Self::StatusEvents,
     ];
     /// The wire name, as serde writes it, so it cannot drift from parsing.
@@ -203,9 +203,10 @@ impl NativeAction {
                 &[],
                 "message",
             ),
-            // Whether a captured sign-in is already saved; the service compares
-            // and returns matching summaries, never a secret.
-            Self::CheckSavedLogin => (&["domain", "password"], &["username"], "summaryArray"),
+            // Whether a captured sign-in is already saved and which saved login
+            // an update would change, from one vault snapshot. The service
+            // compares and returns summaries only, never a secret.
+            Self::ReviewLoginSave => (&["domain", "password"], &["username"], "loginSaveReview"),
         };
         NativePolicy {
             mutates,
@@ -299,6 +300,7 @@ pub fn browser_declarations() -> String {
             "passkeyArray" => "PasskeyChoice[]",
             "passkeyCredential" => "PasskeyCredentialJSON",
             "itemPage" => "ItemPage",
+            "loginSaveReview" => "LoginSaveReview",
             _ => unreachable!(),
         };
         results.push_str(&format!(

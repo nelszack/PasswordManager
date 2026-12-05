@@ -1,4 +1,5 @@
 use super::*;
+use pm_contracts::vault::LoginSaveReview;
 impl Vault {
     /// Android's legacy browser autofill API omits the page port. These are
     /// metadata-only choices for an explicit account/address picker, never an
@@ -141,25 +142,56 @@ impl Vault {
             has_totp: item.authenticator.is_some(),
         })
     }
-    /// Logins for the origin that already hold this password and, when one
-    /// was captured, this username (ignoring case and surrounding space, as
-    /// sites do for emails). Lets the browser skip prompting for an unchanged
-    /// sign-in without any secret leaving the vault.
-    pub fn browser_saved_logins(
+    /// How a captured sign-in relates to the logins saved for the origin
+    /// (see [`LoginSaveReview`]), from this one snapshot. No secret leaves the
+    /// vault: the password is only compared here.
+    pub fn browser_login_save_review(
         &self,
         domain: &str,
         username: &str,
         password: &str,
-    ) -> Vec<ItemSummary> {
+    ) -> LoginSaveReview {
         let Some(requested) = parse_site(domain, false) else {
-            return vec![];
+            return LoginSaveReview::default();
         };
-        self.active_items()
-            .filter(|item| {
-                item_matches_site(item, &requested) && login_holds(item, username, password)
-            })
-            .map(|item| self.summary(item))
-            .collect()
+        let candidates: Vec<&Item> = self
+            .active_items()
+            .filter(|item| item_matches_site(item, &requested))
+            .collect();
+        self.login_save_review(&candidates, username, password)
+    }
+    /// The one add-or-update rule for saving a captured sign-in, shared by the
+    /// browser extension and Android. `candidates` are the logins saved for
+    /// the site, in the order the client lists them.
+    pub(super) fn login_save_review(
+        &self,
+        candidates: &[&Item],
+        username: &str,
+        password: &str,
+    ) -> LoginSaveReview {
+        let already_saved = candidates
+            .iter()
+            .find(|item| login_holds(item, username, password))
+            .map(|item| self.summary(item));
+        let username_matches: Vec<usize> = candidates
+            .iter()
+            .filter(|item| !username.trim().is_empty() && same_username(item, username))
+            .map(|item| item.entry.id)
+            .collect();
+        let target = username_matches
+            .first()
+            .and_then(|id| candidates.iter().find(|item| item.entry.id == *id))
+            .or(candidates.first())
+            .map(|item| self.summary(item));
+        LoginSaveReview {
+            already_saved,
+            // Change-password forms rarely show the username. With one saved
+            // login for the site, the new password almost certainly belongs to it.
+            prefer_update: username.trim().is_empty() && candidates.len() == 1,
+            candidates: candidates.iter().map(|item| self.summary(item)).collect(),
+            username_matches,
+            target,
+        }
     }
     pub fn browser_autofill(&self) -> Vec<ItemSummary> {
         self.active_items()
@@ -193,18 +225,21 @@ impl PartialEq for CachedSites {
 /// this username (ignoring case and surrounding space, as sites do for
 /// emails). The password comparison is constant time.
 pub(super) fn login_holds(item: &Item, username: &str, password: &str) -> bool {
-    let username = username.trim().to_lowercase();
     item.metadata.kind == ItemKind::Login
-        && (username.is_empty()
-            || item
-                .entry
-                .username
-                .as_deref()
-                .is_some_and(|saved| saved.trim().to_lowercase() == username))
+        && (username.trim().is_empty() || same_username(item, username))
         && bool::from(subtle::ConstantTimeEq::ct_eq(
             item.entry.password.expose().as_bytes(),
             password.as_bytes(),
         ))
+}
+/// Whether the login's saved username is `username`, ignoring case and
+/// surrounding space, as sites do for emails.
+fn same_username(item: &Item, username: &str) -> bool {
+    let username = username.trim().to_lowercase();
+    item.entry
+        .username
+        .as_deref()
+        .is_some_and(|saved| saved.trim().to_lowercase() == username)
 }
 /// The item's saved sites, parsed once and reset whenever the item changes.
 fn cached_sites(item: &Item) -> &[Site] {
