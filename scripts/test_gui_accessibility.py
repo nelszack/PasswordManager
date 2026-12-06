@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 
 def main():
@@ -203,7 +204,7 @@ def main():
         result["checks"]["application_desktop_parent"] = True
         click(gui.pid, "Create your first vault")
         result["checks"]["native_button_action_dispatched"] = True
-        master = wait_for(lambda: find(gui.pid, "password text", "Enter master password"))
+        master = wait_for(lambda: find(gui.pid, "password text", "Master password"))
         result["checks"]["native_button_action"] = True
         address = None
         def own_focus():
@@ -240,7 +241,7 @@ def main():
         result["checks"]["native_focus_action"] = True
         def master_announced():
             debug = (root / "orca-debug.log").read_text(errors="replace")
-            return any("SPEECH OUTPUT:" in line and "Enter master password" in line for line in debug.splitlines())
+            return any("SPEECH OUTPUT:" in line and "Master password" in line for line in debug.splitlines())
         wait_for(master_announced)
         result["checks"]["orca_announced_password_field"] = True
         if args.xvfb or (shutil.which("hyprctl") and shutil.which("wtype")):
@@ -291,8 +292,8 @@ def main():
         result["checks"]["native_text_value_and_caret"] = True
         click(gui.pid, "Settings")
         wait_for(lambda: find(gui.pid, "combo box", "Color theme"))
-        settings_button = find(gui.pid, "button", "Settings")
-        assert settings_button.get_state_set().contains(Atspi.StateType.SELECTED)
+        wait_for(lambda: (button := find(gui.pid, "button", "Settings"))
+                 and button.get_state_set().contains(Atspi.StateType.SELECTED))
         result["checks"]["selected_navigation_state"] = True
         click(gui.pid, "Color theme", "combo box")
         click(gui.pid, "Light", "menu item")
@@ -307,7 +308,7 @@ def main():
         if args.xvfb:
             subprocess.run(["xdotool", "windowsize", xwindow, "480", "480"], env=env, check=True)
             def resized_category():
-                node = find(gui.pid, "button", "Connection")
+                node = find(gui.pid, "button", "Browser & service")
                 if not node:
                     return False
                 bounds = node.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
@@ -412,7 +413,7 @@ def main():
         result["passed"] = True
         result["phase"] = "complete"
     except Exception as error:
-        result.update(passed=False, error=str(error))
+        result.update(passed=False, error=str(error), traceback=traceback.format_exc())
         if isinstance(error, subprocess.CalledProcessError):
             result["command_error"] = (error.stderr or error.stdout or b"").decode(errors="replace")
         try:
