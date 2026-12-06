@@ -493,8 +493,9 @@ test("vaults that cannot confirm still work for sites that do not require proof"
     signInEnv.service.invalidate();
 });
 
-test("a request cancelled or invalidated during its lookup never opens a prompt", async () => {
-    for (const end of ["cancel", "invalidate"]) {
+test("a request cancelled during its lookup never opens a prompt", async () => {
+    {
+        const end = "cancel";
         let answer;
         const env = environment({
             responses: { getPasskeys: () => new Promise(resolve => (answer = resolve)), status: confirmable() },
@@ -508,9 +509,8 @@ test("a request cancelled or invalidated during its lookup never opens a prompt"
         );
         // Another document's cancel does not end it.
         env.service.cancel({ requestId: "r1" }, { ...env.sender, documentId: "other-document" });
-        if (end === "cancel") env.service.cancel({ requestId: "r1" }, env.sender);
-        else env.service.invalidate();
-        assert.equal((await pending).error, end === "cancel" ? "AbortError" : "NotAllowedError");
+        env.service.cancel({ requestId: "r1" }, env.sender);
+        assert.equal((await pending).error, "AbortError");
         answer({ success: true, data: [alice], sessionId: SESSION });
         await tick();
         await tick();
@@ -525,6 +525,49 @@ test("a request cancelled or invalidated during its lookup never opens a prompt"
         env.service.invalidate();
         await next;
     }
+});
+
+test("a lock seen while a request looks up shows the locked prompt instead of ending it", async () => {
+    // A sign-in whose choices came from the session that ended.
+    let answer;
+    let status = confirmable();
+    const env = environment({
+        responses: { getPasskeys: () => new Promise(resolve => (answer = resolve)), status: () => status },
+    });
+    const pending = env.service.request({ kind: "get", requestId: "r1", options: signIn() }, env.sender);
+    let settled = null;
+    pending.then(result => (settled = result));
+    await tick();
+    status = { success: true, data: { locked: true } };
+    env.service.invalidate();
+    answer({ success: true, data: [alice], sessionId: SESSION });
+    await tick();
+    await tick();
+    assert.equal(settled, null, "the request is still waiting for a decision");
+    assert.equal(env.created.length, 1);
+    const shown = env.service.data({ token: "token-1" }, env.prompt);
+    assert.equal(shown.locked, true);
+    assert.deepEqual(shown.choices, []);
+    env.service.invalidate();
+    assert.equal((await pending).error, "NotAllowedError");
+
+    // A registration whose own status check is the first to see the lock: the
+    // availability edge ends decisions while that check publishes.
+    let service;
+    const create = environment({
+        currentStatus: async () => {
+            service.invalidate();
+            return state.withState({ native: true, running: true, locked: true, sessionId: null });
+        },
+    });
+    service = create.service;
+    const registering = service.request({ kind: "create", requestId: "r2", options: registration() }, create.sender);
+    await tick();
+    await tick();
+    assert.equal(create.created.length, 1, "the locked prompt opens");
+    assert.equal(service.data({ token: "token-1" }, create.prompt).locked, true);
+    service.invalidate();
+    assert.equal((await registering).error, "NotAllowedError");
 });
 
 test("confirmation uses the worker's status record and cannot run twice at once", async () => {

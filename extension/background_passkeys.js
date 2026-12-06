@@ -160,8 +160,19 @@ const PasswordManagerBackgroundPasskeys = {
             if (record.kind === "create" || !record.locked) {
                 const status = await currentStatus();
                 if (!live(record)) return;
-                if (record.kind === "get") record.canConfirm = canConfirm(status);
-                else if (!vaultStatus.serving(status)) {
+                if (record.kind === "get") {
+                    record.canConfirm = canConfirm(status);
+                    // The choices came from a session that has since ended: show
+                    // the locked prompt, which looks them up again after an unlock.
+                    if (
+                        vaultStatus.serving(status) &&
+                        (status.locked === true || (status.sessionId && status.sessionId !== record.sessionId))
+                    ) {
+                        record.locked = true;
+                        record.choices = [];
+                        record.sessionId = null;
+                    }
+                } else if (!vaultStatus.serving(status)) {
                     if (!lockedError(status.error)) return finish(record.token, FALLBACK);
                     record.locked = true;
                 } else {
@@ -348,7 +359,10 @@ const PasswordManagerBackgroundPasskeys = {
             complete,
             cancel,
             windowRemoved: decisions.windowRemoved,
-            invalidate: () => decisions.invalidate(),
+            // A request still prechecking reads the vault's state after its own
+            // lookups, so a lock seen meanwhile (often by that very status check)
+            // turns it into a locked prompt instead of ending it.
+            invalidate: () => decisions.invalidate(record => record.phase === "prechecking"),
         };
     },
 };
