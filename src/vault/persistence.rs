@@ -1074,6 +1074,39 @@ mod tests {
         write_vault(&vault, &mut credentials).unwrap();
     }
     #[test]
+    fn key_file_lookup_without_selection_skips_other_vaults_and_reports_the_real_problem() {
+        let (directory, mut vault, mut credentials) = stored();
+        let other_key = fs::read(directory.path().join("vault.enc")).unwrap();
+        let key_path = directory.path().join("vault.key").display().to_string();
+        vault
+            .rekey(&mut credentials, PasswordType::Key(key_path.clone()))
+            .unwrap();
+        // Vaults are tried in sorted filename order, so these two come before
+        // the vault the key file opens on every run.
+        fs::write(directory.path().join("a-damaged.enc"), b"broken").unwrap();
+        fs::write(directory.path().join("b-other-key.enc"), &other_key).unwrap();
+        let lookup = || {
+            lookup_vault_in(
+                directory.path(),
+                &mut PasswordType::Key(key_path.clone()).into(),
+                None,
+            )
+        };
+        let (name, found) = lookup().unwrap().unwrap();
+        assert_eq!(name, "vault.enc");
+        assert_eq!(found.data, vault.data);
+        // Without a match, the damaged vault is the answer, not the wrong key.
+        fs::remove_file(directory.path().join("vault.enc")).unwrap();
+        let damaged = lookup().unwrap_err().to_string();
+        assert!(
+            damaged.contains("truncated encrypted vault header"),
+            "{damaged}"
+        );
+        fs::write(directory.path().join("a-damaged.enc"), &other_key).unwrap();
+        let unmatched = lookup().unwrap_err().to_string();
+        assert!(unmatched.contains("does not open any vault"), "{unmatched}");
+    }
+    #[test]
     fn selected_lookup_checks_structure_authentication_and_independent_document_schema() {
         let (directory, vault, _) = stored();
         let valid = fs::read(directory.path().join("vault.enc")).unwrap();

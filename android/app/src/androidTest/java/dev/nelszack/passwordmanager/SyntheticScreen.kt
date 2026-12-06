@@ -1,12 +1,14 @@
 package dev.nelszack.passwordmanager
 
 import android.app.Activity
+import android.app.Dialog
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.test.core.app.ActivityScenario
 import org.junit.Assert.assertTrue
 
@@ -22,6 +24,22 @@ class SyntheticScreen<A : Activity>(
 
     fun matches(view: View, text: String) =
         view is TextView && view.text.toString().lineSequence().any { it == text }
+
+    /** The newest alert dialog a management screen has open. */
+    fun latestDialog(): AlertDialog {
+        var result: AlertDialog? = null
+        scenario.onActivity { activity ->
+            @Suppress("UNCHECKED_CAST")
+            val dialogs =
+                ManagementActivity::class
+                    .java
+                    .getDeclaredField("dialogs")
+                    .apply { isAccessible = true }
+                    .get(activity) as List<Dialog>
+            result = dialogs.filterIsInstance<AlertDialog>().last()
+        }
+        return requireNotNull(result)
+    }
 
     fun waitFor(text: String) {
         val end = SystemClock.elapsedRealtime() + 15000

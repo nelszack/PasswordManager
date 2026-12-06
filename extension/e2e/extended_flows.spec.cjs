@@ -634,10 +634,14 @@ test.describe("extended credential flows", () => {
         await expect(page.locator("#f2")).toHaveValue("Example");
     });
 
-    test("identity selection handles inputs replaced before and during filling", async () => {
+    test("identity fields fill only after secure picker selection, even when inputs are replaced", async () => {
         await page.goto(`${origin}/identity`);
         const picker = await openPicker(browser.context,
             page.getByRole("button", { name: "Choose identity" }).first());
+        await expect(picker.locator("#destination")).toHaveText(`Fill on: ${origin}`);
+        await expect(page.locator("#fullName")).toHaveValue("");
+        await expect(page.getByText("Home identity")).toHaveCount(0);
+        // Replace inputs before selection, and again while the first field fills.
         await page.evaluate(() => {
             for (const input of document.querySelectorAll("input")) input.replaceWith(input.cloneNode());
             document.querySelector("#fullName").addEventListener("input", () => {
@@ -716,19 +720,6 @@ test.describe("extended credential flows", () => {
         const next = await openPicker(browser.context, page.locator("#nameSelect + pm-field-control").getByRole("button"));
         await next.getByRole("option", { name: "Home identity" }).click();
         await expect(page.locator("#nameSelect")).toHaveValue("example");
-    });
-
-    test("identity fields fill only after selection in the secure picker window", async () => {
-        await page.goto(`${origin}/identity`);
-        const picker = await openPicker(browser.context,
-            page.getByRole("button", { name: "Choose identity" }).first());
-        await expect(picker.locator("#destination")).toHaveText(`Fill on: ${origin}`);
-        await expect(page.locator("#fullName")).toHaveValue("");
-        await expect(page.getByText("Home identity")).toHaveCount(0);
-        await picker.getByRole("option", { name: "Home identity" }).click();
-        await expect(page.locator("#fullName")).toHaveValue("Alice Example");
-        await expect(page.locator("#email")).toHaveValue("alice@example.com");
-        await expect(page.locator("#address")).toHaveValue("123 Example Street");
     });
 
     test("cross-origin card autofill displays both sites and requires confirmation", async () => {
