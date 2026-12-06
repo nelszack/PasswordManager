@@ -39,25 +39,25 @@ class AutofillSessionLifecycleTest {
         val scope = AutofillScope("com.android.chrome", "https://accounts.example.com", true)
         fun reopen() {
             Vault.request("unlock", "vault" to created.getString("vault"), "password" to password)
-            Vault.autofillSession.grant(scope)
+            Vault.grantAutofill(Vault.session, scope)
         }
         val completed = vault.launch(AutofillSessionFixtureActivity::class.java)
         vault.drain()
         completed.onActivity { activity ->
-            Vault.autofillSession.grant(scope)
+            Vault.grantAutofill(Vault.session, scope)
             activity.completedHandoff = true
             activity.finish()
         }
         completed.close()
         vault.drain()
         assertTrue(Vault.json("status").getBoolean("unlocked"))
-        assertTrue(Vault.autofillSession.allows(scope))
+        assertTrue(Vault.autofillAllows(scope))
 
         val cancelled = vault.launch(AutofillSessionFixtureActivity::class.java)
         stop(cancelled)
         vault.drain()
         assertFalse(Vault.json("status").getBoolean("unlocked"))
-        assertFalse(Vault.autofillSession.allows(scope))
+        assertFalse(Vault.autofillAllows(scope))
         cancelled.close()
         vault.drain()
 
@@ -65,14 +65,14 @@ class AutofillSessionLifecycleTest {
         val management = vault.launch(MainActivity::class.java)
         vault.drain()
         assertFalse(Vault.json("status").getBoolean("unlocked"))
-        assertFalse(Vault.autofillSession.allows(scope))
+        assertFalse(Vault.autofillAllows(scope))
         management.close()
         vault.drain()
 
         reopen()
         Vault.lock()
         vault.drain()
-        assertFalse(Vault.autofillSession.allows(scope))
+        assertFalse(Vault.autofillAllows(scope))
         assertFalse(Vault.json("status").getBoolean("unlocked"))
     }
 }

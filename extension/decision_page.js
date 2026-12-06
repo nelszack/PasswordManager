@@ -4,6 +4,7 @@
 // made elsewhere, and the "Open desktop app" button. Each page keeps only its
 // own decision. The worker lease comes from ui_session.js.
 const PasswordManagerUiTransport = require("./ui_transport.js");
+const vaultStatus = require("./background_state.js");
 require("./ui_session.js");
 
 // `fallback` is the error shown when the worker gives no message; `missing`
@@ -28,8 +29,7 @@ function create({ fallback, missing }) {
     function followStatus({ onUnlocked, onUnavailable }) {
         chrome.runtime.onMessage?.addListener?.(message => {
             if (message?.action !== "statusChanged") return;
-            const status = message.status;
-            if (status?.native && status.running && !status.locked) onUnlocked?.();
+            if (vaultStatus.unlocked(message.status)) onUnlocked?.();
             else onUnavailable?.();
         });
     }

@@ -6,6 +6,8 @@ const PasswordManagerBackgroundNative = {
         protocol,
         contract = require("./command_contract.js"),
         onDisconnect,
+        // Runs when the list of operations to review gains or loses an entry.
+        onUnresolvedChange = () => {},
         setTimeout,
         clearTimeout,
         crypto = globalThis.crypto,
@@ -21,6 +23,9 @@ const PasswordManagerBackgroundNative = {
         );
         const unresolved = new Map();
         const observedUnknown = new Set();
+        // Unresolved operations open views have been told about. An identity saved
+        // before sending is listed but not yet announced.
+        const announced = new Set();
         const storageKey = "pmUnresolvedOperations";
         let nextRequestId = 1;
         const session = chrome.storage?.session;
@@ -41,6 +46,7 @@ const PasswordManagerBackgroundNative = {
                               typeof record.action === "string" &&
                               /^[a-zA-Z][a-zA-Z0-9]{0,127}$/.test(record.action)
                           ) {
+                              announced.add(record.operationId);
                               unresolved.set(record.operationId, {
                                   operationId: record.operationId,
                                   action: record.action,
@@ -70,14 +76,22 @@ const PasswordManagerBackgroundNative = {
             storageOperations = write;
             return write;
         }
+        // The operation became uncertain: list it and announce it once, even when
+        // its identity was already listed before sending.
         function remember(pending) {
             if (!pending.operationId) return;
             unresolved.set(pending.operationId, { operationId: pending.operationId, action: pending.action });
             persist().catch(() => {});
+            if (announced.has(pending.operationId)) return;
+            announced.add(pending.operationId);
+            onUnresolvedChange();
         }
         function forget(operationId) {
             observedUnknown.delete(operationId);
-            if (unresolved.delete(operationId)) persist().catch(() => {});
+            announced.delete(operationId);
+            if (!unresolved.delete(operationId)) return;
+            persist().catch(() => {});
+            onUnresolvedChange();
         }
         function failure(pending, message) {
             const uncertain = pending.phase === "sent" && pending.policy.mutates;
@@ -150,7 +164,11 @@ const PasswordManagerBackgroundNative = {
                 try {
                     protocol.validateResponse(response, contract.protocolVersion, pending.operationId);
                     if (response.success) contract.validateResult(pending.action, response.data);
-                    if (response.uncertain) remember(pending);
+                    // A caller that timed out was already told the outcome is
+                    // uncertain and to review it: a late answer keeps the entry
+                    // listed until that review settles it, instead of silently
+                    // removing what the person was sent to look at.
+                    if (response.uncertain || pending.callerTimedOut) remember(pending);
                     else if (pending.operationId) forget(pending.operationId);
                     pending.resolve({
                         ...response,
@@ -289,7 +307,7 @@ const PasswordManagerBackgroundNative = {
                 if (response.data.operationId !== operationId)
                     throw new Error("Operation review returned a different identity");
                 if (outcome.settled(response.data.state)) forget(operationId);
-                else if (response.data.state === "unknown") observedUnknown.add(operationId);
+                else if (outcome.awaitsAcknowledgement(response.data.state)) observedUnknown.add(operationId);
                 else observedUnknown.delete(operationId);
             }
             return response;

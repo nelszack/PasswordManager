@@ -9,7 +9,7 @@ impl App {
         audit_warning: Option<String>,
         incremental: bool,
     ) -> Task<Message> {
-        if let Some((id, _)) = self.ui.undo_trash.as_ref() {
+        if let Some((id, _)) = self.vault.undo_trash.as_ref() {
             let resolved = match action {
                 workflows::Action::RestoreTrash(target)
                 | workflows::Action::Purge(Some(target)) => target == *id,
@@ -20,26 +20,28 @@ impl App {
                 _ => false,
             };
             if resolved {
-                self.ui.undo_trash = None;
+                self.vault.undo_trash = None;
             }
         }
+        let context = self.workspace.landed(self.serial, action);
         if action == workflows::Action::Requests {
-            return self.complete_duo_requests(payload);
+            return self.complete_duo_requests(payload, context);
         }
         if matches!(
             action,
             workflows::Action::WatchOtp | workflows::Action::CopyWatchedOtp
         ) {
-            return self.complete_otp_watch(action, payload);
+            return self.complete_otp_watch(action, payload, context);
         }
+        let context = context.as_ref();
         if matches!(action, workflows::Action::Respond(..)) {
             self.notice = if let ResponsePayload::Message(message) = &payload {
-                message.clone()
+                message.clone().into()
             } else {
                 "Duo response recorded.".into()
             };
             self.workspace.clear_duo_requests();
-            self.workspace.receive(payload);
+            self.workspace.receive(payload, context);
             return self.workflow(workflows::Event::Run(workflows::Action::Requests));
         }
         if matches!(
@@ -50,9 +52,9 @@ impl App {
         }
         let first_result = self.workspace.result.is_none();
         self.notice = if let Some(warning) = audit_warning {
-            format!("Audit completed with incomplete breach checks: {warning}")
+            format!("Audit completed with incomplete breach checks: {warning}").into()
         } else if let ResponsePayload::Message(message) = &payload {
-            message.clone()
+            message.clone().into()
         } else {
             if self.tab == Tab::Vault {
                 ""
@@ -81,9 +83,9 @@ impl App {
                     self.clear_vault();
                     self.connection.session = session_id.clone();
                 }
-                self.item = None;
-                self.editor = Editor::Closed;
-                self.workspace.receive(payload);
+                self.vault.item = None;
+                self.vault.editor = Editor::Closed;
+                self.workspace.receive(payload, context);
                 let refresh = if incremental {
                     Task::none()
                 } else if self.connection.session.is_some() {
@@ -93,10 +95,11 @@ impl App {
                 };
                 return Task::batch([refresh, workflows::show_result()]);
             }
-            let restored = if let ResponsePayload::Vault(reference) = &payload {
-                Some(reference.vault_file.clone())
-            } else {
-                None
+            // The server names the vault file it created or restored.
+            let restored = match &payload {
+                ResponsePayload::Vault(reference) => Some(reference.vault_file.clone()),
+                ResponsePayload::ImportReport(report) => report.vault_file.clone(),
+                _ => None,
             };
             let creation = if action == workflows::Action::NewVault {
                 self.connection.creation.take()
@@ -108,25 +111,12 @@ impl App {
                 self.connection.vault = Some(filename.clone());
             }
             // Name the created vault and open it, as onboarding does.
-            if let (Some(id), Some(creation)) = (restored.clone(), creation) {
+            if let (Some(id), Some(creation)) = (restored, creation) {
                 self.workspace.credentials.vault_name.clear();
-                self.workspace.receive(payload);
-                self.notice = "Opening your new vault…".into();
-                let client = self.connection.client.clone();
-                let timeout = self.conf.unlock.timeout;
-                return self.launch(Job::Unlock, move || {
-                    super::backend::open_created(&client, id, creation.name, creation.key, timeout)
-                });
+                self.workspace.receive(payload, context);
+                return self.open_created_vault(id, creation);
             }
-            // A created vault is named by the reply; an import into a new
-            // vault is found as the one vault that appeared.
-            if restored.is_none()
-                && action == workflows::Action::Import
-                && self.workspace.files.import_new
-            {
-                self.connection.select_created_vault = true;
-            }
-            self.workspace.receive(payload);
+            self.workspace.receive(payload, context);
             return Task::batch([self.status(), workflows::show_result()]);
         }
         let consumed_hotp = matches!(
@@ -144,17 +134,16 @@ impl App {
                     | workflows::Action::EnrollPasscodes
                     | workflows::Action::RemoveDuo
             );
-        self.workspace.receive(payload);
+        self.workspace.receive(payload, context);
         if refresh {
             if self.tab == Tab::Vault
                 && action.edits_authenticator()
-                && let Some(id) = self.editor.as_ref().and_then(|draft| draft.id)
+                && let Some(id) = self.vault.editor.as_ref().and_then(|draft| draft.id)
             {
                 if self
                     .workspace
-                    .duo
                     .watch
-                    .as_ref()
+                    .duo_target()
                     .is_some_and(|target| target.choice.id == id)
                 {
                     self.workspace.reset_duo();
@@ -163,22 +152,21 @@ impl App {
             }
             if consumed_hotp
                 && self.tab == Tab::Vault
-                && self.editor.is_none()
-                && let Some(id) = self.item.as_ref().map(|item| item.id)
+                && self.vault.editor.is_none()
+                && let Some(id) = self.vault.item.as_ref().map(|item| item.id)
             {
                 if self
                     .workspace
-                    .duo
                     .watch
-                    .as_ref()
+                    .duo_target()
                     .is_some_and(|target| target.choice.id == id)
                 {
                     self.workspace.reset_duo();
                 }
                 return self.refresh_item(id, ItemIntent::View, incremental);
             }
-            self.item = None;
-            self.editor = Editor::Closed;
+            self.vault.item = None;
+            self.vault.editor = Editor::Closed;
             let refresh = if incremental {
                 Task::none()
             } else {
@@ -189,9 +177,7 @@ impl App {
         if matches!(action, workflows::Action::ShowOtp(_)) && self.tab == Tab::Vault {
             return Task::none();
         }
-        if first_result
-            || !(self.workspace.otp.watch.is_some() || self.workspace.duo.watch.is_some())
-        {
+        if first_result || !self.workspace.watch.is_active() {
             return workflows::show_result();
         }
         Task::none()

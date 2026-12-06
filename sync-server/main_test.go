@@ -195,7 +195,10 @@ func fixture(t testing.TB) (*server, *httptest.Server, string) {
 	if e := os.WriteFile(filepath.Join(root, "devices", hex.EncodeToString(hash[:])+".json"), []byte(`{"name":"test"}`), 0600); e != nil {
 		t.Fatal(e)
 	}
-	s := &server{root: root, budget: 256 << 20, keep: 3, changed: make(chan struct{}), generation: randomID(), slots: make(chan struct{}, 16)}
+	s, e := newServer(root, 256<<20, 3)
+	if e != nil {
+		t.Fatal(e)
+	}
 	h := httptest.NewServer(s)
 	t.Cleanup(h.Close)
 	return s, h, token
@@ -262,7 +265,10 @@ func TestConditionalUploadsAndRetention(t *testing.T) {
 		t.Fatalf("retention: %v %v", files, e)
 	}
 	// Restarting must retain the durable head/version.
-	restarted := &server{root: s.root, budget: s.budget, keep: s.keep, changed: make(chan struct{}), generation: randomID(), slots: make(chan struct{}, 16)}
+	restarted, e := newServer(s.root, s.budget, s.keep)
+	if e != nil {
+		t.Fatal(e)
+	}
 	head, e := restarted.head(strings.Repeat("b", 32))
 	if e != nil || `"`+head.Version+`"` != version {
 		t.Fatalf("restart lost head: %+v %v", head, e)
@@ -432,8 +438,8 @@ func TestStorageAccountingMatchesRetentionAndRestart(t *testing.T) {
 			t.Fatalf("accounted %d, actual %d, reserved %d", used, actual, reserved)
 		}
 	}
-	restarted := &server{root: s.root}
-	if err := restarted.initializeUsage(); err != nil {
+	restarted, err := newServer(s.root, s.budget, s.keep)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if restarted.used != s.used {
@@ -450,7 +456,11 @@ func TestQuotaCountsOrphanSnapshotsOnStartup(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "orphan.vault"), []byte(strings.Repeat("x", 128)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	s.budget = 128 + maxHeadBytes
+	// Usage is reconstructed when the server starts.
+	s, err := newServer(s.root, 128+maxHeadBytes, s.keep)
+	if err != nil {
+		t.Fatal(err)
+	}
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("PUT", "/v1/vaults/"+strings.Repeat("e", 32), strings.NewReader("new"))
 	requestHeaders(r, token, "*")
@@ -465,8 +475,6 @@ func BenchmarkConcurrentSync(b *testing.B) {
 	for _, vaults := range []int{1, 100, 1000} {
 		b.Run(fmt.Sprintf("stored-%d", vaults), func(b *testing.B) {
 			s, _, token := fixture(b)
-			s.budget = 1 << 40
-			s.slots = make(chan struct{}, 4096)
 			for i := 0; i < vaults; i++ {
 				dir := filepath.Join(s.root, "vaults", fmt.Sprintf("%032x", i+1))
 				if err := os.MkdirAll(dir, 0700); err != nil {
@@ -476,9 +484,11 @@ func BenchmarkConcurrentSync(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			if err := s.initializeUsage(); err != nil {
+			s, err := newServer(s.root, 1<<40, s.keep)
+			if err != nil {
 				b.Fatal(err)
 			}
+			s.slots = make(chan struct{}, 4096)
 			b.ReportAllocs()
 			b.ResetTimer()
 			b.RunParallel(func(pb *testing.PB) {
@@ -745,5 +755,76 @@ func TestStartupRemovesAbandonedFirstCommitsAndStagingFiles(t *testing.T) {
 	}
 	if got := request(t, h, token, "GET", "/v1/vaults/"+committed, "", ""); got.StatusCode != 200 {
 		t.Fatal("committed vault removed")
+	}
+}
+
+// A head that is renamed into place is served at once, even if flushing its
+// directory fails afterwards; long-polling clients must still be told.
+func TestVisibleButUnflushedHeadStillNotifiesListeners(t *testing.T) {
+	s, h, token := fixture(t)
+	id := strings.Repeat("9", 32)
+	path := "/v1/vaults/" + id
+	first := request(t, h, token, "PUT", path, "*", "encrypted-one")
+	if first.StatusCode != 200 {
+		t.Fatal(first.Status)
+	}
+	vaultDir := filepath.Join(s.root, "vaults", id)
+	flush := syncDirectory
+	syncDirectory = func(dir string) error {
+		if dir == vaultDir {
+			return syscall.EIO
+		}
+		return flush(dir)
+	}
+	t.Cleanup(func() { syncDirectory = flush })
+	s.mu.Lock()
+	generation := s.generation
+	s.mu.Unlock()
+	uncertain := request(t, h, token, "PUT", path, first.Header.Get("ETag"), "encrypted-two")
+	if uncertain.StatusCode != 500 {
+		t.Fatal(uncertain.Status)
+	}
+	syncDirectory = flush
+	current := request(t, h, token, "GET", path, "", "")
+	if data, _ := io.ReadAll(current.Body); string(data) != "encrypted-two" {
+		t.Fatalf("head not replaced: %q", data)
+	}
+	events := request(t, h, token, "GET", "/v1/events?since="+generation, "", "")
+	var reply map[string]string
+	if err := json.NewDecoder(events.Body).Decode(&reply); err != nil || reply["generation"] == generation {
+		t.Fatalf("listeners not notified: %v %v", reply, err)
+	}
+	s.mu.Lock()
+	reserved := s.reserved
+	s.mu.Unlock()
+	if reserved != 0 {
+		t.Fatalf("reservation kept: %d", reserved)
+	}
+}
+
+func TestReservationSettlesOnce(t *testing.T) {
+	s, _, _ := fixture(t)
+	dir := filepath.Join(s.root, "vaults", strings.Repeat("8", 32))
+	s.mu.Lock()
+	unused := s.reserve(100)
+	tracked := s.reserve(100)
+	s.mu.Unlock()
+	unused.settle()
+	unused.settle()
+	if err := tracked.tracking(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "x.vault"), []byte("12345"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tracked.settle()
+	tracked.settle()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reserved != 0 || s.used != 5 {
+		t.Fatalf("reserved %d used %d", s.reserved, s.used)
 	}
 }

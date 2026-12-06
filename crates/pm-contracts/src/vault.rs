@@ -15,6 +15,27 @@ pub struct ItemSummary {
     #[serde(default)]
     pub favorite: bool,
 }
+/// How a captured sign-in relates to the logins saved for its site, decided
+/// from one vault snapshot so every client only renders it. Metadata only:
+/// the password comparison happens in the vault and no secret is returned.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginSaveReview {
+    /// A login that already holds this password and, when one was captured,
+    /// this username. Saving would change nothing.
+    pub already_saved: Option<ItemSummary>,
+    /// Every login saved for the site, in vault order.
+    pub candidates: Vec<ItemSummary>,
+    /// IDs of candidates whose saved username is the captured one, ignoring
+    /// case and surrounding space. Empty when no username was captured.
+    pub username_matches: Vec<usize>,
+    /// The login an update would change: the first username match, otherwise
+    /// the first candidate. Updating it keeps its saved username.
+    pub target: Option<ItemSummary>,
+    /// No username was captured and the site has exactly one login: the new
+    /// password almost certainly belongs to it (change-password forms).
+    pub prefer_update: bool,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,6 +196,10 @@ pub struct ImportReport {
     /// what was previewed (same file, duplicate policy and vault state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<String>,
+    /// From an import into a new vault: the vault file it created, so the
+    /// client selects exactly that vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_file: Option<String>,
 }
 
 /// The largest encrypted vault any client stores, backs up, or syncs. The

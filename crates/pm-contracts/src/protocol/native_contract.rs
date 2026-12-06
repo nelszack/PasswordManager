@@ -26,7 +26,7 @@ pub enum NativeAction {
     CopyGenerated,
     SearchItems,
     CopyItem,
-    CheckSavedLogin,
+    ReviewLoginSave,
     /// A stream, not a request: one status message per pushed server record,
     /// on a port of its own, until either side closes it.
     StatusEvents,
@@ -66,7 +66,7 @@ impl NativeAction {
         Self::CopyGenerated,
         Self::SearchItems,
         Self::CopyItem,
-        Self::CheckSavedLogin,
+        Self::ReviewLoginSave,
         Self::StatusEvents,
     ];
     /// The wire name, as serde writes it, so it cannot drift from parsing.
@@ -203,9 +203,10 @@ impl NativeAction {
                 &[],
                 "message",
             ),
-            // Whether a captured sign-in is already saved; the service compares
-            // and returns matching summaries, never a secret.
-            Self::CheckSavedLogin => (&["domain", "password"], &["username"], "summaryArray"),
+            // Whether a captured sign-in is already saved and which saved login
+            // an update would change, from one vault snapshot. The service
+            // compares and returns summaries only, never a secret.
+            Self::ReviewLoginSave => (&["domain", "password"], &["username"], "loginSaveReview"),
         };
         NativePolicy {
             mutates,
@@ -269,6 +270,32 @@ pub fn browser_contract() -> String {
             "__OPERATIONS__",
             &serde_json::to_string_pretty(&operations).expect("policies serialize"),
         )
+        .replace(
+            "__OPERATION_STATES__",
+            &serde_json::to_string_pretty(&operation_states()).expect("states serialize"),
+        )
+}
+fn operation_state_name(state: super::OperationState) -> String {
+    serde_json::to_value(state)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .expect("operation states serialize as strings")
+}
+/// The extension's copy of the OperationState predicates is tested against this table.
+fn operation_states() -> std::collections::BTreeMap<String, serde_json::Value> {
+    super::OperationState::ALL
+        .into_iter()
+        .map(|state| {
+            (
+                operation_state_name(state),
+                serde_json::json!({
+                    "settled": state.is_settled(),
+                    "needsReview": state.needs_review(),
+                    "committed": state.committed(),
+                }),
+            )
+        })
+        .collect()
 }
 /// Declarations and runtime validation are generated from the same action policy.
 pub fn browser_declarations() -> String {
@@ -299,6 +326,7 @@ pub fn browser_declarations() -> String {
             "passkeyArray" => "PasskeyChoice[]",
             "passkeyCredential" => "PasskeyCredentialJSON",
             "itemPage" => "ItemPage",
+            "loginSaveReview" => "LoginSaveReview",
             _ => unreachable!(),
         };
         results.push_str(&format!(
@@ -312,8 +340,14 @@ pub fn browser_declarations() -> String {
             }
         ));
     }
+    let states = super::OperationState::ALL
+        .into_iter()
+        .map(|state| format!("\"{}\"", operation_state_name(state)))
+        .collect::<Vec<_>>()
+        .join(" | ");
     include_str!("native_contract.template.d.ts")
         .replace("__PROTOCOL_VERSION__", &super::PROTOCOL_VERSION.to_string())
+        .replace("__OPERATION_STATES__", &states)
         .replace("__REQUESTS__", &requests)
         .replace("__RESULTS__", &results)
 }

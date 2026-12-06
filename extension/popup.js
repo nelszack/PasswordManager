@@ -58,7 +58,8 @@ function renderStatus(status) {
     // Once connected and unlocked, the site's logins are the main content.
     element("openDesktopBtn").className = unlocked ? "" : "primary";
     const setup = element("setupCard");
-    if (setup) setup.hidden = Boolean(status.native) || Boolean(status.transportError);
+    // Setup is the next step only when the worker answered without a native host.
+    if (setup) setup.hidden = State.stateOf(status) !== "missing";
     const section = element("siteSection");
     if (section) {
         section.hidden = !unlocked;
@@ -87,16 +88,10 @@ function renderStatus(status) {
         anchor.parentNode.insertBefore(actions, anchor.nextSibling);
     const reconnect = element("reconnectBtn");
     if (reconnect) reconnect.hidden = !status.transportError;
-    clearTimeout(reconnectTimer);
-    if (!status.transportError) reconnectAttempts = 0;
-    // Retry while the popup is on screen, for about a minute; Reconnect stays available.
-    else if (document.visibilityState === "visible" && reconnectAttempts < 30) {
-        reconnectAttempts++;
-        reconnectTimer = setTimeout(refreshStatus, 2000);
-    }
 }
-let reconnectTimer = null;
-let reconnectAttempts = 0;
+// ui_session.js reconnects the worker lease by itself and announces it here;
+// Reconnect stays available for a check on demand.
+window.addEventListener?.("pm-worker-connected", () => refreshStatus());
 element("reconnectBtn")?.addEventListener("click", async () => {
     say("Reconnecting…");
     await refreshStatus();
@@ -532,7 +527,8 @@ function initSetup() {
     element("retryBtn").addEventListener("click", async () => {
         say("Checking the connection…");
         await refreshStatus();
-        say(lastStatus?.native ? "Connected." : "Still not connected. Reload the extension after setup.", !lastStatus?.native);
+        const connected = State.connected(lastStatus || {});
+        say(connected ? "Connected." : "Still not connected. Reload the extension after setup.", !connected);
     });
 }
 
@@ -602,7 +598,8 @@ element("reviewOperation").addEventListener("click", async () => {
         !result?.success
     );
     if (operationId !== element("operation").value) return;
-    reviewedOperationId = result?.success && result.data.state === "unknown" ? operationId : null;
+    reviewedOperationId =
+        result?.success && PasswordManagerOutcome.awaitsAcknowledgement(result.data.state) ? operationId : null;
     element("unknownReview").hidden = reviewedOperationId === null;
     await refreshStatus();
 });

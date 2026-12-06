@@ -123,7 +123,8 @@ internal class FileScreens(private val host: ManagementActivity) {
                     password.text.clear()
                     val encoded = key?.let(DeviceKeys::encode)
                     key?.fill(0)
-                    task({
+                    // Restoring locks any open vault; the result still lands after that.
+                    sessionChangingTask({
                         sendFile(
                             uri,
                             "restore_backup",
@@ -211,7 +212,8 @@ internal class FileScreens(private val host: ManagementActivity) {
             }
             button("Create vault using saved key file") {
                 pickFile { bytes ->
-                    task({
+                    // Creating opens the new vault, replacing any open session.
+                    sessionChangingTask({
                         try {
                             Vault.json("create_key", "key_file" to DeviceKeys.encode(bytes))
                         } finally {

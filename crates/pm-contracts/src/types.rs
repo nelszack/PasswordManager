@@ -189,10 +189,10 @@ pub enum ServerCommand {
         domain: String,
         id: usize,
     },
-    /// Logins for the site that already hold this username and password, so
-    /// the browser can skip a save prompt for an unchanged sign-in. Returns
-    /// metadata only; the comparison happens here and no secret leaves.
-    BrowserLoginSaved {
+    /// How a captured sign-in relates to the site's saved logins: already
+    /// saved, or which login an update would change (`LoginSaveReview`).
+    /// Returns metadata only; the comparison happens here and no secret leaves.
+    BrowserLoginSaveReview {
         domain: String,
         username: String,
         password: SecretString,
@@ -298,7 +298,7 @@ impl ServerCommand {
                 | Self::BrowserAutofillItem(_)
                 | Self::BrowserLogins(_)
                 | Self::BrowserLogin { .. }
-                | Self::BrowserLoginSaved { .. }
+                | Self::BrowserLoginSaveReview { .. }
                 // Copies leave the vault unchanged and are safe to repeat.
                 | Self::BrowserCopy { .. }
                 | Self::BrowserCopyItem { .. }

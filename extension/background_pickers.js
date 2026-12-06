@@ -1,14 +1,26 @@
 // Own state per worker instance; browser services are supplied by background.js.
 const vaultItems = require("./vault_items.js");
 const PasswordManagerBackgroundPickers = {
-    create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, onLoginSelected }) {
-        const pendingPickers = new Map();
-        const pickerWindows = require("./background_windows.js").create({
+    create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, clearTimeout, onLoginSelected }) {
+        // Pending pickers by token; a picker ends by completing (its fill is
+        // delivered), failing to open, or being discarded, which tells the page.
+        const pickers = require("./background_windows.js").create({
             chrome,
             security,
             page: "picker.html",
             setTimeout,
+            clearTimeout,
             unavailable: "Could not open secure picker",
+            onEnd: (pending, outcome, token) => {
+                if (outcome === "completed" || outcome === "failed") return;
+                chrome.tabs
+                    .sendMessage(
+                        pending.tabId,
+                        { action: "securePickerResult", token, payload: null },
+                        { documentId: pending.documentId }
+                    )
+                    .catch(() => {});
+            },
         });
         const filledLogins = new Map();
         const filledLoginLifetime = 10 * 60_000;
@@ -53,7 +65,7 @@ const PasswordManagerBackgroundPickers = {
             }, filledLoginLifetime);
         }
 
-        const pickerSenderAllowed = pickerWindows.owns;
+        const pickerSenderAllowed = pickers.owns;
 
         async function loadSecurePickerItems(kind, domain) {
             let items, response;
@@ -73,7 +85,7 @@ const PasswordManagerBackgroundPickers = {
         // discarded or replaced in the meantime is ignored.
         function startLoading(token, pending, before = Promise.resolve()) {
             Object.assign(pending, { loading: true, error: null, items: [], sessionId: null });
-            const current = () => pendingPickers.get(token) === pending && pending.expiresAt > Date.now();
+            const current = () => pickers.current(token) === pending;
             pending.load = before
                 .then(() => loadSecurePickerItems(pending.kind, pending.domain))
                 .then(
@@ -81,7 +93,7 @@ const PasswordManagerBackgroundPickers = {
                         if (current()) Object.assign(pending, result, { loading: false });
                     },
                     error => {
-                        if (pendingPickers.get(token) !== pending) return;
+                        if (pickers.get(token) !== pending) return;
                         pending.loading = false;
                         pending.error = error.message || "Vault items unavailable";
                     }
@@ -89,30 +101,18 @@ const PasswordManagerBackgroundPickers = {
             return pending.load;
         }
 
-        function discardPicker(token, closeWindow = true) {
-            const pending = pendingPickers.get(token);
-            if (!pending) return;
-            pendingPickers.delete(token);
-            chrome.tabs
-                .sendMessage(
-                    pending.tabId,
-                    { action: "securePickerResult", token, payload: null },
-                    { documentId: pending.documentId }
-                )
-                .catch(() => {});
-            if (!Number.isInteger(pending.windowId)) return;
-            pickerWindows.release(pending.windowId);
-            if (closeWindow) pickerWindows.close(pending.windowId);
+        function discardPicker(token) {
+            pickers.end(token, "discarded");
         }
 
         function invalidateSecurePickers() {
             generation++;
-            for (const token of pendingPickers.keys()) discardPicker(token);
+            pickers.invalidate();
             filledLogins.clear();
         }
 
         function requirePendingPicker(token, pending) {
-            if (pendingPickers.get(token) !== pending || pending.expiresAt <= Date.now()) {
+            if (pickers.current(token) !== pending) {
                 discardPicker(token);
                 throw new Error("Secure picker expired");
             }
@@ -126,11 +126,7 @@ const PasswordManagerBackgroundPickers = {
                 discardPicker(token);
                 throw new Error("Secure picker expired; the destination is unavailable");
             }
-            if (
-                pendingPickers.get(token) !== pending ||
-                pending.expiresAt <= Date.now() ||
-                security.urlOrigin(tab.url) !== pending.topOrigin
-            ) {
+            if (pickers.current(token) !== pending || security.urlOrigin(tab.url) !== pending.topOrigin) {
                 discardPicker(token);
                 throw new Error("Secure picker expired; the destination changed");
             }
@@ -168,35 +164,29 @@ const PasswordManagerBackgroundPickers = {
                 topOrigin,
                 crossOrigin: domain !== topOrigin,
                 expiresAt: Date.now() + 60_000,
-                windowId: null,
             };
-            pendingPickers.set(token, pending);
+            pickers.add(token, pending, { expiresAt: pending.expiresAt });
             // Load accounts while the browser opens the window rather than after.
             startLoading(token, pending);
 
             let windowId;
             try {
-                windowId = await pickerWindows.open(token, token, {
-                    isCurrent: () => pendingPickers.get(token) === pending && pending.expiresAt > Date.now(),
-                    expiresAt: pending.expiresAt,
-                    onExpire: () => discardPicker(token),
-                });
+                windowId = await pickers.show(token);
             } catch (error) {
-                pendingPickers.delete(token);
+                pickers.end(token, "failed");
                 throw error;
             }
             if (windowId === null) {
                 discardPicker(token);
                 throw new Error("Secure picker expired");
             }
-            pending.windowId = windowId;
             return { success: true, token };
         }
 
         async function completeSecurePicker(request, sender) {
             if (!pickerSenderAllowed(sender)) throw new Error("Invalid picker sender");
-            const pending = pendingPickers.get(request?.token);
-            if (!pending || pending.expiresAt <= Date.now()) {
+            const pending = pickers.current(request?.token);
+            if (!pending) {
                 discardPicker(request?.token);
                 throw new Error("Secure picker expired");
             }
@@ -258,8 +248,8 @@ const PasswordManagerBackgroundPickers = {
                 // Keep this guard in the continuation that releases the secret;
                 // cancellation can run between an async check and its caller.
                 requirePendingPicker(request.token, pending);
-                pendingPickers.delete(request.token);
-                pickerWindows.release(pending.windowId);
+                // The picker page closes its own window once the fill is delivered.
+                pickers.end(request.token, "completed", { closeWindow: false });
                 const key = filledLoginKey(pending);
                 if (filledLogin) {
                     // Remember only a fingerprint of the explicitly selected secret,
@@ -292,17 +282,11 @@ const PasswordManagerBackgroundPickers = {
 
         function data(request, sender) {
             if (!pickerSenderAllowed(sender)) return { success: false, error: "Invalid picker sender" };
-            const pending = pendingPickers.get(request.token);
-            if (
-                request.retry === true &&
-                pending &&
-                pending.expiresAt > Date.now() &&
-                !pending.loading &&
-                !pending.completing
-            ) {
+            const pending = pickers.current(request.token);
+            if (request.retry === true && pending && !pending.loading && !pending.completing) {
                 startLoading(request.token, pending, requireCurrentDestination(request.token, pending));
             }
-            return pending && pending.expiresAt > Date.now()
+            return pending
                 ? {
                       success: true,
                       kind: pending.kind,
@@ -318,16 +302,13 @@ const PasswordManagerBackgroundPickers = {
         // Answer once the accounts are available instead of making the picker poll.
         async function dataWhenLoaded(request, sender) {
             const response = data(request, sender);
-            const pending = pendingPickers.get(request?.token);
+            const pending = pickers.get(request?.token);
             if (!response.loading || !pending?.load) return response;
             await pending.load;
             return data({ token: request.token }, sender);
         }
-        function windowRemoved(windowId) {
-            const token = pickerWindows.release(windowId);
-            if (!token) return;
-            discardPicker(token, false);
-        }
+        // A closed picker window discards its picker (default registry behaviour).
+        const windowRemoved = pickers.windowRemoved;
 
         return {
             open: openSecurePicker,

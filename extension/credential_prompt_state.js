@@ -7,17 +7,36 @@ module.exports = (function () {
         return account?.username ? String(account.username) : "";
     }
 
-    // The logins saved for the site; an empty list is the new-site state.
-    function accountsFromLookup(response) {
-        return vaultItems.list(response);
+    // The service's save review (reviewLoginSave), decided from one vault
+    // snapshot: the logins saved for the site as vault_items.js summaries,
+    // whether one already holds the captured sign-in, and which one an update
+    // would change. The matching rule (usernames ignore case and surrounding
+    // space) is the vault's, shared with Android; this only reads it.
+    function reviewFromLookup(response) {
+        if (!response?.success) throw new Error(response?.error || "Vault items unavailable");
+        const data = response.data;
+        if (!data || typeof data !== "object" || !Array.isArray(data.candidates))
+            throw new Error("Invalid vault item response");
+        const accounts = vaultItems.list({ success: true, data: data.candidates });
+        const matches = new Set(Array.isArray(data.usernameMatches) ? data.usernameMatches : []);
+        const target = accounts.find(account => account.id === data.target?.id) || null;
+        return {
+            accounts,
+            alreadySaved: Boolean(data.alreadySaved),
+            // Saved logins with the captured username; none when none was captured.
+            sameUsername: accounts.filter(account => matches.has(account.id)),
+            target,
+            // No username was captured and the site has one login: the new
+            // password almost certainly belongs to it (change-password forms).
+            preferUpdate: data.preferUpdate === true && target !== null,
+        };
     }
 
-    function describe(accounts, username, domain) {
-        const validAccounts = Array.isArray(accounts)
-            ? accounts.filter(account => Number.isSafeInteger(account?.id) && account.id > 0)
-            : [];
-        const existing = validAccounts.find(account => accountUsername(account) === username) || null;
-        const updateTarget = existing || validAccounts[0] || null;
+    function describe(review, username, domain) {
+        const accounts = review.accounts;
+        const updateTarget = review.target;
+        const existing = updateTarget && review.sameUsername.includes(updateTarget) ? updateTarget : null;
+        const preferUpdate = review.preferUpdate;
         let site = String(domain || "");
         let suggestedName = String(updateTarget?.name || "").trim();
         try {
@@ -32,14 +51,11 @@ module.exports = (function () {
                 suggestedName = "";
             }
         }
-        // Change-password forms rarely show the username. With one saved login
-        // for the site, the new password almost certainly belongs to it.
-        const preferUpdate = !username && validAccounts.length === 1;
         const message = existing
             ? "An account with this username already exists. Update it or save a new account."
             : preferUpdate
               ? `Update the saved password for “${String(updateTarget.name || accountUsername(updateTarget) || "this login")}”, or save a new account.`
-              : validAccounts.length
+              : accounts.length
               ? "No saved account has this username. Update an existing account or save a new one."
               : "Would you like to save these credentials?";
         const targetUsername = updateTarget ? accountUsername(updateTarget) : "";
@@ -47,7 +63,7 @@ module.exports = (function () {
         return {
             message,
             site,
-            hasAccounts: validAccounts.length > 0,
+            hasAccounts: accounts.length > 0,
             suggestedName,
             username: String(username || ""),
             askForUsername: !username,
@@ -148,5 +164,5 @@ module.exports = (function () {
         return { action, fields };
     }
 
-    return { accountUsername, accountsFromLookup, chooseTarget, describe, operation };
+    return { accountUsername, reviewFromLookup, chooseTarget, describe, operation };
 })();

@@ -2,6 +2,7 @@ package dev.nelszack.passwordmanager
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.biometric.BiometricManager
@@ -98,45 +99,65 @@ object DeviceKeys {
         }
     }
 
+    private const val KEY_GONE = "Biometric key unavailable. Use your original password or key file."
+
+    /**
+     * Unlocks with the biometric key. The enrollment is deleted only when it can never work
+     * again: its saved data is missing or corrupt, the key is gone, or Android invalidated it (a
+     * biometric enrollment changed). A temporary problem, such as strong biometrics being
+     * unavailable right now or a lockout, keeps it.
+     */
     fun unlock(activity: SecureActivity, vault: String, done: (ByteArray) -> Unit) {
-        try {
-            val parts =
-                prefs(activity).getString(alias(vault), null)?.split('.')
-                    ?: error("Biometric unlock is not enabled")
-            val secret =
-                store().getKey(alias(vault), null) as? SecretKey
-                    ?: error("Biometric key unavailable")
-            val cipher =
-                Cipher.getInstance("AES/GCM/NoPadding").apply {
-                    init(Cipher.DECRYPT_MODE, secret, GCMParameterSpec(128, decode(parts[0])))
-                }
-            prompt(activity, "Unlock vault", cipher) { approved ->
-                val material =
+        val (parts, cipher) =
+            try {
+                val parts =
+                    prefs(activity).getString(alias(vault), null)?.split('.')?.takeIf {
+                        it.size == 2
+                    } ?: throw KeyGone("Biometric unlock is not enabled")
+                val secret =
+                    store().getKey(alias(vault), null) as? SecretKey
+                        ?: throw KeyGone("Biometric key unavailable")
+                val iv =
                     try {
-                        approved.updateAAD(vault.toByteArray())
-                        approved.doFinal(decode(parts[1]))
-                    } catch (error: Exception) {
-                        disable(activity, vault)
-                        throw IllegalStateException(
-                            "Biometric key unavailable. Use your original password or key file.",
-                            error,
-                        )
+                        decode(parts[0])
+                    } catch (error: IllegalArgumentException) {
+                        throw KeyGone("Biometric data is corrupt", error)
                     }
-                try {
-                    done(material)
-                } catch (error: Exception) {
-                    material.fill(0)
-                    throw error
+                parts to
+                    Cipher.getInstance("AES/GCM/NoPadding").apply {
+                        init(Cipher.DECRYPT_MODE, secret, GCMParameterSpec(128, iv))
+                    }
+            } catch (error: Exception) {
+                if (error is KeyGone || error is KeyPermanentlyInvalidatedException) {
+                    disable(activity, vault)
+                    throw IllegalStateException(KEY_GONE, error)
                 }
+                throw IllegalStateException(
+                    "Biometric unlock is unavailable right now. Try again, or use your password or key file.",
+                    error,
+                )
             }
-        } catch (error: Exception) {
-            disable(activity, vault)
-            throw IllegalStateException(
-                "Biometric key unavailable. Use your original password or key file.",
-                error,
-            )
+        prompt(activity, "Unlock vault", cipher) { approved ->
+            val material =
+                try {
+                    approved.updateAAD(vault.toByteArray())
+                    approved.doFinal(decode(parts[1]))
+                } catch (error: Exception) {
+                    // Authenticated, yet the saved secret cannot be decrypted: it never will be.
+                    disable(activity, vault)
+                    throw IllegalStateException(KEY_GONE, error)
+                }
+            try {
+                done(material)
+            } catch (error: Exception) {
+                material.fill(0)
+                throw error
+            }
         }
     }
+
+    /** The enrollment can never unlock again. */
+    private class KeyGone(message: String, cause: Throwable? = null) : Exception(message, cause)
 
     private fun prompt(
         activity: SecureActivity,

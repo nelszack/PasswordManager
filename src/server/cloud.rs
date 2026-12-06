@@ -1,7 +1,7 @@
 //! Desktop host for the shared sync engine. Network transfers never hold the
 //! vault owner or extend its unlock timeout.
 use super::*;
-use crate::cloud::engine::{self, Bind, Snapshot, SyncHost};
+use crate::cloud::engine::{self, Bind, FileStamp, Snapshot, SyncHost};
 use crate::cloud::{Binding, CloudClient, binding};
 use crate::config::try_read_config;
 use crate::file::{config_dir, data_dir};
@@ -44,48 +44,81 @@ async fn install(host: &DesktopHost<'_>, download: engine::Download) -> Result<S
         .await?
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// The local state automatic sync compares between checks, read without
+/// decrypting or reading the vault file.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Probe {
     session: String,
     revision: u64,
     path: PathBuf,
     binding: Option<Binding>,
     configured_server: String,
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    created: Option<std::time::SystemTime>,
-    #[cfg(unix)]
-    inode: u64,
+    file: FileStamp,
 }
-async fn probe(worker: &VaultWorker, configured_server: String) -> Result<Probe, String> {
-    // Only the session snapshot needs the vault worker; the file reads run
-    // beside it so a periodic probe never delays a user or extension request.
-    let (session, revision, path) = worker
-        .with_session(|session| {
-            let vault = session.vault().ok_or(crate::protocol::VAULT_LOCKED)?;
-            Ok::<_, String>((
-                session.session_id().ok_or(crate::protocol::VAULT_LOCKED)?,
-                vault.vault_revision(),
-                vault.sync_path()?,
-            ))
-        })
-        .await??;
+
+impl Probe {
+    /// The state a successful sync started after this probe left
+    /// synchronized: its checkpoint and, if it replaced the vault, the new
+    /// file. An edit made while the sync ran still differs from the result.
+    /// `None` when the replaced file could not be inspected.
+    fn after(mut self, synced: &engine::Synced) -> Option<Self> {
+        self.binding = Some(synced.binding.clone());
+        if let engine::Local::Replaced { revision, file } = synced.local {
+            self.revision = revision;
+            self.file = file?;
+        }
+        Some(self)
+    }
+}
+
+/// The open session's vault file, asked of the worker once per session.
+#[derive(Default)]
+struct SessionPath(Option<(String, PathBuf)>);
+
+impl SessionPath {
+    async fn get(&mut self, worker: &VaultWorker, session: &str) -> Result<PathBuf, String> {
+        if let Some((known, path)) = &self.0
+            && known == session
+        {
+            return Ok(path.clone());
+        }
+        let (current, path) = worker
+            .with_session(|session| {
+                let vault = session.vault().ok_or(crate::protocol::VAULT_LOCKED)?;
+                Ok::<_, String>((
+                    session.session_id().ok_or(crate::protocol::VAULT_LOCKED)?,
+                    vault.sync_path()?,
+                ))
+            })
+            .await??;
+        self.0 = Some((current.clone(), path.clone()));
+        if current != session {
+            return Err("Unlock session changed".into());
+        }
+        Ok(path)
+    }
+}
+
+async fn probe(
+    worker: &VaultWorker,
+    paths: &mut SessionPath,
+    configured_server: String,
+) -> Result<Probe, String> {
+    // Built from the worker's published session and revision, so a periodic
+    // probe never queues work in front of a user or extension request.
+    let session = worker.session_id().ok_or(crate::protocol::VAULT_LOCKED)?;
+    let path = paths.get(worker, &session).await?;
+    let revision = worker
+        .vault_revision()
+        .ok_or(crate::protocol::VAULT_LOCKED)?;
     blocking(move || {
-        let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
         Ok(Probe {
             session,
             revision,
             binding: binding(&path)?,
             configured_server,
+            file: FileStamp::of(&path).map_err(|e| e.to_string())?,
             path,
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            created: metadata.created().ok(),
-            #[cfg(unix)]
-            inode: {
-                use std::os::unix::fs::MetadataExt;
-                metadata.ino()
-            },
         })
     })
     .await
@@ -281,7 +314,7 @@ impl Retry {
         let factor = 1u32 << self.failures.min(10);
         REMOTE_RECHECK.saturating_mul(factor).min(MAX_BACKOFF)
     }
-    fn record(&mut self, result: &Result<String, engine::SyncError>, now: std::time::Instant) {
+    fn record<T>(&mut self, result: &Result<T, engine::SyncError>, now: std::time::Instant) {
         match result {
             Ok(_) => *self = Self::default(),
             Err(engine::SyncError {
@@ -305,15 +338,10 @@ impl Retry {
     }
 }
 
-#[cfg(unix)]
-type FileIdentity = u64;
-#[cfg(not(unix))]
-type FileIdentity = ();
-
 /// Rereads config.toml only when its metadata changes, off the async threads.
 #[derive(Default)]
 struct ConfigCache {
-    stamp: Option<(u64, Option<std::time::SystemTime>, FileIdentity)>,
+    stamp: Option<FileStamp>,
     sync: Option<crate::config::SyncConfig>,
 }
 
@@ -321,18 +349,7 @@ impl ConfigCache {
     async fn load(&mut self, path: PathBuf) -> Option<crate::config::SyncConfig> {
         let known = self.stamp;
         let (stamp, sync) = blocking(move || {
-            let stat = || {
-                std::fs::metadata(&path).ok().map(|metadata| {
-                    #[cfg(unix)]
-                    let identity = {
-                        use std::os::unix::fs::MetadataExt;
-                        metadata.ino()
-                    };
-                    #[cfg(not(unix))]
-                    let identity = ();
-                    (metadata.len(), metadata.modified().ok(), identity)
-                })
-            };
+            let stat = || FileStamp::of(&path).ok();
             let stamp = stat();
             if stamp.is_some() && stamp == known {
                 return Ok((stamp, None));
@@ -372,6 +389,29 @@ async fn changed_from<T: Clone + PartialEq>(
     }
 }
 
+/// The current local state to keep synchronized, or `None` while automatic
+/// sync is off: locked, not configured, or this vault is not bound to the
+/// configured server. Configuration is not read while locked.
+async fn armed(
+    worker: &VaultWorker,
+    config: &mut ConfigCache,
+    paths: &mut SessionPath,
+) -> Option<Probe> {
+    worker.session_id()?;
+    let config = config.load(config_dir().join("config.toml")).await?;
+    if !config.automatic || config.server_url.is_empty() {
+        return None;
+    }
+    let current = probe(worker, paths, config.server_url).await.ok()?;
+    current
+        .binding
+        .as_ref()
+        .is_some_and(|state| {
+            state.enabled && state.server_url == current.configured_server.trim_end_matches('/')
+        })
+        .then_some(current)
+}
+
 pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let wake = Arc::new(tokio::sync::Notify::new());
@@ -391,45 +431,35 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
         let mut last_remote = std::time::Instant::now();
         let mut retry = Retry::default();
         let mut config_cache = ConfigCache::default();
+        let mut paths = SessionPath::default();
         // Edits, unlocks, and switches made through this server start a check
         // at once; the timer still catches changes made by other processes.
         let (mut sessions, mut revisions) = worker.changes();
         let mut seen_session = sessions.borrow_and_update().clone();
         let mut seen_revision = *revisions.borrow_and_update();
         while !stopping.load(Ordering::Acquire) {
-            let notified = tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(2)) => false,
-                _ = wake.notified() => true,
-                _ = changed_from(&mut revisions, &mut seen_revision) => {
-                    // Coalesce a burst of edits into one upload.
-                    tokio::time::sleep(LOCAL_CHANGE_SETTLE).await;
-                    seen_revision = *revisions.borrow_and_update();
-                    false
+            let notified = if worker.session_id().is_none() {
+                // Nothing can sync while locked: wait for an unlock instead of ticking.
+                changed_from(&mut sessions, &mut seen_session).await;
+                false
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => false,
+                    _ = wake.notified() => true,
+                    _ = changed_from(&mut revisions, &mut seen_revision) => {
+                        // Coalesce a burst of edits into one upload.
+                        tokio::time::sleep(LOCAL_CHANGE_SETTLE).await;
+                        seen_revision = *revisions.borrow_and_update();
+                        false
+                    }
+                    _ = changed_from(&mut sessions, &mut seen_session) => false,
                 }
-                _ = changed_from(&mut sessions, &mut seen_session) => false,
             };
-            let Some(config) = config_cache.load(config_dir().join("config.toml")).await else {
-                events_enabled.send_if_modified(|current| current.take().is_some());
-                last_probe = None;
-                continue;
-            };
-            if !config.automatic || config.server_url.is_empty() || worker.session_id().is_none() {
-                events_enabled.send_if_modified(|current| current.take().is_some());
-                last_probe = None;
-                continue;
-            }
-            let Ok(current) = probe(&worker, config.server_url).await else {
+            let Some(current) = armed(&worker, &mut config_cache, &mut paths).await else {
                 events_enabled.send_if_modified(|current| current.take().is_some());
                 last_probe = None;
                 continue;
             };
-            if !current.binding.as_ref().is_some_and(|state| {
-                state.enabled && state.server_url == current.configured_server.trim_end_matches('/')
-            }) {
-                events_enabled.send_if_modified(|current| current.take().is_some());
-                last_probe = None;
-                continue;
-            }
             events_enabled.send_if_modified(|value| {
                 let next = Some(current.configured_server.trim_end_matches('/').to_owned());
                 if *value == next {
@@ -478,7 +508,12 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
                 )
                 .await;
             retry.record(&result, std::time::Instant::now());
-            last_probe = Some(current);
+            // What the sync itself wrote is not a new local change; anything
+            // edited while it ran still differs from this baseline.
+            last_probe = match &result {
+                Ok(synced) => current.after(synced),
+                Err(_) => Some(current),
+            };
             last_remote = std::time::Instant::now();
         }
         drop(events);
@@ -513,21 +548,32 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             Arc::new(Mutex::new(None)),
         );
-        let first = probe(&worker, "https://one.example".into()).await.unwrap();
+        let mut paths = SessionPath::default();
+        let first = probe(&worker, &mut paths, "https://one.example".into())
+            .await
+            .unwrap();
         assert_eq!(
             first,
-            probe(&worker, "https://one.example".into()).await.unwrap()
+            probe(&worker, &mut paths, "https://one.example".into())
+                .await
+                .unwrap()
         );
         assert_ne!(
             first,
-            probe(&worker, "https://two.example".into()).await.unwrap()
+            probe(&worker, &mut paths, "https://two.example".into())
+                .await
+                .unwrap()
         );
         std::fs::write(&path, b"a changed encrypted snapshot").unwrap();
         assert_ne!(
             first,
-            probe(&worker, "https://one.example".into()).await.unwrap()
+            probe(&worker, &mut paths, "https://one.example".into())
+                .await
+                .unwrap()
         );
-        let changed = probe(&worker, "https://one.example".into()).await.unwrap();
+        let changed = probe(&worker, &mut paths, "https://one.example".into())
+            .await
+            .unwrap();
         save_binding(
             &path,
             &Binding {
@@ -541,13 +587,76 @@ mod tests {
         .unwrap();
         assert_ne!(
             changed,
-            probe(&worker, "https://one.example".into()).await.unwrap()
+            probe(&worker, &mut paths, "https://one.example".into())
+                .await
+                .unwrap()
         );
         worker
             .with_session(|session| *session = VaultSession::Locked)
             .await
             .unwrap();
-        assert!(probe(&worker, "https://one.example".into()).await.is_err());
+        assert!(
+            probe(&worker, &mut paths, "https://one.example".into())
+                .await
+                .is_err()
+        );
+        // A known session's path is not asked of the worker again: the
+        // worker here is locked and would refuse.
+        let cached = PathBuf::from("/cached/vault.enc");
+        paths.0 = Some(("known".into(), cached.clone()));
+        assert_eq!(paths.get(&worker, "known").await.unwrap(), cached);
+        assert!(paths.get(&worker, "other").await.is_err());
+    }
+
+    #[test]
+    fn a_sync_advances_the_baseline_only_to_what_it_processed() {
+        let before = Probe {
+            session: "session".into(),
+            revision: 4,
+            path: "/vault.enc".into(),
+            binding: None,
+            configured_server: "https://one.example".into(),
+            file: FileStamp::of(std::path::Path::new("Cargo.toml")).unwrap(),
+        };
+        let binding = Binding {
+            server_url: "https://one.example".into(),
+            vault_id: "b".repeat(32),
+            version: Some("c".repeat(32)),
+            digest: Some("d".repeat(64)),
+            enabled: true,
+        };
+        let synced = |local| engine::Synced {
+            message: String::new(),
+            binding: binding.clone(),
+            local,
+        };
+        // An upload keeps the local file: only the checkpoint moves.
+        let uploaded = before
+            .clone()
+            .after(&synced(engine::Local::Unchanged))
+            .unwrap();
+        assert_eq!(uploaded.binding.as_ref(), Some(&binding));
+        assert_eq!((uploaded.revision, uploaded.file), (4, before.file));
+        // A download moves the baseline to the replaced file and revision.
+        let file = FileStamp::of(std::path::Path::new("Cargo.lock")).unwrap();
+        let downloaded = before
+            .clone()
+            .after(&synced(engine::Local::Replaced {
+                revision: 9,
+                file: Some(file),
+            }))
+            .unwrap();
+        assert_eq!((downloaded.revision, downloaded.file), (9, file));
+        assert_eq!(downloaded.session, before.session);
+        // An uninspectable replacement leaves no baseline: check again.
+        assert!(
+            before
+                .after(&synced(engine::Local::Replaced {
+                    revision: 9,
+                    file: None
+                }))
+                .is_none()
+        );
     }
 }
 
@@ -560,7 +669,7 @@ mod event_tests {
         let start = std::time::Instant::now();
         let mut retry = Retry::default();
         assert_eq!(retry.delay(), REMOTE_RECHECK);
-        let transient = Err(engine::SyncError::from("Sync request timed out"));
+        let transient = Err::<(), _>(engine::SyncError::from("Sync request timed out"));
         let mut previous = retry.delay();
         for _ in 0..12 {
             retry.record(&transient, start);
@@ -574,7 +683,7 @@ mod event_tests {
             local: "b".repeat(64),
         };
         retry.record(
-            &Err(engine::SyncError {
+            &Err::<(), _>(engine::SyncError {
                 message: "conflict".into(),
                 stuck: Some(stuck.clone()),
             }),
@@ -586,7 +695,7 @@ mod event_tests {
         assert!(retry.stuck(start + STUCK_FULL_RETRY).is_none());
         retry.record(&transient, start);
         assert!(retry.stuck(start).is_none());
-        retry.record(&Ok("Vault is up to date".into()), start);
+        retry.record(&Ok::<_, engine::SyncError>(()), start);
         assert_eq!(retry.delay(), REMOTE_RECHECK);
         assert!(retry.stuck.is_none());
     }

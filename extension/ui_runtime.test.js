@@ -48,6 +48,7 @@ function environment(ids, responses, search = "") {
         addEventListener(type, listener) { documentListeners.set(type, listener); }
     };
     let runtimeListener;
+    const windowListeners = new Map();
     const context = {
         document,
         location: { search },
@@ -58,7 +59,10 @@ function environment(ids, responses, search = "") {
         setTimeout,
         clearTimeout,
         console,
-        window: { close() { context.closed = true; } },
+        window: {
+            close() { context.closed = true; },
+            addEventListener(type, listener) { windowListeners.set(type, listener); },
+        },
         chrome: {
             runtime: {
                 onMessage: { addListener(listener) { runtimeListener = listener; } },
@@ -82,7 +86,7 @@ function environment(ids, responses, search = "") {
         } } }
     };
     return {
-        context, elements, messages, stored, documentListeners, runtimeListener: () => runtimeListener,
+        context, elements, messages, stored, documentListeners, windowListeners, runtimeListener: () => runtimeListener,
         advance(ms = 1000) { clock.now += ms; }
     };
 }
@@ -772,7 +776,6 @@ test("popup clears an unsaved login on lock, marks stale searches, and reconnect
     // A lost worker connection offers Reconnect, which recovers once status answers.
     const broken = await popupEnvironment({ getStatus: { success: false, error: "worker gone" } });
     assert.equal(broken.elements.reconnectBtn.hidden, false);
-    broken.context.document.visibilityState = "visible";
     Object.assign(broken.context.chrome.runtime, {
         sendMessage(message, callback) {
             broken.messages.push(message);
@@ -783,6 +786,23 @@ test("popup clears an unsaved login on lock, marks stale searches, and reconnect
     await settle();
     assert.equal(broken.elements.reconnectBtn.hidden, true);
     assert.match(broken.elements.output.innerText, /Reconnected/);
+
+    // The worker lease announces its own reconnection; the popup then asks for
+    // status once instead of retrying on a timer.
+    const restarted = await popupEnvironment({ getStatus: { success: false, error: "worker gone" } });
+    assert.equal(restarted.elements.statusText.innerText, "Reconnecting…");
+    const asked = restarted.messages.filter(message => message.action === "getStatus").length;
+    Object.assign(restarted.context.chrome.runtime, {
+        sendMessage(message, callback) {
+            restarted.messages.push(message);
+            callback({ native: true, running: true, locked: true });
+        },
+    });
+    restarted.windowListeners.get("pm-worker-connected")();
+    await settle();
+    assert.equal(restarted.messages.filter(message => message.action === "getStatus").length, asked + 1);
+    assert.equal(restarted.elements.statusText.innerText, "Locked");
+    assert.equal(restarted.elements.reconnectBtn.hidden, true);
 });
 
 test("popup explains insecure pages and guides setup when disconnected", async () => {

@@ -264,6 +264,7 @@ impl Flow {
 
     fn item_names(&self) -> Vec<String> {
         self.app
+            .vault
             .items
             .iter()
             .map(|item| item.name.clone())
@@ -285,7 +286,7 @@ fn create_vault(flow: &mut Flow) {
 }
 
 fn add_login(flow: &mut Flow, name: &str, username: &str, password: &str) {
-    flow.click(if flow.app.items.is_empty() {
+    flow.click(if flow.app.vault.items.is_empty() {
         "Add your first item"
     } else {
         "Add item"
@@ -330,7 +331,7 @@ fn create_a_vault_add_items_and_find_them() {
         // An opened item keeps its password hidden until revealed.
         flow.click("Maple Mail");
         assert_eq!(
-            flow.app.item.as_ref().map(|item| item.name.as_str()),
+            flow.app.vault.item.as_ref().map(|item| item.name.as_str()),
             Some("Maple Mail")
         );
         assert!(!flow.shows("synthetic-mail-1"));
@@ -352,7 +353,10 @@ fn edit_lock_and_unlock_keep_the_change() {
 
         flow.click("Lock vault");
         assert!(flow.app.connection.session.is_none(), "{}", flow.app.notice);
-        assert!(flow.app.items.is_empty(), "locking clears the item list");
+        assert!(
+            flow.app.vault.items.is_empty(),
+            "locking clears the item list"
+        );
 
         flow.type_master("not the master password");
         flow.click("Unlock vault");
@@ -366,6 +370,7 @@ fn edit_lock_and_unlock_keep_the_change() {
         flow.click("Maple Mail");
         assert_eq!(
             flow.app
+                .vault
                 .item
                 .as_ref()
                 .and_then(|item| item.username.as_deref()),
@@ -395,7 +400,7 @@ fn an_edit_that_races_another_client_is_kept_for_review() {
         || {
             use password_manager::types::{EntryChanges, EntryUpdate, Target, TypedUpdate};
             let mut flow = vault_with_mail();
-            let id = flow.app.item.as_ref().unwrap().id;
+            let id = flow.app.vault.item.as_ref().unwrap().id;
             flow.click("Edit item");
             flow.send(Message::Username("bob@example.test".into()));
 
@@ -419,7 +424,12 @@ fn an_edit_that_races_another_client_is_kept_for_review() {
             flow.click("Review latest version");
             flow.click("Reapply my edits to this version");
             flow.click("Save item");
-            let item = flow.app.item.as_ref().expect("the saved item stays open");
+            let item = flow
+                .app
+                .vault
+                .item
+                .as_ref()
+                .expect("the saved item stays open");
             assert_eq!(
                 item.username.as_deref(),
                 Some("bob@example.test"),

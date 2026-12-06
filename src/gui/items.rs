@@ -6,34 +6,39 @@ impl App {
     pub(super) fn update_items(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::FilterKind(kind) => {
-                self.ui.kind = kind;
-                self.ui.item_page = 0;
+                self.vault.kind = kind;
+                self.vault.item_page = 0;
             }
             Message::FilterTag(tag) => {
-                self.ui.tag = tag;
-                self.ui.item_page = 0;
+                self.vault.tag = tag;
+                self.vault.item_page = 0;
             }
             Message::FilterFavorites(value) => {
-                self.ui.favorites_only = value;
-                self.ui.item_page = 0;
+                self.vault.favorites_only = value;
+                self.vault.item_page = 0;
             }
             Message::ToggleSelecting => {
-                self.ui.selecting = !self.ui.selecting;
-                self.ui.selected.clear();
-                self.ui.bulk_confirm = false;
+                self.vault.selection = match self.vault.selection {
+                    Some(_) => None,
+                    None => Some(Selection::default()),
+                };
             }
-            Message::SelectItem(id) if self.ui.selecting => {
-                if !self.ui.selected.remove(&id) {
-                    self.ui.selected.insert(id);
+            Message::SelectItem(id) => {
+                if let Some(selection) = self.vault.selection.as_mut() {
+                    if !selection.ids.remove(&id) {
+                        selection.ids.insert(id);
+                    }
+                    if selection.confirming_trash() {
+                        selection.phase = SelectionPhase::Choosing;
+                    }
                 }
-                self.ui.bulk_confirm = false;
             }
-            Message::SelectAllShown if self.ui.selecting => {
+            Message::SelectAllShown if self.vault.selection.is_some() => {
                 // The same rows the list shows, including its reverse (Z–A) order.
                 let shown: Vec<usize> = {
                     let matching = self.matching_items();
                     let count = matching.len();
-                    let window = presentation::Page::items(self.ui.item_page, count);
+                    let window = presentation::Page::items(self.vault.item_page, count);
                     window
                         .range
                         .map(|offset| {
@@ -42,70 +47,103 @@ impl App {
                             } else {
                                 offset
                             };
-                            self.items[matching[index]].id
+                            self.vault.items[matching[index]].id
                         })
                         .collect()
                 };
-                self.ui.selected.extend(shown);
+                if let Some(selection) = self.vault.selection.as_mut() {
+                    selection.ids.extend(shown);
+                }
             }
-            Message::BulkTag(tag) => self.ui.bulk_tag = tag,
-            Message::BulkStart(op) if self.writes_allowed() && !self.ui.selected.is_empty() => {
-                if op == BulkOp::Trash && !self.ui.bulk_confirm {
-                    self.ui.bulk_confirm = true;
+            Message::BulkTag(tag) => {
+                if let Some(selection) = self.vault.selection.as_mut() {
+                    selection.tag = tag;
+                }
+            }
+            Message::BulkStart(op)
+                if self.writes_allowed()
+                    && self
+                        .vault
+                        .selection
+                        .as_ref()
+                        .is_some_and(|selection| !selection.ids.is_empty()) =>
+            {
+                if let Some(selection) = self.vault.selection.as_mut()
+                    && op == BulkOp::Trash
+                    && !selection.confirming_trash()
+                {
+                    selection.phase = SelectionPhase::ConfirmTrash;
                     return iced::widget::operation::focus("bulk-confirm");
                 }
                 return self.start_bulk(op);
             }
-            Message::BulkConfirm if self.ui.bulk_confirm => {
-                self.ui.bulk_confirm = false;
+            Message::BulkConfirm
+                if self
+                    .vault
+                    .selection
+                    .as_ref()
+                    .is_some_and(Selection::confirming_trash) =>
+            {
                 return self.start_bulk(BulkOp::Trash);
             }
-            Message::BulkCancel => self.ui.bulk_confirm = false,
+            Message::BulkCancel => {
+                if let Some(selection) = self.vault.selection.as_mut()
+                    && selection.confirming_trash()
+                {
+                    selection.phase = SelectionPhase::Choosing;
+                }
+            }
             Message::ClearFilters => {
-                self.query.clear();
-                self.ui.kind = None;
-                self.ui.tag = None;
-                self.ui.favorites_only = false;
-                self.ui.item_page = 0;
+                self.vault.query.clear();
+                self.vault.kind = None;
+                self.vault.tag = None;
+                self.vault.favorites_only = false;
+                self.vault.item_page = 0;
             }
             Message::SelectAdjacent(next)
                 if self.tab == Tab::Vault
-                    && self.editor.is_none()
+                    && self.vault.editor.is_none()
                     && self.connection.session.is_some() =>
             {
                 if let Some(id) = self.adjacent_item(next) {
                     return self.navigate(Navigate::Select(id));
                 }
             }
-            Message::AddAttachment if self.writes_allowed() && self.editor.is_none() => {
-                if let Some(item) = &self.item {
+            Message::AddAttachment if self.writes_allowed() && self.vault.editor.is_none() => {
+                if let Some(item) = &self.vault.item {
                     let id = item.id;
-                    self.serial += 1;
-                    self.request_state = RequestState::Busy;
-                    return file_picker::pick_attachment(self.serial, id, None);
+                    let serial = self.begin_local(Job::PickAttachment { id, save: None });
+                    return file_picker::pick_attachment(serial, id, None);
                 }
             }
-            Message::SaveAttachment(index) if self.editor.is_none() => {
-                if let Some(item) = &self.item
+            Message::SaveAttachment(index) if self.vault.editor.is_none() => {
+                if let Some(item) = &self.vault.item
                     && let Some(attachment) = item.attachments.get(index)
                 {
                     let (id, name) = (item.id, attachment.name.clone());
-                    self.serial += 1;
-                    self.request_state = RequestState::Busy;
-                    return file_picker::pick_attachment(self.serial, id, Some((index, name)));
+                    let serial = self.begin_local(Job::PickAttachment {
+                        id,
+                        save: Some(index),
+                    });
+                    return file_picker::pick_attachment(serial, id, Some((index, name)));
                 }
             }
             Message::RemoveAttachment(index) if self.writes_allowed() => {
-                self.remove_attachment = self
-                    .item
-                    .as_ref()
-                    .and_then(|item| item.attachments.get(index))
-                    .map(|a| a.name.clone());
+                self.vault.remove_attachment = self.vault.item.as_ref().and_then(|item| {
+                    item.attachments.get(index).map(|a| AttachmentRemoval {
+                        id: item.id,
+                        revision: item.revision,
+                        name: a.name.clone(),
+                    })
+                });
             }
-            Message::CancelRemoveAttachment => self.remove_attachment = None,
+            Message::CancelRemoveAttachment => self.vault.remove_attachment = None,
             Message::ConfirmRemoveAttachment if self.writes_allowed() => {
-                if let (Some(name), Some(item)) = (self.remove_attachment.take(), &self.item) {
-                    let (id, revision) = (item.id, item.revision);
+                if let (Some(removal), Some(item)) =
+                    (self.vault.remove_attachment.take(), &self.vault.item)
+                    && removal.shown_on(item, &removal.name)
+                {
+                    let AttachmentRemoval { id, revision, name } = removal;
                     return self.request(
                         Job::Attachment(id),
                         ServerCommand::Attachment(AttachmentCommand::Remove {
@@ -116,8 +154,8 @@ impl App {
                     );
                 }
             }
-            Message::ToggleFavorite if self.writes_allowed() && self.editor.is_none() => {
-                if let Some(item) = &self.item {
+            Message::ToggleFavorite if self.writes_allowed() && self.vault.editor.is_none() => {
+                if let Some(item) = &self.vault.item {
                     let mut change = TypedUpdate::from(EntryUpdate {
                         target: Target::Id(item.id),
                         update: EntryChanges::default(),
@@ -133,16 +171,16 @@ impl App {
                 }
             }
             Message::ItemPage(page) => {
-                self.ui.item_page = page;
+                self.vault.item_page = page;
             }
             Message::SortItems(reverse) => {
                 self.ui.reverse_items = reverse;
-                self.ui.item_page = 0;
+                self.vault.item_page = 0;
             }
 
             Message::Search(query) => {
-                self.query = query;
-                self.ui.item_page = 0;
+                self.vault.query = query;
+                self.vault.item_page = 0;
             }
             Message::Navigate(destination) if self.connection.session.is_some() => {
                 if matches!(destination, Navigate::New) && !self.writes_allowed() {
@@ -151,8 +189,8 @@ impl App {
                 self.tab = Tab::Vault;
                 return self.navigate(destination);
             }
-            Message::UndoDelete if self.writes_allowed() && self.editor.is_none() => {
-                if let Some((id, session)) = self.ui.undo_trash.take()
+            Message::UndoDelete if self.writes_allowed() && self.vault.editor.is_none() => {
+                if let Some((id, session)) = self.vault.undo_trash.take()
                     && self.connection.session.as_ref() == Some(&session)
                 {
                     return self.request(
@@ -165,14 +203,15 @@ impl App {
             Message::CopyUsername
                 if self.writes_allowed()
                     && self.connection.session.is_some()
-                    && self.editor.is_none() =>
+                    && self.vault.editor.is_none() =>
             {
                 return self.reload_then(Then::FetchUsername);
             }
             Message::OpenWebsite(index)
-                if self.connection.session.is_some() && self.editor.is_none() =>
+                if self.connection.session.is_some() && self.vault.editor.is_none() =>
             {
                 if let Some(url) = self
+                    .vault
                     .item
                     .as_ref()
                     .and_then(|item| item.urls.get(index))
@@ -193,6 +232,7 @@ impl App {
             },
             Message::HideField(target) => {
                 if let Some(field) = self
+                    .vault
                     .item
                     .as_mut()
                     .filter(|item| item.id == target.id && item.revision == target.revision)
@@ -201,23 +241,23 @@ impl App {
                 {
                     field.value = None;
                 }
-                if self.item.as_ref().is_some_and(|item| {
+                if self.vault.item.as_ref().is_some_and(|item| {
                     item.password.is_none()
                         && item
                             .fields
                             .iter()
                             .all(|field| !field.secret || field.value.is_none())
                 }) {
-                    self.reveal_until = None;
+                    self.vault.reveal_until = None;
                 }
             }
             Message::CopyField(target) if self.writes_allowed() => {
                 return self.reload_then(Then::CopyField(target));
             }
             Message::Reveal => {
-                if self.reveal_until.is_some() {
+                if self.vault.reveal_until.is_some() {
                     self.hide_secrets();
-                } else if let Some(item) = &self.item {
+                } else if let Some(item) = &self.vault.item {
                     return self.request(
                         Job::Reveal,
                         ServerCommand::ManagementItem {
@@ -232,7 +272,7 @@ impl App {
                 return self.reload_then(Then::CopyItem);
             }
             Message::Delete => {
-                self.delete_confirm = true;
+                self.vault.delete_confirm = true;
                 return Task::batch([
                     iced::widget::operation::snap_to(
                         "account-details",
@@ -241,9 +281,9 @@ impl App {
                     iced::widget::operation::focus("cancel-delete"),
                 ]);
             }
-            Message::CancelDelete => self.delete_confirm = false,
+            Message::CancelDelete => self.vault.delete_confirm = false,
             Message::ConfirmDelete if self.writes_allowed() => {
-                if let Some(item) = &self.item {
+                if let Some(item) = &self.vault.item {
                     return self.request(
                         Job::Delete,
                         ServerCommand::Delete(Target::Id(item.id)),
@@ -251,8 +291,8 @@ impl App {
                     );
                 }
             }
-            Message::ReviewConflict if self.editor.conflicted() => {
-                if let Some(id) = self.editor.as_ref().and_then(|draft| draft.id) {
+            Message::ReviewConflict if self.vault.editor.conflicted() => {
+                if let Some(id) = self.vault.editor.as_ref().and_then(|draft| draft.id) {
                     return self.request(
                         Job::ConflictReview,
                         ServerCommand::ManagementItem { id, reveal: false },
@@ -260,11 +300,11 @@ impl App {
                     );
                 }
             }
-            Message::ReapplyConflict if self.editor.conflicted() => {
-                if let Some(original) = &self.item
-                    && let Some(latest) = self.editor.reapply(original)
+            Message::ReapplyConflict if self.vault.editor.conflicted() => {
+                if let Some(original) = &self.vault.item
+                    && let Some(latest) = self.vault.editor.reapply(original)
                 {
-                    self.item = Some(latest);
+                    self.vault.item = Some(latest);
                     self.notice = "Your edits are reapplied to the reviewed version. Review the \
                                    draft, then Save item."
                         .into();
@@ -283,10 +323,11 @@ impl App {
         payload: ResponsePayload,
         incremental: bool,
         changed_id: Option<usize>,
+        saved: Option<presentation::SavedItem>,
     ) -> Task<Message> {
         match (job, payload) {
             (Job::UsernameValue, ResponsePayload::Item(item)) => {
-                if self.item.as_ref().is_some_and(|current| {
+                if self.vault.item.as_ref().is_some_and(|current| {
                     current.id == item.id && current.revision == item.revision
                 }) && let Some(username) = item.username.filter(|value| !value.is_empty())
                 {
@@ -300,14 +341,14 @@ impl App {
                 }
             }
             (Job::ConflictReview, ResponsePayload::Item(mut item)) => {
-                if self.editor.as_ref().and_then(|draft| draft.id) == Some(item.id) {
+                if self.vault.editor.as_ref().and_then(|draft| draft.id) == Some(item.id) {
                     item.password = None;
                     for field in &mut item.fields {
                         if field.secret {
                             field.value = None;
                         }
                     }
-                    self.editor.review(item);
+                    self.vault.editor.review(item);
                 }
             }
             (Job::List, ResponsePayload::ItemPage(page)) => {
@@ -315,14 +356,14 @@ impl App {
                 // An item asked for while locked (`pm gui --open`, or the extension's
                 // "Open in desktop app") opens once the unlocked list arrives.
                 if let Some(id) = self.ui.open_after_unlock.take() {
-                    if self.items.iter().any(|item| item.id == id) {
+                    if self.vault.items.iter().any(|item| item.id == id) {
                         return self.navigate(Navigate::Select(id));
                     }
                     self.notice = "That item is not in this vault.".into();
                 }
             }
             (Job::SavedList, ResponsePayload::ItemPage(page)) => {
-                let selected = self.ui.saved_item.take().and_then(|saved| {
+                let selected = saved.and_then(|saved| {
                     let mut matches = page.items.iter().filter(|item| {
                         !saved.previous_ids.contains(&item.id)
                             && item.name == saved.name
@@ -333,22 +374,22 @@ impl App {
                 });
                 self.replace_items(page.items);
                 if let Some(id) = selected {
-                    let item = self.items.iter().find(|item| item.id == id).unwrap();
+                    let item = self.vault.items.iter().find(|item| item.id == id).unwrap();
                     return self.open_item(id, ItemIntent::View, Some(item.revision));
                 }
                 self.notice = "Item saved. Select it from your items to continue.".into();
             }
             (Job::RefreshItem(id, intent), ResponsePayload::ItemPage(page)) => {
                 self.replace_items(page.items);
-                if let Some(item) = self.items.iter().find(|item| item.id == id) {
+                if let Some(item) = self.vault.items.iter().find(|item| item.id == id) {
                     return self.open_item(id, intent, Some(item.revision));
                 }
                 self.workspace.hide_secrets();
                 self.notice = "This item is no longer available. Refresh the vault.".into();
             }
             (Job::OpenItem(id, ItemIntent::Edit), ResponsePayload::Item(item)) if item.id == id => {
-                self.editor = Editor::new(Draft::from_item(&item));
-                self.item = Some(item);
+                self.vault.editor = Editor::new(Draft::from_item(&item));
+                self.vault.item = Some(item);
                 return iced::widget::operation::snap_to_end("credential-editor");
             }
             (Job::Item | Job::OpenItem(_, ItemIntent::View), ResponsePayload::Item(item)) => {
@@ -368,8 +409,8 @@ impl App {
                 let live_code = item.otp_mode == Some(password_manager::types::OtpMode::Totp)
                     && !item.has_duo
                     && self.writes_allowed()
-                    && self.workspace.otp.watch.is_none();
-                self.item = Some(item);
+                    && self.workspace.watch.otp_target().is_none();
+                self.vault.item = Some(item);
                 if live_code {
                     return self.update(Message::Workflow(workflows::Event::Toggle(
                         workflows::Toggle::WatchOtp,
@@ -380,6 +421,7 @@ impl App {
             }
             (Job::Field(target), ResponsePayload::Secret(value)) => {
                 if let Some(field) = self
+                    .vault
                     .item
                     .as_mut()
                     .filter(|item| item.id == target.id && item.revision == target.revision)
@@ -387,17 +429,17 @@ impl App {
                     && field.secret
                 {
                     field.value = Some(value);
-                    self.reveal_until = Some(Instant::now() + Duration::from_secs(15));
+                    self.vault.reveal_until = Some(Instant::now() + Duration::from_secs(15));
                     self.notice.clear();
                 }
             }
-            (Job::FieldCopy, ResponsePayload::Message(message)) => self.notice = message,
+            (Job::FieldCopy, ResponsePayload::Message(message)) => self.notice = message.into(),
             (Job::Reveal, ResponsePayload::Item(item)) => {
-                self.item = Some(item);
-                self.reveal_until = Some(Instant::now() + Duration::from_secs(15));
+                self.vault.item = Some(item);
+                self.vault.reveal_until = Some(Instant::now() + Duration::from_secs(15));
             }
             (Job::Attachment(id), ResponsePayload::Message(message)) => {
-                self.notice = message;
+                self.notice = message.into();
                 return self.refresh_item(id, ItemIntent::View, incremental);
             }
             (Job::Attachment(id), _) => {
@@ -407,52 +449,46 @@ impl App {
                 return self.refresh_item(id, ItemIntent::View, incremental);
             }
             (Job::Bulk, _) => {
-                if let Some(bulk) = self.ui.bulk.as_mut() {
+                if let Some(bulk) = self.vault.selection.as_mut().and_then(Selection::bulk_mut) {
                     bulk.reload |= !incremental;
                 }
                 return self.next_bulk();
             }
             (Job::SaveEditor, _) => {
-                if let Some(id) = self.editor.as_ref().and_then(|draft| draft.id) {
+                if let Some(id) = self.vault.editor.as_ref().and_then(|draft| draft.id) {
                     self.notice = "Item saved. You can configure its authenticators below.".into();
                     return self.refresh_item(id, ItemIntent::Edit, incremental);
                 }
             }
             (Job::Save, _) => {
                 self.ui.editor_show_secret = false;
-                let id = self.editor.as_ref().and_then(|draft| draft.id);
-                self.ui.saved_item = self.editor.as_ref().filter(|_| id.is_none()).map(|draft| {
-                    presentation::SavedItem {
+                let id = self.vault.editor.as_ref().and_then(|draft| draft.id);
+                let saved = self
+                    .vault
+                    .editor
+                    .as_ref()
+                    .filter(|_| id.is_none())
+                    .map(|draft| presentation::SavedItem {
                         name: draft.name.clone(),
                         kind: draft.kind,
-                        previous_ids: self.items.iter().map(|item| item.id).collect(),
-                    }
-                });
+                        previous_ids: self.vault.items.iter().map(|item| item.id).collect(),
+                    });
                 self.workspace.prepared = None;
                 self.workspace.clear_inputs();
-                self.editor = Editor::Closed;
-                self.item = None;
-                self.delete_confirm = false;
-                self.remove_attachment = None;
+                self.vault.close_item();
                 self.notice = "Item saved.".into();
-                if incremental {
-                    self.ui.saved_item = None;
-                }
                 if let Some(id) = id.or(incremental.then_some(changed_id).flatten()) {
                     return self.refresh_item(id, ItemIntent::View, incremental);
                 }
-                return self.load_items_for(Job::SavedList);
+                return self.load_saved_list(saved);
             }
             (Job::Delete, _) => {
-                if let (Some(item), Some(session)) = (&self.item, &self.connection.session) {
-                    self.ui.undo_trash = Some((item.id, session.clone()));
+                if let (Some(item), Some(session)) = (&self.vault.item, &self.connection.session) {
+                    self.vault.undo_trash = Some((item.id, session.clone()));
                 }
                 self.workspace.prepared = None;
                 self.workspace.clear_inputs();
-                self.editor = Editor::Closed;
-                self.item = None;
-                self.delete_confirm = false;
-                self.remove_attachment = None;
+                self.vault.close_item();
                 self.notice = "Item moved to encrypted trash. You can restore it from Tools → \
                                Deleted items."
                     .into();
@@ -463,14 +499,15 @@ impl App {
                 };
             }
             (Job::Copy, _) => {
-                let label = self.item.as_ref().map_or_else(
+                let label = self.vault.item.as_ref().map_or_else(
                     || "Password".to_owned(),
                     |item| model::secret_label(item.kind),
                 );
                 self.notice = format!(
                     "{label} copied. The clipboard clears in {} seconds.",
                     self.conf.clipboard.timeout
-                );
+                )
+                .into();
             }
             _ => {
                 self.notice =
@@ -494,10 +531,10 @@ impl App {
                     p
                 }
             };
-            let current = self.item.as_ref().and_then(|item| {
+            let current = self.vault.item.as_ref().and_then(|item| {
                 matching
                     .iter()
-                    .position(|&index| self.items[index].id == item.id)
+                    .position(|&index| self.vault.items[index].id == item.id)
                     .map(flip)
             });
             let position = match (current, next) {
@@ -509,24 +546,28 @@ impl App {
             if current == Some(position) {
                 return None;
             }
-            let id = (position < len).then(|| self.items[matching[flip(position)]].id);
+            let id = (position < len).then(|| self.vault.items[matching[flip(position)]].id);
             (position, id)
         };
-        self.ui.item_page = position / presentation::ITEM_PAGE_SIZE;
+        self.vault.item_page = position / presentation::ITEM_PAGE_SIZE;
         id
     }
 
     /// Queue the selected items for one bulk change, in list order.
     fn start_bulk(&mut self, op: BulkOp) -> Task<Message> {
+        let Some(selection) = self.vault.selection.as_mut() else {
+            return Task::none();
+        };
         let queue: std::collections::VecDeque<(usize, u64)> = self
+            .vault
             .items
             .iter()
-            .filter(|item| self.ui.selected.contains(&item.id))
+            .filter(|item| selection.ids.contains(&item.id))
             .map(|item| (item.id, item.revision))
             .collect();
         let op = match op {
             BulkOp::Tag(_) => {
-                let tag = self.ui.bulk_tag.trim().to_owned();
+                let tag = selection.tag.trim().to_owned();
                 if tag.is_empty() {
                     self.report_error("Type a tag to add, then choose Add tag.");
                     return Task::none();
@@ -535,7 +576,7 @@ impl App {
             }
             op => op,
         };
-        self.ui.bulk = Some(Bulk {
+        selection.phase = SelectionPhase::Running(Bulk {
             op,
             total: queue.len(),
             queue,
@@ -544,28 +585,46 @@ impl App {
         self.next_bulk()
     }
 
+    /// A bulk step failed: keep the chosen items, say how far the run got,
+    /// and reload the list so it shows what changed.
+    pub(super) fn stop_bulk(&mut self, error: &str) -> Option<Task<Message>> {
+        let bulk = self.vault.selection.as_mut()?.stop()?;
+        let done = bulk.total - bulk.queue.len() - 1;
+        self.report_error(format!(
+            "Stopped after {done} of {} items: {error}",
+            bulk.total
+        ));
+        Some(self.load_items())
+    }
+
     /// Send the next bulk change, or report the finished batch.
     fn next_bulk(&mut self) -> Task<Message> {
-        let Some(bulk) = self.ui.bulk.as_mut() else {
+        let Some(bulk) = self.vault.selection.as_mut().and_then(Selection::bulk_mut) else {
             return Task::none();
         };
         let Some((id, revision)) = bulk.queue.pop_front() else {
-            let bulk = self.ui.bulk.take().expect("checked above");
+            // Done: leave selection mode.
+            let bulk = self
+                .vault
+                .selection
+                .take()
+                .and_then(|mut selection| selection.stop())
+                .expect("checked above");
             let items = if bulk.total == 1 { "item" } else { "items" };
             self.notice = match bulk.op {
-                BulkOp::Favorite(true) => format!("Added {} {items} to favorites.", bulk.total),
-                BulkOp::Favorite(false) => {
-                    format!("Removed {} {items} from favorites.", bulk.total)
+                BulkOp::Favorite(true) => {
+                    format!("Added {} {items} to favorites.", bulk.total).into()
                 }
-                BulkOp::Tag(tag) => format!("Tagged {} {items} “{tag}”.", bulk.total),
+                BulkOp::Favorite(false) => {
+                    format!("Removed {} {items} from favorites.", bulk.total).into()
+                }
+                BulkOp::Tag(tag) => format!("Tagged {} {items} “{tag}”.", bulk.total).into(),
                 BulkOp::Trash => format!(
                     "Moved {} {items} to encrypted trash. Restore them from Tools → Deleted items.",
                     bulk.total
-                ),
+                )
+                .into(),
             };
-            self.ui.selected.clear();
-            self.ui.selecting = false;
-            self.ui.bulk_tag.clear();
             // Each step's delta already updated the list unless one could not.
             return if bulk.reload {
                 self.load_items()
@@ -597,17 +656,24 @@ impl App {
     }
 
     pub(super) fn load_items_for(&mut self, job: Job) -> Task<Message> {
-        self.request(
-            job,
-            ServerCommand::List(SearchFilter {
-                list: ListOptions {
-                    sort: SortField::Name,
-                    ..Default::default()
+        self.request(job, list_command(), None)
+    }
+
+    /// Reload the list after saving a new item; the reply carries the saved
+    /// item's description so exactly that new item can be opened.
+    fn load_saved_list(&mut self, saved: Option<presentation::SavedItem>) -> Task<Message> {
+        let envelope = self.envelope(Job::SavedList, list_command(), None);
+        let client = self.connection.client.clone();
+        self.launch(Job::SavedList, move || {
+            let reply = backend::request(&client, envelope)?;
+            Ok(match saved {
+                Some(saved) => Reply::Saved {
+                    reply: Box::new(reply),
+                    saved,
                 },
-                ..Default::default()
-            }),
-            None,
-        )
+                None => reply,
+            })
+        })
     }
 
     pub(super) fn open_item(
@@ -631,7 +697,7 @@ impl App {
         save: Option<usize>,
         path: String,
     ) -> Task<Message> {
-        let Some(item) = self.item.as_ref().filter(|item| item.id == id) else {
+        let Some(item) = self.vault.item.as_ref().filter(|item| item.id == id) else {
             return Task::none();
         };
         let revision = item.revision;
@@ -667,11 +733,11 @@ impl App {
     ) -> Task<Message> {
         if intent == ItemIntent::Edit {
             self.hide_secrets();
-            self.editor = Editor::Closed;
+            self.vault.editor = Editor::Closed;
             self.workspace.prepared = None;
             self.workspace.clear_inputs();
         }
-        self.item = None;
+        self.vault.item = None;
         if incremental {
             self.open_item(id, intent, None)
         } else {
@@ -680,24 +746,21 @@ impl App {
     }
 
     pub(super) fn navigate(&mut self, destination: Navigate) -> Task<Message> {
-        if self.editor.as_ref().is_some_and(|draft| draft.dirty) {
-            self.editor.defer(destination);
+        if self.vault.editor.as_ref().is_some_and(|draft| draft.dirty) {
+            self.vault.editor.defer(destination);
             return iced::widget::operation::focus("keep-editing");
         }
         self.hide_secrets();
         self.cancel_passive_read();
         self.notice.clear();
-        self.ui.undo_trash = None;
-        self.delete_confirm = false;
-        self.remove_attachment = None;
+        self.vault.undo_trash = None;
         self.workspace.prepared = None;
         self.workspace.clear_inputs();
-        self.editor = Editor::Closed;
-
-        self.item = None;
+        self.vault.close_item();
         match destination {
             Navigate::Select(id) => {
                 let revision = self
+                    .vault
                     .items
                     .iter()
                     .find(|item| item.id == id)
@@ -711,17 +774,27 @@ impl App {
             Navigate::New => {
                 self.ui.editor_advanced = false;
                 self.ui.editor_authenticators = false;
-                self.editor = Editor::new(Draft::default());
+                self.vault.editor = Editor::new(Draft::default());
                 iced::widget::operation::focus("item-name")
             }
             Navigate::Close => Task::none(),
             Navigate::Refresh => self.load_items(),
             Navigate::Connect(port) => {
                 self.reset_connection(port);
-                self.notice = format!("Connecting to port {port}…");
+                self.notice = format!("Connecting to port {port}…").into();
                 let client = self.connection.client.clone();
                 self.launch(Job::Attach, move || backend::attach(&client))
             }
         }
     }
+}
+
+fn list_command() -> ServerCommand {
+    ServerCommand::List(SearchFilter {
+        list: ListOptions {
+            sort: SortField::Name,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
 }

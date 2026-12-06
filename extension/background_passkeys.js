@@ -4,29 +4,53 @@
 // vault checks the relying party against it again. Requests this vault cannot
 // serve are returned to the browser's own WebAuthn.
 const { lockedError } = require("./native_protocol.js");
+const vaultStatus = require("./background_state.js");
+// A request's phases: "prechecking" (looking up choices and status, no window
+// yet), "ready" (the window shows it), "confirming" (asking the desktop app and
+// the vault), then it ends and leaves the registry. It is registered before any
+// native I/O, so cancelling the page's request or invalidating (lock,
+// disconnect) during a lookup ends it, and nothing opens afterwards. Its expiry
+// runs from registration too: a lookup that outlasts it ends the request as
+// timed out and frees the tab.
 const PasswordManagerBackgroundPasskeys = {
-    create({ chrome, security, nativeRequest, crypto, setTimeout, lifetimeMs = 180_000 }) {
+    create({
+        chrome,
+        security,
+        nativeRequest,
+        // The worker's status record (background_status.js current()): pushed
+        // status while it is live, else a fresh answer.
+        currentStatus,
+        crypto,
+        setTimeout,
+        clearTimeout,
+        lifetimeMs = 180_000,
+    }) {
+        const FALLBACK = Object.freeze({ fallback: true });
+        const ENDINGS = {
+            expired: { error: "NotAllowedError", message: "The passkey request timed out." },
+            closed: { error: "NotAllowedError" },
+            invalidated: { error: "NotAllowedError" },
+        };
         const decisions = require("./background_windows.js").create({
             chrome,
             security,
             page: "passkey_prompt.html",
             setTimeout,
+            clearTimeout,
             unavailable: "Could not open passkey prompt",
+            onEnd: (record, outcome, token) => {
+                if (byTab.get(record.tabId) === token) byTab.delete(record.tabId);
+                record.phase = "finished";
+                record.resolve(typeof outcome === "string" ? ENDINGS[outcome] : outcome);
+            },
         });
-        const pending = new Map();
-        const FALLBACK = Object.freeze({ fallback: true });
+        // One request per tab: tab ID -> token.
+        const byTab = new Map();
 
         const promptSender = decisions.owns;
 
         function finish(token, result) {
-            const record = pending.get(token);
-            if (!record) return;
-            pending.delete(token);
-            if (Number.isInteger(record.windowId)) {
-                decisions.release(record.windowId);
-                decisions.close(record.windowId);
-            }
-            record.resolve(result);
+            decisions.end(token, result);
         }
 
         // WebAuthn's default is "preferred".
@@ -79,42 +103,12 @@ const PasswordManagerBackgroundPasskeys = {
             }
             if (!supported(message.kind, options)) return FALLBACK;
             // One decision per tab; a second concurrent request is refused.
-            const busy = () => [...pending.values()].some(record => record.tabId === tabId);
-            const refused = { error: "NotAllowedError", message: "Another passkey request is waiting." };
-            if (busy()) return refused;
-            let choices = [];
-            let sessionId = null;
-            let locked = false;
-            // Whether the desktop app can confirm it is you: the vault has a
-            // master password or a passkey PIN on this device.
-            let canConfirm = false;
-            const lookup =
-                message.kind === "get"
-                    ? await nativeRequest("getPasskeys", { domain: origin, passkeyRequest: message.options })
-                    : await nativeRequest("status");
-            if (!lookup.success) {
-                locked = lockedError(lookup.error);
-                if (!locked) return FALLBACK;
-            } else if (message.kind === "get") {
-                choices = lookup.data;
-                sessionId = lookup.sessionId;
-                // Nothing saved for this site: the browser may have one.
-                if (!choices.length) return FALLBACK;
-            } else {
-                locked = lookup.data?.locked === true;
-                sessionId = lookup.sessionId || null;
-                canConfirm = lookup.data?.passkey_verification === true;
-            }
-            if (message.kind === "get" && !locked) {
-                const status = await nativeRequest("status");
-                canConfirm = status.success === true && status.data?.passkey_verification === true;
-            }
-            // Another request may have started during the lookup.
-            if (busy()) return refused;
+            if (byTab.has(tabId)) return { error: "NotAllowedError", message: "Another passkey request is waiting." };
             const token = crypto.randomUUID();
             return new Promise(resolve => {
                 const record = {
                     token,
+                    phase: "prechecking",
                     tabId,
                     documentId: sender.documentId,
                     requestId: message.requestId,
@@ -124,60 +118,120 @@ const PasswordManagerBackgroundPasskeys = {
                     rp: message.kind === "create" ? options.rp.id : options.rpId,
                     verification: requestedVerification(message.kind, options),
                     user: message.kind === "create" ? options.user.name : "",
-                    choices,
-                    sessionId,
-                    locked,
-                    canConfirm,
+                    choices: [],
+                    sessionId: null,
+                    locked: false,
+                    // Whether the desktop app can confirm it is you: the vault has a
+                    // master password or a passkey PIN on this device.
+                    canConfirm: false,
                     resolve,
-                    windowId: null,
-                    expiresAt: Date.now() + lifetimeMs,
                 };
-                pending.set(token, record);
-                decisions
-                    .open(token, record, {
-                        isCurrent: () => pending.get(token) === record,
-                        expiresAt: record.expiresAt,
-                        onExpire: () => finish(token, { error: "NotAllowedError", message: "The passkey request timed out." }),
-                    })
-                    .then(
-                        windowId => {
-                            if (pending.get(token) === record) record.windowId = windowId;
-                        },
-                        () => finish(token, FALLBACK)
-                    );
+                decisions.add(token, record, { expiresAt: Date.now() + lifetimeMs });
+                byTab.set(tabId, token);
+                // A failed lookup or window hands the request back to the browser.
+                prepare(record).catch(() => finish(token, FALLBACK));
             });
+        }
+
+        // Whether the request is still the one registered under its token: every
+        // continuation after native I/O checks this before acting.
+        function live(record) {
+            return decisions.get(record.token) === record;
+        }
+
+        // Look up what the prompt shows, then open it.
+        async function prepare(record) {
+            if (record.kind === "get") {
+                const lookup = await nativeRequest("getPasskeys", {
+                    domain: record.origin,
+                    passkeyRequest: record.options,
+                });
+                if (!live(record)) return;
+                if (!lookup.success) {
+                    if (!lockedError(lookup.error)) return finish(record.token, FALLBACK);
+                    record.locked = true;
+                } else {
+                    // Nothing saved for this site: the browser may have one.
+                    if (!lookup.data.length) return finish(record.token, FALLBACK);
+                    record.choices = lookup.data;
+                    record.sessionId = lookup.sessionId;
+                }
+            }
+            if (record.kind === "create" || !record.locked) {
+                const status = await currentStatus();
+                if (!live(record)) return;
+                if (record.kind === "get") {
+                    record.canConfirm = canConfirm(status);
+                    // The choices came from a session that has since ended: show
+                    // the locked prompt, which looks them up again after an unlock.
+                    if (
+                        vaultStatus.serving(status) &&
+                        (status.locked === true || (status.sessionId && status.sessionId !== record.sessionId))
+                    ) {
+                        record.locked = true;
+                        record.choices = [];
+                        record.sessionId = null;
+                        // Already unlocked again in a new session: look the
+                        // choices up there now, since that unlock was announced
+                        // before the prompt could listen for it.
+                        if (status.locked !== true) {
+                            await refreshLocked(record);
+                            if (!live(record)) return;
+                        }
+                    }
+                } else if (!vaultStatus.serving(status)) {
+                    if (!lockedError(status.error)) return finish(record.token, FALLBACK);
+                    record.locked = true;
+                } else {
+                    record.locked = status.locked === true;
+                    record.sessionId = status.sessionId || null;
+                    record.canConfirm = canConfirm(status);
+                }
+            }
+            record.phase = "ready";
+            // null: the request ended or expired before its window opened. The
+            // registry has already ended it (an expired one as "expired"); ending
+            // it again here is a no-op that keeps the page and tab from waiting.
+            if ((await decisions.show(record.token)) === null) decisions.end(record.token, "expired");
+        }
+
+        function canConfirm(status) {
+            return vaultStatus.serving(status) && status.passkeyVerification === true;
         }
 
         function current(message, sender) {
             if (!promptSender(sender)) throw new Error("Invalid passkey prompt");
-            const record = pending.get(message?.token);
-            if (!record || record.expiresAt <= Date.now()) throw new Error("Passkey request expired");
+            const record = decisions.current(message?.token);
+            if (!record || record.phase === "prechecking") throw new Error("Passkey request expired");
             return record;
         }
 
         // After the vault unlocks elsewhere, a locked request looks up its choices again.
         async function refreshLocked(record) {
             if (!record.locked) return;
-            const lookup =
-                record.kind === "get"
-                    ? await nativeRequest("getPasskeys", { domain: record.origin, passkeyRequest: record.options })
-                    : await nativeRequest("status");
-            if (!lookup.success) return;
             if (record.kind === "get") {
+                const lookup = await nativeRequest("getPasskeys", {
+                    domain: record.origin,
+                    passkeyRequest: record.options,
+                });
+                if (!lookup.success || !live(record)) return;
                 // As on first lookup: with no passkey for this site, the browser's own
                 // passkey options take over instead of an empty prompt.
                 if (!Array.isArray(lookup.data) || !lookup.data.length) {
                     finish(record.token, FALLBACK);
                     return;
                 }
+                const status = await currentStatus();
+                if (!live(record)) return;
                 record.choices = lookup.data;
                 record.sessionId = lookup.sessionId;
-                const status = await nativeRequest("status");
-                record.canConfirm = status.success === true && status.data?.passkey_verification === true;
+                record.canConfirm = canConfirm(status);
                 record.locked = false;
-            } else if (lookup.data?.locked !== true) {
-                record.sessionId = lookup.sessionId || null;
-                record.canConfirm = lookup.data?.passkey_verification === true;
+            } else {
+                const status = await currentStatus();
+                if (!live(record) || !vaultStatus.serving(status) || status.locked) return;
+                record.sessionId = status.sessionId || null;
+                record.canConfirm = canConfirm(status);
                 record.locked = false;
             }
         }
@@ -209,7 +263,7 @@ const PasswordManagerBackgroundPasskeys = {
         // The page that asked must still be showing the same site.
         async function requireDestination(record) {
             const tab = await chrome.tabs.get(record.tabId).catch(() => null);
-            if (pending.get(record.token) !== record || security.urlOrigin(tab?.url) !== record.origin) {
+            if (!live(record) || security.urlOrigin(tab?.url) !== record.origin) {
                 finish(record.token, { error: "NotAllowedError", message: "The page changed." });
                 throw new Error("The page changed; the passkey request was cancelled");
             }
@@ -226,6 +280,7 @@ const PasswordManagerBackgroundPasskeys = {
                 finish(record.token, { error: "NotAllowedError" });
                 return { success: true };
             }
+            if (record.phase !== "ready") throw new Error("This passkey request is already being confirmed.");
             if (record.locked) throw new Error("Unlock the vault in the desktop app, then try again.");
             const wantsProof = record.verification !== "discouraged" && message.selection?.confirmInDesktop === true;
             if (record.verification === "required" && !record.canConfirm) {
@@ -240,6 +295,17 @@ const PasswordManagerBackgroundPasskeys = {
             const choice =
                 record.kind === "get" ? record.choices.find(candidate => candidate.id === message.selection.id) : null;
             if (record.kind === "get" && !choice) throw new Error("Choose one of the listed passkeys");
+            record.phase = "confirming";
+            try {
+                return await confirm(record, choice, wantsProof);
+            } finally {
+                // Still open (not confirmed, or a check failed): it can be tried again.
+                if (record.phase === "confirming") record.phase = "ready";
+            }
+        }
+
+        async function confirm(record, choice, wantsProof) {
+            const ended = { success: false, error: "The passkey request ended." };
             await requireDestination(record);
             let verification = {};
             if (wantsProof) {
@@ -248,7 +314,7 @@ const PasswordManagerBackgroundPasskeys = {
                     domain: record.origin,
                     expectedSession: record.sessionId,
                 });
-                if (pending.get(record.token) !== record) return { success: false, error: "The passkey request ended." };
+                if (!live(record)) return ended;
                 // Not confirmed: the window stays open to try again or cancel.
                 if (!confirmed.success) return { success: false, error: confirmed.error || "Not confirmed" };
                 verification = { verificationToken: confirmed.data };
@@ -272,6 +338,7 @@ const PasswordManagerBackgroundPasskeys = {
                     ...verification,
                 });
             }
+            if (!live(record)) return ended;
             if (!response.success) {
                 const excluded = /CredentialExcluded/.test(response.error || "");
                 finish(record.token, {
@@ -284,31 +351,26 @@ const PasswordManagerBackgroundPasskeys = {
             return { success: true };
         }
 
+        // The page aborted its request, in any phase, including the lookup.
         function cancel(message, sender) {
-            for (const record of pending.values()) {
-                if (
-                    record.tabId === sender?.tab?.id &&
-                    record.documentId === sender?.documentId &&
-                    record.requestId === message?.requestId
-                ) {
-                    finish(record.token, { error: "AbortError" });
-                }
-            }
+            const token = byTab.get(sender?.tab?.id);
+            const record = token === undefined ? null : decisions.get(token);
+            if (record && record.documentId === sender?.documentId && record.requestId === message?.requestId)
+                finish(token, { error: "AbortError" });
             return { success: true };
         }
 
-        function windowRemoved(windowId) {
-            const record = decisions.release(windowId);
-            if (!record) return false;
-            finish(record.token, { error: "NotAllowedError" });
-            return true;
-        }
-
-        function invalidate() {
-            for (const token of [...pending.keys()]) finish(token, { error: "NotAllowedError" });
-        }
-
-        return { request, data, complete, cancel, windowRemoved, invalidate };
+        return {
+            request,
+            data,
+            complete,
+            cancel,
+            windowRemoved: decisions.windowRemoved,
+            // A request still prechecking reads the vault's state after its own
+            // lookups, so a lock seen meanwhile (often by that very status check)
+            // turns it into a locked prompt instead of ending it.
+            invalidate: () => decisions.invalidate(record => record.phase === "prechecking"),
+        };
     },
 };
 

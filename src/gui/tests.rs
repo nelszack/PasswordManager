@@ -1,5 +1,5 @@
 use super::*;
-use password_manager::protocol::{OperationReceipt, RpcResponse, ServerStatus};
+use password_manager::protocol::{OperationReceipt, OperationState, RpcResponse, ServerStatus};
 
 // Construct clients directly: AuthenticatedClient::new initializes the real
 // application data directory, which GUI state tests must never touch.
@@ -75,11 +75,11 @@ fn unlocked() -> App {
     let mut app = app();
     app.connection.running = true;
     app.connection.session = Some("a".repeat(64));
-    app.item = Some(item());
-    app.editor = Editor::new(Draft::from_item(&item()));
+    app.vault.item = Some(item());
+    app.vault.editor = Editor::new(Draft::from_item(&item()));
     app.connection.master = "master-secret".into();
     app.generation.value = "generated-secret".into();
-    app.query = "query".into();
+    app.vault.query = "query".into();
     app
 }
 
@@ -99,12 +99,12 @@ fn session_changes_clear_displayed_secrets_drafts_and_generator() {
             ),
         );
         assert_eq!(app.connection.session.as_deref(), session, "{label}");
-        assert!(app.item.is_none(), "{label}");
-        assert!(app.editor.is_none(), "{label}");
+        assert!(app.vault.item.is_none(), "{label}");
+        assert!(app.vault.editor.is_none(), "{label}");
         assert!(app.generation.value.is_empty(), "{label}");
         if locked {
             assert!(app.connection.master.is_empty(), "{label}");
-            assert!(app.query.is_empty(), "{label}");
+            assert!(app.vault.query.is_empty(), "{label}");
         }
     }
 }
@@ -123,7 +123,7 @@ fn locking_invalidates_an_in_flight_reveal_reply() {
             Some(&"a".repeat(64)),
         ))),
     ));
-    assert!(app.item.is_none());
+    assert!(app.vault.item.is_none());
     assert!(app.connection.session.is_none());
 }
 
@@ -145,22 +145,41 @@ fn passive_polling_does_not_disable_inputs_or_swallow_edits() {
     assert!(app.polling());
     assert!(!app.busy());
     let _ = app.update(Message::Name("Typed during a poll".into()));
-    assert_eq!(app.editor.as_ref().unwrap().name, "Typed during a poll");
-    assert!(app.editor.as_ref().unwrap().dirty);
+    assert_eq!(
+        app.vault.editor.as_ref().unwrap().name,
+        "Typed during a poll"
+    );
+    assert!(app.vault.editor.as_ref().unwrap().dirty);
 }
 
 #[test]
-fn creating_an_additional_vault_selects_the_new_file() {
+fn importing_into_a_new_vault_selects_the_file_the_server_named() {
+    use workflows::Action;
     let mut app = app();
+    app.connection.running = true;
     app.connection.vaults = vec!["old.enc".into()];
-    app.connection.select_created_vault = true;
+    app.connection.vault = Some("old.enc".into());
+    app.workspace.files.import_new = true;
+    let report = password_manager::vault::ImportReport {
+        total: 1,
+        added: 1,
+        vault_file: Some("new.enc".into()),
+        ..Default::default()
+    };
+    let _ = app.complete(
+        Job::Workflow(Action::Import),
+        reply(ResponsePayload::ImportReport(report), None),
+    );
+    assert_eq!(app.connection.vault.as_deref(), Some("new.enc"));
+    // The status that follows lists the new file and keeps it selected.
+    app.request_state = RequestState::Idle;
     let _ = app.complete(
         Job::Status,
         Reply::Server {
             response: Box::new(RpcResponse::success(ResponsePayload::Status(
                 ServerStatus::new(true, None),
             ))),
-            vaults: vec!["old.enc".into(), "new.enc".into()],
+            vaults: vec!["new.enc".into(), "old.enc".into()],
             pending: vec![],
         },
     );
@@ -181,8 +200,8 @@ fn uncertain_operations_block_writes_and_remain_reviewable_from_both_origins() {
                     uncertain_operation: Some(id.clone()),
                 })),
             ));
-            assert!(app.editor.is_none());
-            assert!(app.item.as_ref().unwrap().password.is_none());
+            assert!(app.vault.editor.is_none());
+            assert!(app.vault.item.as_ref().unwrap().password.is_none());
         } else {
             let _ = app.complete(
                 Job::Connect,
@@ -226,15 +245,75 @@ fn uncertain_operations_block_writes_and_remain_reviewable_from_both_origins() {
 }
 
 #[test]
+fn desktop_reconcile_holds_every_state_that_needs_review_for_acknowledgement() {
+    let id = "e".repeat(32);
+    for state in OperationState::ALL {
+        let mut app = app();
+        app.recovery = Recovery::AwaitingOutcome(id.clone());
+        let _ = app.complete(
+            Job::Reconcile,
+            reply(
+                ResponsePayload::Operation(OperationReceipt {
+                    operation_id: id.clone(),
+                    state,
+                    revision: None,
+                }),
+                None,
+            ),
+        );
+        // Desktop policy: CommittedDurabilityUnknown blocks like Unknown.
+        let (reviewed, cleared, notice) = match state {
+            OperationState::Committed => (false, true, "previous change completed"),
+            OperationState::Failed => (false, true, "previous change failed"),
+            OperationState::Pending => (false, false, "still running"),
+            OperationState::Unknown | OperationState::CommittedDurabilityUnknown => {
+                (true, false, "durability is uncertain")
+            }
+        };
+        assert_eq!(app.recovery.reviewed(), reviewed, "{state:?}");
+        assert_eq!(app.recovery.id().is_none(), cleared, "{state:?}");
+        assert!(app.notice.contains(notice), "{state:?}: {}", app.notice);
+        assert_eq!(
+            backend::journal_may_forget(state),
+            cleared,
+            "the journal keeps exactly what reconcile keeps: {state:?}"
+        );
+    }
+}
+
+#[test]
+fn a_committed_reply_with_uncertain_durability_stays_open_for_review() {
+    let id = "d".repeat(32);
+    for state in OperationState::ALL {
+        let mut app = unlocked();
+        let mut response = RpcResponse::success(ResponsePayload::Message("ok".into()));
+        response.session_id = app.connection.session.clone();
+        response.operation = Some(OperationReceipt {
+            operation_id: id.clone(),
+            state,
+            revision: None,
+        });
+        let _ = app.complete(Job::Local, server_reply(response));
+        assert_eq!(
+            app.recovery.id() == Some(&id),
+            state == OperationState::CommittedDurabilityUnknown,
+            "{state:?}"
+        );
+    }
+}
+
+#[test]
 fn revealing_expires_before_watch_refresh_and_focus_loss_hides_it_immediately() {
     let mut app = account_app(true);
     let _ = app.workflow(workflows::Event::Toggle(workflows::Toggle::WatchDuo, true));
     app.request_state = RequestState::Idle;
     let now = Instant::now();
     app.connection.last_status = now;
-    app.workspace.last_watch = now - Duration::from_secs(5);
-    app.item.as_mut().unwrap().password = Some("revealed secret".into());
-    app.reveal_until = Some(now - Duration::from_secs(1));
+    app.workspace
+        .watch
+        .set_last_poll(now - Duration::from_secs(5));
+    app.vault.item.as_mut().unwrap().password = Some("revealed secret".into());
+    app.vault.reveal_until = Some(now - Duration::from_secs(1));
     app.generation.value = "expired generated secret".into();
     app.generation
         .value
@@ -242,7 +321,7 @@ fn revealing_expires_before_watch_refresh_and_focus_loss_hides_it_immediately() 
     app.generation.stats = "old assessment".into();
     app.generation.value.set_visible(true);
     let _ = app.update(Message::Tick(now));
-    assert!(app.item.as_ref().unwrap().password.is_none());
+    assert!(app.vault.item.as_ref().unwrap().password.is_none());
     assert!(app.generation.value.is_empty());
     assert!(app.generation.stats.is_empty());
     assert!(app.generation.value.deadline().is_none());
@@ -251,10 +330,10 @@ fn revealing_expires_before_watch_refresh_and_focus_loss_hides_it_immediately() 
         app.polling(),
         "Duo watching should still refresh after expiry"
     );
-    app.item = Some(item());
+    app.vault.item = Some(item());
     app.generation.value.set_visible(true);
     let _ = app.update(Message::HideSecrets);
-    assert!(app.item.as_ref().unwrap().password.is_none());
+    assert!(app.vault.item.as_ref().unwrap().password.is_none());
     assert!(!app.generation.value.visible());
 }
 
@@ -279,21 +358,21 @@ fn focus_loss_invalidates_a_reveal_that_has_not_returned_yet() {
             Some(&"a".repeat(64)),
         ))),
     ));
-    assert!(app.item.as_ref().unwrap().password.is_none());
+    assert!(app.vault.item.as_ref().unwrap().password.is_none());
     assert!(!app.busy());
-    assert!(app.reveal_until.is_none());
+    assert!(app.vault.reveal_until.is_none());
 }
 
 #[test]
 fn navigation_requires_an_explicit_discard_of_unsaved_edits() {
     let mut app = unlocked();
-    app.editor.as_mut().unwrap().dirty = true;
+    app.vault.editor.as_mut().unwrap().dirty = true;
     let _ = app.update(Message::Navigate(Navigate::New));
-    assert!(app.editor.deferred().is_some());
-    assert_eq!(app.editor.as_ref().unwrap().id, Some(1));
+    assert!(app.vault.editor.deferred().is_some());
+    assert_eq!(app.vault.editor.as_ref().unwrap().id, Some(1));
     let _ = app.update(Message::Discard);
-    assert!(app.editor.deferred().is_none());
-    assert!(app.editor.as_ref().unwrap().id.is_none());
+    assert!(app.vault.editor.deferred().is_none());
+    assert!(app.vault.editor.as_ref().unwrap().id.is_none());
 }
 
 #[test]
@@ -395,13 +474,13 @@ fn choosing_a_key_fills_the_path_without_unlocking_and_cancel_preserves_input() 
 #[test]
 fn discarding_multiline_replacement_clears_both_the_display_and_submitted_value() {
     let mut app = unlocked();
-    let draft = app.editor.as_mut().unwrap();
+    let draft = app.vault.editor.as_mut().unwrap();
     draft.multiline = true;
     draft.replace_password = true;
     draft.password = "synthetic replacement\nsecond line".into();
     draft.secret_editor = text_editor::Content::with_text(draft.password.expose());
     let _ = app.update(Message::ReplacePassword(false));
-    let draft = app.editor.as_ref().unwrap();
+    let draft = app.vault.editor.as_ref().unwrap();
     assert!(draft.password.is_empty());
     assert!(draft.secret_editor.text().is_empty());
     let ServerCommand::Update(command) = draft.command().unwrap() else {
@@ -409,7 +488,7 @@ fn discarding_multiline_replacement_clears_both_the_display_and_submitted_value(
     };
     assert!(command.entry.password.is_none());
     let _ = app.update(Message::ReplacePassword(true));
-    let draft = app.editor.as_ref().unwrap();
+    let draft = app.vault.editor.as_ref().unwrap();
     let ServerCommand::Update(command) = draft.command().unwrap() else {
         panic!()
     };
@@ -426,7 +505,8 @@ fn hiding_multiline_input_masks_it_without_discarding_the_replacement() {
     let _ = app.update(Message::Password(replacement.into()));
     let _ = app.update(Message::MultilineSecret(true));
     assert!(
-        app.editor
+        app.vault
+            .editor
             .as_ref()
             .unwrap()
             .secret_editor
@@ -439,7 +519,7 @@ fn hiding_multiline_input_masks_it_without_discarding_the_replacement() {
     let _ = app.update(Message::SecretEdit(text_editor::Action::Edit(
         text_editor::Edit::Insert('x'),
     )));
-    let draft = app.editor.as_ref().unwrap();
+    let draft = app.vault.editor.as_ref().unwrap();
     assert!(!draft.multiline);
     assert!(draft.secret_editor.text().is_empty());
     let ServerCommand::Update(command) = draft.command().unwrap() else {
@@ -449,7 +529,8 @@ fn hiding_multiline_input_masks_it_without_discarding_the_replacement() {
 
     let _ = app.update(Message::MultilineSecret(true));
     assert!(
-        app.editor
+        app.vault
+            .editor
             .as_ref()
             .unwrap()
             .secret_editor
@@ -457,9 +538,17 @@ fn hiding_multiline_input_masks_it_without_discarding_the_replacement() {
             .contains(replacement)
     );
     let _ = app.update(Message::MultilineSecret(false));
-    assert!(app.editor.as_ref().unwrap().secret_editor.text().is_empty());
+    assert!(
+        app.vault
+            .editor
+            .as_ref()
+            .unwrap()
+            .secret_editor
+            .text()
+            .is_empty()
+    );
     let _ = app.generate();
-    let draft = app.editor.as_ref().unwrap();
+    let draft = app.vault.editor.as_ref().unwrap();
     assert!(!draft.password.is_empty());
     assert!(draft.secret_editor.text().is_empty());
 }
@@ -504,7 +593,7 @@ fn hotp_generation_refreshes_the_revision_before_the_next_item_action() {
     let mut app = app();
     app.connection.running = true;
     app.connection.session = Some("a".repeat(64));
-    app.items = vault
+    app.vault.items = vault
         .management_list(SearchFilter::default())
         .unwrap()
         .items;
@@ -609,7 +698,9 @@ fn editor_summary(item: &ItemDetail) -> ItemSummary {
 
 fn editor_app() -> App {
     let mut app = unlocked();
-    app.items.push(editor_summary(app.item.as_ref().unwrap()));
+    app.vault
+        .items
+        .push(editor_summary(app.vault.item.as_ref().unwrap()));
     app.workspace.authenticator.configuration = "JBSWY3DPEHPK3PXP".into();
     app.workspace.authenticator.activation = "synthetic-unused-activation".into();
     app
@@ -646,7 +737,7 @@ fn finish_editor_refresh(app: &mut App, mut updated: ItemDetail) {
 #[test]
 fn editor_authenticator_actions_bind_to_the_edited_item_instead_of_tools_selection() {
     let mut app = editor_app();
-    let mut other = app.items[0].clone();
+    let mut other = app.vault.items[0].clone();
     other.id = 2;
     other.revision = 22;
     other.name = "Other item selected in Tools".into();
@@ -654,7 +745,7 @@ fn editor_authenticator_actions_bind_to_the_edited_item_instead_of_tools_selecti
         id: other.id,
         label: other.name.clone(),
     });
-    app.items.push(other);
+    app.vault.items.push(other);
     for action in [
         workflows::Action::SetOtp,
         workflows::Action::RemoveOtp,
@@ -668,14 +759,14 @@ fn editor_authenticator_actions_bind_to_the_edited_item_instead_of_tools_selecti
         assert_eq!(prepared.session, app.connection.session);
         assert!(prepared.confirmation.is_some());
     }
-    app.items[0].revision += 1;
+    app.vault.items[0].revision += 1;
     assert!(
         app.workspace
             .prepare(workflows::Action::SetOtp, &app)
             .is_err(),
         "a refreshed summary must not silently rebase an old editor"
     );
-    app.editor = Editor::new(Draft::default());
+    app.vault.editor = Editor::new(Draft::default());
     assert!(
         app.workspace
             .prepare(workflows::Action::SetOtp, &app)
@@ -704,7 +795,7 @@ fn editing_credential_fields_cancels_authenticator_confirmation_and_blocks_dirty
         app.serial, serial,
         "cancelled confirmation must not dispatch a mutation"
     );
-    assert_eq!(app.editor.as_ref().unwrap().name, "Changed name");
+    assert_eq!(app.vault.editor.as_ref().unwrap().name, "Changed name");
 }
 
 #[test]
@@ -726,7 +817,7 @@ fn authenticator_mutations_keep_the_editor_open_with_fresh_status_and_revision()
         );
         assert!(app.busy());
         assert!(
-            app.editor.is_none(),
+            app.vault.editor.is_none(),
             "never edit using the previous revision during refresh"
         );
         assert!(app.workspace.authenticator.activation.is_empty());
@@ -737,12 +828,12 @@ fn authenticator_mutations_keep_the_editor_open_with_fresh_status_and_revision()
         updated.has_duo = action == workflows::Action::EnrollDuo;
         finish_editor_refresh(&mut app, updated.clone());
         assert_eq!(app.tab, Tab::Vault);
-        let draft = app.editor.as_ref().unwrap();
+        let draft = app.vault.editor.as_ref().unwrap();
         assert_eq!(draft.id, Some(1));
         assert_eq!(draft.revision, Some(4));
         assert!(!draft.dirty && draft.password.is_empty());
-        assert_eq!(app.item.as_ref().unwrap().has_totp, updated.has_totp);
-        assert_eq!(app.item.as_ref().unwrap().has_duo, updated.has_duo);
+        assert_eq!(app.vault.item.as_ref().unwrap().has_totp, updated.has_totp);
+        assert_eq!(app.vault.item.as_ref().unwrap().has_duo, updated.has_duo);
         app.workspace.authenticator.configuration = "JBSWY3DPEHPK3PXP".into();
         assert_eq!(
             app.workspace
@@ -760,14 +851,17 @@ fn save_and_continue_editing_preserves_edits_until_saved_and_reopens_the_current
     let _ = app.update(Message::Name("Updated credential".into()));
     let _ = app.update(Message::SaveAndEdit);
     assert!(app.busy());
-    assert_eq!(app.editor.as_ref().unwrap().name, "Updated credential");
+    assert_eq!(
+        app.vault.editor.as_ref().unwrap().name,
+        "Updated credential"
+    );
     let _ = app.update(Message::Finished(
         app.serial,
         Job::Reload(Then::SaveEditor),
         Arc::new(Ok(Reply::Configuration(Config::default()))),
     ));
     assert!(app.busy());
-    assert!(app.editor.as_ref().unwrap().dirty);
+    assert!(app.vault.editor.as_ref().unwrap().dirty);
     let _ = app.update(Message::Finished(
         app.serial,
         Job::SaveEditor,
@@ -780,7 +874,7 @@ fn save_and_continue_editing_preserves_edits_until_saved_and_reopens_the_current
     updated.name = "Updated credential".into();
     updated.revision = 4;
     finish_editor_refresh(&mut app, updated);
-    let draft = app.editor.as_ref().unwrap();
+    let draft = app.vault.editor.as_ref().unwrap();
     assert_eq!(draft.name, "Updated credential");
     assert_eq!(draft.revision, Some(4));
     assert!(!draft.dirty);
@@ -791,7 +885,7 @@ fn locking_during_editor_refresh_prevents_the_old_editor_from_reappearing() {
     for incremental in [false, true] {
         let mut app = editor_app();
         let _ = app.refresh_item(1, ItemIntent::Edit, incremental);
-        assert!(app.editor.is_none() && app.item.is_none());
+        assert!(app.vault.editor.is_none() && app.vault.item.is_none());
         assert!(app.workspace.authenticator.configuration.is_empty());
         assert!(app.workspace.authenticator.activation.is_empty());
         let old_serial = app.serial;
@@ -804,16 +898,20 @@ fn locking_during_editor_refresh_prevents_the_old_editor_from_reappearing() {
                 Some(&"a".repeat(64)),
             ))),
         ));
-        assert!(app.editor.is_none() && app.item.is_none() && app.connection.session.is_none());
+        assert!(
+            app.vault.editor.is_none()
+                && app.vault.item.is_none()
+                && app.connection.session.is_none()
+        );
     }
 }
 
 fn account_app(duo: bool) -> App {
     let mut app = unlocked();
-    app.editor = Editor::Closed;
-    app.item.as_mut().unwrap().has_totp = true;
-    app.item.as_mut().unwrap().has_duo = duo;
-    app.items = vec![editor_summary(app.item.as_ref().unwrap())];
+    app.vault.editor = Editor::Closed;
+    app.vault.item.as_mut().unwrap().has_totp = true;
+    app.vault.item.as_mut().unwrap().has_duo = duo;
+    app.vault.items = vec![editor_summary(app.vault.item.as_ref().unwrap())];
     app.workspace.selected = Some(workflows::Choice {
         id: 1,
         label: "Example".into(),
@@ -838,13 +936,13 @@ fn pending_account_request() -> password_manager::types::DuoPushRequest {
 #[test]
 fn clicking_a_duo_account_fetches_once_and_never_enables_watching() {
     let mut app = account_app(true);
-    let selected = app.item.take().unwrap();
+    let selected = app.vault.item.take().unwrap();
     let _ = app.complete(
         Job::Item,
         reply(ResponsePayload::Item(selected), Some(&"a".repeat(64))),
     );
     assert!(app.polling() && !app.busy());
-    assert!(app.workspace.duo.watch.is_none());
+    assert!(app.workspace.watch.duo_target().is_none());
     let _ = app.update(Message::Finished(
         app.serial,
         Job::Workflow(workflows::Action::Requests),
@@ -863,7 +961,7 @@ fn clicking_a_duo_account_fetches_once_and_never_enables_watching() {
             app.serial, serial,
             "account navigation must not start repeated polling"
         );
-        assert!(app.workspace.duo.watch.is_none() && !app.polling());
+        assert!(app.workspace.watch.duo_target().is_none() && !app.polling());
     }
     app.workspace.authenticator.code = "123".into();
     let prepared = app
@@ -881,7 +979,7 @@ fn clicking_a_duo_account_fetches_once_and_never_enables_watching() {
 #[test]
 fn switching_accounts_rejects_late_duo_results_and_keeps_watch_off() {
     let mut app = account_app(true);
-    let selected = app.item.take().unwrap();
+    let selected = app.vault.item.take().unwrap();
     let _ = app.complete(
         Job::Item,
         reply(ResponsePayload::Item(selected), Some(&"a".repeat(64))),
@@ -889,7 +987,7 @@ fn switching_accounts_rejects_late_duo_results_and_keeps_watch_off() {
     let old_serial = app.serial;
     let mut other = item();
     other.id = 2;
-    app.items.push(editor_summary(&other));
+    app.vault.items.push(editor_summary(&other));
     let _ = app.update(Message::Navigate(Navigate::Select(2)));
     let serial = app.serial;
     let _ = app.update(Message::Finished(
@@ -908,10 +1006,10 @@ fn switching_accounts_rejects_late_duo_results_and_keeps_watch_off() {
             Some(&"a".repeat(64)),
         ))),
     ));
-    assert_eq!(app.item.as_ref().unwrap().id, 2);
+    assert_eq!(app.vault.item.as_ref().unwrap().id, 2);
     assert_eq!(app.workspace.selected.as_ref().unwrap().id, 2);
     assert!(app.workspace.duo_requests_for(&app).is_none());
-    assert!(app.workspace.duo.watch.is_none());
+    assert!(app.workspace.watch.duo_target().is_none());
 }
 
 #[test]
@@ -924,8 +1022,8 @@ fn returning_to_an_account_rebinds_requests_after_a_different_tools_selection() 
     });
     let _ = app.update(Message::Tab(Tab::Vault));
     assert_eq!(app.workspace.selected.as_ref().unwrap().id, 1);
-    assert_eq!(app.workspace.duo.inflight.as_ref().unwrap().choice.id, 1);
-    assert!(app.polling() && app.workspace.duo.watch.is_none());
+    assert_eq!(app.workspace.inflight_target().unwrap().choice.id, 1);
+    assert!(app.polling() && app.workspace.watch.duo_target().is_none());
 }
 
 fn account_otp(counter: Option<u64>) -> ResponsePayload {
@@ -981,7 +1079,7 @@ fn account_hotp_keeps_its_code_and_details_while_refreshing_for_repeated_actions
             Job::Workflow(workflows::Action::ShowOtp(false)),
             Arc::new(Ok(reply(account_otp(Some(counter)), Some(&"a".repeat(64))))),
         ));
-        assert!(app.busy() && app.item.is_none());
+        assert!(app.busy() && app.vault.item.is_none());
         assert!(app.workspace.otp_result_for(&app).is_some());
         let mut refreshed = item();
         refreshed.has_totp = true;
@@ -1008,8 +1106,8 @@ fn account_hotp_keeps_its_code_and_details_while_refreshing_for_repeated_actions
                 Some(&"a".repeat(64)),
             ))),
         ));
-        assert!(!app.busy() && app.editor.is_none());
-        assert_eq!(app.item.as_ref().unwrap().id, 1);
+        assert!(!app.busy() && app.vault.editor.is_none());
+        assert_eq!(app.vault.item.as_ref().unwrap().id, 1);
         assert_eq!(
             app.workspace.otp_result_for(&app).unwrap().counter,
             Some(counter)
@@ -1026,7 +1124,7 @@ fn account_hotp_keeps_its_code_and_details_while_refreshing_for_repeated_actions
 
 fn field_account() -> (App, FieldTarget) {
     let mut app = account_app(false);
-    app.item.as_mut().unwrap().fields = vec![
+    app.vault.item.as_mut().unwrap().fields = vec![
         password_manager::vault::ItemField {
             name: "Recovery code".into(),
             secret: true,
@@ -1091,11 +1189,11 @@ fn custom_field_actions_bind_the_clicked_account_field_and_revision() {
 #[test]
 fn custom_field_reveal_only_shows_the_requested_secret_and_expires() {
     let (mut app, target) = field_account();
-    app.item.as_mut().unwrap().fields[2].value = Some("previously shown".into());
+    app.vault.item.as_mut().unwrap().fields[2].value = Some("previously shown".into());
     let _ = app.update(Message::RevealField(target));
-    assert!(app.revealing() && app.busy());
-    assert!(app.item.as_ref().unwrap().password.is_none());
-    assert!(app.item.as_ref().unwrap().fields[2].value.is_none());
+    assert!(app.request_state == RequestState::Revealing && app.busy());
+    assert!(app.vault.item.as_ref().unwrap().password.is_none());
+    assert!(app.vault.item.as_ref().unwrap().fields[2].value.is_none());
     let _ = app.update(Message::Finished(
         app.serial,
         Job::Field(target),
@@ -1104,18 +1202,18 @@ fn custom_field_reveal_only_shows_the_requested_secret_and_expires() {
             Some(&"a".repeat(64)),
         ))),
     ));
-    let fields = &app.item.as_ref().unwrap().fields;
+    let fields = &app.vault.item.as_ref().unwrap().fields;
     assert_eq!(
         fields[0].value.as_ref().unwrap().expose(),
         "synthetic recovery code"
     );
     assert_eq!(fields[1].value.as_ref().unwrap().expose(), "Test region");
     assert!(fields[2].value.is_none());
-    let deadline = app.reveal_until.unwrap();
+    let deadline = app.vault.reveal_until.unwrap();
     assert!(deadline <= Instant::now() + Duration::from_secs(15));
     let _ = app.update(Message::Tick(deadline + Duration::from_secs(1)));
-    assert!(app.item.as_ref().unwrap().fields[0].value.is_none());
-    assert!(app.item.as_ref().unwrap().fields[1].value.is_some());
+    assert!(app.vault.item.as_ref().unwrap().fields[0].value.is_none());
+    assert!(app.vault.item.as_ref().unwrap().fields[1].value.is_some());
 }
 
 #[test]
@@ -1133,8 +1231,8 @@ fn custom_field_reveals_cannot_reappear_after_focus_loss_or_account_changes() {
             Some(&"a".repeat(64)),
         ))),
     ));
-    assert!(app.item.as_ref().unwrap().fields[0].value.is_none());
-    app.item.as_mut().unwrap().id = 2;
+    assert!(app.vault.item.as_ref().unwrap().fields[0].value.is_none());
+    app.vault.item.as_mut().unwrap().id = 2;
     let _ = app.complete(
         Job::Field(target),
         reply(
@@ -1142,7 +1240,7 @@ fn custom_field_reveals_cannot_reappear_after_focus_loss_or_account_changes() {
             Some(&"a".repeat(64)),
         ),
     );
-    assert!(app.item.as_ref().unwrap().fields[0].value.is_none());
+    assert!(app.vault.item.as_ref().unwrap().fields[0].value.is_none());
 }
 
 #[test]
@@ -1175,7 +1273,7 @@ fn custom_field_copy_reloads_timeout_and_never_reveals_the_value() {
             Some(&"a".repeat(64)),
         ))),
     ));
-    assert!(app.item.as_ref().unwrap().fields[0].value.is_none());
+    assert!(app.vault.item.as_ref().unwrap().fields[0].value.is_none());
     let mut disabled = app.conf.clone();
     disabled.clipboard.timeout = 0;
     let serial = app.serial;
@@ -1203,10 +1301,10 @@ fn hiding_the_last_custom_field_restores_the_primary_reveal_action() {
             Some(&"a".repeat(64)),
         ))),
     ));
-    assert!(app.reveal_until.is_some());
+    assert!(app.vault.reveal_until.is_some());
     let _ = app.update(Message::HideField(target));
-    assert!(app.item.as_ref().unwrap().fields[0].value.is_none());
-    assert!(app.reveal_until.is_none());
+    assert!(app.vault.item.as_ref().unwrap().fields[0].value.is_none());
+    assert!(app.vault.reveal_until.is_none());
 }
 
 #[test]
@@ -1232,7 +1330,7 @@ fn review_hiding_secrets_cancels_otp_preflights_before_dispatch() {
             job,
             Arc::new(Ok(Reply::Configuration(app.conf.clone()))),
         ));
-        assert!(app.workspace.otp.watch.is_none());
+        assert!(app.workspace.watch.otp_target().is_none());
         assert!(
             !app.busy() && !app.polling(),
             "a hidden preflight must not dispatch OTP work"
@@ -1298,7 +1396,7 @@ fn review_incomplete_audits_from_other_sessions_clear_previous_results() {
             incomplete_audit_reply(session),
         );
         assert!(app.workspace.result.is_none());
-        assert!(app.item.is_none() && app.items.is_empty());
+        assert!(app.vault.item.is_none() && app.vault.items.is_empty());
         assert!(app.connection.session.is_none());
     }
 }
@@ -1307,13 +1405,13 @@ fn review_incomplete_audits_from_other_sessions_clear_previous_results() {
 fn compact_search_preserves_a_dirty_draft_until_discard_is_confirmed() {
     let mut app = unlocked();
     app.ui.width = 600.0;
-    app.editor.as_mut().unwrap().dirty = true;
+    app.vault.editor.as_mut().unwrap().dirty = true;
     let _ = app.update(Message::FocusSearch);
-    assert!(app.editor.is_some());
-    assert!(matches!(app.editor.deferred(), Some(Navigate::Close)));
+    assert!(app.vault.editor.is_some());
+    assert!(matches!(app.vault.editor.deferred(), Some(Navigate::Close)));
     let _ = app.update(Message::KeepEditing);
-    assert!(app.editor.is_some());
-    assert!(app.editor.deferred().is_none());
+    assert!(app.vault.editor.is_some());
+    assert!(app.vault.editor.deferred().is_none());
 }
 
 #[test]
@@ -1340,7 +1438,7 @@ fn save_shortcut_routes_to_settings_and_preserves_the_item_draft() {
     assert!(!app.busy());
     assert!(app.ui.notice_error);
     assert!(app.notice.contains("length"));
-    assert!(app.editor.is_some());
+    assert!(app.vault.editor.is_some());
 }
 
 #[test]
@@ -1349,7 +1447,7 @@ fn new_item_shortcut_opens_the_editor_from_other_tabs() {
     app.tab = Tab::Generator;
     let _ = app.update(Message::Navigate(Navigate::New));
     assert_eq!(app.tab, Tab::Vault);
-    assert!(app.editor.as_ref().unwrap().id.is_none());
+    assert!(app.vault.editor.as_ref().unwrap().id.is_none());
 }
 
 #[test]
@@ -1377,6 +1475,40 @@ fn pending_gui_creation() -> App {
     let _ = app.update(Message::Create);
     assert!(app.connection.creation.is_some());
     assert!(app.connection.master.is_empty() && app.connection.confirmation.is_empty());
+    app
+}
+
+#[test]
+fn gui_creation_opens_exactly_the_file_the_server_named() {
+    let mut app = pending_gui_creation();
+    let _ = app.update(Message::Finished(
+        app.serial,
+        Job::Create,
+        Arc::new(Ok(reply(
+            ResponsePayload::Vault(password_manager::protocol::VaultReference {
+                vault_file: "new.enc".into(),
+            }),
+            None,
+        ))),
+    ));
+    assert_eq!(app.connection.vault.as_deref(), Some("new.enc"));
+    assert!(app.connection.creation.is_none());
+    assert!(!app.connection.creating);
+    assert_eq!(app.notice, "Opening your new vault…");
+    // The exact-file unlock is queued; no test task is driven.
+    assert!(matches!(
+        app.request_state,
+        RequestState::Busy {
+            job: Job::Unlock,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_creation_reply_without_a_file_never_guesses_which_vault_to_open() {
+    let mut app = pending_gui_creation();
+    app.connection.vault = Some("existing.enc".into());
     let _ = app.update(Message::Finished(
         app.serial,
         Job::Create,
@@ -1385,47 +1517,27 @@ fn pending_gui_creation() -> App {
             None,
         ))),
     ));
-    app
-}
-
-#[test]
-fn gui_creation_opens_only_the_unambiguously_new_file() {
-    let mut app = pending_gui_creation();
-    let mut response = RpcResponse::success(ResponsePayload::Status(ServerStatus::new(true, None)));
-    response.session_id = None;
-    let _ = app.update(Message::Finished(
-        app.serial,
-        Job::Status,
-        Arc::new(Ok(Reply::Server {
-            response: Box::new(response),
-            vaults: vec!["existing.enc".into(), "new.enc".into()],
-            pending: vec![],
-        })),
-    ));
-    assert_eq!(app.connection.vault.as_deref(), Some("new.enc"));
-    assert!(app.connection.creation.is_none());
-    assert!(app.busy()); // The exact-file unlock is queued; no test task is driven.
-}
-
-#[test]
-fn ambiguous_creation_discovery_never_guesses_which_vault_to_open() {
-    let mut app = pending_gui_creation();
+    assert!(
+        app.connection.creation.is_none(),
+        "the credentials are dropped"
+    );
+    assert!(!app.busy(), "nothing is opened");
+    assert!(app.notice.contains("Select"));
+    // A later status listing a new file does not select or open it.
+    app.request_state = RequestState::Idle;
     let serial = app.serial;
-    let _ = app.update(Message::Finished(
-        serial,
+    let _ = app.complete(
         Job::Status,
-        Arc::new(Ok(Reply::Server {
+        Reply::Server {
             response: Box::new(RpcResponse::success(ResponsePayload::Status(
                 ServerStatus::new(true, None),
             ))),
-            vaults: vec!["existing.enc".into(), "one.enc".into(), "two.enc".into()],
+            vaults: vec!["existing.enc".into(), "new.enc".into()],
             pending: vec![],
-        })),
-    ));
-    assert!(app.connection.creation.is_none());
+        },
+    );
+    assert_eq!(app.connection.vault.as_deref(), Some("existing.enc"));
     assert_eq!(app.serial, serial);
-    assert!(!app.busy());
-    assert!(app.notice.contains("Select"));
 }
 
 #[test]
@@ -1436,14 +1548,17 @@ fn explicit_lock_drops_the_creation_credential_before_late_replies() {
     assert!(app.connection.creation.is_none());
     let _ = app.update(Message::Finished(
         serial,
-        Job::Status,
+        Job::Create,
         Arc::new(Ok(reply(
-            ResponsePayload::Status(ServerStatus::new(true, None)),
+            ResponsePayload::Vault(password_manager::protocol::VaultReference {
+                vault_file: "new.enc".into(),
+            }),
             None,
         ))),
     ));
     assert!(app.connection.creation.is_none());
     assert!(app.connection.session.is_none());
+    assert_ne!(app.connection.vault.as_deref(), Some("new.enc"));
 }
 
 #[test]
@@ -1451,13 +1566,13 @@ fn edit_shortcut_cannot_replace_an_unsaved_draft() {
     let mut app = unlocked();
     let _ = app.update(Message::Name("Unsaved name".into()));
     let _ = app.update(Message::Edit);
-    assert_eq!(app.editor.as_ref().unwrap().name, "Unsaved name");
+    assert_eq!(app.vault.editor.as_ref().unwrap().name, "Unsaved name");
 }
 
 #[test]
 fn username_copy_checks_timeout_and_the_selected_revision() {
     let mut app = unlocked();
-    app.editor = Editor::Closed;
+    app.vault.editor = Editor::Closed;
     app.conf.clipboard.timeout = 0;
     let serial = app.serial;
     let _ = app.fetch_username();
@@ -1483,15 +1598,21 @@ fn username_copy_checks_timeout_and_the_selected_revision() {
 #[test]
 fn typed_fields_are_added_only_when_edited_and_preserve_other_hidden_fields() {
     let mut app = unlocked();
-    app.editor.as_mut().unwrap().fields.push(model::FieldDraft {
-        name: "Existing token".into(),
-        original_name: Some("Existing token".into()),
-        secret: true,
-        hidden: true,
-        ..Default::default()
-    });
+    app.vault
+        .editor
+        .as_mut()
+        .unwrap()
+        .fields
+        .push(model::FieldDraft {
+            name: "Existing token".into(),
+            original_name: Some("Existing token".into()),
+            secret: true,
+            hidden: true,
+            ..Default::default()
+        });
     let _ = app.update(Message::TemplateValue("Security code", true, "123".into()));
-    let ServerCommand::Update(update) = app.editor.as_ref().unwrap().command().unwrap() else {
+    let ServerCommand::Update(update) = app.vault.editor.as_ref().unwrap().command().unwrap()
+    else {
         panic!()
     };
     assert_eq!(update.set_fields.len(), 1);
@@ -1515,13 +1636,14 @@ fn duplicate_vault_names_remain_distinguishable_without_showing_filenames() {
 #[test]
 fn a_pending_change_discovered_after_creation_prevents_automatic_unlock() {
     let mut app = pending_gui_creation();
-    let serial = app.serial;
     let _ = app.update(Message::Finished(
-        serial,
-        Job::Status,
+        app.serial,
+        Job::Create,
         Arc::new(Ok(Reply::Server {
-            response: Box::new(RpcResponse::success(ResponsePayload::Status(
-                ServerStatus::new(true, None),
+            response: Box::new(RpcResponse::success(ResponsePayload::Vault(
+                password_manager::protocol::VaultReference {
+                    vault_file: "new.enc".into(),
+                },
             ))),
             vaults: vec!["existing.enc".into(), "new.enc".into()],
             pending: vec!["f".repeat(32)],
@@ -1529,7 +1651,8 @@ fn a_pending_change_discovered_after_creation_prevents_automatic_unlock() {
     ));
     assert!(app.recovery.id().is_some());
     assert!(app.connection.creation.is_none());
-    assert_eq!(app.serial, serial);
+    assert_eq!(app.connection.vault.as_deref(), Some("new.enc"));
+    assert!(!app.busy(), "the new vault is selected, not unlocked");
 }
 
 #[test]
@@ -1550,7 +1673,7 @@ fn the_header_vault_name_survives_its_unlock_but_never_an_external_session_switc
         ),
     );
     assert_eq!(
-        app.ui.active_vault.as_ref().map(|(id, _)| id.as_str()),
+        app.vault.active_vault.as_ref().map(|(id, _)| id.as_str()),
         Some("personal.enc")
     );
     let _ = app.complete(
@@ -1560,13 +1683,13 @@ fn the_header_vault_name_survives_its_unlock_but_never_an_external_session_switc
             Some(&"b".repeat(64)),
         ),
     );
-    assert!(app.ui.active_vault.is_none());
+    assert!(app.vault.active_vault.is_none());
 }
 
 #[test]
 fn saved_edits_reopen_the_current_revision_without_clearing_filters() {
     let mut app = unlocked();
-    app.ui.kind = Some(ItemKind::Login);
+    app.vault.kind = Some(ItemKind::Login);
     let _ = app.complete(
         Job::Save,
         reply(
@@ -1574,10 +1697,9 @@ fn saved_edits_reopen_the_current_revision_without_clearing_filters() {
             Some(&"a".repeat(64)),
         ),
     );
-    assert!(app.editor.is_none());
-    assert!(app.ui.saved_item.is_none());
-    assert_eq!(app.query, "query");
-    assert_eq!(app.ui.kind, Some(ItemKind::Login));
+    assert!(app.vault.editor.is_none());
+    assert_eq!(app.vault.query, "query");
+    assert_eq!(app.vault.kind, Some(ItemKind::Login));
     assert!(app.busy());
     let mut updated = item();
     updated.revision += 1;
@@ -1601,16 +1723,16 @@ fn saved_edits_reopen_the_current_revision_without_clearing_filters() {
             Some(&"a".repeat(64)),
         ),
     );
-    assert_eq!(app.item.as_ref().unwrap().revision, updated.revision);
-    assert!(app.editor.is_none());
+    assert_eq!(app.vault.item.as_ref().unwrap().revision, updated.revision);
+    assert!(app.vault.editor.is_none());
 }
 
 #[test]
 fn new_save_selects_only_a_unique_new_matching_item() {
     for ambiguous in [false, true] {
         let mut app = unlocked();
-        app.items = vec![editor_summary(&item())];
-        app.editor.as_mut().unwrap().id = None;
+        app.vault.items = vec![editor_summary(&item())];
+        app.vault.editor.as_mut().unwrap().id = None;
         let _ = app.complete(
             Job::Save,
             reply(
@@ -1619,10 +1741,10 @@ fn new_save_selects_only_a_unique_new_matching_item() {
             ),
         );
         assert!(
-            app.editor.is_none(),
+            app.vault.editor.is_none(),
             "saved passwords must be dropped before listing"
         );
-        assert!(app.ui.saved_item.is_some());
+        assert!(app.busy(), "the list reloads to find the new item");
         let mut added = item();
         added.id = 2;
         let mut rows = vec![editor_summary(&item()), editor_summary(&added)];
@@ -1632,20 +1754,28 @@ fn new_save_selects_only_a_unique_new_matching_item() {
             rows.push(editor_summary(&other));
         }
         app.request_state = RequestState::Idle;
+        // The Save completion describes the new item in the list request.
+        let saved = presentation::SavedItem {
+            name: item().name,
+            kind: item().kind,
+            previous_ids: [item().id].into(),
+        };
         let _ = app.complete(
             Job::SavedList,
-            reply(
-                ResponsePayload::ItemPage(password_manager::vault::ItemPage {
-                    cursor: None,
-                    revision: 0,
-                    facets: None,
-                    total: rows.len(),
-                    items: rows,
-                }),
-                Some(&"a".repeat(64)),
-            ),
+            Reply::Saved {
+                reply: Box::new(reply(
+                    ResponsePayload::ItemPage(password_manager::vault::ItemPage {
+                        cursor: None,
+                        revision: 0,
+                        facets: None,
+                        total: rows.len(),
+                        items: rows,
+                    }),
+                    Some(&"a".repeat(64)),
+                )),
+                saved,
+            },
         );
-        assert!(app.ui.saved_item.is_none());
         assert_eq!(
             app.busy(),
             !ambiguous,
@@ -1656,9 +1786,9 @@ fn new_save_selects_only_a_unique_new_matching_item() {
                 Job::OpenItem(2, ItemIntent::View),
                 reply(ResponsePayload::Item(added), Some(&"a".repeat(64))),
             );
-            assert_eq!(app.item.as_ref().unwrap().id, 2);
+            assert_eq!(app.vault.item.as_ref().unwrap().id, 2);
         } else {
-            assert!(app.item.is_none());
+            assert!(app.vault.item.is_none());
         }
     }
 }
@@ -1689,8 +1819,8 @@ fn successful_restore_and_purge_clear_only_the_resolved_undo_action() {
         (Action::Purge(None), true),
     ] {
         let mut app = unlocked();
-        app.editor = Editor::Closed;
-        app.ui.undo_trash = Some((1, app.connection.session.clone().unwrap()));
+        app.vault.editor = Editor::Closed;
+        app.vault.undo_trash = Some((1, app.connection.session.clone().unwrap()));
         let session = app.connection.session.clone();
         let _ = app.complete(
             Job::Workflow(action),
@@ -1699,15 +1829,15 @@ fn successful_restore_and_purge_clear_only_the_resolved_undo_action() {
                 session.as_deref(),
             ),
         );
-        assert_eq!(app.ui.undo_trash.is_none(), cleared, "{action:?}");
+        assert_eq!(app.vault.undo_trash.is_none(), cleared, "{action:?}");
     }
 }
 
 #[test]
 fn failed_restore_retains_undo_but_navigation_removes_it() {
     let mut app = unlocked();
-    app.editor = Editor::Closed;
-    app.ui.undo_trash = Some((1, app.connection.session.clone().unwrap()));
+    app.vault.editor = Editor::Closed;
+    app.vault.undo_trash = Some((1, app.connection.session.clone().unwrap()));
     let mut response = reply(
         ResponsePayload::Message("Could not restore".into()),
         app.connection.session.as_deref(),
@@ -1716,19 +1846,19 @@ fn failed_restore_retains_undo_but_navigation_removes_it() {
         response.code = ResponseCode::Failure as i32;
     }
     let _ = app.complete(Job::Workflow(workflows::Action::RestoreTrash(1)), response);
-    assert!(app.ui.undo_trash.is_some());
+    assert!(app.vault.undo_trash.is_some());
     app.request_state = RequestState::Idle;
     let _ = app.update(Message::Tab(Tab::Generator));
-    assert!(app.ui.undo_trash.is_none());
-    app.ui.undo_trash = Some((1, app.connection.session.clone().unwrap()));
+    assert!(app.vault.undo_trash.is_none());
+    app.vault.undo_trash = Some((1, app.connection.session.clone().unwrap()));
     let _ = app.update(Message::OpenTools(workflows::Section::Trash));
-    assert!(app.ui.undo_trash.is_none());
+    assert!(app.vault.undo_trash.is_none());
 }
 
 #[test]
 fn loading_trash_invalidates_undo_when_another_client_has_restored_the_item() {
     let mut app = unlocked();
-    app.ui.undo_trash = Some((1, app.connection.session.clone().unwrap()));
+    app.vault.undo_trash = Some((1, app.connection.session.clone().unwrap()));
     let session = app.connection.session.clone();
     let _ = app.complete(
         Job::Workflow(workflows::Action::Trash),
@@ -1737,7 +1867,7 @@ fn loading_trash_invalidates_undo_when_another_client_has_restored_the_item() {
             session.as_deref(),
         ),
     );
-    assert!(app.ui.undo_trash.is_none());
+    assert!(app.vault.undo_trash.is_none());
 }
 
 #[test]
@@ -1749,14 +1879,14 @@ fn editor_visibility_is_temporary_and_does_not_reveal_a_stored_password() {
     let _ = app.update(Message::HideSecrets);
     assert!(!app.ui.editor_show_secret);
     assert_eq!(
-        app.editor.as_ref().unwrap().password.expose(),
+        app.vault.editor.as_ref().unwrap().password.expose(),
         "new draft secret"
     );
-    assert!(app.item.as_ref().unwrap().password.is_none());
+    assert!(app.vault.item.as_ref().unwrap().password.is_none());
     let _ = app.update(Message::ShowEditorSecret(true));
     let _ = app.update(Message::ReplacePassword(false));
     assert!(!app.ui.editor_show_secret);
-    assert!(app.editor.as_ref().unwrap().password.is_empty());
+    assert!(app.vault.editor.as_ref().unwrap().password.is_empty());
     let _ = app.update(Message::ReplacePassword(true));
     let _ = app.update(Message::ShowEditorSecret(true));
     let session = app.connection.session.clone();
@@ -1776,11 +1906,11 @@ fn cloud_revision_refresh_preserves_drafts_and_reloads_closed_editors() {
         let mut app = unlocked();
         app.vault_revision = Some(2);
         if editing {
-            let draft = app.editor.as_mut().unwrap();
+            let draft = app.vault.editor.as_mut().unwrap();
             draft.dirty = true;
             draft.name = "Unsaved local draft".into();
         } else {
-            app.editor = Editor::Closed;
+            app.vault.editor = Editor::Closed;
         }
         let mut status = ServerStatus::new(false, None);
         status.vault_revision = Some(3);
@@ -1791,7 +1921,7 @@ fn cloud_revision_refresh_preserves_drafts_and_reloads_closed_editors() {
         );
         if editing {
             assert_eq!(
-                app.editor.as_ref().unwrap().name,
+                app.vault.editor.as_ref().unwrap().name,
                 "Unsaved local draft",
                 "{label}"
             );
@@ -1799,7 +1929,7 @@ fn cloud_revision_refresh_preserves_drafts_and_reloads_closed_editors() {
             assert!(!app.busy(), "{label}");
         } else {
             assert!(app.busy(), "{label}");
-            assert!(app.item.is_none(), "{label}");
+            assert!(app.vault.item.is_none(), "{label}");
         }
     }
 }
@@ -1807,18 +1937,18 @@ fn cloud_revision_refresh_preserves_drafts_and_reloads_closed_editors() {
 #[test]
 fn revision_conflicts_keep_masked_drafts_and_require_review_before_reapply() {
     let mut app = unlocked();
-    app.editor.as_mut().unwrap().name = "My unsaved name".into();
-    app.editor.as_mut().unwrap().dirty = true;
+    app.vault.editor.as_mut().unwrap().name = "My unsaved name".into();
+    app.vault.editor.as_mut().unwrap().dirty = true;
     let mut response = RpcResponse::success(ResponsePayload::Message("Item changed".into()));
     response.code = ResponseCode::Conflict as i32;
     response.session_id = app.connection.session.clone();
     let _ = app.complete(Job::Save, server_reply(response));
-    assert!(app.editor.conflicted());
-    assert_eq!(app.editor.as_ref().unwrap().name, "My unsaved name");
-    assert!(app.item.as_ref().unwrap().password.is_none());
-    let old_revision = app.editor.as_ref().unwrap().revision;
+    assert!(app.vault.editor.conflicted());
+    assert_eq!(app.vault.editor.as_ref().unwrap().name, "My unsaved name");
+    assert!(app.vault.item.as_ref().unwrap().password.is_none());
+    let old_revision = app.vault.editor.as_ref().unwrap().revision;
     let _ = app.save_item(Job::Save);
-    assert_eq!(app.editor.as_ref().unwrap().revision, old_revision);
+    assert_eq!(app.vault.editor.as_ref().unwrap().revision, old_revision);
     let mut latest = item();
     latest.revision = 4;
     latest.username = Some("Other client username".into());
@@ -1828,8 +1958,8 @@ fn revision_conflicts_keep_masked_drafts_and_require_review_before_reapply() {
         reply(ResponsePayload::Item(latest), session.as_deref()),
     );
     let _ = app.update(Message::ReapplyConflict);
-    assert!(!app.editor.conflicted());
-    let draft = app.editor.as_ref().unwrap();
+    assert!(!app.vault.editor.conflicted());
+    let draft = app.vault.editor.as_ref().unwrap();
     assert_eq!(draft.name, "My unsaved name");
     assert_eq!(draft.username, "Other client username");
     assert_eq!(draft.revision, Some(4));
@@ -1843,9 +1973,9 @@ fn conflict_from_another_session_erases_draft_instead_of_reusing_it() {
     response.code = ResponseCode::Conflict as i32;
     response.session_id = Some("other-session".into());
     let _ = app.complete(Job::Save, server_reply(response));
-    assert!(app.editor.is_none());
-    assert!(app.editor.latest().is_none());
-    assert!(!app.editor.conflicted());
+    assert!(app.vault.editor.is_none());
+    assert!(app.vault.editor.latest().is_none());
+    assert!(!app.vault.editor.conflicted());
 }
 
 #[test]
@@ -1855,12 +1985,12 @@ fn generator_transfer_preserves_draft_fields_and_works_without_clipboard() {
     app.conf.clipboard.timeout = 0;
     app.tab = Tab::Generator;
     app.generation.value = "exact-generated-value".into();
-    let name = app.editor.as_ref().unwrap().name.clone();
+    let name = app.vault.editor.as_ref().unwrap().name.clone();
     let _ = app.update(Message::UseGenerated);
     assert!(app.ui.transfer_generated);
     let _ = app.update(Message::ConfirmGenerated);
     assert_eq!(app.tab, Tab::Vault);
-    let draft = app.editor.as_ref().unwrap();
+    let draft = app.vault.editor.as_ref().unwrap();
     assert_eq!(draft.name, name);
     assert_eq!(draft.password.expose(), "exact-generated-value");
     assert!(draft.replace_password && draft.dirty);
@@ -1875,7 +2005,7 @@ fn generated_transfer_never_reuses_expired_or_other_session_values() {
     let _ = app.update(Message::UseGenerated);
     app.clear_vault();
     let _ = app.update(Message::ConfirmGenerated);
-    assert!(app.editor.is_none());
+    assert!(app.vault.editor.is_none());
     assert!(!app.ui.transfer_generated);
 }
 
@@ -1883,22 +2013,22 @@ fn generated_transfer_never_reuses_expired_or_other_session_values() {
 fn window_close_requires_a_discard_decision_for_unsaved_work() {
     let mut app = unlocked();
     app.request_state = RequestState::Idle;
-    app.editor.as_mut().unwrap().dirty = true;
+    app.vault.editor.as_mut().unwrap().dirty = true;
     let id = iced::window::Id::unique();
     let _ = app.update(Message::CloseRequested(id));
-    assert_eq!(app.ui.confirm_close, Some(id));
-    assert!(app.editor.is_some());
-    assert!(app.item.as_ref().unwrap().password.is_none());
+    assert_eq!(app.ui.close, presentation::CloseFlow::ConfirmDiscard(id));
+    assert!(app.vault.editor.is_some());
+    assert!(app.vault.item.as_ref().unwrap().password.is_none());
     let _ = app.update(Message::CancelClose);
-    assert!(app.ui.confirm_close.is_none());
-    assert!(app.editor.is_some());
+    assert_eq!(app.ui.close, presentation::CloseFlow::Open);
+    assert!(app.vault.editor.is_some());
 }
 
 #[test]
 fn saved_default_changes_do_not_retarget_the_active_vault() {
     let mut app = unlocked();
     app.connection.vault = Some("active.enc".into());
-    app.ui.active_vault = Some(("active.enc".into(), app.connection.session.clone().unwrap()));
+    app.vault.active_vault = Some(("active.enc".into(), app.connection.session.clone().unwrap()));
     let mut conf = app.conf.clone();
     conf.unlock.vault_id = Some("next-unlock.enc".into());
     let _ = app.complete(
@@ -1909,7 +2039,7 @@ fn saved_default_changes_do_not_retarget_the_active_vault() {
         },
     );
     assert_eq!(app.connection.vault.as_deref(), Some("active.enc"));
-    assert_eq!(app.ui.active_vault.as_ref().unwrap().0, "active.enc");
+    assert_eq!(app.vault.active_vault.as_ref().unwrap().0, "active.enc");
     assert_eq!(app.conf.unlock.vault_id.as_deref(), Some("next-unlock.enc"));
 }
 
@@ -1917,18 +2047,20 @@ fn saved_default_changes_do_not_retarget_the_active_vault() {
 fn connecting_requires_discard_even_when_reusing_the_same_port() {
     let mut app = unlocked();
     app.request_state = RequestState::Idle;
-    app.editor.as_mut().unwrap().dirty = true;
+    app.vault.editor.as_mut().unwrap().dirty = true;
     let port = app.connection.client.port;
     let _ = app.update(Message::UseConnectionPort);
-    assert!(matches!(app.editor.deferred(), Some(Navigate::Connect(value)) if *value == port));
-    assert!(app.editor.is_some());
+    assert!(
+        matches!(app.vault.editor.deferred(), Some(Navigate::Connect(value)) if *value == port)
+    );
+    assert!(app.vault.editor.is_some());
     assert!(app.connection.session.is_some());
     let _ = app.update(Message::KeepEditing);
-    assert!(app.editor.deferred().is_none());
-    assert!(app.editor.is_some());
+    assert!(app.vault.editor.deferred().is_none());
+    assert!(app.vault.editor.is_some());
     let _ = app.update(Message::UseConnectionPort);
     let _ = app.update(Message::Discard);
-    assert!(app.editor.is_none());
+    assert!(app.vault.editor.is_none());
     assert!(app.connection.session.is_none());
     assert_eq!(app.connection.client.port, port);
 }
@@ -1972,8 +2104,8 @@ fn cloud_conflict_choices_are_explicit_and_cleared_on_lock() {
         Side::Remote
     );
     let _ = app.view();
-    app.editor = Editor::new(Draft::from_item(&item()));
-    app.editor.as_mut().unwrap().dirty = true;
+    app.vault.editor = Editor::new(Draft::from_item(&item()));
+    app.vault.editor.as_mut().unwrap().dirty = true;
     let _ = app.update(Message::ResolveCloud);
     assert!(
         app.cloud.review.is_some(),
@@ -1986,7 +2118,7 @@ fn cloud_conflict_choices_are_explicit_and_cleared_on_lock() {
 #[test]
 fn applying_cloud_resolution_discards_old_tool_results_and_confirmations() {
     let mut app = unlocked();
-    app.items = vec![editor_summary(&item())];
+    app.vault.items = vec![editor_summary(&item())];
     app.workspace.selected = Some(workflows::Choice {
         id: 1,
         label: "Previous item".into(),
@@ -2009,15 +2141,15 @@ fn applying_cloud_resolution_discards_old_tool_results_and_confirmations() {
     assert!(app.workspace.selected.is_none());
     assert!(app.workspace.result.is_none());
     assert!(app.workspace.authenticator.configuration.is_empty());
-    assert!(app.item.is_none() && app.editor.is_none());
+    assert!(app.vault.item.is_none() && app.vault.editor.is_none());
 }
 
 #[test]
 fn mutation_deltas_require_the_current_revision_and_save_without_a_full_list() {
     let mut app = account_app(false);
     app.vault_revision = Some(10);
-    app.items_revision = Some(10);
-    let mut updated = app.items[0].clone();
+    app.vault.items_revision = Some(10);
+    let mut updated = app.vault.items[0].clone();
     updated.name = "Renamed account".into();
     updated.revision += 1;
     let changes = password_manager::vault::ItemChanges {
@@ -2027,7 +2159,7 @@ fn mutation_deltas_require_the_current_revision_and_save_without_a_full_list() {
         removed: vec![],
     };
     assert!(!app.apply_item_changes(&changes));
-    assert_ne!(app.items[0].name, updated.name);
+    assert_ne!(app.vault.items[0].name, updated.name);
     let mut response = RpcResponse::success(ResponsePayload::Message("Saved".into()));
     response.session_id = app.connection.session.clone();
     response.changes = Some(password_manager::vault::ItemChanges {
@@ -2042,12 +2174,8 @@ fn mutation_deltas_require_the_current_revision_and_save_without_a_full_list() {
             pending: vec![],
         },
     );
-    assert_eq!(app.items[0].name, updated.name);
+    assert_eq!(app.vault.items[0].name, updated.name);
     assert_eq!(app.vault_revision, Some(11));
-    assert!(
-        app.ui.saved_item.is_none(),
-        "a confirmed delta must not start new-item list discovery"
-    );
     assert!(app.busy(), "fetch the changed item's details directly");
 }
 
@@ -2055,8 +2183,8 @@ fn mutation_deltas_require_the_current_revision_and_save_without_a_full_list() {
 fn newer_status_cannot_make_an_old_item_list_eligible_for_deltas() {
     let mut app = account_app(false);
     app.vault_revision = Some(11);
-    app.items_revision = Some(10);
-    let mut updated = app.items[0].clone();
+    app.vault.items_revision = Some(10);
+    let mut updated = app.vault.items[0].clone();
     updated.name = "Changed".into();
     assert!(
         !app.apply_item_changes(&password_manager::vault::ItemChanges {
@@ -2066,27 +2194,40 @@ fn newer_status_cannot_make_an_old_item_list_eligible_for_deltas() {
             removed: vec![],
         })
     );
-    assert_eq!(app.items_revision, Some(10));
+    assert_eq!(app.vault.items_revision, Some(10));
+}
+
+fn pushed(app: &App, status: ServerStatus, session: Option<&str>) -> Message {
+    Message::StatusEvent(
+        app.connection.endpoint,
+        backend::StatusEvent::Record(Box::new(reply(ResponsePayload::Status(status), session))),
+    )
 }
 
 #[test]
-fn pushed_status_refreshes_at_once_and_relaxes_polling_until_the_stream_ends() {
+fn pushed_status_applies_without_requests_and_heartbeats_change_nothing() {
     let mut app = unlocked();
     app.request_state = RequestState::Idle;
-    let now = Instant::now();
-    app.connection.last_status = now;
+    let session = "a".repeat(64);
+    let serial = app.serial;
 
-    // A pushed record runs the ordinary status request immediately.
-    let _ = app.update(Message::StatusPushed(true));
-    assert!(app.connection.subscribed);
-    assert!(
-        app.polling(),
-        "a pushed change refreshes without waiting for a tick"
+    // A pushed record is applied as a status reply, with no request.
+    let _ = app.update(pushed(&app, ServerStatus::new(false, None), Some(&session)));
+    assert!(app.connection.feed.subscribed());
+    assert_eq!(
+        app.serial, serial,
+        "a pushed record sends no status request"
     );
-    app.request_state = RequestState::Idle;
+    assert!(app.connection.status_record.is_some());
+    assert_eq!(app.connection.session.as_deref(), Some(session.as_str()));
+
+    // A heartbeat repeating the applied status is skipped.
+    app.warning = Some("kept".into());
+    let _ = app.update(pushed(&app, ServerStatus::new(false, None), Some(&session)));
+    assert_eq!(app.warning.as_deref(), Some("kept"));
+    assert_eq!(app.serial, serial);
 
     // While subscribed, the 2-second poll becomes a 30-second safety check.
-    let serial = app.serial;
     let started = app.connection.last_status;
     let _ = app.update(Message::Tick(started + Duration::from_secs(5)));
     assert_eq!(app.serial, serial);
@@ -2094,22 +2235,155 @@ fn pushed_status_refreshes_at_once_and_relaxes_polling_until_the_stream_ends() {
     assert!(app.polling());
     app.request_state = RequestState::Idle;
 
-    // A change pushed during another request refreshes on the next tick.
-    app.request_state = RequestState::Busy;
-    let _ = app.update(Message::StatusPushed(true));
-    assert!(app.connection.status_stale);
-    app.request_state = RequestState::Idle;
-    let last = app.connection.last_status;
-    let _ = app.update(Message::Tick(last + Duration::from_secs(1)));
-    assert!(app.polling() && !app.connection.status_stale);
-    app.request_state = RequestState::Idle;
-
     // When the stream ends (or an older server refuses it), polling resumes.
-    let _ = app.update(Message::StatusPushed(false));
-    assert!(!app.connection.subscribed);
+    let _ = app.update(Message::StatusEvent(
+        app.connection.endpoint,
+        backend::StatusEvent::Ended,
+    ));
+    assert!(!app.connection.feed.subscribed());
     let last = app.connection.last_status;
     let _ = app.update(Message::Tick(last + Duration::from_secs(2)));
     assert!(app.polling());
+}
+
+#[test]
+fn status_pushed_during_an_operation_clears_an_ended_session_and_applies_after_it() {
+    let mut app = unlocked();
+    app.request_state = RequestState::Idle;
+    app.vault.editor = Editor::Closed;
+    let _ = app.update(Message::ToggleFavorite);
+    assert!(app.busy());
+    let serial = app.serial;
+    // The vault locked elsewhere: the view clears at once, the request keeps running.
+    let _ = app.update(pushed(&app, ServerStatus::new(true, None), None));
+    assert!(app.connection.session.is_none());
+    assert!(app.vault.item.is_none() && app.vault.query.is_empty());
+    assert_eq!(app.serial, serial, "the request in flight keeps its reply");
+    assert!(app.connection.feed.deferred());
+    assert_eq!(app.tick_interval(), Duration::from_secs(1));
+    // Status is requested as soon as the request finishes; its reply
+    // replaces the held-back record.
+    let _ = app.update(Message::Finished(
+        serial,
+        Job::Favorite(1),
+        Arc::new(Err(Failure::from("synthetic".to_owned()))),
+    ));
+    assert!(app.polling());
+    let status_serial = app.serial;
+    let _ = app.update(Message::Finished(
+        status_serial,
+        Job::Status,
+        Arc::new(Ok(reply(
+            ResponsePayload::Status(ServerStatus::new(true, None)),
+            None,
+        ))),
+    ));
+    assert!(!app.connection.feed.deferred());
+    assert!(app.connection.status_record.is_some());
+
+    // A request that replaces the session itself is not interrupted.
+    let mut app = unlocked();
+    app.request_state = RequestState::busy(Job::Workflow(workflows::Action::Rekey), "Rekeying…");
+    let _ = app.update(pushed(
+        &app,
+        ServerStatus::new(false, None),
+        Some(&"b".repeat(64)),
+    ));
+    assert_eq!(app.connection.session, Some("a".repeat(64)));
+    assert!(app.vault.item.is_some());
+    assert!(app.connection.feed.deferred());
+}
+
+/// The status thread reads the operation journal when a record arrives. A
+/// record pushed while a deletion commits can still list the deletion's
+/// operation ID, which the request thread removes once the reply arrives.
+/// Holding that record back and applying it after the deletion succeeded
+/// would reopen the settled change for review and block every later write.
+#[test]
+fn a_record_pushed_during_an_operation_cannot_reopen_its_settled_change() {
+    let mut app = account_app(false);
+    app.request_state = RequestState::Idle;
+    app.vault.items_revision = Some(4);
+    app.connection.feed.subscribe();
+    let _ = app.update(Message::ConfirmDelete);
+    assert!(app.busy());
+    let serial = app.serial;
+    let session = app.connection.session.clone();
+
+    // Pushed after the server committed, read before the journal was cleared.
+    let id = "c".repeat(32);
+    let mut record = RpcResponse::success(ResponsePayload::Status(ServerStatus::new(false, None)));
+    record.session_id = session.clone();
+    let _ = app.update(Message::StatusEvent(
+        app.connection.endpoint,
+        backend::StatusEvent::Record(Box::new(Reply::Server {
+            response: Box::new(record),
+            vaults: vec!["stale.vault".into()],
+            pending: vec![id.clone()],
+        })),
+    ));
+    assert!(app.connection.feed.deferred());
+
+    // The deletion's reply: committed, journal entry already removed.
+    let mut response = RpcResponse::success(ResponsePayload::Message("Deleted.".into()));
+    response.session_id = session.clone();
+    response.operation = Some(OperationReceipt {
+        operation_id: id.clone(),
+        state: OperationState::Committed,
+        revision: Some(5),
+    });
+    response.changes = Some(password_manager::vault::ItemChanges {
+        base_revision: 4,
+        revision: 5,
+        items: vec![],
+        removed: vec![1],
+    });
+    let _ = app.update(Message::Finished(
+        serial,
+        Job::Delete,
+        Arc::new(Ok(server_reply(response))),
+    ));
+    assert!(
+        app.recovery.id().is_none(),
+        "the settled deletion stays settled"
+    );
+    assert!(app.writes_allowed());
+    assert!(
+        app.connection.vaults.is_empty(),
+        "the held-back vault list is not applied either"
+    );
+    // Fresh status is requested instead; its reply carries the current journal.
+    assert!(app.polling() && app.connection.feed.deferred());
+    let _ = app.update(Message::Finished(
+        app.serial,
+        Job::Status,
+        Arc::new(Ok(reply(
+            ResponsePayload::Status(ServerStatus::new(false, None)),
+            session.as_deref(),
+        ))),
+    ));
+    assert!(!app.connection.feed.deferred());
+    assert!(app.recovery.id().is_none());
+}
+
+#[test]
+fn pushed_status_from_an_older_endpoint_is_ignored() {
+    let mut app = app();
+    app.connection.running = true;
+    let old = app.connection.endpoint;
+    app.reset_connection(8787);
+    app.connection.running = true;
+    app.request_state = RequestState::Idle;
+    assert_ne!(app.connection.endpoint, old);
+    let _ = app.update(Message::StatusEvent(
+        old,
+        backend::StatusEvent::Record(Box::new(reply(
+            ResponsePayload::Status(ServerStatus::new(false, None)),
+            Some(&"a".repeat(64)),
+        ))),
+    ));
+    assert!(app.connection.session.is_none());
+    assert!(!app.connection.feed.subscribed());
 }
 
 #[test]
@@ -2121,16 +2395,16 @@ fn idle_ticks_follow_the_status_cadence_and_ignore_status_requests() {
     // A status request in flight replies with a message; it must not swap timers.
     app.request_state = RequestState::Polling;
     assert_eq!(app.tick_interval(), STATUS_INTERVAL);
-    app.connection.subscribed = true;
+    app.connection.feed.subscribe();
     assert_eq!(app.tick_interval(), SUBSCRIBED_STATUS_INTERVAL);
     app.request_state = RequestState::Idle;
     assert_eq!(app.tick_interval(), SUBSCRIBED_STATUS_INTERVAL);
 
-    // A change pushed during another request is refreshed on the next second.
-    app.connection.status_stale = true;
+    // A record pushed during another request is applied on the next second.
+    app.connection.feed.defer();
     assert_eq!(app.tick_interval(), Duration::from_secs(1));
-    app.connection.status_stale = false;
-    app.request_state = RequestState::Busy;
+    app.connection.feed.settle();
+    app.request_state = RequestState::busy(Job::Save, "Testing…");
     assert_eq!(app.tick_interval(), Duration::from_secs(1));
     app.request_state = RequestState::Idle;
     app.generation.value = "counting down".into();
@@ -2140,9 +2414,9 @@ fn idle_ticks_follow_the_status_cadence_and_ignore_status_requests() {
 #[test]
 fn strength_is_scored_when_the_secret_changes_not_when_drawn() {
     let mut app = unlocked();
-    assert_eq!(app.editor.as_ref().unwrap().password_strength, None);
+    assert_eq!(app.vault.editor.as_ref().unwrap().password_strength, None);
     let _ = app.update(Message::Password("correct horse battery staple 42!".into()));
-    let draft = app.editor.as_ref().unwrap();
+    let draft = app.vault.editor.as_ref().unwrap();
     assert_eq!(
         draft.password_strength,
         Some(password_manager::password::strength_rating(
@@ -2150,10 +2424,10 @@ fn strength_is_scored_when_the_secret_changes_not_when_drawn() {
         ))
     );
     let _ = app.update(Message::ReplacePassword(false));
-    assert_eq!(app.editor.as_ref().unwrap().password_strength, None);
+    assert_eq!(app.vault.editor.as_ref().unwrap().password_strength, None);
     let _ = app.update(Message::Password("a".into()));
     assert_eq!(
-        app.editor.as_ref().unwrap().password_strength,
+        app.vault.editor.as_ref().unwrap().password_strength,
         Some((0, "Very weak"))
     );
 
@@ -2170,27 +2444,33 @@ fn strength_is_scored_when_the_secret_changes_not_when_drawn() {
 #[test]
 fn attachment_removal_needs_confirmation_and_stale_picks_are_ignored() {
     let mut app = unlocked();
-    app.editor = Editor::Closed;
+    app.vault.editor = Editor::Closed;
     let mut detail = item();
     detail.attachments = vec![password_manager::vault::AttachmentInfo {
         name: "codes.pdf".into(),
         size: 2048,
         added: String::new(),
     }];
-    app.item = Some(detail);
+    app.vault.item = Some(detail);
     let _ = app.update(Message::RemoveAttachment(0));
-    assert_eq!(app.remove_attachment.as_deref(), Some("codes.pdf"));
+    assert_eq!(
+        app.vault
+            .remove_attachment
+            .as_ref()
+            .map(|removal| removal.name.as_str()),
+        Some("codes.pdf")
+    );
     assert!(!app.busy(), "the first click only asks for confirmation");
     let _ = app.update(Message::CancelRemoveAttachment);
-    assert!(app.remove_attachment.is_none());
+    assert!(app.vault.remove_attachment.is_none());
     let _ = app.update(Message::RemoveAttachment(0));
     let _ = app.update(Message::ConfirmRemoveAttachment);
     assert!(app.busy());
-    assert!(app.remove_attachment.is_none());
+    assert!(app.vault.remove_attachment.is_none());
 
     // A chooser result for an item that is no longer open sends nothing.
     let mut app = unlocked();
-    app.editor = Editor::Closed;
+    app.vault.editor = Editor::Closed;
     let _ = app.attachment_picked(99, None, "/tmp/file".into());
     assert!(!app.busy());
     let _ = app.attachment_picked(1, Some(5), "/tmp/out".into());
@@ -2202,10 +2482,10 @@ fn attachment_removal_needs_confirmation_and_stale_picks_are_ignored() {
 #[test]
 fn favorite_toggle_sends_a_request_without_opening_the_editor() {
     let mut app = unlocked();
-    app.editor = Editor::Closed;
+    app.vault.editor = Editor::Closed;
     let _ = app.update(Message::ToggleFavorite);
     assert!(app.busy());
-    assert!(app.editor.is_none());
+    assert!(app.vault.editor.is_none());
 }
 
 #[test]
@@ -2216,7 +2496,7 @@ fn tag_and_favorite_filters_narrow_the_item_list() {
         favorite,
         ..summary(id)
     };
-    app.query.clear();
+    app.vault.query.clear();
     app.replace_items(vec![
         tagged(1, &["Work"], true),
         tagged(2, &["work", "Home"], false),
@@ -2239,11 +2519,11 @@ fn tag_and_favorite_filters_narrow_the_item_list() {
     assert!(app.matching_items().is_empty());
     let _ = app.update(Message::ClearFilters);
     assert_eq!(app.matching_items().len(), 3);
-    assert!(app.query.is_empty() && app.ui.tag.is_none() && !app.ui.favorites_only);
+    assert!(app.vault.query.is_empty() && app.vault.tag.is_none() && !app.vault.favorites_only);
 
     // Arrow keys select the first item, then move along the list.
-    app.item = None;
-    app.editor = Editor::Closed;
+    app.vault.item = None;
+    app.vault.editor = Editor::Closed;
     let _ = app.update(Message::SelectAdjacent(true));
     assert!(app.busy(), "selecting an item requests its details");
 }
@@ -2251,9 +2531,9 @@ fn tag_and_favorite_filters_narrow_the_item_list() {
 #[test]
 fn adjacent_selection_follows_list_order_and_stops_at_the_ends() {
     let mut app = unlocked();
-    app.query.clear();
+    app.vault.query.clear();
     app.replace_items(vec![summary(1), summary(2), summary(3)]);
-    app.item = None;
+    app.vault.item = None;
     assert_eq!(app.adjacent_item(true), Some(1));
     assert_eq!(app.adjacent_item(false), Some(3));
     app.ui.reverse_items = true;
@@ -2267,20 +2547,19 @@ fn adjacent_selection_follows_list_order_and_stops_at_the_ends() {
 #[test]
 fn closing_an_unlocked_window_asks_whether_to_lock() {
     let mut app = unlocked();
-    app.editor = Editor::Closed;
+    app.vault.editor = Editor::Closed;
     let id = iced::window::Id::unique();
     let _ = app.request_close(id);
-    assert_eq!(app.ui.confirm_lock_close, Some(id));
+    assert_eq!(app.ui.close, presentation::CloseFlow::ChooseLock(id));
     let _ = app.update(Message::CloseWindow(true));
-    assert_eq!(app.ui.confirm_lock_close, None);
-    assert_eq!(app.ui.close_after_lock, Some(id));
+    assert_eq!(app.ui.close, presentation::CloseFlow::Locking(id));
     assert!(app.busy(), "locking runs before the window closes");
 
     let mut keep = unlocked();
-    keep.editor = Editor::Closed;
+    keep.vault.editor = Editor::Closed;
     keep.conf.desktop.close_action = password_manager::config::CloseAction::KeepUnlocked;
     let _ = keep.request_close(id);
-    assert_eq!(keep.ui.confirm_lock_close, None);
+    assert_eq!(keep.ui.close, presentation::CloseFlow::Open);
     assert!(!keep.busy());
 }
 
@@ -2292,7 +2571,7 @@ fn unlocked_status(status: ServerStatus) -> Reply {
 #[test]
 fn ssh_requests_from_status_can_be_answered_from_the_desktop() {
     let mut app = unlocked();
-    app.editor = Editor::Closed;
+    app.vault.editor = Editor::Closed;
     let mut status = ServerStatus::new(false, None);
     status.ssh_requests = vec![password_manager::protocol::SshRequest {
         id: "1a2b3c4d5e6f".into(),
@@ -2328,7 +2607,7 @@ fn a_format_upgrade_notice_stays_until_dismissed() {
 fn passkey_requests_are_confirmed_in_the_desktop_without_keeping_the_secret() {
     let waiting = || {
         let mut app = unlocked();
-        app.editor = Editor::Closed;
+        app.vault.editor = Editor::Closed;
         let mut status = ServerStatus::new(false, None);
         status.passkey_pin = true;
         status.passkey_requests = vec![password_manager::protocol::PasskeyRequest {
@@ -2347,7 +2626,7 @@ fn passkey_requests_are_confirmed_in_the_desktop_without_keeping_the_secret() {
     let _ = app.update(Message::PasskeyDecision("1a2b3c4d5e6f".into(), true));
     assert!(app.busy());
     assert!(
-        app.ui.passkey_secret.expose().is_empty(),
+        app.vault.passkey_secret.expose().is_empty(),
         "the secret is not kept"
     );
     let mut app = waiting();
@@ -2358,7 +2637,7 @@ fn passkey_requests_are_confirmed_in_the_desktop_without_keeping_the_secret() {
     let _ = app.update(Message::PasskeySecret("half-typed".to_string().into()));
     let _ = app.complete(Job::Status, unlocked_status(ServerStatus::new(false, None)));
     assert!(app.ui.passkey_requests.is_empty());
-    assert!(app.ui.passkey_secret.expose().is_empty());
+    assert!(app.vault.passkey_secret.expose().is_empty());
 
     // PINs must match before they are sent.
     let mut app = waiting();
@@ -2370,17 +2649,17 @@ fn passkey_requests_are_confirmed_in_the_desktop_without_keeping_the_secret() {
     let _ = app.update(Message::PinConfirm("135790".to_string().into()));
     let _ = app.update(Message::SavePasskeyPin(true));
     assert!(app.busy());
-    assert!(app.ui.pin_new.expose().is_empty() && app.ui.pin_confirm.expose().is_empty());
+    assert!(app.vault.pin_new.expose().is_empty() && app.vault.pin_confirm.expose().is_empty());
 }
 
 #[test]
 fn bulk_changes_applied_as_deltas_finish_without_reloading_the_list() {
     let mut app = unlocked();
-    app.editor = Editor::Closed;
-    app.query.clear();
+    app.vault.editor = Editor::Closed;
+    app.vault.query.clear();
     app.replace_items(vec![summary(1), summary(2)]);
     app.vault_revision = Some(10);
-    app.items_revision = Some(10);
+    app.vault.items_revision = Some(10);
     let _ = app.update(Message::ToggleSelecting);
     let _ = app.update(Message::SelectAllShown);
     let _ = app.update(Message::BulkStart(BulkOp::Favorite(true)));
@@ -2401,43 +2680,39 @@ fn bulk_changes_applied_as_deltas_finish_without_reloading_the_list() {
         app.request_state = RequestState::Idle;
         let _ = app.complete(Job::Bulk, server_reply(response));
     }
-    assert!(app.ui.bulk.is_none());
+    assert!(
+        app.vault.selection.is_none(),
+        "a finished run leaves selection mode"
+    );
     assert!(app.notice.contains("Added 2 items"), "{}", app.notice);
     assert!(
         !app.busy(),
         "deltas updated the list, so no full reload was sent"
     );
-    assert!(app.items.iter().all(|item| item.favorite));
-    assert_eq!(app.items_revision, Some(12));
+    assert!(app.vault.items.iter().all(|item| item.favorite));
+    assert_eq!(app.vault.items_revision, Some(12));
 }
 
 #[test]
 fn bulk_trash_confirms_then_changes_each_selected_item_in_turn() {
     let mut app = unlocked();
-    app.editor = Editor::Closed;
-    app.query.clear();
+    app.vault.editor = Editor::Closed;
+    app.vault.query.clear();
     app.replace_items(vec![summary(1), summary(2), summary(3)]);
     let _ = app.update(Message::ToggleSelecting);
     let _ = app.update(Message::SelectItem(1));
     let _ = app.update(Message::SelectItem(3));
     let _ = app.update(Message::SelectItem(1));
     let _ = app.update(Message::SelectItem(1));
-    assert_eq!(
-        app.ui.selected.iter().copied().collect::<Vec<_>>(),
-        vec![1, 3]
-    );
+    assert_eq!(selected_ids(&app), vec![1, 3]);
 
     // Trash asks first; nothing is sent until confirmed.
     let _ = app.update(Message::BulkStart(BulkOp::Trash));
-    assert!(app.ui.bulk_confirm);
+    assert!(app.vault.selection.as_ref().unwrap().confirming_trash());
     assert!(!app.busy());
     let _ = app.update(Message::BulkConfirm);
     assert!(app.busy());
-    assert_eq!(
-        app.ui.bulk.as_ref().unwrap().queue.len(),
-        1,
-        "one sent, one waiting"
-    );
+    assert_eq!(running_bulk(&app).queue.len(), 1, "one sent, one waiting");
 
     let session = "a".repeat(64);
     let done = || {
@@ -2447,22 +2722,84 @@ fn bulk_trash_confirms_then_changes_each_selected_item_in_turn() {
         )
     };
     let _ = app.complete(Job::Bulk, done());
-    assert_eq!(app.ui.bulk.as_ref().unwrap().queue.len(), 0);
+    assert_eq!(running_bulk(&app).queue.len(), 0);
     let _ = app.complete(Job::Bulk, done());
-    assert!(app.ui.bulk.is_none());
     assert!(app.notice.contains("Moved 2 items"), "{}", app.notice);
-    assert!(!app.ui.selecting && app.ui.selected.is_empty());
+    assert!(app.vault.selection.is_none());
 
     // Tagging needs a tag. (The finished batch reloaded the list; let that settle.)
     app.request_state = RequestState::Idle;
     let _ = app.update(Message::ToggleSelecting);
     let _ = app.update(Message::SelectAllShown);
-    assert_eq!(app.ui.selected.len(), 3);
+    assert_eq!(selected_ids(&app).len(), 3);
     let _ = app.update(Message::BulkStart(BulkOp::Tag(String::new())));
-    assert!(app.ui.bulk.is_none());
+    assert!(app.vault.selection.as_ref().unwrap().bulk().is_none());
     let _ = app.update(Message::BulkTag("work".into()));
     let _ = app.update(Message::BulkStart(BulkOp::Tag(String::new())));
-    assert_eq!(app.ui.bulk.as_ref().unwrap().op, BulkOp::Tag("work".into()));
+    assert_eq!(running_bulk(&app).op, BulkOp::Tag("work".into()));
+}
+
+fn selected_ids(app: &App) -> Vec<usize> {
+    app.vault
+        .selection
+        .as_ref()
+        .map(|selection| selection.ids.iter().copied().collect())
+        .unwrap_or_default()
+}
+
+fn running_bulk(app: &App) -> &Bulk {
+    app.vault
+        .selection
+        .as_ref()
+        .and_then(Selection::bulk)
+        .expect("a bulk change is running")
+}
+
+#[test]
+fn a_refused_bulk_step_ends_the_run_and_says_how_far_it_got() {
+    let mut app = unlocked();
+    app.vault.editor = Editor::Closed;
+    app.vault.query.clear();
+    app.replace_items(vec![summary(1), summary(2), summary(3)]);
+    let _ = app.update(Message::ToggleSelecting);
+    let _ = app.update(Message::SelectAllShown);
+    let _ = app.update(Message::BulkStart(BulkOp::Favorite(true)));
+    let session = "a".repeat(64);
+    let _ = app.complete(
+        Job::Bulk,
+        reply(ResponsePayload::Message("Updated.".into()), Some(&session)),
+    );
+    assert_eq!(running_bulk(&app).queue.len(), 1);
+
+    // The second step is refused by the server (not lost in transport).
+    app.request_state = RequestState::Idle;
+    let mut refused = RpcResponse::message(ResponseCode::Failure, "Item is read-only.");
+    refused.session_id = Some(session.clone());
+    let _ = app.complete(Job::Bulk, server_reply(refused));
+    assert!(
+        app.notice
+            .contains("Stopped after 1 of 3 items: Item is read-only."),
+        "{}",
+        app.notice
+    );
+    let selection = app
+        .vault
+        .selection
+        .as_ref()
+        .expect("the chosen items are kept");
+    assert!(selection.bulk().is_none(), "no run is left behind");
+    assert_eq!(selection.ids.len(), 3);
+    assert!(
+        matches!(app.request_state, RequestState::Busy { job: Job::List, .. }),
+        "the list reloads to show what changed"
+    );
+
+    // A later step reply (from a superseded request) cannot restart it.
+    let _ = app.complete(
+        Job::Bulk,
+        reply(ResponsePayload::Message("Updated.".into()), Some(&session)),
+    );
+    assert!(app.vault.selection.as_ref().unwrap().bulk().is_none());
 }
 
 #[test]
@@ -2480,11 +2817,11 @@ fn search_preserves_unicode_boundaries_and_refreshes_normalized_text() {
         ("\0", vec![]),
         ("", vec![0]),
     ] {
-        app.query = query.into();
+        app.vault.query = query.into();
         assert_eq!(*app.matching_items(), expected, "query {query:?}");
         assert_eq!(*app.matching_items(), expected, "cached query {query:?}");
     }
-    app.query = "école".into();
+    app.vault.query = "école".into();
     assert_eq!(*app.matching_items(), vec![0]);
     app.replace_items(vec![ItemSummary {
         name: "Changed".into(),
@@ -2492,7 +2829,7 @@ fn search_preserves_unicode_boundaries_and_refreshes_normalized_text() {
         ..summary(1)
     }]);
     assert!(app.matching_items().is_empty());
-    app.query = "changed".into();
+    app.vault.query = "changed".into();
     assert_eq!(*app.matching_items(), vec![0]);
 }
 
@@ -2553,4 +2890,283 @@ fn a_failed_tools_vault_creation_forgets_its_credentials() {
         Arc::new(Ok(server_reply(response))),
     ));
     assert!(app.connection.creation.is_none());
+}
+
+#[test]
+fn opening_an_item_from_another_launch_waits_for_the_request_in_flight() {
+    let mut app = unlocked();
+    app.vault.editor = Editor::Closed;
+    app.vault.items = vec![summary(1), summary(7)];
+    app.vault.items_revision = Some(1);
+    let _ = app.update(Message::ToggleFavorite);
+    let serial = app.serial;
+    let _ = app.update(Message::Raise(instance::Request::Open(7)));
+    assert_eq!(app.serial, serial, "the favorite reply must not be dropped");
+    assert_eq!(app.ui.open_after_unlock, Some(7));
+    // Other user jobs cannot replace the request either; lifecycle work can.
+    let _ = app.load_items();
+    assert_eq!(app.serial, serial);
+    // Once it finishes, the requested item opens.
+    let _ = app.update(Message::Finished(
+        serial,
+        Job::Favorite(1),
+        Arc::new(Err(Failure::from("synthetic".to_owned()))),
+    ));
+    assert!(app.ui.open_after_unlock.is_none());
+    assert!(
+        app.busy() && app.serial > serial,
+        "the item request is sent"
+    );
+    let serial = app.serial;
+    let _ = app.update(Message::Lock);
+    assert!(app.serial > serial, "locking always replaces the request");
+}
+
+#[test]
+fn request_states_carry_their_progress_and_watches_start_passive() {
+    let mut app = unlocked();
+    app.ui.notice_error = true;
+    let _ = app.launch(Job::Workflow(workflows::Action::WatchOtp), || {
+        Ok(Reply::Copied)
+    });
+    assert!(app.polling(), "a watch is a passive read from the start");
+    assert!(
+        app.ui.notice_error,
+        "a passive read keeps the error on screen"
+    );
+    let _ = app.launch(Job::Save, || Ok(Reply::Copied));
+    assert!(matches!(
+        &app.request_state,
+        RequestState::Busy { job: Job::Save, label, .. } if label == "Saving item…"
+    ));
+    assert!(!app.ui.notice_error);
+    app.request_state = RequestState::Idle;
+    let serial = app.serial;
+    let _ = app.launch(Job::OpenWebsite, || Ok(Reply::WebsiteOpened));
+    assert_eq!(app.request_state, RequestState::Idle);
+    assert!(app.serial > serial);
+}
+
+#[test]
+fn session_scoped_jobs_name_their_session() {
+    let app = unlocked();
+    let session = app.connection.session.clone();
+    for job in [
+        Job::Save,
+        Job::Item,
+        Job::Workflow(workflows::Action::Rekey),
+    ] {
+        assert!(job.session_scoped(), "{job:?}");
+        assert_eq!(
+            app.envelope(job, ServerCommand::Status, None)
+                .expected_session,
+            session
+        );
+    }
+    for job in [
+        Job::Status,
+        Job::Unlock,
+        Job::Lock { close: None },
+        Job::Stop { restart: false },
+    ] {
+        assert!(!job.session_scoped() && job.changes_session(), "{job:?}");
+        assert!(
+            app.envelope(job, ServerCommand::Status, None)
+                .expected_session
+                .is_none()
+        );
+    }
+    assert!(Job::Workflow(workflows::Action::Rekey).changes_session());
+    assert!(!Job::Workflow(workflows::Action::Audit).changes_session());
+}
+
+#[test]
+fn discarding_changes_on_close_still_follows_the_lock_policy() {
+    use password_manager::config::CloseAction;
+    let id = iced::window::Id::unique();
+    for (policy, expected) in [
+        (CloseAction::Lock, presentation::CloseFlow::Locking(id)),
+        (CloseAction::Ask, presentation::CloseFlow::ChooseLock(id)),
+    ] {
+        let mut app = unlocked();
+        app.request_state = RequestState::Idle;
+        app.conf.desktop.close_action = policy;
+        app.vault.editor.as_mut().unwrap().dirty = true;
+        let _ = app.update(Message::CloseRequested(id));
+        assert_eq!(app.ui.close, presentation::CloseFlow::ConfirmDiscard(id));
+        let _ = app.update(Message::ConfirmClose);
+        assert_eq!(app.ui.close, expected, "{policy:?}");
+        assert_eq!(app.busy(), policy == CloseAction::Lock);
+    }
+}
+
+#[test]
+fn a_failed_lock_to_close_never_closes_on_a_later_lock() {
+    let mut app = unlocked();
+    app.vault.editor = Editor::Closed;
+    app.conf.desktop.close_action = password_manager::config::CloseAction::Lock;
+    let id = iced::window::Id::unique();
+    let _ = app.update(Message::CloseRequested(id));
+    assert_eq!(app.ui.close, presentation::CloseFlow::Locking(id));
+    // A second close request while locking changes nothing.
+    let _ = app.update(Message::CloseRequested(id));
+    assert_eq!(app.ui.close, presentation::CloseFlow::Locking(id));
+    let mut refused = RpcResponse::message(ResponseCode::Failure, "refused");
+    refused.session_id = app.connection.session.clone();
+    let _ = app.update(Message::Finished(
+        app.serial,
+        Job::Lock { close: Some(id) },
+        Arc::new(Ok(server_reply(refused))),
+    ));
+    assert_eq!(app.ui.close, presentation::CloseFlow::Open);
+    // A later lock only locks: its completion refreshes status instead of closing.
+    app.request_state = RequestState::Idle;
+    let _ = app.update(Message::Lock);
+    let _ = app.update(Message::Finished(
+        app.serial,
+        Job::Lock { close: None },
+        Arc::new(Ok(reply(ResponsePayload::Message("Locked".into()), None))),
+    ));
+    assert!(app.polling());
+    assert_eq!(app.ui.close, presentation::CloseFlow::Open);
+}
+
+#[test]
+fn follow_ups_travel_with_their_job() {
+    let mut app = super::tests::app();
+    app.connection.running = true;
+    let _ = app.complete(
+        Job::Stop { restart: true },
+        reply(ResponsePayload::Message("Stopped".into()), None),
+    );
+    assert_eq!(app.notice, "Restarting the local service…");
+    assert!(app.busy(), "the restart connects again");
+    let mut app = super::tests::app();
+    app.connection.running = true;
+    let _ = app.complete(
+        Job::Stop { restart: false },
+        reply(ResponsePayload::Message("Stopped".into()), None),
+    );
+    assert_eq!(app.notice, "Server stopped.");
+    assert!(!app.busy());
+    for then_connect in [false, true] {
+        let mut app = super::tests::app();
+        let _ = app.update(Message::Finished(
+            app.serial,
+            Job::DiscoverVaults { then_connect },
+            Arc::new(Err(Failure::from("unreadable".to_owned()))),
+        ));
+        assert_eq!(app.busy(), then_connect);
+    }
+}
+
+#[test]
+fn tagged_notices_become_plain_when_their_text_changes() {
+    let mut notice = Notice::tagged(NoticeKind::GeneratedReady, "New secret ready.");
+    assert_eq!(notice.kind(), NoticeKind::GeneratedReady);
+    assert!(notice.starts_with("New secret ready."));
+    notice.push_str(" More.");
+    assert_eq!(notice.kind(), NoticeKind::Plain);
+    let mut app = app();
+    let conf = app.conf.clone();
+    app.apply_configuration(conf);
+    assert_eq!(app.notice.kind(), NoticeKind::SettingsReloaded);
+    // The same words written by other code are not the reload notice.
+    app.notice = "Settings reloaded.".into();
+    assert_eq!(app.notice.kind(), NoticeKind::Plain);
+}
+
+#[test]
+fn locking_clears_session_inputs_and_filters() {
+    let mut app = unlocked();
+    app.vault.pin_new = "1234".into();
+    app.vault.pin_confirm = "1234".into();
+    app.vault.passkey_secret = "master".into();
+    app.ui.passkey_requests = vec![];
+    app.vault.tag = Some("work".into());
+    app.ui.master_error = Some("too weak");
+    app.vault.remove_attachment = Some(AttachmentRemoval {
+        id: 1,
+        revision: 3,
+        name: "codes.pdf".into(),
+    });
+    // The rest of the per-session view.
+    app.replace_items(vec![
+        ItemSummary {
+            tags: vec!["work".into()],
+            ..summary(1)
+        },
+        summary(2),
+    ]);
+    app.vault.items_revision = Some(4);
+    app.vault.query = "bank".into();
+    app.vault.kind = Some(ItemKind::Login);
+    let _ = app.update(Message::FilterFavorites(true));
+    app.vault.item_page = 1;
+    app.vault.item = Some(item());
+    app.vault.delete_confirm = true;
+    app.vault.reveal_until = Some(Instant::now() + Duration::from_secs(15));
+    app.vault.selection = Some(Selection::default());
+    app.vault.undo_trash = Some((1, "a".repeat(64)));
+    app.vault.active_vault = Some(("vault.enc".into(), "a".repeat(64)));
+    drop(app.matching_items());
+    assert_eq!(app.available_tags().len(), 1, "fills the list caches");
+    let _ = app.update(Message::Lock);
+    assert!(app.vault.pin_new.is_empty() && app.vault.pin_confirm.is_empty());
+    assert!(app.vault.passkey_secret.is_empty());
+    assert!(app.vault.tag.is_none());
+    assert!(app.ui.master_error.is_none());
+    assert!(app.vault.remove_attachment.is_none());
+    assert!(app.vault.items.is_empty() && app.vault.items_revision.is_none());
+    assert!(app.vault.query.is_empty() && app.vault.kind.is_none());
+    assert!(
+        !app.vault.favorites_only,
+        "the next session's list opens unfiltered"
+    );
+    assert_eq!(app.vault.item_page, 0);
+    assert!(app.vault.item.is_none() && app.vault.editor.is_none());
+    assert!(!app.vault.delete_confirm && app.vault.reveal_until.is_none());
+    assert!(app.vault.selection.is_none() && app.vault.undo_trash.is_none());
+    assert!(app.vault.active_vault.is_none());
+    assert!(app.available_tags().is_empty());
+}
+
+#[test]
+fn closing_an_item_closes_its_editor_and_confirmations() {
+    let mut app = unlocked();
+    app.vault.item = Some(item());
+    app.vault.delete_confirm = true;
+    app.vault.remove_attachment = Some(AttachmentRemoval {
+        id: 1,
+        revision: 3,
+        name: "codes.pdf".into(),
+    });
+    let _ = app.update(Message::Navigate(Navigate::Close));
+    assert!(app.vault.item.is_none() && app.vault.editor.is_none());
+    assert!(!app.vault.delete_confirm && app.vault.remove_attachment.is_none());
+}
+
+#[test]
+fn attachment_removal_is_bound_to_the_item_it_was_asked_on() {
+    let mut app = unlocked();
+    app.vault.editor = Editor::Closed;
+    let attachment = password_manager::vault::AttachmentInfo {
+        name: "codes.pdf".into(),
+        size: 2048,
+        added: String::new(),
+    };
+    let mut first = item();
+    first.attachments = vec![attachment.clone()];
+    app.vault.item = Some(first);
+    let _ = app.update(Message::RemoveAttachment(0));
+    // Another item with an attachment of the same name is now open.
+    let mut other = item();
+    other.id = 2;
+    other.attachments = vec![attachment];
+    app.vault.item = Some(other);
+    let _ = app.update(Message::ConfirmRemoveAttachment);
+    assert!(
+        !app.busy(),
+        "the confirmation never removes another item's file"
+    );
 }

@@ -145,7 +145,7 @@ pub fn decrypt_record_stream(
     Ok(plaintext)
 }
 
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 /// Failure text for commands that need an unlocked vault. Clients may append
 /// their own next step (the CLI names `pm unlock`).
 pub const VAULT_LOCKED: &str = "The vault is locked. Unlock it, then try again.";
@@ -247,6 +247,24 @@ impl Zeroize for RequestEnvelope {
     }
 }
 
+/// The recorded outcome of a mutation, as the daemon retains it by operation ID.
+///
+/// Every frontend classifies a state only through [`Self::is_settled`],
+/// [`Self::needs_review`] and [`Self::committed`] (mirrored for the browser
+/// extension in `extension/operation_outcome.js`, checked against the
+/// generated `operationStates` table in `command_contract.js`), and words it
+/// through [`Self::description`].
+///
+/// What a frontend does with a state that needs review is its own policy, and
+/// the frontends deliberately differ on `CommittedDurabilityUnknown`
+/// (settled, committed, needs review):
+/// - the desktop app keeps it in its operation journal and blocks until the
+///   user acknowledges it, exactly like `Unknown` (src/gui/backend.rs,
+///   src/gui/mod.rs);
+/// - the native host returns it as a success and the extension forgets it
+///   after showing the durability warning; only an unsettled `Unknown` waits
+///   for acknowledgement (src/native_messaging.rs,
+///   extension/operation_outcome.js `awaitsAcknowledgement`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationState {
@@ -255,6 +273,51 @@ pub enum OperationState {
     CommittedDurabilityUnknown,
     Failed,
     Unknown,
+}
+impl OperationState {
+    pub const ALL: [Self; 5] = [
+        Self::Pending,
+        Self::Committed,
+        Self::CommittedDurabilityUnknown,
+        Self::Failed,
+        Self::Unknown,
+    ];
+    /// The outcome is known and final: asking again will not change it.
+    /// `Pending` may still change, and `Unknown` has no retained outcome.
+    pub fn is_settled(self) -> bool {
+        matches!(
+            self,
+            Self::Committed | Self::CommittedDurabilityUnknown | Self::Failed
+        )
+    }
+    /// The user should inspect the vault before deciding on another change,
+    /// because the change may or may not be (durably) stored.
+    pub fn needs_review(self) -> bool {
+        matches!(self, Self::CommittedDurabilityUnknown | Self::Unknown)
+    }
+    /// The change is in the vault, perhaps not yet durably stored.
+    pub fn committed(self) -> bool {
+        matches!(self, Self::Committed | Self::CommittedDurabilityUnknown)
+    }
+    /// The one plain-language sentence for this state, shared by the CLI and
+    /// the desktop app.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Committed => "The change completed; do not repeat it.",
+            Self::CommittedDurabilityUnknown => {
+                "The change committed, but storage durability is uncertain. Inspect the vault \
+                 and storage before continuing."
+            }
+            Self::Pending => {
+                "The change is still running. Check again before making another change."
+            }
+            Self::Failed => "The change failed. Inspect the vault before trying again.",
+            Self::Unknown => {
+                "The server has no retained outcome. Inspect the vault; do not assume the \
+                 change failed."
+            }
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -320,6 +383,7 @@ pub enum ResponsePayload {
     Selection(crate::vault::ItemSelection),
     Item(crate::vault::ItemDetail),
     Summaries(Vec<crate::vault::ItemSummary>),
+    LoginSaveReview(crate::vault::LoginSaveReview),
     Login(crate::vault::BrowserLogin),
     Autofill(crate::vault::AutofillItem),
     Operation(OperationReceipt),
@@ -354,6 +418,9 @@ impl ResponsePayload {
             Self::Item(value) => serde_json::to_value(value).expect("item is serializable"),
             Self::Summaries(value) => {
                 serde_json::to_value(value).expect("summaries are serializable")
+            }
+            Self::LoginSaveReview(value) => {
+                serde_json::to_value(value).expect("login save review serializes")
             }
             Self::Login(value) => serde_json::to_value(value).expect("login is serializable"),
             Self::Autofill(value) => serde_json::to_value(value).expect("autofill is serializable"),
@@ -480,6 +547,50 @@ pub fn decode_responses(bytes: &[u8]) -> Result<RpcResponse, String> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn operation_states_have_one_classification_and_description() {
+        use OperationState::*;
+        let pick = |predicate: fn(OperationState) -> bool| {
+            OperationState::ALL
+                .into_iter()
+                .filter(|state| predicate(*state))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pick(OperationState::is_settled),
+            [Committed, CommittedDurabilityUnknown, Failed]
+        );
+        assert_eq!(
+            pick(OperationState::needs_review),
+            [CommittedDurabilityUnknown, Unknown]
+        );
+        assert_eq!(
+            pick(OperationState::committed),
+            [Committed, CommittedDurabilityUnknown]
+        );
+        // Every state is told apart by the three predicates alone.
+        let signatures: std::collections::BTreeSet<_> = OperationState::ALL
+            .into_iter()
+            .map(|s| (s.is_settled(), s.needs_review(), s.committed()))
+            .collect();
+        assert_eq!(signatures.len(), OperationState::ALL.len());
+        let descriptions: std::collections::BTreeSet<_> = OperationState::ALL
+            .into_iter()
+            .map(OperationState::description)
+            .collect();
+        assert_eq!(descriptions.len(), OperationState::ALL.len());
+        assert!(
+            CommittedDurabilityUnknown
+                .description()
+                .contains("durability is uncertain")
+        );
+        assert!(
+            Unknown
+                .description()
+                .contains("do not assume the change failed")
+        );
+    }
 
     #[test]
     fn cloud_records_roundtrip_without_embedded_json_strings() {

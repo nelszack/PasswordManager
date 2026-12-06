@@ -96,11 +96,9 @@ open class MainActivity : ManagementActivity() {
         home()
     }
 
-    // The unlock form starts the fingerprint prompt by itself. Opening the app goes
-    // straight to it once; after Lock or Cancel you choose when to unlock.
+    // Opening the app goes straight to the fingerprint prompt once; after Lock or Cancel
+    // you choose when to unlock.
     private var openedFresh = true
-
-    override fun automaticBiometrics() = true
 
     override fun lockNow() {
         openedFresh = false
@@ -114,70 +112,62 @@ open class MainActivity : ManagementActivity() {
 
     override fun onResume() {
         super.onResume()
-        // A browser-scoped grant does not unlock the vault-management screen.
-        if (Vault.autofillSession.hasGrant()) Vault.lock()
+        // A session the autofill sheet opened never unlocks the vault-management screen, even
+        // after its 5-minute reuse window has passed.
+        if (Vault.unlockedFor == UnlockedFor.Autofill) Vault.lock()
         if (layout.childCount == 0 && listScreen?.recycler?.parent == null) home()
         // Returning from Android's autofill settings shows whether it is now on.
         else settingsShown?.let(::settingsHome)
     }
 
-    private var searchText = ""
-    private var selectedKind: String? = null
-    /** Favorites combine with the type, tag, and text filters. */
-    private var favoritesOnly = false
-    private var selectedTag: String? = null
-    @Volatile private var queryVersion = 0L
-    private var pendingSearch: Runnable? = null
-    private var codeTick: Runnable? = null
-    private data class ListKey(
-        val query: String,
-        val kind: String?,
-        val tag: String?,
-        val favorites: Boolean,
-        val selecting: Boolean,
-    )
     private class ListScreen(
         var key: ListKey,
         val recycler: androidx.recyclerview.widget.RecyclerView,
         val model: VaultListModel,
+        val loader: ListLoader,
         val restoreChrome: () -> Unit,
         val focusSearch: () -> Unit,
         val refresh: (String) -> Unit,
         val dispose: () -> Unit,
     )
-    private var listScreen: ListScreen? = null
-    private fun listKey() = ListKey(searchText, selectedKind, selectedTag, favoritesOnly, selecting)
-    /** Selection mode in the vault list, and the chosen item IDs (like the desktop app). */
-    private var selecting = false
-    private val selectedIds = linkedSetOf<Long>()
+
+    /**
+     * What the vault list keeps between visits: its filters, selection and the loaded list. It
+     * is replaced as a whole when the vault locks.
+     */
+    private class ListMemory {
+        val filters = ListFilters()
+        var screen: ListScreen? = null
+
+        fun dispose() {
+            screen?.dispose?.invoke()
+            screen = null
+        }
+    }
+
+    private var list = ListMemory()
+    private val filters
+        get() = list.filters
+    private val listScreen
+        get() = list.screen
+    /** The search typed but not yet run (scheduled on the page, so a page change cancels it). */
+    private var pendingSearch: Runnable? = null
 
     /** Settings is showing (with its unlock state), so a return from system settings refreshes it. */
     private var settingsShown: Boolean? = null
 
     override fun onPageChanged(title: String) {
         super.onPageChanged(title)
+        // The page's scheduled callbacks (search, code refresh, reveal timers) went with it.
         settingsShown = null
-        pendingSearch?.let(ui::removeCallbacks)
         pendingSearch = null
-        codeTick?.let(ui::removeCallbacks)
-        codeTick = null
-        queryVersion++
+        listScreen?.loader?.cancel()
     }
 
     override fun clearSecrets() {
-        pendingSearch?.let(ui::removeCallbacks)
         pendingSearch = null
-        codeTick?.let(ui::removeCallbacks)
-        codeTick = null
-        queryVersion++
-        listScreen?.dispose?.invoke()
-        listScreen = null
-        selecting = false
-        selectedIds.clear()
-        searchText = ""
-        selectedKind = null
-        selectedTag = null
-        favoritesOnly = false
+        list.dispose()
+        list = ListMemory()
         super.clearSecrets()
     }
 
@@ -212,14 +202,12 @@ open class MainActivity : ManagementActivity() {
                 else "Unlock with your master password or key file."
             )
             primary(if (fingerprint) "Unlock with fingerprint" else "Unlock vault") {
-                allowAutomaticBiometrics()
-                unlock({ syncAndOpen() })
+                unlock({ syncAndOpen() }, autoBiometric = true)
             }
             // Opening the app goes straight to the fingerprint prompt.
             if (fingerprint && openedFresh) {
                 openedFresh = false
-                allowAutomaticBiometrics()
-                val start = sessionCallback<Unit> { unlock({ syncAndOpen() }) }
+                val start = sessionCallback<Unit> { unlock({ syncAndOpen() }, autoBiometric = true) }
                 layout.post { start(Unit) }
             }
         } else primary("Set up your vault") { setupVault() }
@@ -565,13 +553,13 @@ open class MainActivity : ManagementActivity() {
 
                 override fun afterTextChanged(s: android.text.Editable?) {
                     val typed = s?.toString().orEmpty()
-                    check?.let(ui::removeCallbacks)
+                    check?.let(pageScope::cancel)
                     problem = if (typed.length < 14) "use at least 14 characters" else problem
                     strength.text = if (typed.isEmpty()) "" else if (typed.length < 14)
                         "${14 - typed.length} more characters needed" else "Checking strength…"
                     if (typed.length >= 14) {
                         check = Runnable { checkLater(typed) }
-                        ui.postDelayed(check!!, 300)
+                        pageScope.schedule(300, check!!)
                     }
                 }
             }
@@ -598,7 +586,8 @@ open class MainActivity : ManagementActivity() {
             }
             val supplied = password.text.toString()
             val label = vaultName.text.toString()
-            task({ Vault.json("create", "password" to supplied) }) {
+            // Creating opens the new vault, replacing any open session.
+            sessionChangingTask({ Vault.json("create", "password" to supplied) }) {
                 password.text.clear()
                 confirmation.text.clear()
                 selectedVault = it.getString("vault")
@@ -621,7 +610,7 @@ open class MainActivity : ManagementActivity() {
         }
     }
 
-    private fun items(query: String = searchText, message: String = "") {
+    private fun items(query: String = filters.query, message: String = "") {
         task({ MobileItemProfiles.load() }) { profiles -> items(query, message, profiles) }
     }
 
@@ -643,9 +632,9 @@ open class MainActivity : ManagementActivity() {
             )
             return
         }
-        searchText = query
+        filters.query = query
         val cached = listScreen
-        if (cached != null && cached.key == listKey()) {
+        if (cached != null && cached.key == filters.key()) {
             page("Your vault")
             rootNavigation("Vault")
             cached.restoreChrome()
@@ -655,7 +644,7 @@ open class MainActivity : ManagementActivity() {
             return
         }
         cached?.dispose?.invoke()
-        listScreen = null
+        list.screen = null
         val model = VaultListModel()
         val pinned = mutableListOf<android.view.View>()
         fun pinListHeader(view: android.view.View) {
@@ -669,17 +658,17 @@ open class MainActivity : ManagementActivity() {
                 visibility =
                     if (message.isBlank()) android.view.View.GONE else android.view.View.VISIBLE
             }
-        val search = edit("Search your vault", searchText)
+        val search = edit("Search your vault", filters.query)
         // Search stays pinned at the top while the list scrolls.
         pinListHeader(MobileUi.layoutOf(search) ?: search)
         focusPendingSearch(search)
         search.setSingleLine(true)
         search.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
-        val filters =
+        val chipBar =
             android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val chips = android.widget.LinearLayout(this)
-        filters.addView(chips)
-        layout.addView(filters, MobileUi.margins(this, 12))
+        chipBar.addView(chips)
+        layout.addView(chipBar, MobileUi.margins(this, 12))
         // Filled with a tag picker once the vault's tags are known.
         val tagFilter =
             android.widget.LinearLayout(this).apply {
@@ -693,19 +682,19 @@ open class MainActivity : ManagementActivity() {
         val chosen = MobileUi.text(this, "", 14f, muted = true)
         lateinit var tagChosen: android.widget.Button
         lateinit var trashChosen: android.widget.Button
-        var recoveringSelection = false
-        var selectionCheckRevision: Long? = null
-        var recoveryAttempts = 0
         lateinit var recoverSelection: (String) -> Unit
-        lateinit var checkSelection: () -> Unit
+        // Every load, page and refresh goes through it and ends in its finish().
+        val loader = ListLoader()
         fun updateChosen() {
-            val n = selectedIds.size
+            val n = filters.selectedIds.size
             chosen.text = if (n == 0) "Tap items to select them" else "$n selected"
-            tagChosen.isEnabled = n in 1..MAX_BULK_SELECTION && !recoveringSelection
-            trashChosen.isEnabled = n in 1..MAX_BULK_SELECTION && !recoveringSelection
+            // A first page also re-checks the selection; act on it once it has landed.
+            val ready = n in 1..MAX_BULK_SELECTION && loader.phase != ListLoader.Phase.LoadingFirst
+            tagChosen.isEnabled = ready
+            trashChosen.isEnabled = ready
             trashChosen.text = if (n == 0) "Move to trash" else "Move $n to trash"
         }
-        if (selecting) {
+        if (filters.selecting) {
             val bar =
                 android.widget.LinearLayout(this).apply {
                     gravity = android.view.Gravity.CENTER_VERTICAL
@@ -713,8 +702,7 @@ open class MainActivity : ManagementActivity() {
             bar.addView(chosen, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
             bar.addView(
                 MobileUi.textButton(this, "Done") {
-                    selecting = false
-                    selectedIds.clear()
+                    filters.endSelection()
                     items()
                 },
             )
@@ -727,7 +715,7 @@ open class MainActivity : ManagementActivity() {
             pinListHeader(bar)
             tagChosen =
                 MobileUi.button(this, "Add tag…", false) {
-                    val ids = selectedIds.toList()
+                    val ids = filters.selectedIds.toList()
                     val selectionRevision = model.revision
                     val input =
                         android.widget.EditText(this).apply {
@@ -747,7 +735,7 @@ open class MainActivity : ManagementActivity() {
                                         Vault.command(
                                             VaultCommands.bulkTags(ids, selectionRevision, tags),
                                         )
-                                        syncAfterChange()
+                                        afterToolChange()
                                     }
                                 }) { result ->
                                     if (result.isFailure) {
@@ -756,8 +744,7 @@ open class MainActivity : ManagementActivity() {
                                         )
                                         return@task
                                     }
-                                    selecting = false
-                                    selectedIds.clear()
+                                    filters.endSelection()
                                     items(
                                         message =
                                             "Tagged ${ids.size} ${if (ids.size == 1) "item" else "items"} “${tags.joinToString(", ")}”.",
@@ -769,7 +756,7 @@ open class MainActivity : ManagementActivity() {
                 }
             trashChosen =
                 MobileUi.button(this, "Move to trash", false, danger = true) {
-                    val ids = selectedIds.toList()
+                    val ids = filters.selectedIds.toList()
                     val selectionRevision = model.revision
                     confirm(
                         "Move ${ids.size} items to encrypted trash? You can restore them from Deleted items.",
@@ -778,7 +765,7 @@ open class MainActivity : ManagementActivity() {
                         task({
                             runCatching {
                                 Vault.command(VaultCommands.bulkTrash(ids, selectionRevision))
-                                syncAfterChange()
+                                afterToolChange()
                             }
                         }) { result ->
                             if (result.isFailure) {
@@ -787,8 +774,7 @@ open class MainActivity : ManagementActivity() {
                                 )
                                 return@task
                             }
-                            selecting = false
-                            selectedIds.clear()
+                            filters.endSelection()
                             items(
                                 message =
                                     "Moved ${ids.size} items to the trash. Restore them from Deleted items.",
@@ -801,8 +787,8 @@ open class MainActivity : ManagementActivity() {
         } else {
             pinListHeader(
                 MobileUi.textButton(this, "Select items") {
-                        selecting = true
-                        selectedIds.clear()
+                        filters.selecting = true
+                        filters.selectedIds.clear()
                         items()
                     }
                     .apply { contentDescription = "Select several items to tag or move to trash" },
@@ -847,19 +833,17 @@ open class MainActivity : ManagementActivity() {
             }
         val rowAdapter =
             VaultRowsAdapter(
-                selecting,
-                { it in selectedIds },
+                filters.selecting,
+                { it in filters.selectedIds },
                 { entry ->
                     val id = entry.getLong("id")
-                    if (selecting) {
-                        if (!recoveringSelection) {
-                            if (!toggleVaultSelection(selectedIds, id)) {
-                                showFailure(
-                                    IllegalStateException("Select up to 1,000 items at a time."),
-                                )
-                            }
-                            updateChosen()
+                    if (filters.selecting) {
+                        if (!toggleVaultSelection(filters.selectedIds, id)) {
+                            showFailure(
+                                IllegalStateException("Select up to 1,000 items at a time."),
+                            )
                         }
+                        updateChosen()
                     } else guarded { detail(id) }
                 },
                 { entry -> guarded { quickCopy(entry) } },
@@ -881,17 +865,16 @@ open class MainActivity : ManagementActivity() {
             )
         var vaultSize: Int? = null
         var lastNativeMillis: Long? = null
-        var loading = false
         lateinit var screen: ListScreen
         fun active() = listScreen === screen && recycler.parent != null
         lateinit var load: (Int) -> Unit
-        lateinit var fetchPage: (Int, String?, Int) -> Unit
-        var pagingVersion = 0L
+        /** Loads one page of the query [token] belongs to. */
+        lateinit var fetchPage: (Long, Int, String?, Int) -> Unit
         var cancelRestore: () -> Unit = {}
         fun drawTags(values: JSONArray) {
             val tags = sortedSetOf(String.CASE_INSENSITIVE_ORDER)
             for (i in 0 until values.length()) tags.add(values.getString(i))
-            selectedTag?.let(tags::add)
+            filters.tag?.let(tags::add)
             tagFilter.removeAllViews()
             if (tags.isEmpty()) return
             val choices = listOf("All tags") + tags
@@ -908,7 +891,7 @@ open class MainActivity : ManagementActivity() {
                     background = MobileUi.shape(this@MainActivity, outline = true, radius = 12)
                     setSelection(
                         choices
-                            .indexOfFirst { it.equals(selectedTag, ignoreCase = true) }
+                            .indexOfFirst { it.equals(filters.tag, ignoreCase = true) }
                             .coerceAtLeast(0),
                     )
                     onItemSelectedListener =
@@ -921,11 +904,11 @@ open class MainActivity : ManagementActivity() {
                             ) {
                                 val tag = if (position == 0) null else choices[position]
                                 if (
-                                    tag == selectedTag ||
-                                        tag?.equals(selectedTag, ignoreCase = true) == true
+                                    tag == filters.tag ||
+                                        tag?.equals(filters.tag, ignoreCase = true) == true
                                 )
                                     return
-                                selectedTag = tag
+                                filters.tag = tag
                                 load(ROW_PAGE_SIZE)
                             }
 
@@ -940,11 +923,7 @@ open class MainActivity : ManagementActivity() {
         var shownFacets: JSONObject? = null
         var shownFiltered: Boolean? = null
         fun draw(committed: () -> Unit = {}) {
-            val filtered =
-                searchText.isNotBlank() ||
-                    selectedKind != null ||
-                    selectedTag != null ||
-                    favoritesOnly
+            val filtered = filters.filtered
             val facetsChanged = model.facets !== shownFacets
             if (facetsChanged) {
                 model.facets?.let { facets ->
@@ -1002,10 +981,7 @@ open class MainActivity : ManagementActivity() {
                 if (filtered)
                     empty.addView(
                         MobileUi.button(this, "Clear all filters") {
-                            searchText = ""
-                            selectedKind = null
-                            selectedTag = null
-                            favoritesOnly = false
+                            filters.clearFilters()
                             items()
                         },
                     )
@@ -1013,7 +989,7 @@ open class MainActivity : ManagementActivity() {
             rowAdapter.submitList(model.rows, committed)
             val remaining = model.total - model.rows.size
             more.text = "Show ${minOf(ROW_PAGE_SIZE, remaining)} more of $remaining"
-            more.isEnabled = !loading
+            more.isEnabled = !loader.busy
             footer.shown = remaining > 0
         }
         load = { restoreCount ->
@@ -1025,24 +1001,32 @@ open class MainActivity : ManagementActivity() {
                 savedPosition = null
                 restoreGoal = 0
             }
-            val changedQuery = screen.key != listKey()
+            val changedQuery = screen.key != filters.key()
             if (changedQuery) recycler.scrollToPosition(0)
             val needle = search.text.toString()
-            searchText = needle
+            filters.query = needle
             // Commit the key only once the replacement first page lands, so an abandoned or
             // failed load can never leave the previous model and cursor cached under this key.
-            val key = listKey()
-            val kind = selectedKind
-            val tag = selectedTag
-            val favorites = favoritesOnly
-            pagingVersion = ++queryVersion
-            fetchPage = fetch@{ offset, cursor, targetCount ->
-                val version = pagingVersion
-                if (version != queryVersion || !active()) return@fetch
-                loading = true
+            val key = filters.key()
+            val kind = filters.kind
+            val tag = filters.tag
+            val favorites = filters.favorites
+            val first = loader.restart(ListLoader.Phase.LoadingFirst)
+            if (filters.selecting) updateChosen()
+            fetchPage = fetch@{ token, offset, cursor, targetCount ->
+                if (!loader.isCurrent(token) || !active()) {
+                    loader.finish(token, ok = true)
+                    return@fetch
+                }
                 more.isEnabled = false
+                // A new first page also reports which selected items are still active, from the
+                // same snapshot, so the selection always matches the revision bulk actions send.
+                val checked =
+                    if (filters.selecting && offset == 0 && cursor == null)
+                        filters.selectedIds.toList()
+                    else null
                 task({
-                    if (version != queryVersion) null
+                    if (!loader.isCurrent(token)) null
                     else
                         runCatching {
                             val started = android.os.SystemClock.elapsedRealtime()
@@ -1068,13 +1052,15 @@ open class MainActivity : ManagementActivity() {
                                         includeFacets = offset == 0,
                                         cacheResults = offset == 0,
                                     )
-                            Vault.commandJson(command) to
+                            Vault.commandJson(command, selected = checked) to
                                 (android.os.SystemClock.elapsedRealtime() - started)
                         }
                 }) { measured ->
-                    if (measured == null || version != queryVersion || !active()) return@task
-                    loading = false
-                    val error = measured.exceptionOrNull()
+                    val error = measured?.exceptionOrNull()
+                    // Ended either way; a superseded load changes nothing.
+                    if (measured == null || !loader.finish(token, error == null) || !active())
+                        return@task
+                    if (filters.selecting) updateChosen()
                     if (error != null) {
                         more.isEnabled = true
                         if (
@@ -1083,7 +1069,17 @@ open class MainActivity : ManagementActivity() {
                                     true
                         )
                             load(model.rows.size)
-                        else throw error
+                        else {
+                            if (offset == 0 && cursor == null) {
+                                // The first page failed: say so, and let Show more (or scrolling
+                                // to the end) retry this query instead of the replaced one.
+                                count.text = "Couldn't load your items"
+                                more.text = "Try again"
+                                footer.shown = true
+                                requestNext = { load(restoreCount) }
+                            }
+                            throw error
+                        }
                         return@task
                     }
                     val (result, elapsed) = measured.getOrThrow()
@@ -1093,23 +1089,19 @@ open class MainActivity : ManagementActivity() {
                         return@task
                     }
                     if (offset == 0) screen.key = key
-                    if (selecting && recoveringSelection && offset == 0) {
-                        if (selectionCheckRevision == model.revision) {
-                            recoveringSelection = false
-                        } else if (recoveryAttempts < 3) {
-                            checkSelection()
-                            return@task
-                        } else {
-                            status.text =
-                                "Your vault keeps changing. Use Refresh to review the selection."
-                            status.visibility = android.view.View.VISIBLE
-                        }
+                    if (checked != null) {
+                        val survivors = result.getJSONArray("selected")
+                        dropInactiveSelection(
+                            filters.selectedIds,
+                            checked,
+                            (0 until survivors.length()).map(survivors::getLong),
+                        )
                         updateChosen()
                     }
                     draw {
                         val position = savedPosition
                         if (
-                            version == queryVersion &&
+                            loader.isCurrent(token) &&
                                 position != null &&
                                 model.rows.size >= minOf(restoreGoal, model.total)
                         ) {
@@ -1118,60 +1110,32 @@ open class MainActivity : ManagementActivity() {
                         }
                     }
                     requestNext = {
-                        if (!loading && version == queryVersion && model.rows.size < model.total)
-                            fetchPage(model.rows.size, model.cursor, 0)
+                        if (model.rows.size < model.total && loader.more(token))
+                            fetchPage(token, model.rows.size, model.cursor, 0)
                     }
                     if (model.rows.size < minOf(restoreGoal, model.total)) requestNext()
                 }
             }
-            fetchPage(0, null, restoreCount)
-        }
-        checkSelection = {
-            val version = ++queryVersion
-            val ids = selectedIds.toList()
-            recoveryAttempts++
-            task({ runCatching { Vault.commandJson(VaultCommands.selection(ids)) } }) { result ->
-                if (version == queryVersion && active()) {
-                    result.fold(
-                        { state ->
-                            val activeIds = state.getJSONArray("ids")
-                            selectedIds.retainAll(
-                                (0 until activeIds.length()).map { activeIds.getLong(it) }.toSet(),
-                            )
-                            selectionCheckRevision = state.getLong("revision")
-                            load(model.rows.size)
-                        },
-                        { error ->
-                            status.text =
-                                "Selection could not be refreshed. Use Refresh to try again."
-                            status.visibility = android.view.View.VISIBLE
-                            showFailure(error)
-                        },
-                    )
-                }
-            }
+            fetchPage(first, 0, null, restoreCount)
         }
         recoverSelection = { info ->
-            pendingSearch?.let(ui::removeCallbacks)
+            pendingSearch?.let(pageScope::cancel)
             pendingSearch = null
-            recoveringSelection = true
-            selectionCheckRevision = null
-            recoveryAttempts = 0
             status.text = info
             status.visibility = android.view.View.VISIBLE
-            updateChosen()
-            checkSelection()
+            load(model.rows.size)
         }
         val restoreChrome = {
             pinned.forEach(::pinHeader)
-            if (selecting) pinActions(tagChosen, trashChosen)
+            if (filters.selecting) pinActions(tagChosen, trashChosen)
             else floatingAction("Add item") { typedEditor(null) }
         }
         screen =
             ListScreen(
-                listKey(),
+                filters.key(),
                 recycler,
                 model,
+                loader,
                 restoreChrome,
                 { focusPendingSearch(search) },
                 { info ->
@@ -1179,28 +1143,29 @@ open class MainActivity : ManagementActivity() {
                     status.text = info
                     status.visibility =
                         if (info.isBlank()) android.view.View.GONE else android.view.View.VISIBLE
-                    val token = model.cursor
+                    val cursor = model.cursor
                     val loadedCount = model.rows.size
-                    if (token == null) load(model.rows.size)
+                    if (cursor == null) load(model.rows.size)
                     else {
-                        val version = ++queryVersion
-                        loading = true
+                        val token = loader.restart(ListLoader.Phase.Refreshing)
                         task({
-                            if (version != queryVersion) null
+                            if (!loader.isCurrent(token)) null
                             else
-                                Vault.command(VaultCommands.refreshList(token, loadedCount))
-                                    as? JSONObject
-                        }) { delta ->
-                            if (version == queryVersion && active()) {
-                                loading = false
-                                if (delta == null || !model.patch(delta)) load(model.rows.size)
-                                else {
-                                    draw()
-                                    pagingVersion = version
-                                    requestNext = {
-                                        if (!loading && version == queryVersion)
-                                            fetchPage(model.rows.size, model.cursor, 0)
-                                    }
+                                runCatching {
+                                    Vault.command(VaultCommands.refreshList(cursor, loadedCount))
+                                        as? JSONObject
+                                }
+                        }) { outcome ->
+                            if (outcome == null || !loader.finish(token, outcome.isSuccess) || !active())
+                                return@task
+                            // A failed or unusable refresh reloads the list instead.
+                            val delta = outcome.getOrNull()
+                            if (delta == null || !model.patch(delta)) load(model.rows.size)
+                            else {
+                                draw()
+                                requestNext = {
+                                    if (model.rows.size < model.total && loader.more(token))
+                                        fetchPage(token, model.rows.size, model.cursor, 0)
                                 }
                             }
                         }
@@ -1213,7 +1178,7 @@ open class MainActivity : ManagementActivity() {
                     pinned.clear()
                 },
             )
-        listScreen = screen
+        list.screen = screen
         recycler.addOnScrollListener(
             object : androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
                 override fun onScrollStateChanged(
@@ -1232,7 +1197,7 @@ open class MainActivity : ManagementActivity() {
                     if (
                         dy > 0 &&
                             active() &&
-                            !loading &&
+                            !loader.busy &&
                             (view.layoutManager as androidx.recyclerview.widget.LinearLayoutManager)
                                 .findLastVisibleItemPosition() >= rowAdapter.itemCount - 5
                     )
@@ -1245,8 +1210,8 @@ open class MainActivity : ManagementActivity() {
             chips.removeAllViews()
             // Favorites is its own toggle; the type chips choose one type.
             chips.addView(
-                MobileUi.chip(this, "★ Favorites", favoritesOnly) {
-                        favoritesOnly = !favoritesOnly
+                MobileUi.chip(this, "★ Favorites", filters.favorites) {
+                        filters.favorites = !filters.favorites
                         load(ROW_PAGE_SIZE)
                     }
                     .apply {
@@ -1258,9 +1223,9 @@ open class MainActivity : ManagementActivity() {
                     },
             )
             for ((title, kind) in options) chips.addView(
-                MobileUi.chip(this, title, selectedKind == kind) {
-                        selectedKind = kind
-                        pendingSearch?.let(ui::removeCallbacks)
+                MobileUi.chip(this, title, filters.kind == kind) {
+                        filters.kind = kind
+                        pendingSearch?.let(pageScope::cancel)
                         pendingSearch = null
                         // Update only the type chips; typing keeps its focus and selection.
                         for (i in 0 until chips.childCount) {
@@ -1289,9 +1254,9 @@ open class MainActivity : ManagementActivity() {
                 ) {}
 
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    queryVersion++
-                    searchText = s?.toString().orEmpty()
-                    pendingSearch?.let(ui::removeCallbacks)
+                    loader.cancel()
+                    filters.query = s?.toString().orEmpty()
+                    pendingSearch?.let(pageScope::cancel)
                     val delay =
                         SearchTiming.delayMillis(
                             s?.toString().orEmpty(),
@@ -1300,7 +1265,7 @@ open class MainActivity : ManagementActivity() {
                         )
                     pendingSearch =
                         Runnable { if (active()) load(ROW_PAGE_SIZE) }
-                            .also { ui.postDelayed(it, delay) }
+                            .also { pageScope.schedule(delay, it) }
                 }
 
                 override fun afterTextChanged(s: android.text.Editable?) {}
@@ -1308,7 +1273,7 @@ open class MainActivity : ManagementActivity() {
         )
         search.setOnEditorActionListener { _, action, _ ->
             if (action == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
-                pendingSearch?.let(ui::removeCallbacks)
+                pendingSearch?.let(pageScope::cancel)
                 load(ROW_PAGE_SIZE)
                 getSystemService(android.view.inputmethod.InputMethodManager::class.java)
                     .hideSoftInputFromWindow(search.windowToken, 0)
@@ -1554,33 +1519,26 @@ open class MainActivity : ManagementActivity() {
             if (entry.optBoolean("has_secret")) {
                 section(secretLabel)
                 val value = label("••••••••••••", 23f)
-                var visible = false
                 lateinit var reveal: android.widget.Button
-                fun conceal() {
-                    value.text = "••••••••••••"
-                    visible = false
-                    reveal.text = "Show $secretWord"
-                }
                 // Like the desktop app, a revealed secret hides itself after 15 seconds.
-                val hideLater = sessionCallback<Unit>(acrossVisits = true) { if (visible) conceal() }
-                val hideTask = Runnable { hideLater(Unit) }
+                val shown =
+                    Reveal(pageScope, 15_000) {
+                        value.text = "••••••••••••"
+                        reveal.text = "Show $secretWord"
+                    }
                 val actions =
                     pairedActions(
                         "Show $secretWord",
                         "Copy $secretWord",
                         {
-                            if (visible) {
-                                ui.removeCallbacks(hideTask)
-                                conceal()
-                            } else
+                            if (shown.isShown) shown.hide()
+                            else
                                 task({
                                     Vault.commandJson(VaultCommands.item(id)).getString("password")
                                 }) {
                                     value.text = it
-                                    visible = true
                                     reveal.text = "Hide $secretWord"
-                                    ui.removeCallbacks(hideTask)
-                                    ui.postDelayed(hideTask, 15_000)
+                                    shown.show()
                                 }
                         },
                         {
@@ -1601,13 +1559,14 @@ open class MainActivity : ManagementActivity() {
                     android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES
                 // Time-based codes show at once and refresh by themselves while visible.
                 lateinit var showCode: () -> Unit
+                var codeTick: Runnable? = null
                 showCode = {
                     task({ Vault.commandJson(VaultCommands.authenticatorCode(id)) }) { code ->
                         val expires =
                             android.os.SystemClock.elapsedRealtime() +
                                 code.getInt("expires_in") * 1000L
                         codeView.text = code.getString("code").chunked(3).joinToString(" ")
-                        codeTick?.let(ui::removeCallbacks)
+                        codeTick?.let(pageScope::cancel)
                         val tick =
                             sessionCallback<Unit>(acrossVisits = true) {
                                 val seconds =
@@ -1616,7 +1575,7 @@ open class MainActivity : ManagementActivity() {
                                         .coerceAtLeast(0)
                                 lifetime.text = "Changes in $seconds seconds"
                                 if (seconds == 0L) showCode()
-                                else codeTick?.let { ui.postDelayed(it, 1000) }
+                                else codeTick?.let { pageScope.schedule(1000, it) }
                             }
                         codeTick = Runnable { tick(Unit) }
                         codeTick?.run()
@@ -1665,27 +1624,24 @@ open class MainActivity : ManagementActivity() {
                 label(name, 13f)
                 val value = label(if (hidden) "••••••••" else field.optString("value"), 18f)
                 if (hidden) {
-                    var shown = false
                     lateinit var reveal: android.widget.Button
                     // Revealed values hide again after 15 seconds, like the password.
-                    val hideField = sessionCallback<Unit>(acrossVisits = true) {
-                        if (shown) {
-                            shown = false
+                    val shown =
+                        Reveal(pageScope, 15_000) {
                             value.text = "••••••••"
                             reveal.text = "Show $name"
                         }
-                    }
-                    val hideFieldTask = Runnable { hideField(Unit) }
                     val actions =
                         pairedActions(
                             "Show $name",
                             "Copy $name",
                             {
-                                shown = !shown
-                                value.text = if (shown) field.optString("value") else "••••••••"
-                                reveal.text = if (shown) "Hide $name" else "Show $name"
-                                ui.removeCallbacks(hideFieldTask)
-                                if (shown) ui.postDelayed(hideFieldTask, 15_000)
+                                if (shown.isShown) shown.hide()
+                                else {
+                                    value.text = field.optString("value")
+                                    reveal.text = "Hide $name"
+                                    shown.show()
+                                }
                             },
                             { SecretClipboard.copy(this, field.optString("value")) },
                         )
@@ -1696,25 +1652,23 @@ open class MainActivity : ManagementActivity() {
             if (notes.isNotBlank()) {
                 section("Notes")
                 val value = label("Notes hidden")
-                var visible = false
                 lateinit var toggleNotes: android.widget.Button
-                val hideNotes = sessionCallback<Unit>(acrossVisits = true) {
-                    if (visible) {
-                        visible = false
+                // Notes are longer, so they stay shown for a minute.
+                val shown =
+                    Reveal(pageScope, 60_000) {
                         value.text = "Notes hidden"
                         toggleNotes.text = "Show notes"
                     }
-                }
-                val hideNotesTask = Runnable { hideNotes(Unit) }
                 toggleNotes = pairedActions(
                     "Show notes",
                     "Copy notes",
                     {
-                        visible = !visible
-                        value.text = if (visible) notes else "Notes hidden"
-                        toggleNotes.text = if (visible) "Hide notes" else "Show notes"
-                        ui.removeCallbacks(hideNotesTask)
-                        if (visible) ui.postDelayed(hideNotesTask, 60_000)
+                        if (shown.isShown) shown.hide()
+                        else {
+                            value.text = notes
+                            toggleNotes.text = "Hide notes"
+                            shown.show()
+                        }
                     },
                     { SecretClipboard.copy(this, notes) },
                 ).first
@@ -1733,7 +1687,7 @@ open class MainActivity : ManagementActivity() {
                         ) {
                             task({
                                 Vault.command(VaultCommands.delete(id))
-                                syncAfterChange()
+                                afterToolChange()
                             }) {
                                 items(message = it)
                             }

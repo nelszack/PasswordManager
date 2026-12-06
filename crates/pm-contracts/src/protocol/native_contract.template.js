@@ -6,7 +6,9 @@ module.exports = (function () {
     // Per-type labels shared with the desktop app, CLI and Android (item_profile.rs).
     const itemProfiles = Object.freeze(__ITEM_PROFILES__);
     const kinds = new Set(["login", "secure-note", "payment-card", "identity", "wifi", "software-license", "ssh-key", "api-secret"]);
-    const outcomeStates = new Set(["pending", "committed", "committed_durability_unknown", "failed", "unknown"]);
+    // How each OperationState classifies (protocol.rs); operation_outcome.js mirrors it.
+    const operationStates = Object.freeze(__OPERATION_STATES__);
+    const outcomeStates = new Set(Object.keys(operationStates));
     const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
     const integer = value => Number.isSafeInteger(value) && value >= 0;
     const positive = value => integer(value) && value > 0;
@@ -87,11 +89,12 @@ module.exports = (function () {
             case "duoArray": valid = Array.isArray(data) && data.every(duoRequest); break;
             case "receipt": valid = receipt(data); break;
             case "passkeyArray": valid = Array.isArray(data) && data.every(choice => object(choice) && positive(choice.id) && integer(choice.revision) && text(choice.rp_id) && typeof choice.user_name === "string" && typeof choice.display_name === "string"); break;
+            case "loginSaveReview": valid = object(data) && (data.alreadySaved === null || summary(data.alreadySaved)) && Array.isArray(data.candidates) && data.candidates.every(summary) && Array.isArray(data.usernameMatches) && data.usernameMatches.every(positive) && (data.target === null || summary(data.target)) && typeof data.preferUpdate === "boolean"; break;
             case "itemPage": valid = object(data) && Array.isArray(data.items) && data.items.every(summary) && integer(data.total); break;
             case "passkeyCredential": valid = object(data) && text(data.id) && data.rawId === data.id && data.type === "public-key" && object(data.response) && text(data.response.clientDataJSON) && object(data.clientExtensionResults); break;
         }
         if (!valid) fail("Invalid native operation result");
         return data;
     }
-    return { protocolVersion, operations, itemProfiles, validateRequest, validateResult };
+    return { protocolVersion, operations, itemProfiles, operationStates, validateRequest, validateResult };
 })();

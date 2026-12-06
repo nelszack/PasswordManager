@@ -151,6 +151,7 @@ impl WatchTarget {
             .clone()
             .ok_or("Select an item first.")?;
         let item = app
+            .vault
             .items
             .iter()
             .find(|item| item.id == choice.id)
@@ -174,6 +175,7 @@ impl WatchTarget {
         app.connection.running
             && app.connection.session.as_ref() == Some(&self.session)
             && app
+                .vault
                 .items
                 .iter()
                 .any(|item| item.id == self.choice.id && item.revision == self.revision)
@@ -346,11 +348,125 @@ impl Drop for Prepared {
     }
 }
 
+/// The one watch that polls in the background: a live TOTP code or Duo Push
+/// requests, each bound to the item it was started for. Starting one ends
+/// the other.
+#[derive(Debug, Default)]
+pub enum ActiveWatch {
+    #[default]
+    None,
+    Otp {
+        target: WatchTarget,
+        /// When the last request of any workflow was sent.
+        last_poll: Instant,
+        /// How long after `last_poll` the code is fetched again: just before
+        /// the shown code expires or stops being shown, or [`OTP_RETRY`]
+        /// until a reply says when that is.
+        refresh_after: Duration,
+    },
+    Duo {
+        target: WatchTarget,
+        last_poll: Instant,
+    },
+}
+/// How soon a TOTP watch asks again when it does not know when its code expires.
+pub const OTP_RETRY: Duration = Duration::from_secs(1);
+impl ActiveWatch {
+    pub fn otp(target: WatchTarget) -> Self {
+        Self::Otp {
+            target,
+            last_poll: Instant::now(),
+            refresh_after: OTP_RETRY,
+        }
+    }
+    pub fn duo(target: WatchTarget) -> Self {
+        Self::Duo {
+            target,
+            last_poll: Instant::now(),
+        }
+    }
+    /// The item a TOTP watch shows.
+    pub fn otp_target(&self) -> Option<&WatchTarget> {
+        match self {
+            Self::Otp { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+    /// The item whose Duo Push requests are watched.
+    pub fn duo_target(&self) -> Option<&WatchTarget> {
+        match self {
+            Self::Duo { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+    pub fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+    fn stop_otp(&mut self) {
+        if matches!(self, Self::Otp { .. }) {
+            *self = Self::None;
+        }
+    }
+    fn stop_duo(&mut self) {
+        if matches!(self, Self::Duo { .. }) {
+            *self = Self::None;
+        }
+    }
+    /// A workflow request was sent: the next poll waits from now, and a TOTP
+    /// watch learns its code's lifetime again from the reply.
+    fn polled(&mut self, now: Instant) {
+        match self {
+            Self::None => {}
+            Self::Otp {
+                last_poll,
+                refresh_after,
+                ..
+            } => {
+                *last_poll = now;
+                *refresh_after = OTP_RETRY;
+            }
+            Self::Duo { last_poll, .. } => *last_poll = now,
+        }
+    }
+    /// A watched code arrived that stays valid for `expires_in` seconds and is
+    /// shown for at most [`OTP_SHOWN`]: fetch again one second before either
+    /// ends, so the code on screen is replaced rather than cleared.
+    fn otp_received(&mut self, expires_in: u64) {
+        if let Self::Otp { refresh_after, .. } = self {
+            *refresh_after = Duration::from_secs(expires_in.min(OTP_SHOWN).saturating_sub(1));
+        }
+    }
+    /// Pretend the last request was sent at `at`.
+    #[cfg(test)]
+    pub fn set_last_poll(&mut self, at: Instant) {
+        if let Self::Otp { last_poll, .. } | Self::Duo { last_poll, .. } = self {
+            *last_poll = at;
+        }
+    }
+    fn last_poll(&self) -> Option<Instant> {
+        match self {
+            Self::None => None,
+            Self::Otp { last_poll, .. } | Self::Duo { last_poll, .. } => Some(*last_poll),
+        }
+    }
+}
+/// The longest a one-time code stays on screen after it was fetched, in seconds.
+const OTP_SHOWN: u64 = 15;
+
+/// What the workflow request in flight was sent for. Its reply applies only to
+/// this context: the request with this serial, for the item, session and
+/// revision it named, and, for a secret, only if nothing hid secrets since.
+#[derive(Debug)]
+pub struct InFlight {
+    serial: u64,
+    action: Action,
+    target: Option<WatchTarget>,
+    secret_epoch: u64,
+}
+
 /// Enablement and polling are independent: a one-shot read need not start a watch.
 #[derive(Default)]
 pub struct OtpState {
-    pub watch: Option<WatchTarget>,
-    pub inflight: Option<WatchTarget>,
     pub result_target: Option<WatchTarget>,
     pub previous: SecretString,
     pub copy: bool,
@@ -358,8 +474,6 @@ pub struct OtpState {
 }
 #[derive(Default)]
 pub struct DuoState {
-    pub watch: Option<WatchTarget>,
-    pub inflight: Option<WatchTarget>,
     pub result: Option<DuoRequests>,
     /// When the listed requests last changed; decisions wait out [DUO_INPUT_GUARD].
     pub shown_at: Option<Instant>,
@@ -377,7 +491,6 @@ pub struct DuoRequests {
 }
 #[derive(Default)]
 pub struct HistoryState {
-    inflight: Option<WatchTarget>,
     result_target: Option<WatchTarget>,
 }
 
@@ -393,16 +506,18 @@ pub struct State {
     pub otp: OtpState,
     pub duo: DuoState,
     pub history: HistoryState,
+    pub watch: ActiveWatch,
+    pub inflight: Option<InFlight>,
     pub section: Section,
     pub show_results: bool,
     pub selected: Option<Choice>,
     pub result: Option<ResponsePayload>,
     pub result_page: usize,
     pub result_until: Option<Instant>,
+    /// When `result` arrived; a one-time code counts down from here.
+    pub result_at: Instant,
     pub prepared: Option<Prepared>,
     pub secret_epoch: u64,
-    pub request_epoch: u64,
-    pub last_watch: Instant,
 }
 impl Default for State {
     fn default() -> Self {
@@ -418,16 +533,17 @@ impl Default for State {
             otp: OtpState::default(),
             duo: DuoState::default(),
             history: HistoryState::default(),
+            watch: ActiveWatch::None,
+            inflight: None,
             section: Section::Overview,
             show_results: false,
             selected: None,
             result: None,
             result_page: 0,
             result_until: None,
+            result_at: Instant::now(),
             prepared: None,
             secret_epoch: 0,
-            request_epoch: 0,
-            last_watch: Instant::now(),
         }
     }
 }
@@ -457,10 +573,10 @@ impl State {
         self.authenticator.code.zeroize();
     }
     pub fn hide_secrets(&mut self) {
+        // Secret replies still in flight are discarded by the epoch.
         self.secret_epoch += 1;
-        self.otp.inflight = None;
         self.otp.result_target = None;
-        self.otp.watch = None;
+        self.watch.stop_otp();
         self.otp.previous.zeroize();
         if self.result.as_ref().is_some_and(secret_result) {
             self.result = None;
@@ -468,8 +584,8 @@ impl State {
         self.result_until = None;
     }
     pub fn reset_duo(&mut self) {
-        self.duo.watch = None;
-        self.duo.inflight = None;
+        self.watch.stop_duo();
+        self.forget(Action::Requests);
         self.duo.alerts.clear();
         self.clear_duo_requests();
     }
@@ -581,8 +697,30 @@ impl State {
                 .is_some_and(|choice| choice.id == target.choice.id))
         .then_some(result.requests.as_slice())
     }
+    /// Drop the context of an `action` request in flight, so its reply is ignored.
+    fn forget(&mut self, action: Action) {
+        if self
+            .inflight
+            .as_ref()
+            .is_some_and(|inflight| inflight.action == action)
+        {
+            self.inflight = None;
+        }
+    }
+    /// The context of the request whose `action` reply arrived, if it is
+    /// still the one in flight.
+    pub fn landed(&mut self, serial: u64, action: Action) -> Option<InFlight> {
+        self.inflight
+            .take()
+            .filter(|inflight| inflight.serial == serial && inflight.action == action)
+    }
+    /// The item the request in flight names.
+    #[cfg(test)]
+    pub fn inflight_target(&self) -> Option<&WatchTarget> {
+        self.inflight.as_ref()?.target.as_ref()
+    }
     fn clear_history(&mut self) {
-        self.history.inflight = None;
+        self.forget(Action::History);
         self.history.result_target = None;
         if matches!(&self.result, Some(ResponsePayload::History(_))) {
             self.result = None;
@@ -606,7 +744,7 @@ impl State {
     /// Keep the reviewed snapshot stable, as interactive CLI watch does while
     /// awaiting a decision. Explicit fetches still bypass this automatic pause.
     pub fn duo_review_pending(&self, app: &App) -> bool {
-        let Some(watch) = self.duo.watch.as_ref() else {
+        let Some(watch) = self.watch.duo_target() else {
             return false;
         };
         let Some(result) = &self.duo.result else {
@@ -666,6 +804,7 @@ impl State {
                 | Action::RemoveDuo
         );
         let editor_draft = app
+            .vault
             .editor
             .as_ref()
             .filter(|_| action.edits_authenticator() && app.tab == super::Tab::Vault);
@@ -682,7 +821,7 @@ impl State {
             .map(|target| &target.choice)
             .or(editor_choice.as_ref())
             .or(self.selected.as_ref())
-            .and_then(|choice| app.items.iter().find(|item| item.id == choice.id));
+            .and_then(|choice| app.vault.items.iter().find(|item| item.id == choice.id));
         if needs_item && item.is_none() {
             return Err("Select an item first. Refresh the vault if it changed.".into());
         }
@@ -733,7 +872,7 @@ impl State {
                 "Review the previous uncertain operation before making another change.".into(),
             );
         }
-        if command.is_mutation() && app.editor.as_ref().is_some_and(|draft| draft.dirty) {
+        if command.is_mutation() && app.vault.editor.as_ref().is_some_and(|draft| draft.dirty) {
             return Err(
                 "Save or discard the unsaved item edits before changing authenticators or using \
                  Tools."
@@ -1171,11 +1310,13 @@ impl State {
             .fresh(requests, password_manager::clock::unix_seconds())
             .is_empty()
     }
-    pub fn receive(&mut self, payload: ResponsePayload) {
+    /// Show a reply. `context` is the request it answers: a Duo list or
+    /// password history is bound to the item that request named, never to the
+    /// current selection, and a secret is dropped if secrets were hidden since.
+    pub fn receive(&mut self, payload: ResponsePayload, context: Option<&InFlight>) {
+        let target = context.and_then(|context| context.target.clone());
         if let ResponsePayload::DuoRequests(requests) = payload {
-            // Only the captured request context can bind a cache. Never infer it
-            // from the current selection after the asynchronous read finishes.
-            if let Some(target) = self.duo.inflight.take() {
+            if let Some(target) = target {
                 let unchanged = self.duo.result.as_ref().is_some_and(|previous| {
                     previous.target == target
                         && previous
@@ -1192,37 +1333,39 @@ impl State {
             return;
         }
         if secret_result(&payload) {
-            if self.secret_epoch != self.request_epoch {
+            if context.is_none_or(|context| context.secret_epoch != self.secret_epoch) {
                 return;
             }
             let seconds = match &payload {
-                ResponsePayload::Authenticator(code) => code.expires_in.unwrap_or(15).min(15),
-                _ => 15,
+                ResponsePayload::Authenticator(code) => {
+                    code.expires_in.unwrap_or(OTP_SHOWN).min(OTP_SHOWN)
+                }
+                _ => OTP_SHOWN,
             };
             self.result_until = Some(Instant::now() + Duration::from_secs(seconds));
         } else {
             self.result_until = None;
         }
         self.otp.result_target = if matches!(payload, ResponsePayload::Authenticator(_)) {
-            self.otp.inflight.take()
+            target.clone()
         } else {
             None
         };
         self.history.result_target = if matches!(&payload, ResponsePayload::History(_)) {
             // History belongs to the initiating request, even if the visible
             // selection changes before the reply is delivered.
-            let Some(target) = self.history.inflight.take() else {
+            let Some(target) = target else {
                 return;
             };
             Some(target)
         } else {
-            self.history.inflight = None;
             None
         };
         if let ResponsePayload::ImportReport(report) = &payload {
             self.files.review = report.review.clone();
         }
         self.result = Some(payload);
+        self.result_at = Instant::now();
         self.result_page = 0;
         self.show_results = true;
     }
@@ -1243,6 +1386,20 @@ impl State {
         view::view(self, app)
     }
 }
+#[cfg(test)]
+impl State {
+    /// Show `payload` as the reply to the request in flight or, with none in
+    /// flight, to a request for no item sent just now.
+    pub fn deliver(&mut self, payload: ResponsePayload) {
+        let context = self.inflight.take().unwrap_or(InFlight {
+            serial: 0,
+            action: Action::Search,
+            target: None,
+            secret_epoch: self.secret_epoch,
+        });
+        self.receive(payload, Some(&context));
+    }
+}
 fn secret_result(payload: &ResponsePayload) -> bool {
     matches!(
         payload,
@@ -1257,10 +1414,7 @@ pub fn absolute(value: &str) -> Result<String, String> {
 }
 impl App {
     pub(super) fn stop_tool_watches(&mut self) {
-        if self.polling() {
-            self.serial += 1;
-            self.request_state = RequestState::Idle;
-        }
+        self.cancel_passive_read();
         self.workspace.hide_secrets();
         self.workspace.reset_duo();
     }
@@ -1268,9 +1422,9 @@ impl App {
         // Opening an account is a one-shot read. Watching requires an explicit
         // toggle and remains bound to its own account across navigation.
         if self.tab != Tab::Vault
-            || self.editor.is_some()
+            || self.vault.editor.is_some()
             || self.connection.session.is_none()
-            || !self.item.as_ref().is_some_and(|item| {
+            || !self.vault.item.as_ref().is_some_and(|item| {
                 item.has_duo
                     && self
                         .workspace
@@ -1303,20 +1457,25 @@ impl App {
         {
             return Task::none();
         }
-        let (action, target, seconds) = if let Some(target) = self.workspace.otp.watch.clone() {
-            (Action::WatchOtp, target, 1)
-        } else if let Some(target) = self.workspace.duo.watch.clone() {
-            let seconds = match self.workspace.authenticator.duo_interval_seconds() {
-                Ok(seconds) => seconds,
-                Err(error) => {
-                    self.workspace.reset_duo();
-                    self.report_error(error);
-                    return Task::none();
-                }
-            };
-            (Action::Requests, target, seconds)
-        } else {
-            return Task::none();
+        let (action, target, period) = match &self.workspace.watch {
+            ActiveWatch::None => return Task::none(),
+            ActiveWatch::Otp {
+                target,
+                refresh_after,
+                ..
+            } => (Action::WatchOtp, target.clone(), *refresh_after),
+            ActiveWatch::Duo { target, .. } => {
+                let target = target.clone();
+                let seconds = match self.workspace.authenticator.duo_interval_seconds() {
+                    Ok(seconds) => seconds,
+                    Err(error) => {
+                        self.workspace.reset_duo();
+                        self.report_error(error);
+                        return Task::none();
+                    }
+                };
+                (Action::Requests, target, Duration::from_secs(seconds))
+            }
         };
         if !target.current(self) || action == Action::Requests && !self.has_duo(target.choice.id) {
             self.stop_tool_watches();
@@ -1326,7 +1485,12 @@ impl App {
         if action == Action::Requests && self.workspace.duo_review_pending(self) {
             return Task::none();
         }
-        if now.saturating_duration_since(self.workspace.last_watch) < Duration::from_secs(seconds) {
+        if self
+            .workspace
+            .watch
+            .last_poll()
+            .is_some_and(|last| now.saturating_duration_since(last) < period)
+        {
             return Task::none();
         }
         self.run_watch(action, &target)
@@ -1343,19 +1507,28 @@ impl App {
         }
     }
     pub(super) fn has_duo(&self, id: usize) -> bool {
-        self.items.iter().any(|item| item.id == id && item.has_duo)
+        self.vault
+            .items
+            .iter()
+            .any(|item| item.id == id && item.has_duo)
     }
-    /// Complete both WatchOtp and CopyWatchedOtp here. Every tick starts with a
+    /// Complete both WatchOtp and CopyWatchedOtp here. Every poll starts with a
     /// passive fetch; only a newly observed code schedules the copy fetch.
     pub(super) fn complete_otp_watch(
         &mut self,
         action: Action,
         payload: ResponsePayload,
+        context: Option<InFlight>,
     ) -> Task<super::Message> {
-        let Some(target) = self.workspace.otp.watch.clone() else {
+        let Some(target) = self.workspace.watch.otp_target().cloned() else {
             return Task::none();
         };
-        if !target.current(self) || self.workspace.request_epoch != self.workspace.secret_epoch {
+        let Some(context) =
+            context.filter(|context| context.secret_epoch == self.workspace.secret_epoch)
+        else {
+            return Task::none();
+        };
+        if !target.current(self) {
             return Task::none();
         }
         let ResponsePayload::Authenticator(code) = &payload else {
@@ -1378,7 +1551,10 @@ impl App {
                 .as_ref()
                 .is_some_and(|choice| choice.id == target.choice.id);
         let changed = self.workspace.observe_otp(code);
-        self.workspace.receive(payload);
+        if let Some(expires_in) = code.expires_in {
+            self.workspace.watch.otp_received(expires_in);
+        }
+        self.workspace.receive(payload, Some(&context));
         if action == Action::WatchOtp
             && changed
             && self.workspace.otp.copy
@@ -1386,7 +1562,7 @@ impl App {
             && self.recovery.id().is_none()
         {
             return Task::batch([
-                self.reload_then(super::Then::CopyWatchedOtp),
+                self.reload_then(super::Then::CopyWatchedOtp(context.secret_epoch)),
                 if reveal { show_result() } else { Task::none() },
             ]);
         }
@@ -1395,13 +1571,13 @@ impl App {
     /// A fresh configuration snapshot arrives before every automatic copy.
     /// Focus loss, a lock, navigation, or an item edit can invalidate the watch
     /// while that read is pending; never send a copy for that old context.
-    pub(super) fn copy_watched_otp(&mut self) -> Task<super::Message> {
-        let Some(target) = self.workspace.otp.watch.clone() else {
+    pub(super) fn copy_watched_otp(&mut self, secret_epoch: u64) -> Task<super::Message> {
+        let Some(target) = self.workspace.watch.otp_target().cloned() else {
             return Task::none();
         };
         if !self.workspace.otp.copy
             || !target.current(self)
-            || self.workspace.request_epoch != self.workspace.secret_epoch
+            || secret_epoch != self.workspace.secret_epoch
             || self.workspace.prepared.is_some()
             || self.recovery.id().is_some()
         {
@@ -1435,26 +1611,28 @@ impl App {
     pub(super) fn complete_duo_requests(
         &mut self,
         payload: ResponsePayload,
+        context: Option<InFlight>,
     ) -> Task<super::Message> {
-        let Some(target) = self.workspace.duo.inflight.as_ref() else {
+        let Some(context) = context else {
+            return Task::none();
+        };
+        let Some(target) = context.target.as_ref() else {
             return Task::none();
         };
         if !target.current(self) {
-            self.workspace.duo.inflight = None;
             return Task::none();
         }
         let watching = self
             .workspace
-            .duo
             .watch
-            .as_ref()
+            .duo_target()
             .is_some_and(|watch| watch.same_context(target));
         let notify = if let ResponsePayload::DuoRequests(requests) = &payload {
             watching && self.workspace.observe_duo(requests) && self.workspace.duo.notify
         } else {
             false
         };
-        self.workspace.receive(payload);
+        self.workspace.receive(payload, Some(&context));
         if notify {
             return Task::perform(
                 async {
@@ -1482,8 +1660,7 @@ impl App {
                     | Event::Toggle(_, _)
             )
         {
-            self.serial += 1;
-            self.request_state = RequestState::Idle;
+            self.cancel_passive_read();
         }
         match event {
             Event::ResultPage(page) => {
@@ -1543,7 +1720,7 @@ impl App {
                             .otp_timeout(self.conf.clipboard.timeout);
                         if let Err(error) = timeout.as_ref() {
                             self.workspace.hide_secrets();
-                            self.notice = error.clone();
+                            self.notice = error.clone().into();
                             return Task::none();
                         }
                         if self.workspace.otp.copy && timeout.unwrap().is_none() {
@@ -1554,7 +1731,7 @@ impl App {
                             return Task::none();
                         }
                         self.workspace.reset_duo();
-                        self.workspace.otp.watch = Some(target.clone());
+                        self.workspace.watch = ActiveWatch::otp(target.clone());
                         self.workspace.otp.previous.zeroize();
                         Action::WatchOtp
                     } else {
@@ -1571,7 +1748,7 @@ impl App {
                         self.workspace.hide_secrets();
                         self.workspace.clear_duo_requests();
                         self.workspace.duo.alerts.clear();
-                        self.workspace.duo.watch = Some(target.clone());
+                        self.workspace.watch = ActiveWatch::duo(target.clone());
                         Action::Requests
                     };
                     return self.run_watch(action, &target);
@@ -1613,9 +1790,8 @@ impl App {
             Event::HasOtp(has_otp) => self.workspace.search.has_otp = has_otp,
             Event::Pick(field, save) => {
                 self.workspace.prepared = None;
-                self.serial += 1;
-                self.request_state = RequestState::Busy;
-                return file_picker::pick_workflow_file(self.serial, field, save);
+                let serial = self.begin_local(Job::PickFile(field));
+                return file_picker::pick_workflow_file(serial, field, save);
             }
             Event::ClearResult => {
                 self.workspace.show_results = false;
@@ -1625,7 +1801,7 @@ impl App {
             }
             Event::NotificationFinished(delivery) => {
                 if let Some(problem) = delivery.problem() {
-                    self.notice = format!("{problem} Review Duo requests on the account.");
+                    self.notice = format!("{problem} Review Duo requests on the account.").into();
                 }
             }
             Event::Cancel => {
@@ -1723,7 +1899,9 @@ impl App {
                 "Review the previous uncertain operation before making another change.".into();
             return Task::none();
         }
-        if prepared.command.is_mutation() && self.editor.as_ref().is_some_and(|draft| draft.dirty) {
+        if prepared.command.is_mutation()
+            && self.vault.editor.as_ref().is_some_and(|draft| draft.dirty)
+        {
             self.notice = "Save or discard the unsaved item edits before changing authenticators \
                            or using Tools."
                 .into();
@@ -1763,6 +1941,7 @@ impl App {
             prepared.session.as_ref(),
         ) {
             (Some(Target::Id(id)), Some(revision), Some(session)) => self
+                .vault
                 .items
                 .iter()
                 .find(|item| item.id == *id)
@@ -1792,24 +1971,19 @@ impl App {
         if prepared.action == Action::History {
             // A failed replacement request must not relabel an older page.
             self.workspace.clear_history();
-            self.workspace.history.inflight = context.clone();
         }
-        if matches!(
-            prepared.action,
-            Action::ShowOtp(_) | Action::WatchOtp | Action::CopyWatchedOtp
-        ) {
-            self.workspace.otp.inflight = context.clone();
-        }
-        if prepared.action == Action::Requests {
-            self.workspace.duo.inflight = context;
-        }
-        self.workspace.request_epoch = self.workspace.secret_epoch;
-        self.workspace.last_watch = Instant::now();
+        self.workspace.watch.polled(Instant::now());
         let command = std::mem::replace(&mut prepared.command, ServerCommand::Status);
-        let passive = matches!(prepared.action, Action::WatchOtp | Action::Requests);
+        // Watches (WatchOtp, Requests) start as passive reads; see `launch`.
+        let sent_before = self.serial;
         let task = self.request(Job::Workflow(prepared.action), command, prepared.revision);
-        if passive {
-            self.request_state = RequestState::Polling;
+        if self.serial != sent_before {
+            self.workspace.inflight = Some(InFlight {
+                serial: self.serial,
+                action: prepared.action,
+                target: context,
+                secret_epoch: self.workspace.secret_epoch,
+            });
         }
         task
     }

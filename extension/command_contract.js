@@ -1,24 +1,8 @@
 // Generated from Rust native-operation policy; do not edit by hand.
 module.exports = (function () {
     "use strict";
-    const protocolVersion = 7;
+    const protocolVersion = 8;
     const operations = Object.freeze({
-  "checkSavedLogin": {
-    "mutates": false,
-    "lane": "work",
-    "timeoutMs": 15000,
-    "allowedSenders": [
-      "background"
-    ],
-    "requiredFields": [
-      "domain",
-      "password"
-    ],
-    "optionalFields": [
-      "username"
-    ],
-    "resultShape": "summaryArray"
-  },
   "copyGenerated": {
     "mutates": false,
     "lane": "work",
@@ -274,6 +258,22 @@ module.exports = (function () {
     "optionalFields": [],
     "resultShape": "receipt"
   },
+  "reviewLoginSave": {
+    "mutates": false,
+    "lane": "work",
+    "timeoutMs": 15000,
+    "allowedSenders": [
+      "background"
+    ],
+    "requiredFields": [
+      "domain",
+      "password"
+    ],
+    "optionalFields": [
+      "username"
+    ],
+    "resultShape": "loginSaveReview"
+  },
   "saveCredentials": {
     "mutates": true,
     "lane": "work",
@@ -408,7 +408,35 @@ module.exports = (function () {
   }
 });
     const kinds = new Set(["login", "secure-note", "payment-card", "identity", "wifi", "software-license", "ssh-key", "api-secret"]);
-    const outcomeStates = new Set(["pending", "committed", "committed_durability_unknown", "failed", "unknown"]);
+    // How each OperationState classifies (protocol.rs); operation_outcome.js mirrors it.
+    const operationStates = Object.freeze({
+  "committed": {
+    "committed": true,
+    "needsReview": false,
+    "settled": true
+  },
+  "committed_durability_unknown": {
+    "committed": true,
+    "needsReview": true,
+    "settled": true
+  },
+  "failed": {
+    "committed": false,
+    "needsReview": false,
+    "settled": true
+  },
+  "pending": {
+    "committed": false,
+    "needsReview": false,
+    "settled": false
+  },
+  "unknown": {
+    "committed": false,
+    "needsReview": true,
+    "settled": false
+  }
+});
+    const outcomeStates = new Set(Object.keys(operationStates));
     const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
     const integer = value => Number.isSafeInteger(value) && value >= 0;
     const positive = value => integer(value) && value > 0;
@@ -489,11 +517,12 @@ module.exports = (function () {
             case "duoArray": valid = Array.isArray(data) && data.every(duoRequest); break;
             case "receipt": valid = receipt(data); break;
             case "passkeyArray": valid = Array.isArray(data) && data.every(choice => object(choice) && positive(choice.id) && integer(choice.revision) && text(choice.rp_id) && typeof choice.user_name === "string" && typeof choice.display_name === "string"); break;
+            case "loginSaveReview": valid = object(data) && (data.alreadySaved === null || summary(data.alreadySaved)) && Array.isArray(data.candidates) && data.candidates.every(summary) && Array.isArray(data.usernameMatches) && data.usernameMatches.every(positive) && (data.target === null || summary(data.target)) && typeof data.preferUpdate === "boolean"; break;
             case "itemPage": valid = object(data) && Array.isArray(data.items) && data.items.every(summary) && integer(data.total); break;
             case "passkeyCredential": valid = object(data) && text(data.id) && data.rawId === data.id && data.type === "public-key" && object(data.response) && text(data.response.clientDataJSON) && object(data.clientExtensionResults); break;
         }
         if (!valid) fail("Invalid native operation result");
         return data;
     }
-    return { protocolVersion, operations, itemProfiles, validateRequest, validateResult };
+    return { protocolVersion, operations, itemProfiles, operationStates, validateRequest, validateResult };
 })();

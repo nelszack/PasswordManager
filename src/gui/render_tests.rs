@@ -283,7 +283,7 @@ fn multiline_notes_expose_readable_text_and_selection() {
         position: text_editor::Position { line: 1, column: 6 },
         selection: Some(text_editor::Position { line: 0, column: 1 }),
     });
-    app.editor = Editor::new(Draft {
+    app.vault.editor = Editor::new(Draft {
         notes,
         ..Default::default()
     });
@@ -325,7 +325,7 @@ fn rendered_screens_fit_supported_windows() {
         render(&app, "create", width, 800, scale);
         app.connection.creating = false;
         app.connection.session = Some("synthetic-session".into());
-        app.items = (1..=3)
+        app.vault.items = (1..=3)
             .map(|id| ItemSummary {
                 name: format!("Example account {id}"),
                 username: Some("alice@example.test".into()),
@@ -334,7 +334,7 @@ fn rendered_screens_fit_supported_windows() {
             })
             .collect();
         render(&app, "items", width, 800, scale);
-        app.editor = Editor::new(Draft {
+        app.vault.editor = Editor::new(Draft {
             name: "Example account".into(),
             ..Default::default()
         });
@@ -384,7 +384,7 @@ fn main_screens_render_in_dark_and_high_contrast_themes() {
         let prefix = format!("theme-{appearance:?}");
         render(&app, &format!("{prefix}-onboarding"), 1060, 800, 1.0);
         app.connection.session = Some("synthetic-session".into());
-        app.items = (1..=3)
+        app.vault.items = (1..=3)
             .map(|id| ItemSummary {
                 tags: vec!["work".into()],
                 favorite: id == 1,
@@ -396,7 +396,7 @@ fn main_screens_render_in_dark_and_high_contrast_themes() {
             })
             .collect();
         render(&app, &format!("{prefix}-items"), 1060, 800, 1.0);
-        app.editor = Editor::new(Draft {
+        app.vault.editor = Editor::new(Draft {
             name: "Example account".into(),
             ..Default::default()
         });
@@ -437,7 +437,7 @@ fn rendered_edge_cases_fit_minimum_windows_and_all_themes() {
         app.settings.appearance = appearance;
         let prefix = format!("edge-{appearance:?}");
         for kind in model::KINDS {
-            app.editor = Editor::new(Draft {
+            app.vault.editor = Editor::new(Draft {
                 name: "Long synthetic item name for review ".repeat(3),
                 kind,
                 dirty: true,
@@ -453,7 +453,7 @@ fn rendered_edge_cases_fit_minimum_windows_and_all_themes() {
         app.notice = "A synthetic error with a clear next step: inspect the last operation.".into();
         app.ui.notice_error = true;
         render(&app, &format!("{prefix}-warnings"), 480, 480, 1.3);
-        app.ui.confirm_close = Some(iced::window::Id::unique());
+        app.ui.close = presentation::CloseFlow::ConfirmDiscard(iced::window::Id::unique());
         render(&app, &format!("{prefix}-close"), 480, 480, 1.3);
     }
 }
@@ -465,7 +465,7 @@ fn large_synthetic_vault_search_finds_metadata_without_hiding_advanced_search() 
     app.notice.clear();
     app.connection.running = true;
     app.connection.session = Some("synthetic-session".into());
-    app.items = (0..2000)
+    app.vault.items = (0..2000)
         .map(|id| ItemSummary {
             name: format!("Account {id:04}"),
             username: Some(format!("user{id}@example.test")),
@@ -478,14 +478,14 @@ fn large_synthetic_vault_search_finds_metadata_without_hiding_advanced_search() 
     assert!(first.1.iter().any(|label| label == "Account 0000"));
     assert!(first.1.iter().any(|label| label == "Next 200"));
     assert!(!first.1.iter().any(|label| label == "Account 1999"));
-    app.ui.item_page = 9;
+    app.vault.item_page = 9;
     let last = render(&app, "large-vault-last", 1060, 800, 1.0);
     assert!(last.1.iter().any(|label| label == "Account 1999"));
     assert!(!last.1.iter().any(|label| label == "Account 0000"));
     eprintln!("2000-item real layout and render: {:?}", started.elapsed());
-    app.query = "site1734.example.test".into();
+    app.vault.query = "site1734.example.test".into();
     assert_eq!(&*app.matching_items(), &[1734]);
-    app.query = "user1900@".into();
+    app.vault.query = "user1900@".into();
     assert_eq!(&*app.matching_items(), &[1900]);
 }
 
@@ -554,7 +554,7 @@ fn tool_search_trash_and_audit_pages_bound_widgets_and_keep_item_identity() {
             "trash" => workflows::Section::Trash,
             _ => workflows::Section::Audit,
         };
-        app.workspace.receive(payload);
+        app.workspace.deliver(payload);
         let first = render(&app, &format!("paged-{name}"), 1060, 800, 1.0);
         assert!(
             first.1.iter().any(|text| text.contains("Paged item 000")),
@@ -597,7 +597,7 @@ fn tool_search_trash_and_audit_pages_bound_widgets_and_keep_item_identity() {
             assert!(matches!(prepared.command, ServerCommand::RestoreTrash(102)));
         }
         app.workspace
-            .receive(ResponsePayload::Message("New result".into()));
+            .deliver(ResponsePayload::Message("New result".into()));
         assert_eq!(app.workspace.result_page, 0);
     }
 }
@@ -625,7 +625,7 @@ fn secret_and_code_results_render_from_protected_values_only() {
         app.connection.session = Some("synthetic-session".into());
         app.tab = Tab::Tools;
         app.workspace.section = workflows::Section::Utilities;
-        app.workspace.receive(payload);
+        app.workspace.deliver(payload);
         let rendered = render(&app, "secret-result", 1060, 800, 1.0);
         for value in shown {
             assert!(
@@ -644,14 +644,14 @@ fn dynamic_banners_preserve_editor_focus_across_view_updates() {
     app.connection.running = true;
     app.request_state = RequestState::Idle;
     app.connection.session = Some("synthetic-session".into());
-    app.editor = Editor::new(Draft::default());
+    app.vault.editor = Editor::new(Draft::default());
     let size = Size::new(1060.0, 760.0);
     let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
     renderer.reset(Rectangle::with_size(size));
     let mut tree = widget::Tree::empty();
     for pass in 0..3 {
         if pass == 1 {
-            app.editor.as_mut().unwrap().dirty = true;
+            app.vault.editor.as_mut().unwrap().dirty = true;
         } else if pass == 2 {
             app.warning = Some("Synthetic connection warning".into());
         }

@@ -13,7 +13,8 @@ class FillActivity : VaultActivity() {
     // The same Material fields and buttons as the app, in the compact sheet.
     override val materialWidgets = true
 
-    override fun automaticBiometrics() = true
+    // The sheet itself fills from a session it unlocked; the app's own screens never reuse it.
+    override fun acceptsAutofillUnlock() = true
 
     override fun contentScroller(): android.widget.ScrollView =
         object : android.widget.ScrollView(this) {
@@ -73,7 +74,7 @@ class FillActivity : VaultActivity() {
     // as it was, even when generation fails or the sheet is dismissed.
     override fun retainVaultOnStop(): Boolean =
         generating ||
-            isFinishing && completedScope?.let(Vault.autofillSession::allows) == true
+            isFinishing && completedScope?.let(Vault::autofillAllows) == true
 
     override fun delayLockOnLeave(): Boolean = false
 
@@ -87,7 +88,7 @@ class FillActivity : VaultActivity() {
             window.attributes = window.attributes.apply { dimAmount = 0f }
         }
         when (intent.getStringExtra("mode")) {
-            "save" -> unlock({ save() }, fresh = true)
+            "save" -> unlock({ save() }, fresh = true, autoBiometric = true)
             "typed" -> prepareTyped()
             "generate" -> fillGenerated()
             else -> prepareFill()
@@ -144,11 +145,11 @@ class FillActivity : VaultActivity() {
                     form.hostnameOnly,
                 )
             val reuse =
-                Vault.autofillSession.allows(scope) && Vault.json("status").getBoolean("unlocked")
+                Vault.autofillAllows(scope) && Vault.json("status").getBoolean("unlocked")
             Triple(form, scope, reuse)
         }) { (form, scope, reuse) ->
             showSheet()
-            unlock({ chooseTyped(form, scope) }, fresh = !reuse)
+            unlock({ chooseTyped(form, scope) }, fresh = !reuse, autoBiometric = true)
         }
     }
 
@@ -250,18 +251,18 @@ class FillActivity : VaultActivity() {
                     form.hostnameOnly,
                 )
             val reuse =
-                Vault.autofillSession.allows(scope) && Vault.json("status").getBoolean("unlocked")
+                Vault.autofillAllows(scope) && Vault.json("status").getBoolean("unlocked")
             Triple(form, scope, reuse)
         }) { (form, scope, reuse) ->
             Log.d("PMAutofill", "Unlock decision: reuse=$reuse code_only=${form.codeOnly}")
             if (!reuse || !intent.hasExtra("selected_id")) showSheet()
-            unlock({ fill(form, scope) }, fresh = !reuse)
+            unlock({ fill(form, scope) }, fresh = !reuse, autoBiometric = true)
         }
     }
 
     private fun returnToSite(scope: AutofillScope, response: Dataset? = null) {
         completedScope = scope
-        Vault.autofillSession.grant(scope)
+        Vault.grantAutofill(shownSession, scope)
         Vault.touch()
         if (response != null)
             setResult(

@@ -63,7 +63,8 @@ function renderStatus(status) {
     // Once connected and unlocked, the site's logins are the main content.
     element("openDesktopBtn").className = unlocked ? "" : "primary";
     const setup = element("setupCard");
-    if (setup) setup.hidden = Boolean(status.native) || Boolean(status.transportError);
+    // Setup is the next step only when the worker answered without a native host.
+    if (setup) setup.hidden = State.stateOf(status) !== "missing";
     const section = element("siteSection");
     if (section) {
         section.hidden = !unlocked;
@@ -92,16 +93,10 @@ function renderStatus(status) {
         anchor.parentNode.insertBefore(actions, anchor.nextSibling);
     const reconnect = element("reconnectBtn");
     if (reconnect) reconnect.hidden = !status.transportError;
-    clearTimeout(reconnectTimer);
-    if (!status.transportError) reconnectAttempts = 0;
-    // Retry while the popup is on screen, for about a minute; Reconnect stays available.
-    else if (document.visibilityState === "visible" && reconnectAttempts < 30) {
-        reconnectAttempts++;
-        reconnectTimer = setTimeout(refreshStatus, 2000);
-    }
 }
-let reconnectTimer = null;
-let reconnectAttempts = 0;
+// ui_session.js reconnects the worker lease by itself and announces it here;
+// Reconnect stays available for a check on demand.
+window.addEventListener?.("pm-worker-connected", () => refreshStatus());
 element("reconnectBtn")?.addEventListener("click", async () => {
     say("Reconnecting…");
     await refreshStatus();
@@ -537,7 +532,8 @@ function initSetup() {
     element("retryBtn").addEventListener("click", async () => {
         say("Checking the connection…");
         await refreshStatus();
-        say(lastStatus?.native ? "Connected." : "Still not connected. Reload the extension after setup.", !lastStatus?.native);
+        const connected = State.connected(lastStatus || {});
+        say(connected ? "Connected." : "Still not connected. Reload the extension after setup.", !connected);
     });
 }
 
@@ -607,7 +603,8 @@ element("reviewOperation").addEventListener("click", async () => {
         !result?.success
     );
     if (operationId !== element("operation").value) return;
-    reviewedOperationId = result?.success && result.data.state === "unknown" ? operationId : null;
+    reviewedOperationId =
+        result?.success && PasswordManagerOutcome.awaitsAcknowledgement(result.data.state) ? operationId : null;
     element("unknownReview").hidden = reviewedOperationId === null;
     await refreshStatus();
 });
@@ -671,21 +668,28 @@ module.exports = PasswordManagerUiTransport;
 "use strict";
 // Views own their live-status lease. Reconnection also wakes a restarted worker,
 // whose startup gate invalidates orphan decisions before accepting new work.
+// After a reconnect the view hears "pm-worker-connected" and asks for fresh
+// status; the first connection is the page's own startup and is not announced.
 (() => {
     let lease,
         disposed = false,
+        reconnecting = false,
         timer;
     function connect() {
         if (disposed) return;
         try {
             lease = chrome.runtime.connect({ name: "pm-ui" });
-            lease.onDisconnect.addListener(() => {
-                window.dispatchEvent(new Event("pm-worker-disconnected"));
-                if (!disposed) timer = setTimeout(connect, 250);
-            });
         } catch (_) {
-            window.dispatchEvent(new Event("pm-worker-disconnected"));
+            // The extension context is gone (reloaded or removed): nothing to reconnect to.
+            return;
         }
+        lease.onDisconnect.addListener(() => {
+            if (disposed) return;
+            reconnecting = true;
+            timer = setTimeout(connect, 250);
+        });
+        if (reconnecting) window.dispatchEvent(new Event("pm-worker-connected"));
+        reconnecting = false;
     }
     window.addEventListener(
         "pagehide",
@@ -702,35 +706,51 @@ module.exports = PasswordManagerUiTransport;
 },
 "popup_state.js": (module, exports, require) => {
 const siteNames = require("site_names.js");
+const vaultStatus = require("background_state.js");
 var PasswordManagerPopupState = (() => {
+    // The worker's status state (background_state.js), with the popup's own
+    // "lost the worker" case in front of it.
+    function stateOf(status = {}) {
+        return status.transportError ? "transport" : vaultStatus.stateOf(status);
+    }
     // `tone` selects a theme colour and dot shape in popup.css.
     function presentation(status = {}) {
-        if (status.transportError) return { tone: "warning", text: "Reconnecting…", canLock: false };
-        if (!status.native) return { tone: "warning", text: "Not connected", canLock: false };
-        if (status.versionError)
-            return {
-                tone: "warning",
-                text: "Update needed",
-                canLock: Boolean(status.running && !status.locked),
-            };
-        if (!status.running) return { tone: "muted", text: "Service stopped", canLock: false };
-        if (status.error) return { tone: "warning", text: "Needs attention", canLock: !status.locked };
-        // Locked is a normal state, not a problem.
-        if (status.locked) return { tone: "locked", text: "Locked", canLock: false };
-        return { tone: "success", text: "Unlocked", canLock: true };
+        switch (stateOf(status)) {
+            case "transport":
+                return { tone: "warning", text: "Reconnecting…", canLock: false };
+            case "missing":
+                return { tone: "warning", text: "Not connected", canLock: false };
+            case "incompatible":
+                return { tone: "warning", text: "Update needed", canLock: false };
+            case "stopped":
+                return { tone: "muted", text: "Service stopped", canLock: false };
+            case "attention":
+                return { tone: "warning", text: "Needs attention", canLock: !status.locked };
+            // Locked is a normal state, not a problem.
+            case "locked":
+                return { tone: "locked", text: "Locked", canLock: false };
+            default:
+                return { tone: "success", text: "Unlocked", canLock: true };
+        }
     }
     // One sentence naming the next step; known problems in plain language.
     function hint(status = {}) {
-        if (status.transportError)
-            return "The extension restarted; reconnecting automatically. Choose Reconnect if this persists.";
-        if (!status.native) return "Connect this browser to the desktop app to fill and save logins.";
-        if (status.versionError)
-            return `${status.versionError} Update the desktop app or this extension so their versions match.`;
-        if (!status.running)
-            return "The background service isn't running. Open the desktop app to start it and unlock your vault.";
-        if (status.error) return `The desktop app reported: ${status.error}`;
-        if (status.locked) return "Unlock your vault in the desktop app; this popup updates by itself.";
-        return "";
+        switch (stateOf(status)) {
+            case "transport":
+                return "The extension restarted; reconnecting automatically. Choose Reconnect if this persists.";
+            case "missing":
+                return "Connect this browser to the desktop app to fill and save logins.";
+            case "incompatible":
+                return `${vaultStatus.INCOMPATIBLE} Update the desktop app or this extension so their versions match.`;
+            case "stopped":
+                return "The background service isn't running. Open the desktop app to start it and unlock your vault.";
+            case "attention":
+                return `The desktop app reported: ${status.error}`;
+            case "locked":
+                return "Unlock your vault in the desktop app; this popup updates by itself.";
+            default:
+                return "";
+        }
     }
     const ACTIONS = {
         saveCredentials: "A login save may not have finished",
@@ -757,9 +777,7 @@ var PasswordManagerPopupState = (() => {
     }
     // While locked, the desktop app is where you unlock.
     function desktopLabel(status = {}) {
-        return status.native && status.running && !status.versionError && status.locked
-            ? "Unlock in desktop app"
-            : "Open desktop app";
+        return vaultStatus.locked(status) ? "Unlock in desktop app" : "Open desktop app";
     }
     // The registration command for this browser family.
     function setupCommand(userAgent = "") {
@@ -785,14 +803,16 @@ var PasswordManagerPopupState = (() => {
     }
     // Whether every vault action is usable: connected, running, unlocked, current.
     function usable(status = {}) {
-        return Boolean(
-            status.native && status.running && !status.locked && !status.versionError && !status.transportError
-        );
+        return !status.transportError && vaultStatus.unlocked(status);
     }
     // Copying without the desktop service cannot clear the clipboard, so only an
     // unreachable service (never a refusal such as "copying is off") allows it.
     function canCopyLocally(status = {}) {
-        return Boolean(status.transportError || !status.native || !status.running);
+        return Boolean(status.transportError) || !vaultStatus.serving(status);
+    }
+    // Whether the worker reached the native host.
+    function connected(status = {}) {
+        return !["missing", "transport"].includes(stateOf(status));
     }
     // A readable shortcut list from chrome.commands.getAll().
     function shortcutText(commands = []) {
@@ -803,6 +823,8 @@ var PasswordManagerPopupState = (() => {
         return parts.length ? `Shortcuts — ${parts.join(" · ")}` : "";
     }
     return {
+        stateOf,
+        connected,
         presentation,
         hint,
         operationLabel,
@@ -846,6 +868,130 @@ function withNeverSave(sites, origin) {
 }
 
 module.exports = { hostOf, NEVER_SAVE_KEY, neverSaveSites, withNeverSave };
+
+},
+"background_state.js": (module, exports, require) => {
+// One classification of the worker's status record, shared by the worker
+// (badge, invalidation, Duo, passkeys) and every extension page (popup,
+// decision windows). The record keeps its version fields and `error` as data;
+// what to show and allow follows `state`:
+//   missing       no native messaging host (not installed or not reachable)
+//   incompatible  a host of another native protocol answered
+//   stopped       the host answered but the desktop service did not
+//   attention     the service runs and reports a warning (`error`); the vault
+//                 may be locked or unlocked (`locked`)
+//   locked        the service runs with the vault locked
+//   unlocked      the service runs with the vault unlocked
+var PasswordManagerBackgroundState = (() => {
+    const STATES = Object.freeze(["missing", "incompatible", "stopped", "attention", "locked", "unlocked"]);
+    const INCOMPATIBLE = "Incompatible native protocol. Update the native host and extension together.";
+
+    function parseServerStatus(value) {
+        if (value && typeof value === "object" && !Array.isArray(value)) {
+            if (
+                typeof value.locked !== "boolean" ||
+                typeof value.version !== "string" ||
+                !value.version ||
+                (value.warning != null && typeof value.warning !== "string")
+            ) {
+                throw new Error("Invalid server status");
+            }
+            return {
+                locked: value.locked,
+                serverVersion: value.version,
+                // The unlocked vault can confirm a passkey request in the desktop
+                // app (master password or passkey PIN). Always false while locked.
+                passkeyVerification: value.passkey_verification === true,
+                ...(value.warning ? { error: value.warning } : {}),
+            };
+        }
+        throw new Error("Invalid server status");
+    }
+
+    // The state of a record without one. A protocol mismatch is only known where
+    // it was caught (background_status.js), which sets "incompatible" itself.
+    function classify(status = {}) {
+        if (!status?.native) return "missing";
+        if (!status.running) return "stopped";
+        if (status.error) return "attention";
+        return status.locked ? "locked" : "unlocked";
+    }
+
+    // The record with its state.
+    function withState(status) {
+        return { ...status, state: classify(status) };
+    }
+
+    // The record's state; records from older versions, or built by hand, are classified.
+    function stateOf(status) {
+        return STATES.includes(status?.state) ? status.state : classify(status || {});
+    }
+
+    // The service answers requests (with or without a warning).
+    function serving(status) {
+        return ["attention", "locked", "unlocked"].includes(stateOf(status));
+    }
+
+    // Vault actions are possible: unlocked, or unlocked with a warning.
+    function unlocked(status) {
+        const current = stateOf(status);
+        return current === "unlocked" || (current === "attention" && !status.locked);
+    }
+
+    // Locked, with or without a warning: unlocking in the desktop app is the next step.
+    function locked(status) {
+        return serving(status) && Boolean(status.locked);
+    }
+
+    function badge(status) {
+        switch (stateOf(status)) {
+            case "missing":
+                return { text: "?", color: "#f59e0b", title: "Password Manager: native messaging host not installed" };
+            case "incompatible":
+                return { text: "!", color: "#f59e0b", title: `Password Manager: ${INCOMPATIBLE}` };
+            case "stopped":
+                return { text: "N", color: "#6b7280", title: "Password Manager: server not running" };
+            case "attention":
+                return { text: "!", color: "#f59e0b", title: `Password Manager: ${status.error}` };
+            case "locked":
+                return { text: "L", color: "#ef4444", title: "Password Manager: vault locked" };
+            default:
+                return { text: "U", color: "#22c55e", title: "Password Manager: vault unlocked" };
+        }
+    }
+
+    function equal(left, right) {
+        return (
+            stateOf(left) === stateOf(right) &&
+            left?.native === right?.native &&
+            left?.running === right?.running &&
+            left?.locked === right?.locked &&
+            left?.sessionId === right?.sessionId &&
+            left?.error === right?.error &&
+            left?.passkeyVerification === right?.passkeyVerification &&
+            left?.extensionVersion === right?.extensionVersion &&
+            left?.nativeVersion === right?.nativeVersion &&
+            left?.protocolVersion === right?.protocolVersion &&
+            left?.serverVersion === right?.serverVersion
+        );
+    }
+
+    return {
+        STATES,
+        INCOMPATIBLE,
+        parseServerStatus,
+        classify,
+        withState,
+        stateOf,
+        serving,
+        unlocked,
+        locked,
+        badge,
+        equal,
+    };
+})();
+
+module.exports = PasswordManagerBackgroundState;
 
 },
 "password_generator.js": (module, exports, require) => {
@@ -968,24 +1114,8 @@ module.exports = freeze({"autofill":{"cardGuesses":[{"any":[["cvc"],["cvv"],["cc
 // Generated from Rust native-operation policy; do not edit by hand.
 module.exports = (function () {
     "use strict";
-    const protocolVersion = 7;
+    const protocolVersion = 8;
     const operations = Object.freeze({
-  "checkSavedLogin": {
-    "mutates": false,
-    "lane": "work",
-    "timeoutMs": 15000,
-    "allowedSenders": [
-      "background"
-    ],
-    "requiredFields": [
-      "domain",
-      "password"
-    ],
-    "optionalFields": [
-      "username"
-    ],
-    "resultShape": "summaryArray"
-  },
   "copyGenerated": {
     "mutates": false,
     "lane": "work",
@@ -1241,6 +1371,22 @@ module.exports = (function () {
     "optionalFields": [],
     "resultShape": "receipt"
   },
+  "reviewLoginSave": {
+    "mutates": false,
+    "lane": "work",
+    "timeoutMs": 15000,
+    "allowedSenders": [
+      "background"
+    ],
+    "requiredFields": [
+      "domain",
+      "password"
+    ],
+    "optionalFields": [
+      "username"
+    ],
+    "resultShape": "loginSaveReview"
+  },
   "saveCredentials": {
     "mutates": true,
     "lane": "work",
@@ -1375,7 +1521,35 @@ module.exports = (function () {
   }
 });
     const kinds = new Set(["login", "secure-note", "payment-card", "identity", "wifi", "software-license", "ssh-key", "api-secret"]);
-    const outcomeStates = new Set(["pending", "committed", "committed_durability_unknown", "failed", "unknown"]);
+    // How each OperationState classifies (protocol.rs); operation_outcome.js mirrors it.
+    const operationStates = Object.freeze({
+  "committed": {
+    "committed": true,
+    "needsReview": false,
+    "settled": true
+  },
+  "committed_durability_unknown": {
+    "committed": true,
+    "needsReview": true,
+    "settled": true
+  },
+  "failed": {
+    "committed": false,
+    "needsReview": false,
+    "settled": true
+  },
+  "pending": {
+    "committed": false,
+    "needsReview": false,
+    "settled": false
+  },
+  "unknown": {
+    "committed": false,
+    "needsReview": true,
+    "settled": false
+  }
+});
+    const outcomeStates = new Set(Object.keys(operationStates));
     const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
     const integer = value => Number.isSafeInteger(value) && value >= 0;
     const positive = value => integer(value) && value > 0;
@@ -1456,13 +1630,14 @@ module.exports = (function () {
             case "duoArray": valid = Array.isArray(data) && data.every(duoRequest); break;
             case "receipt": valid = receipt(data); break;
             case "passkeyArray": valid = Array.isArray(data) && data.every(choice => object(choice) && positive(choice.id) && integer(choice.revision) && text(choice.rp_id) && typeof choice.user_name === "string" && typeof choice.display_name === "string"); break;
+            case "loginSaveReview": valid = object(data) && (data.alreadySaved === null || summary(data.alreadySaved)) && Array.isArray(data.candidates) && data.candidates.every(summary) && Array.isArray(data.usernameMatches) && data.usernameMatches.every(positive) && (data.target === null || summary(data.target)) && typeof data.preferUpdate === "boolean"; break;
             case "itemPage": valid = object(data) && Array.isArray(data.items) && data.items.every(summary) && integer(data.total); break;
             case "passkeyCredential": valid = object(data) && text(data.id) && data.rawId === data.id && data.type === "public-key" && object(data.response) && text(data.response.clientDataJSON) && object(data.clientExtensionResults); break;
         }
         if (!valid) fail("Invalid native operation result");
         return data;
     }
-    return { protocolVersion, operations, itemProfiles, validateRequest, validateResult };
+    return { protocolVersion, operations, itemProfiles, operationStates, validateRequest, validateResult };
 })();
 
 },
@@ -1470,6 +1645,8 @@ module.exports = (function () {
 // The one reading of a native operation receipt's state (OperationState in
 // command_contract.d.ts), shared by the worker's reconciliation and the pages
 // that show an outcome, so each state means the same thing everywhere.
+// settled/committed/needsReview mirror OperationState in pm-contracts
+// protocol.rs; the test checks them against the generated operationStates.
 const STATES = Object.freeze(["pending", "committed", "committed_durability_unknown", "failed", "unknown"]);
 
 // The operation reached a final state: nothing is left to reconcile.
@@ -1480,6 +1657,24 @@ function settled(state) {
 // The change is in the vault (perhaps not yet durably stored).
 function committed(state) {
     return state === "committed" || state === "committed_durability_unknown";
+}
+
+// The user should inspect the vault before another change.
+function needsReview(state) {
+    return state === "committed_durability_unknown" || state === "unknown";
+}
+
+// Extension policy (the desktop app differs): a settled outcome that needs
+// review, a commit with uncertain durability, is shown as a warning and then
+// forgotten; only an unsettled one waits for the user to acknowledge it. The
+// desktop app holds both for acknowledgement.
+function awaitsAcknowledgement(state) {
+    return needsReview(state) && !settled(state);
+}
+
+// Finished with nothing for the user to look at.
+function clean(state) {
+    return settled(state) && !needsReview(state);
 }
 
 // One plain-language sentence for a state. `noun` names the change ("save");
@@ -1499,7 +1694,7 @@ function describe(state, { noun = "change", acknowledge = "in the extension popu
     }
 }
 
-module.exports = { STATES, settled, committed, describe };
+module.exports = { STATES, settled, committed, needsReview, awaitsAcknowledgement, clean, describe };
 
 }
 };

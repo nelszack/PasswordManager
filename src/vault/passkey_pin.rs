@@ -81,6 +81,12 @@ pub(crate) fn matches(
     pin.len() <= MAX_PIN_BYTES && bool::from(check(&key, &salt, pin).ct_eq(expected.as_slice()))
 }
 
+/// Tests in one process share the data directory's PIN file. Each test that
+/// writes it holds this lock: Windows cannot replace the file while another
+/// test has it open, and concurrent read-modify-write would lose entries.
+#[cfg(test)]
+pub(crate) static TEST_FILE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Set, replace, or (with `None`) remove the PIN for this vault.
 pub(crate) fn set(
     dir: &Path,

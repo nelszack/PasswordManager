@@ -249,7 +249,7 @@ impl App {
                     && !self.generation.value.is_empty() =>
             {
                 self.ui.transfer_generated = false;
-                let draft = self.editor.get_or_insert_with(Draft::default);
+                let draft = self.vault.editor.get_or_insert_with(Draft::default);
                 draft.set_password(self.generation.value.secret());
                 draft.replace_password = true;
                 draft.dirty = true;
@@ -326,7 +326,7 @@ impl App {
         match generated {
             Ok(value) => {
                 if self.tab == Tab::Vault
-                    && let Some(draft) = self.editor.as_mut()
+                    && let Some(draft) = self.vault.editor.as_mut()
                 {
                     draft.set_password(value.into());
                     draft.secret_editor = if draft.multiline {
@@ -343,9 +343,11 @@ impl App {
                     self.generation.value = value.into();
                     self.show_generator_stats(policy.stats);
                     self.generation.value.set_visible(false);
-                    self.notice = "New secret ready. Copy it or save it in an item; it clears \
-                                   from this screen after 60 seconds."
-                        .into();
+                    self.notice = Notice::tagged(
+                        NoticeKind::GeneratedReady,
+                        "New secret ready. Copy it or save it in an item; it clears from this \
+                         screen after 60 seconds.",
+                    );
                     let show = iced::widget::operation::snap_to(
                         "generator-form",
                         iced::widget::operation::RelativeOffset::START,

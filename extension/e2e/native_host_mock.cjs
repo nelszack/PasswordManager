@@ -81,17 +81,27 @@ function handle(request) {
                 urls: summary.urls?.length ? summary.urls : domain ? [domain] : []
             }));
         write({ id: request.id, success: true, data: { items, total: items.length } });
-    } else if (request.action === "checkSavedLogin") {
+    } else if (request.action === "reviewLoginSave") {
+        if (mode === "timeout") return;
         if (locked) {
             write({ id: request.id, success: false, error: "Vault is locked" });
             return;
         }
+        // As the vault's rule (src/vault/browser.rs): usernames ignore case and surrounding space.
         const username = String(request.username || "").trim().toLowerCase();
-        const data = accounts
-            .filter(account => (!account.domain || account.domain === request.domain) && account.password === request.password)
-            .filter(account => !username || String(account.username || "").trim().toLowerCase() === username)
-            .map(({ password, ...summary }) => summary);
-        write({ id: request.id, success: true, data });
+        const same = account => Boolean(username) && String(account.username || "").trim().toLowerCase() === username;
+        const site = accounts.filter(account => !account.domain || account.domain === request.domain);
+        const summary = ({ password, ...rest }) => rest;
+        const saved = site.find(account => account.password === request.password && (!username || same(account)));
+        const matches = site.filter(same);
+        const target = matches[0] || site[0];
+        write({ id: request.id, success: true, data: {
+            alreadySaved: saved ? summary(saved) : null,
+            candidates: site.map(summary),
+            usernameMatches: matches.map(account => account.id),
+            target: target ? summary(target) : null,
+            preferUpdate: !username && site.length === 1
+        } });
     } else if (request.action === "lock") {
         locked = true;
         write({ id: request.id, success: true, data: "Locked" });

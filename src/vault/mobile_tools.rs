@@ -280,8 +280,8 @@ impl MobileState {
             None
         } else {
             let previewed = self
-                .import_review
-                .take()
+                .opened_mut()
+                .and_then(|opened| opened.import_review.take())
                 .ok_or("Preview this import first")?;
             if review_token.as_deref() != Some(previewed.as_str()) {
                 return Err(crate::vault::import::REVIEW_CHANGED.into());
@@ -304,7 +304,9 @@ impl MobileState {
             return Ok(json!({ "report": report }));
         }
         let token = report.review.take();
-        self.import_review.clone_from(&token);
+        if let Some(opened) = self.opened_mut() {
+            opened.import_review.clone_from(&token);
+        }
         Ok(json!({ "report": report, "review_token": token }))
     }
 
@@ -320,7 +322,7 @@ impl MobileState {
     /// The copy is still encrypted with the old credentials; the app offers to
     /// delete it once the new ones have unlocked the vault.
     pub(super) fn rekey(&mut self, candidate: VaultCredentials) -> Result<Value, String> {
-        if !self.primary_unlock {
+        if !self.primary_unlock() {
             return Err(
                 "Unlock with your original password or key file before changing credentials".into(),
             );
@@ -366,7 +368,7 @@ impl MobileState {
     /// Deletes recovery copies still encrypted with old credentials. Requires
     /// the current credentials, so a biometric session cannot remove them.
     pub(super) fn delete_rekey_recovery(&mut self, confirmed: bool) -> Result<Value, String> {
-        if !self.primary_unlock || !confirmed {
+        if !self.primary_unlock() || !confirmed {
             return Err("Original credential and confirmation required".into());
         }
         let mut deleted = 0;
@@ -380,7 +382,7 @@ impl MobileState {
 
     /// Removes the local vault and its sync checkpoint (server and vault ID).
     pub(super) fn delete_vault(&mut self, confirmed: bool) -> Result<Value, String> {
-        if !self.primary_unlock || !confirmed {
+        if !self.primary_unlock() || !confirmed {
             return Err("Original credential and confirmation required".into());
         }
         let path = self.vault()?.sync_path()?;

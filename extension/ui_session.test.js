@@ -51,26 +51,30 @@ function session({ connectThrows = false } = {}) {
     return { ports, dispatched, timers, pagehide: () => pagehide() };
 }
 
-test("extension views hold a live-status lease and reconnect after a worker restart", () => {
+test("extension views hold a live-status lease and announce each reconnect after a worker restart", () => {
     const env = session();
     assert.equal(env.ports.length, 1);
     assert.equal(env.ports[0].name, "pm-ui");
+    assert.deepEqual(env.dispatched, [], "the first connection is the page's own startup");
     env.ports[0].listener();
-    assert.deepEqual(env.dispatched, ["pm-worker-disconnected"]);
+    assert.deepEqual(env.dispatched, [], "nothing to refresh until the worker is reachable again");
     const [[id, { callback, delay }]] = env.timers.entries();
     assert.equal(delay, 250);
     env.timers.delete(id);
     callback();
     assert.equal(env.ports.length, 2, "reconnecting wakes the restarted worker");
+    assert.deepEqual(env.dispatched, ["pm-worker-connected"]);
     env.pagehide();
     assert.equal(env.ports[1].disconnected, true);
     env.ports[1].listener();
     assert.equal(env.timers.size, 0, "a closing view does not reconnect");
+    assert.deepEqual(env.dispatched, ["pm-worker-connected"]);
 });
 
-test("a view whose extension context is gone reports the disconnection", () => {
+test("a view whose extension context is gone neither reconnects nor announces anything", () => {
     const env = session({ connectThrows: true });
     assert.equal(env.ports.length, 0);
-    assert.deepEqual(env.dispatched, ["pm-worker-disconnected"]);
+    assert.deepEqual(env.dispatched, []);
+    assert.equal(env.timers.size, 0);
     env.pagehide();
 });

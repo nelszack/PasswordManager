@@ -162,7 +162,7 @@ pub(super) fn confirmation<'a>(state: &'a State, app: &'a App) -> Column<'a, App
 
 fn duo_options<'a>(state: &'a State, app: &'a App) -> Column<'a, AppMessage> {
     let mut form = column![].spacing(12);
-    if !state.duo.watch.as_ref().is_some_and(|target| {
+    if !state.watch.duo_target().is_some_and(|target| {
         state
             .selected
             .as_ref()
@@ -187,7 +187,7 @@ fn duo_options<'a>(state: &'a State, app: &'a App) -> Column<'a, AppMessage> {
     if let Err(error) = state.authenticator.duo_interval_seconds() {
         form = form.push(text(error).size(14));
     }
-    if let Some(target) = state.duo.watch.as_ref() {
+    if let Some(target) = state.watch.duo_target() {
         form = form.push(
             text(format!(
                 "Watching {}. Review each request here before responding.",
@@ -213,7 +213,7 @@ fn duo_requests<'a>(state: &'a State, app: &'a App) -> Column<'a, AppMessage> {
             action("Fetch Push requests", Action::Requests, unlocked),
             toggle(
                 "Watch Duo requests in background",
-                state.duo.watch.as_ref().is_some_and(|target| state
+                state.watch.duo_target().is_some_and(|target| state
                     .selected
                     .as_ref()
                     .is_some_and(|choice| choice.id == target.choice.id)),
@@ -382,8 +382,13 @@ pub(super) fn account_authenticators<'a>(
                             format!("HOTP counter {counter}; its next counter has been saved.")
                         })
                         .unwrap_or_else(|| {
-                            let seconds = code.expires_in.unwrap_or_default();
-                            if state.otp.watch.is_some() {
+                            // Counted down here; the code is fetched again only
+                            // shortly before it changes.
+                            let seconds = code
+                                .expires_in
+                                .unwrap_or_default()
+                                .saturating_sub(state.result_at.elapsed().as_secs());
+                            if state.watch.otp_target().is_some() {
                                 format!("Changes in {seconds} seconds · updates by itself")
                             } else {
                                 format!("Valid for about {seconds} more seconds")
@@ -426,7 +431,7 @@ pub(super) fn account_authenticators<'a>(
                 ))
                 .push(toggle(
                     "Watch time-based codes",
-                    state.otp.watch.is_some(),
+                    state.watch.otp_target().is_some(),
                     Toggle::WatchOtp,
                     writes,
                 ));
@@ -444,10 +449,15 @@ pub(super) fn account_authenticators<'a>(
 
 pub(super) fn authenticator_editor<'a>(state: &'a State, app: &'a App) -> Column<'a, AppMessage> {
     let mut form = column![text("Authenticator & Duo").size(20)].spacing(12);
-    let Some(draft) = app.editor.as_ref() else {
+    let Some(draft) = app.vault.editor.as_ref() else {
         return form;
     };
-    let Some(item) = app.item.as_ref().filter(|item| Some(item.id) == draft.id) else {
+    let Some(item) = app
+        .vault
+        .item
+        .as_ref()
+        .filter(|item| Some(item.id) == draft.id)
+    else {
         return form.push(text(
             "Save the new item, then edit it to add an authenticator or Duo.",
         ));
@@ -564,7 +574,8 @@ pub(super) fn authenticator_editor<'a>(state: &'a State, app: &'a App) -> Column
 /// Item choices for password history. Name, account and website tell two
 /// same-named items apart; the ID is the tiebreaker.
 fn item_choices(app: &App) -> Vec<Choice> {
-    app.items
+    app.vault
+        .items
         .iter()
         .map(|item| {
             let mut parts = vec![item.name.clone()];
@@ -1599,19 +1610,10 @@ fn authenticator_detail(code: &password_manager::protocol::AuthenticatorResponse
 pub(super) fn report(payload: &ResponsePayload) -> String {
     match payload {
         ResponsePayload::Operation(receipt) => format!(
-            "Operation {}\nState: {}{}",
+            "Operation {}\nState: {:?}\n{}{}",
             receipt.operation_id,
-            match receipt.state {
-                password_manager::protocol::OperationState::Committed => "Committed",
-                password_manager::protocol::OperationState::Failed => "Failed",
-                password_manager::protocol::OperationState::Pending =>
-                    "Pending — check again before making another change",
-                password_manager::protocol::OperationState::Unknown =>
-                    "Unknown — inspect the vault before deciding on a new change",
-                password_manager::protocol::OperationState::CommittedDurabilityUnknown =>
-                    "Committed, durability uncertain — inspect the vault before deciding on a new \
-                     change",
-            },
+            receipt.state,
+            receipt.state.description(),
             receipt
                 .revision
                 .map(|revision| format!("\nRevision: {revision}"))

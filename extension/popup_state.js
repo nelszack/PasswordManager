@@ -1,33 +1,49 @@
 const siteNames = require("./site_names.js");
+const vaultStatus = require("./background_state.js");
 var PasswordManagerPopupState = (() => {
+    // The worker's status state (background_state.js), with the popup's own
+    // "lost the worker" case in front of it.
+    function stateOf(status = {}) {
+        return status.transportError ? "transport" : vaultStatus.stateOf(status);
+    }
     // `tone` selects a theme colour and dot shape in popup.css.
     function presentation(status = {}) {
-        if (status.transportError) return { tone: "warning", text: "Reconnecting…", canLock: false };
-        if (!status.native) return { tone: "warning", text: "Not connected", canLock: false };
-        if (status.versionError)
-            return {
-                tone: "warning",
-                text: "Update needed",
-                canLock: Boolean(status.running && !status.locked),
-            };
-        if (!status.running) return { tone: "muted", text: "Service stopped", canLock: false };
-        if (status.error) return { tone: "warning", text: "Needs attention", canLock: !status.locked };
-        // Locked is a normal state, not a problem.
-        if (status.locked) return { tone: "locked", text: "Locked", canLock: false };
-        return { tone: "success", text: "Unlocked", canLock: true };
+        switch (stateOf(status)) {
+            case "transport":
+                return { tone: "warning", text: "Reconnecting…", canLock: false };
+            case "missing":
+                return { tone: "warning", text: "Not connected", canLock: false };
+            case "incompatible":
+                return { tone: "warning", text: "Update needed", canLock: false };
+            case "stopped":
+                return { tone: "muted", text: "Service stopped", canLock: false };
+            case "attention":
+                return { tone: "warning", text: "Needs attention", canLock: !status.locked };
+            // Locked is a normal state, not a problem.
+            case "locked":
+                return { tone: "locked", text: "Locked", canLock: false };
+            default:
+                return { tone: "success", text: "Unlocked", canLock: true };
+        }
     }
     // One sentence naming the next step; known problems in plain language.
     function hint(status = {}) {
-        if (status.transportError)
-            return "The extension restarted; reconnecting automatically. Choose Reconnect if this persists.";
-        if (!status.native) return "Connect this browser to the desktop app to fill and save logins.";
-        if (status.versionError)
-            return `${status.versionError} Update the desktop app or this extension so their versions match.`;
-        if (!status.running)
-            return "The background service isn't running. Open the desktop app to start it and unlock your vault.";
-        if (status.error) return `The desktop app reported: ${status.error}`;
-        if (status.locked) return "Unlock your vault in the desktop app; this popup updates by itself.";
-        return "";
+        switch (stateOf(status)) {
+            case "transport":
+                return "The extension restarted; reconnecting automatically. Choose Reconnect if this persists.";
+            case "missing":
+                return "Connect this browser to the desktop app to fill and save logins.";
+            case "incompatible":
+                return `${vaultStatus.INCOMPATIBLE} Update the desktop app or this extension so their versions match.`;
+            case "stopped":
+                return "The background service isn't running. Open the desktop app to start it and unlock your vault.";
+            case "attention":
+                return `The desktop app reported: ${status.error}`;
+            case "locked":
+                return "Unlock your vault in the desktop app; this popup updates by itself.";
+            default:
+                return "";
+        }
     }
     const ACTIONS = {
         saveCredentials: "A login save may not have finished",
@@ -54,9 +70,7 @@ var PasswordManagerPopupState = (() => {
     }
     // While locked, the desktop app is where you unlock.
     function desktopLabel(status = {}) {
-        return status.native && status.running && !status.versionError && status.locked
-            ? "Unlock in desktop app"
-            : "Open desktop app";
+        return vaultStatus.locked(status) ? "Unlock in desktop app" : "Open desktop app";
     }
     // The registration command for this browser family.
     function setupCommand(userAgent = "") {
@@ -82,14 +96,16 @@ var PasswordManagerPopupState = (() => {
     }
     // Whether every vault action is usable: connected, running, unlocked, current.
     function usable(status = {}) {
-        return Boolean(
-            status.native && status.running && !status.locked && !status.versionError && !status.transportError
-        );
+        return !status.transportError && vaultStatus.unlocked(status);
     }
     // Copying without the desktop service cannot clear the clipboard, so only an
     // unreachable service (never a refusal such as "copying is off") allows it.
     function canCopyLocally(status = {}) {
-        return Boolean(status.transportError || !status.native || !status.running);
+        return Boolean(status.transportError) || !vaultStatus.serving(status);
+    }
+    // Whether the worker reached the native host.
+    function connected(status = {}) {
+        return !["missing", "transport"].includes(stateOf(status));
     }
     // A readable shortcut list from chrome.commands.getAll().
     function shortcutText(commands = []) {
@@ -100,6 +116,8 @@ var PasswordManagerPopupState = (() => {
         return parts.length ? `Shortcuts — ${parts.join(" · ")}` : "";
     }
     return {
+        stateOf,
+        connected,
         presentation,
         hint,
         operationLabel,

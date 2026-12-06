@@ -13,6 +13,9 @@ const PasswordManagerBackgroundStatus = {
         clearInterval = globalThis.clearInterval,
         closeIdle = () => {},
         protocolVersion,
+        // The operations that need review (background_native.js); every status
+        // broadcast carries them so open popups list them without asking.
+        pendingOperations = () => [],
         now = Date.now,
     }) {
         const STATUS_POLL_ALARM = "status-poll";
@@ -26,6 +29,9 @@ const PasswordManagerBackgroundStatus = {
         let statusRefresh = null;
         let liveTimer = null;
         let subscription = null;
+        // A subscription that has delivered a record: lastStatus is current and
+        // follows every change, so nothing needs to ask the service again.
+        let live = false;
         let retryEventsAt = -Infinity;
         let pollSawRunning = false;
         // Counts pushed records, so a poll already in flight cannot replace newer pushed status.
@@ -42,6 +48,7 @@ const PasswordManagerBackgroundStatus = {
                     stopPolling();
                     subscription?.close();
                     subscription = null;
+                    live = false;
                     closeIdle();
                 }
             });
@@ -70,17 +77,20 @@ const PasswordManagerBackgroundStatus = {
                     pushes++;
                     try {
                         publishStatus(statusFrom(response));
+                        live = true;
                     } catch (_) {
+                        live = false;
                         refreshStatus();
                     }
                 },
                 onEnd: ({ received }) => {
                     subscription = null;
+                    live = false;
                     if (!received) retryEventsAt = now() + EVENTS_RETRY_MS;
                     if (!views.size) return;
                     // The server may have stopped: show that now, then poll until it returns.
                     // Only a later not-running to running change resets the retry delay.
-                    pollSawRunning = Boolean(lastStatus?.running);
+                    pollSawRunning = state.serving(lastStatus);
                     refreshStatus();
                     startPolling();
                 },
@@ -89,14 +99,14 @@ const PasswordManagerBackgroundStatus = {
 
         function poll() {
             refreshStatus().then(status => {
-                if (!status.running) {
+                if (!state.serving(status)) {
                     pollSawRunning = false;
                     return;
                 }
                 // A server that just started gets a fresh subscription attempt.
                 if (!pollSawRunning) retryEventsAt = -Infinity;
                 pollSawRunning = true;
-                if (!status.versionError && subscribeStatus && now() >= retryEventsAt) startLive();
+                if (subscribeStatus && now() >= retryEventsAt) startLive();
             });
         }
         chrome.runtime.onInstalled.addListener(() => {
@@ -123,7 +133,8 @@ const PasswordManagerBackgroundStatus = {
         chrome.alarms.onAlarm.addListener(alarm => {
             if (alarm.name === STATUS_POLL_ALARM) {
                 cleanupExpired();
-                refreshStatus();
+                // A live subscription already reports every change.
+                if (!live) refreshStatus();
             }
         });
 
@@ -138,8 +149,13 @@ const PasswordManagerBackgroundStatus = {
             return state.equal(left, right);
         }
 
-        function available(status) {
-            return Boolean(status?.native && status.running && !status.locked);
+        const available = status => state.unlocked(status);
+
+        function broadcast(status) {
+            chrome.runtime.sendMessage(
+                { action: "statusChanged", status: { ...status, pendingOperations: pendingOperations() } },
+                () => void chrome.runtime.lastError
+            );
         }
 
         function publishStatus(status) {
@@ -160,7 +176,13 @@ const PasswordManagerBackgroundStatus = {
             cachedStatus = status;
             setBadge(status);
             chrome.storage.local.set({ pmStatus: status });
-            chrome.runtime.sendMessage({ action: "statusChanged", status }, () => void chrome.runtime.lastError);
+            broadcast(status);
+        }
+
+        // The list of operations to review changed: open views hear it with the
+        // current status, as they hear a status change.
+        function operationsChanged() {
+            if (cachedStatus) broadcast(cachedStatus);
         }
 
         // A successful status response, polled or pushed.
@@ -175,7 +197,7 @@ const PasswordManagerBackgroundStatus = {
                 extensionProtocolVersion: protocolVersion,
                 ...state.parseServerStatus(response.data),
             };
-            return { ...status, versionError: state.versionError(status) };
+            return state.withState(status);
         }
 
         async function serverStatus() {
@@ -192,31 +214,31 @@ const PasswordManagerBackgroundStatus = {
                         protocolVersion: response.protocolVersion,
                         extensionProtocolVersion: protocolVersion,
                     };
-                    return { ...status, versionError: state.versionError(status) };
+                    return state.withState(status);
                 }
                 return statusFrom(response);
             } catch (error) {
                 // The host answered with another protocol version: it is installed
                 // and reachable but unusable until both sides are updated.
                 if (error.code === "protocol_mismatch") {
-                    const status = {
+                    return {
                         native: true,
                         running: false,
                         locked: false,
+                        state: "incompatible",
                         extensionVersion: version,
                         nativeVersion: error.nativeVersion,
                         protocolVersion: error.protocolVersion,
                         extensionProtocolVersion: protocolVersion,
                     };
-                    return { ...status, versionError: state.versionError(status) };
                 }
-                return {
+                return state.withState({
                     native: false,
                     running: false,
                     locked: false,
                     error: error.message,
                     extensionVersion: version,
-                };
+                });
             }
         }
 
@@ -241,11 +263,17 @@ const PasswordManagerBackgroundStatus = {
 
         // Reuse a recent result for frequent background checks, such as Duo page polls.
         function recentStatus(maxAgeMs) {
-            if (lastStatus && now() - lastStatusAt < maxAgeMs) return Promise.resolve(lastStatus);
+            if (lastStatus && (live || now() - lastStatusAt < maxAgeMs)) return Promise.resolve(lastStatus);
             return refreshStatus();
         }
 
-        return { refresh: refreshStatus, recent: recentStatus, start };
+        // The current status: the pushed record while a subscription is live,
+        // otherwise a fresh answer from the service.
+        function currentStatus() {
+            return live && lastStatus ? Promise.resolve(lastStatus) : refreshStatus();
+        }
+
+        return { refresh: refreshStatus, recent: recentStatus, current: currentStatus, operationsChanged, start };
     },
 };
 

@@ -21,6 +21,11 @@ pub enum Reply {
         names: super::vault_names::Names,
     },
     Names(super::vault_names::Names),
+    /// The list reloaded after saving a new item, with that item's description.
+    Saved {
+        reply: Box<Reply>,
+        saved: super::presentation::SavedItem,
+    },
     WebsiteOpened,
     Configuration(Config),
     Server {
@@ -193,18 +198,18 @@ pub fn request(client: &AuthenticatedClient, envelope: RequestEnvelope) -> Resul
                 journal.finish(id)?;
             }
             return Err(Failure {
+                uncertain_operation: error
+                    .uncertain_operation(operation_id.as_deref())
+                    .map(str::to_owned),
                 message: error.message,
-                uncertain_operation: error.sent.then_some(operation_id).flatten(),
             });
         }
     };
     if let Some(id) = &operation_id
-        && response.operation.as_ref().is_none_or(|receipt| {
-            matches!(
-                receipt.state,
-                OperationState::Committed | OperationState::Failed
-            )
-        })
+        && response
+            .operation
+            .as_ref()
+            .is_none_or(|receipt| journal_may_forget(receipt.state))
     {
         journal.finish(id).map_err(|error| Failure {
             message: error.message,
@@ -212,10 +217,7 @@ pub fn request(client: &AuthenticatedClient, envelope: RequestEnvelope) -> Resul
         })?;
     }
     if let ResponsePayload::Operation(receipt) = &response.payload
-        && matches!(
-            receipt.state,
-            OperationState::Committed | OperationState::Failed
-        )
+        && journal_may_forget(receipt.state)
     {
         journal.finish(&receipt.operation_id)?;
     }
@@ -230,6 +232,15 @@ pub fn request(client: &AuthenticatedClient, envelope: RequestEnvelope) -> Resul
         vaults,
         pending: journal.pending()?,
     })
+}
+
+/// Desktop policy: an operation leaves the journal only once its outcome is
+/// settled and needs no review. A state that needs review, including a
+/// settled `CommittedDurabilityUnknown`, stays until the user acknowledges it
+/// (the extension instead forgets that one after a warning; see
+/// [`OperationState`]).
+pub(super) fn journal_may_forget(state: OperationState) -> bool {
+    state.is_settled() && !state.needs_review()
 }
 
 pub fn acknowledge(client: &AuthenticatedClient, id: &str) -> Result<Reply, Failure> {
@@ -623,26 +634,42 @@ mod completion_tests {
 }
 
 /// Where to subscribe for pushed server status; equal sources share one
-/// subscription across view updates.
+/// subscription across view updates. A new `endpoint` number (another port,
+/// or a stopped service) starts a new subscription.
 #[derive(Hash)]
 pub(super) struct EventSource {
+    pub(super) endpoint: u64,
     pub(super) port: u16,
     pub(super) token_path: std::path::PathBuf,
 }
 
-/// Each authenticated status record from the server becomes one refresh
-/// signal; the app then runs its ordinary status request. Records carry no
-/// secrets and never count as vault activity.
+/// What the status subscription delivers to the window.
+#[derive(Clone, Debug)]
+pub enum StatusEvent {
+    /// An authenticated status record, completed like a status reply.
+    Record(Box<Reply>),
+    /// A record arrived but its local details could not be read: request status.
+    Refresh,
+    /// The subscription ended or was refused; poll until it reconnects.
+    Ended,
+}
+
+/// Each authenticated status record from the server becomes a status reply,
+/// with the local vault list and operation journal a status request adds.
+/// Records carry no secrets and never count as vault activity.
 pub(super) fn status_events(
     source: &EventSource,
 ) -> impl iced::futures::Stream<Item = super::Message> + use<> {
     let mut client = AuthenticatedClient::new(source.port);
     client.token_path = source.token_path.clone();
+    let endpoint = source.endpoint;
     iced::stream::channel(16, async move |output| {
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let current = std::sync::Arc::new(std::sync::Mutex::new(None));
         let connection = current.clone();
-        std::thread::spawn(move || forward_status_events(&client, output, &stopped, &connection));
+        std::thread::spawn(move || {
+            forward_status_events(&client, endpoint, output, &stopped, &connection)
+        });
         // Iced drops this future when the subscription ends (reconnect, token
         // path change, server stop). The guard then drops `stop`, which wakes
         // the thread from its reconnect backoff, and closes the open connection,
@@ -676,6 +703,20 @@ impl Drop for SubscriptionGuard {
     }
 }
 
+/// A pushed record with what a status request adds to it locally.
+fn status_record(port: u16, response: ProtocolResponse) -> StatusEvent {
+    let local = cached_vaults_at(&data_dir(), false)
+        .and_then(|vaults| Ok((vaults, Journal::new(port).pending()?)));
+    match local {
+        Ok((vaults, pending)) => StatusEvent::Record(Box::new(Reply::Server {
+            response: Box::new(response),
+            vaults,
+            pending,
+        })),
+        Err(_) => StatusEvent::Refresh,
+    }
+}
+
 /// True once the subscription was dropped: its stop sender or output receiver is gone.
 fn subscription_ended(
     output: &iced::futures::channel::mpsc::Sender<super::Message>,
@@ -693,6 +734,7 @@ fn subscription_ended(
 /// attempt also checks whether anyone still listens.
 fn forward_status_events(
     client: &AuthenticatedClient,
+    endpoint: u64,
     mut output: iced::futures::channel::mpsc::Sender<super::Message>,
     stopped: &std::sync::mpsc::Receiver<()>,
     current: &CurrentConnection,
@@ -707,14 +749,16 @@ fn forward_status_events(
             if subscription_ended(&output, stopped) {
                 return;
             }
-            while events.recv().is_ok() {
+            while let Ok(response) = events.recv() {
                 if subscription_ended(&output, stopped) {
                     return;
                 }
                 retry = std::time::Duration::from_secs(2);
-                // A full queue already holds a pending refresh.
+                let event = status_record(client.port, response);
+                // A full queue means the window is behind; the next record
+                // (at the latest the heartbeat) carries the newest status.
                 if output
-                    .try_send(super::Message::StatusPushed(true))
+                    .try_send(super::Message::StatusEvent(endpoint, event))
                     .is_err_and(|error| error.is_disconnected())
                 {
                     return;
@@ -734,7 +778,7 @@ fn forward_status_events(
         // The subscription was refused or dropped (for example at the service's
         // subscriber limit); the app polls until it can subscribe again.
         if output
-            .try_send(super::Message::StatusPushed(false))
+            .try_send(super::Message::StatusEvent(endpoint, StatusEvent::Ended))
             .is_err_and(|error| error.is_disconnected())
         {
             return;
@@ -764,13 +808,13 @@ mod status_event_tests {
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            forward_status_events(&client, output, &stopped, &CurrentConnection::default());
+            forward_status_events(&client, 0, output, &stopped, &CurrentConnection::default());
             done.send(()).unwrap();
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             match messages.try_recv() {
-                Ok(super::super::Message::StatusPushed(false)) => break,
+                Ok(super::super::Message::StatusEvent(0, StatusEvent::Ended)) => break,
                 Ok(_) => {}
                 Err(_) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(10));

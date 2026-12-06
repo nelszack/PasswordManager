@@ -23,10 +23,13 @@ pub struct RequestFailure {
 }
 
 impl RequestFailure {
+    /// The operation whose outcome is unknown: a mutation that reached the
+    /// server and lost its reply may have committed and must not be retried.
+    pub fn uncertain_operation<'a>(&self, operation_id: Option<&'a str>) -> Option<&'a str> {
+        operation_id.filter(|_| self.sent)
+    }
     pub fn describe(self, operation_id: Option<&str>) -> String {
-        if self.sent
-            && let Some(id) = operation_id
-        {
+        if let Some(id) = self.uncertain_operation(operation_id) {
             format!(
                 "{} The change may have completed. Do not retry blindly. Inspect the vault and run pm operation --id {id} to check its recorded outcome.",
                 self.message
@@ -492,6 +495,22 @@ mod tests {
         assert!(error.sent);
         assert!(error.message.contains("different request"));
         worker.join().unwrap();
+    }
+    #[test]
+    fn only_a_sent_mutation_is_uncertain() {
+        let failure = |sent| RequestFailure {
+            message: "reply lost.".into(),
+            sent,
+        };
+        assert_eq!(failure(true).uncertain_operation(Some("op")), Some("op"));
+        assert_eq!(failure(true).uncertain_operation(None), None);
+        assert_eq!(failure(false).uncertain_operation(Some("op")), None);
+        assert!(
+            failure(true)
+                .describe(Some("op"))
+                .contains("pm operation --id op")
+        );
+        assert_eq!(failure(false).describe(Some("op")), "reply lost.");
     }
     #[test]
     fn invalid_request_is_rejected_before_connecting() {

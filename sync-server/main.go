@@ -115,11 +115,30 @@ type server struct {
 	generation string
 	reserved   int64 // Upload space reserved while request bodies stream without mu.
 	used       int64
-	usageReady bool
 	vaultLocks map[string]*vaultLock
 	slots      chan struct{}
-	routesOnce sync.Once
 	mux        *http.ServeMux
+}
+
+// newServer serves the storage under root. Storage usage is reconstructed
+// here, once: reservations then cover all in-flight disk work.
+func newServer(root string, budget int64, keep int) (*server, error) {
+	used, err := directoryUsage(filepath.Join(root, "vaults"))
+	if err != nil {
+		return nil, err
+	}
+	s := &server{
+		root:       root,
+		budget:     budget,
+		keep:       keep,
+		changed:    make(chan struct{}),
+		generation: randomID(),
+		used:       used,
+		vaultLocks: make(map[string]*vaultLock),
+		slots:      make(chan struct{}, 16),
+	}
+	s.routes()
+	return s, nil
 }
 
 type vaultLock struct {
@@ -130,9 +149,6 @@ type vaultLock struct {
 // The global mutex protects accounting/events only; disk work uses per-vault locks.
 func (s *server) lockVault(id string) func() {
 	s.mu.Lock()
-	if s.vaultLocks == nil {
-		s.vaultLocks = make(map[string]*vaultLock)
-	}
 	lock := s.vaultLocks[id]
 	if lock == nil {
 		lock = &vaultLock{}
@@ -172,17 +188,66 @@ func directoryUsage(root string) (int64, error) {
 	return used, err
 }
 
-// Reconstruct once at startup/first upload. Reservations cover all in-flight disk work.
-func (s *server) initializeUsage() error {
-	if s.usageReady {
-		return nil
+// notifyChanged wakes event long-polls: some vault's head changed.
+func (s *server) notifyChanged() {
+	s.mu.Lock()
+	close(s.changed)
+	s.changed = make(chan struct{})
+	s.generation = randomID()
+	s.mu.Unlock()
+}
+
+// reservation is upload quota held while a body streams without s.mu. It is
+// settled exactly once: released unused, or, once a commit has started
+// (track), converted into the bytes the commit actually left in its vault
+// directory. Both run idempotently, so one deferred settle covers every
+// early return.
+type reservation struct {
+	s      *server
+	bytes  int64
+	dir    string
+	before int64
+	track  bool
+	done   bool
+}
+
+// reserve takes bytes of quota; the caller holds s.mu.
+func (s *server) reserve(bytes int64) *reservation {
+	s.reserved += bytes
+	return &reservation{s: s, bytes: bytes}
+}
+
+// tracking records dir's usage before a commit writes to it. The caller
+// holds the vault lock until settle.
+func (r *reservation) tracking(dir string) error {
+	before, err := directoryUsage(dir)
+	if err != nil {
+		return err
 	}
-	used, err := directoryUsage(filepath.Join(s.root, "vaults"))
-	if err == nil {
-		s.used = used
-		s.usageReady = true
+	r.dir, r.before, r.track = dir, before, true
+	return nil
+}
+
+// settle releases the reservation and accounts what a tracked commit wrote,
+// including partially committed or failed writes and orphan snapshots. If
+// the directory cannot be scanned, the whole reservation stays counted.
+func (r *reservation) settle() {
+	if r.done {
+		return
 	}
-	return err
+	r.done = true
+	var used int64
+	if r.track {
+		if after, err := directoryUsage(r.dir); err != nil {
+			used = r.bytes
+		} else {
+			used = after - r.before
+		}
+	}
+	r.s.mu.Lock()
+	r.s.reserved -= r.bytes
+	r.s.used += used
+	r.s.mu.Unlock()
 }
 func validID(s string, size int) bool {
 	b, err := hex.DecodeString(s)
@@ -204,7 +269,9 @@ func randomID() string {
 	}
 	return hex.EncodeToString(b)
 }
-func syncDirectory(path string) error {
+
+// syncDirectory flushes a directory's entries. A variable so tests can fail it.
+var syncDirectory = func(path string) error {
 	d, err := os.Open(path)
 	if err != nil {
 		return err
@@ -212,6 +279,11 @@ func syncDirectory(path string) error {
 	defer d.Close()
 	return d.Sync()
 }
+
+// errNotDurable reports that atomicWrite replaced the file, so readers already
+// see the new content, but the directory entry could not be flushed.
+var errNotDurable = errors.New("written but not durable")
+
 func atomicWrite(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".pending-")
 	if err != nil {
@@ -231,7 +303,10 @@ func atomicWrite(path string, data []byte) error {
 	if err = os.Rename(f.Name(), path); err != nil {
 		return err
 	}
-	return syncDirectory(filepath.Dir(path))
+	if err = syncDirectory(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("%w: %w", errNotDurable, err)
+	}
+	return nil
 }
 
 // history lists a vault's snapshots other than current, oldest first.
@@ -358,7 +433,6 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetReadDeadline(time.Now().Add(requestTimeout))
 	_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
 	w.Header().Set("Cache-Control", "no-store")
-	s.routesOnce.Do(s.routes)
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -523,11 +597,6 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 	}
 	// Reserve quota without holding any lock during the network transfer.
 	s.mu.Lock()
-	if err := s.initializeUsage(); err != nil {
-		s.mu.Unlock()
-		http.Error(w, "storage unavailable", 500)
-		return
-	}
 	if r.ContentLength > maxVault {
 		s.mu.Unlock()
 		http.Error(w, "upload exceeds the vault size limit", 413)
@@ -549,14 +618,11 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 	if r.ContentLength > 0 {
 		available = r.ContentLength
 	}
-	reservation := available + maxHeadBytes
-	s.reserved += reservation
+	quota := s.reserve(available + maxHeadBytes)
 	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		s.reserved -= reservation
-		s.mu.Unlock()
-	}()
+	// Runs before the vault wrapper's unlock, so a tracked commit is
+	// measured while this vault is still locked.
+	defer quota.settle()
 	v.unlock()
 	dir := filepath.Join(s.root, "vaults", id)
 	// Stage outside vault directories so an interrupted first upload is never listed.
@@ -614,31 +680,11 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		http.Error(w, "vault changed; reconcile both copies", 412)
 		return
 	}
-	beforeBytes, err := directoryUsage(dir)
-	if err != nil {
+	// Only this vault is scanned; unrelated commits continue concurrently.
+	if err = quota.tracking(dir); err != nil {
 		http.Error(w, "storage unavailable", 500)
 		return
 	}
-	// Reconcile even partially committed/failed writes, including orphan snapshots.
-	// Only this vault is scanned; unrelated commits continue concurrently.
-	accounted := false
-	reconcile := func() {
-		if accounted {
-			return
-		}
-		accounted = true
-		afterBytes, scanErr := directoryUsage(dir)
-		s.mu.Lock()
-		if scanErr != nil {
-			s.used += reservation
-		} else {
-			s.used += afterBytes - beforeBytes
-		}
-		s.reserved -= reservation
-		reservation = 0
-		s.mu.Unlock()
-	}
-	defer reconcile()
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		http.Error(w, "storage unavailable", 500)
 		return
@@ -655,6 +701,10 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 	next := snapshot{version, n}
 	b, _ := json.Marshal(next)
 	if err = atomicWrite(filepath.Join(dir, "head.json"), b); err != nil {
+		if errors.Is(err, errNotDurable) {
+			// The new head is already served; event listeners must hear of it.
+			s.notifyChanged()
+		}
 		http.Error(w, "commit outcome uncertain; check current version", 500)
 		return
 	}
@@ -663,14 +713,10 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 	for i := 0; i < len(previous)-max(s.keep-1, 0); i++ {
 		_ = os.Remove(filepath.Join(dir, previous[i].Name()))
 	}
-	s.mu.Lock()
-	close(s.changed)
-	s.changed = make(chan struct{})
-	s.generation = randomID()
+	s.notifyChanged()
 	w.Header().Set("ETag", `"`+version+`"`)
-	s.mu.Unlock()
 	// Release accounting and this vault before a slow client reads its reply.
-	reconcile()
+	quota.settle()
 	v.unlock()
 	writeJSON(w, next)
 }
@@ -760,7 +806,6 @@ func main() {
 	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		log.Fatal("another sync server owns this data directory")
 	}
-	s := &server{root: *root, budget: *budget, keep: *keep, changed: make(chan struct{}), generation: randomID(), slots: make(chan struct{}, 16)}
 	// Remove only incomplete uploads left by a terminated process.
 	pending, _ := filepath.Glob(filepath.Join(*root, ".upload-*"))
 	for _, p := range pending {
@@ -769,7 +814,8 @@ func main() {
 	if err := removeAbandoned(*root); err != nil {
 		log.Fatal(err)
 	}
-	if err := s.initializeUsage(); err != nil {
+	s, err := newServer(*root, *budget, *keep)
+	if err != nil {
 		log.Fatal(err)
 	}
 	// Body deadlines are per request (see ServeHTTP); headers stay short.

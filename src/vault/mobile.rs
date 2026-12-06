@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -138,6 +138,11 @@ enum Request {
         /// The user confirmed an irreversible command (see `confirmation`).
         #[serde(default)]
         confirmed: bool,
+        /// With a `list` command only: item IDs the app has selected. The
+        /// reply's `selected` lists those still active in the same snapshot
+        /// as the page, so the selection and the page's revision agree.
+        #[serde(default)]
+        selected: Option<Vec<usize>>,
     },
     Logins {
         origin: String,
@@ -145,10 +150,10 @@ enum Request {
     HostnameLogins {
         origin: String,
     },
-    /// Logins for the site that already hold this password and, when one was
-    /// captured, this username, so saving an unchanged sign-in adds no
-    /// duplicate. The comparison happens here; only summaries are returned.
-    SavedLogins {
+    /// Whether a captured sign-in is already saved and which login an update
+    /// would change, from one snapshot (`LoginSaveReview`). `candidates` are
+    /// the `logins` (or, with `hostname_only`, `hostname_logins`) choices.
+    LoginSaveReview {
         origin: String,
         #[serde(default)]
         hostname_only: bool,
@@ -404,7 +409,8 @@ impl Ticket {
 pub struct MobileVault {
     state: Arc<Mutex<MobileState>>,
     /// Serializes sync-engine operations that write checkpoints or files.
-    sync: Mutex<()>,
+    /// Async, so a waiting request wakes when it is released or cancelled.
+    sync: tokio::sync::Mutex<()>,
     cancellation: Option<&'static Cancellation>,
 }
 
@@ -414,12 +420,24 @@ struct MobileState {
     /// The same locked/unlocked capability the desktop worker owns. Its
     /// session ID keeps reviews and late network replies from crossing unlocks.
     session: VaultSession,
-    touched: Instant,
-    /// Counts opened sessions, so a cancelled request locks only its own session.
-    adoptions: u64,
-    /// True only when unlocked with the original password or key file, not biometrics.
-    primary_unlock: bool,
+    /// What belongs to the open session; see [`MobileState::opened`].
+    opened: Option<Opened>,
     settings: tools::MobileSettings,
+    /// The last reply generation handed out (see [`envelope`]). Bumped while
+    /// the session is read, so a larger generation always reports a later
+    /// session state.
+    generation: u64,
+}
+
+/// State that lives exactly as long as one unlock session. It counts only
+/// while `epoch` is the session's, so however the session ends (lock, idle
+/// timeout, or a failed change that drops its credentials) none of it
+/// carries over to a later session.
+struct Opened {
+    epoch: [u8; 16],
+    touched: Instant,
+    /// True only when unlocked with the original password or key file, not biometrics.
+    primary: bool,
     /// The last import preview's review token (see `Vault::import_contents`),
     /// so an import must follow a preview in this session.
     import_review: Option<String>,
@@ -431,6 +449,8 @@ struct PreparedCommand {
     deferred: Deferred,
     existing_update: bool,
     session: Option<String>,
+    /// The requested selection's surviving IDs, read with the list.
+    selected: Option<Vec<usize>>,
 }
 
 impl Drop for MobileState {
@@ -476,13 +496,11 @@ impl MobileVault {
             state: Arc::new(Mutex::new(MobileState {
                 directory,
                 session: VaultSession::Locked,
-                touched: Instant::now(),
-                adoptions: 0,
-                primary_unlock: false,
+                opened: None,
                 settings,
-                import_review: None,
+                generation: 0,
             })),
-            sync: Mutex::new(()),
+            sync: tokio::sync::Mutex::new(()),
             cancellation: None,
         })
     }
@@ -505,31 +523,39 @@ impl MobileVault {
         self.state().session_id()
     }
 
+    /// The current unlock session, whether it was opened with the original
+    /// password or key file, and a new reply generation, all read under one
+    /// hold of the state lock (see [`envelope`]).
+    fn session_report(&self) -> (Option<String>, bool, u64) {
+        let mut state = self.state();
+        state.generation += 1;
+        (state.session_id(), state.primary_unlock(), state.generation)
+    }
+
     /// Held for one sync-engine operation; never while holding the vault state.
     /// A background sync can hold it for a long upload and ignores the lock
     /// signal, so a request from the app stops waiting at the lock signal or
     /// after [`SYNC_TURN_WAIT`] instead of blocking its request thread. A
     /// background sync (`patient`) waits for the turn however long it takes.
-    fn sync_turn(&self, ticket: &Ticket, patient: bool) -> Result<MutexGuard<'_, ()>, String> {
-        let deadline = (!patient).then(|| Instant::now() + SYNC_TURN_WAIT);
-        loop {
-            match self.sync.try_lock() {
-                Ok(turn) => return Ok(turn),
-                Err(TryLockError::Poisoned(poisoned)) => {
-                    self.sync.clear_poison();
-                    return Ok(poisoned.into_inner());
-                }
-                Err(TryLockError::WouldBlock) => {
-                    if ticket.cancelled() {
-                        return Err(INTERRUPTED.into());
-                    }
-                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                        return Err(SYNC_BUSY.into());
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
+    /// Request threads are never runtime threads, so both waits may block.
+    fn sync_turn(
+        &self,
+        ticket: &Ticket,
+        patient: bool,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        if patient {
+            return Ok(self.sync.blocking_lock());
         }
+        mobile_runtime()?.block_on(async {
+            tokio::select! {
+                // A free turn is taken even after the lock signal, as before.
+                biased;
+                turn = tokio::time::timeout(SYNC_TURN_WAIT, self.sync.lock()) => {
+                    turn.map_err(|_| SYNC_BUSY.to_owned())
+                }
+                () = ticket.wait() => Err(INTERRUPTED.to_owned()),
+            }
+        })
     }
 
     /// JSON is only a process-local FFI envelope. Never log requests or results.
@@ -633,7 +659,7 @@ impl MobileVault {
             ticket
         };
         let opens_session = request.opens_session();
-        let adoptions = self.state().adoptions;
+        let epoch = self.state().session.epoch();
         drop(take_outgoing());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.dispatch(request, &ticket)
@@ -647,7 +673,7 @@ impl MobileVault {
             drop(outgoing);
             // A session another request opened after the app's `lock` is not ours to end.
             let mut state = self.state();
-            if opens_session || state.adoptions == adoptions {
+            if opens_session || state.session.epoch() == epoch {
                 state.lock();
             }
             return Err(INTERRUPTED.into());
@@ -671,12 +697,14 @@ impl MobileVault {
                 expected_revision,
                 expected_session,
                 confirmed,
+                selected,
             } => self.run_command(
                 ticket,
                 *command,
                 expected_revision,
                 expected_session,
                 confirmed,
+                selected,
             ),
             request @ (Request::CloudList { .. }
             | Request::CloudDownload { .. }
@@ -811,24 +839,31 @@ impl MobileVault {
         expected_revision: Option<u64>,
         expected_session: Option<String>,
         confirmed: bool,
+        selected: Option<Vec<usize>>,
     ) -> Result<Value, String> {
         let PreparedCommand {
             mut reply,
             deferred,
             existing_update,
             session,
+            selected,
         } = self.state().prepare_command(
             command,
             expected_revision,
             expected_session,
             confirmed,
+            selected,
         )?;
         let host = self.host(ticket, None);
         block_on(
             ticket,
             operations::finish_deferred(deferred, &host, session, &mut reply),
         )?;
-        response_value(reply, existing_update)
+        let mut value = response_value(reply, existing_update)?;
+        if let (Some(ids), Some(page)) = (selected, value.as_object_mut()) {
+            page.insert("selected".into(), json!(ids));
+        }
+        Ok(value)
     }
 
     /// Lends the vault state to the shared sync engine or deferred work.
@@ -878,8 +913,24 @@ const NOT_BOUND_HINT: &str =
 impl MobileState {
     fn lock(&mut self) {
         self.session.lock();
-        self.import_review = None;
-        self.primary_unlock = false;
+        self.opened = None;
+    }
+
+    /// The open session's own state; `None` while locked.
+    fn opened(&self) -> Option<&Opened> {
+        let epoch = self.session.epoch()?;
+        self.opened.as_ref().filter(|opened| opened.epoch == epoch)
+    }
+
+    fn opened_mut(&mut self) -> Option<&mut Opened> {
+        let epoch = self.session.epoch()?;
+        self.opened.as_mut().filter(|opened| opened.epoch == epoch)
+    }
+
+    /// Whether the open session was unlocked with the original password or
+    /// key file (not biometrics).
+    fn primary_unlock(&self) -> bool {
+        self.opened().is_some_and(|opened| opened.primary)
     }
 
     fn status_json(&self, unlocked: bool) -> Value {
@@ -894,7 +945,11 @@ impl MobileState {
     /// Applies the idle timeout without counting as activity, then requires
     /// an open vault.
     fn expire_idle(&mut self) -> Result<(), String> {
-        if self.touched.elapsed() >= Duration::from_secs(self.settings.unlock_seconds) {
+        let limit = Duration::from_secs(self.settings.unlock_seconds);
+        if self
+            .opened()
+            .is_none_or(|opened| opened.touched.elapsed() >= limit)
+        {
             self.lock();
         }
         self.vault().map(|_| ())
@@ -904,7 +959,9 @@ impl MobileState {
     /// request as activity.
     fn open(&mut self) -> Result<(), String> {
         self.expire_idle()?;
-        self.touched = Instant::now();
+        if let Some(opened) = self.opened_mut() {
+            opened.touched = Instant::now();
+        }
         Ok(())
     }
 
@@ -962,9 +1019,12 @@ impl MobileState {
     ) -> Result<(), VaultError> {
         self.lock();
         self.session.install(vault, key)?;
-        self.primary_unlock = primary;
-        self.adoptions += 1;
-        self.touched = Instant::now();
+        self.opened = Some(Opened {
+            epoch: self.session.epoch().ok_or(VaultError::Locked)?,
+            touched: Instant::now(),
+            primary,
+            import_review: None,
+        });
         Ok(())
     }
 
@@ -1016,7 +1076,7 @@ impl MobileState {
             | Request::MobilePolicy) => self.settings_request(request),
             request @ (Request::Logins { .. }
             | Request::HostnameLogins { .. }
-            | Request::SavedLogins { .. }
+            | Request::LoginSaveReview { .. }
             | Request::OtpLogins { .. }
             | Request::Login { .. }
             | Request::SiteOtp { .. }
@@ -1137,29 +1197,12 @@ impl MobileState {
                 Ok(json!(logins))
             }
             Request::HostnameLogins { origin } => self.browser_choices(&origin, true, false),
-            Request::SavedLogins {
+            Request::LoginSaveReview {
                 origin,
                 hostname_only,
                 username,
                 password,
-            } => {
-                let vault = self.vault()?;
-                let ids: std::collections::BTreeSet<usize> = if hostname_only {
-                    vault
-                        .mobile_browser_ids(&origin, true, false)
-                        .into_iter()
-                        .collect()
-                } else {
-                    self.login_ids(&origin).into_iter().collect()
-                };
-                let saved: Vec<_> = ids
-                    .into_iter()
-                    .filter_map(|id| vault.item(id))
-                    .filter(|item| super::browser::login_holds(item, &username, &password))
-                    .map(|item| vault.summary(item))
-                    .collect();
-                Ok(json!(saved))
-            }
+            } => self.login_save_review(&origin, hostname_only, &username, &password),
             Request::OtpLogins {
                 origin,
                 hostname_only,
@@ -1316,11 +1359,16 @@ impl MobileState {
         expected_revision: Option<u64>,
         expected_session: Option<String>,
         confirmed: bool,
+        selected: Option<Vec<usize>>,
     ) -> Result<PreparedCommand, String> {
         self.open()?;
         if let Err(error) = mobile_command(&command) {
             command.zeroize();
             return Err(error.into());
+        }
+        if selected.is_some() && !matches!(command, ServerCommand::List(_)) {
+            command.zeroize();
+            return Err("Only a list request can check selected items".into());
         }
         let history_limit = self.settings.history_limit;
         let session = self.session_id();
@@ -1330,6 +1378,7 @@ impl MobileState {
         }
         let mut reply = None;
         let mut existing_update = false;
+        let mut survivors = None;
         let ran = self.session.with_unlocked(|vault, credentials| {
             if let Some(required) = confirmation(vault, &command)
                 && !confirmed
@@ -1344,6 +1393,10 @@ impl MobileState {
             {
                 command.zeroize();
                 return Err(VaultError::Conflict(ITEM_CHANGED.into()));
+            }
+            // A list leaves the vault as it is, so this is the page's snapshot.
+            if let Some(ids) = &selected {
+                survivors = Some(vault.selection(ids)?.ids);
             }
             Ok(operations::execute_unlocked(
                 &mut reply,
@@ -1369,6 +1422,7 @@ impl MobileState {
             deferred,
             existing_update,
             session,
+            selected: survivors,
         })
     }
 
@@ -1399,7 +1453,7 @@ impl MobileState {
     }
 
     fn biometric_material(&self) -> Result<Value, String> {
-        if !self.primary_unlock {
+        if !self.primary_unlock() {
             return Err(
                 "Unlock with the original password or key file before enabling biometrics".into(),
             );
@@ -1441,6 +1495,61 @@ impl MobileState {
                 .item(id)
                 .is_some_and(|item| item.active() && login_matches(vault, item, origin))
         })
+    }
+
+    /// The shared save rule over the logins the app would list for `origin`.
+    /// With `hostname_only`, a login is listed once per matching saved origin
+    /// and each candidate (and the target) names its `origin`, as
+    /// `hostname_logins` does; the rule itself sees each login once.
+    fn login_save_review(
+        &self,
+        origin: &str,
+        hostname_only: bool,
+        username: &str,
+        password: &str,
+    ) -> Result<Value, String> {
+        let vault = self.vault()?;
+        let entries: Vec<(usize, Option<String>)> = if hostname_only {
+            vault
+                .mobile_browser_choices(origin, true, false)
+                .into_iter()
+                .map(|(item, origin)| (item.id, Some(origin)))
+                .collect()
+        } else {
+            self.login_ids(origin)
+                .into_iter()
+                .map(|id| (id, None))
+                .collect()
+        };
+        let mut items: Vec<&Item> = Vec::new();
+        for (id, _) in &entries {
+            if !items.iter().any(|item| item.entry.id == *id)
+                && let Some(item) = vault.item(*id)
+            {
+                items.push(item);
+            }
+        }
+        let review = vault.login_save_review(&items, username, password);
+        let mut reply = json!(&review);
+        if hostname_only {
+            let entry = |id: usize, origin: &Option<String>| {
+                let mut value = json!(vault.summary(vault.item(id)?));
+                value["origin"] = json!(origin);
+                Some(value)
+            };
+            reply["candidates"] = entries
+                .iter()
+                .filter_map(|(id, origin)| entry(*id, origin))
+                .collect();
+            if let Some(target) = &review.target {
+                reply["target"] = entries
+                    .iter()
+                    .find(|(id, _)| *id == target.id)
+                    .and_then(|(id, origin)| entry(*id, origin))
+                    .into();
+            }
+        }
+        Ok(reply)
     }
 
     fn browser_choices(
@@ -1552,7 +1661,6 @@ fn mobile_command(command: &ServerCommand) -> Result<(), &'static str> {
     use ServerCommand as C;
     let allowed = match command {
         C::List(_)
-        | C::Selection { .. }
         | C::RefreshList { .. }
         | C::Bulk { .. }
         | C::ManagementItem { .. }
@@ -1738,16 +1846,33 @@ fn error_code(message: &str) -> &'static str {
 
 /// The reply the app reads: `data`, or `error` with its `code`. `session`
 /// names the unlock session current after the request; the app sends it
-/// back as a command's `expected_session`.
+/// back as a command's `expected_session`. `primary` is true only while that
+/// session was opened with the original password or key file (not biometrics).
+///
+/// `generation` orders replies: it grows with every reply and is read under
+/// the same lock as `session` and `primary`. Replies from several threads can
+/// reach the app out of order, so the app applies a reply's session only when
+/// its generation is newer than any it already applied; a stale reply then
+/// cannot report a newer session as ended. Without a vault it is 0, older
+/// than any real reply.
 pub fn envelope(vault: Option<&MobileVault>, result: Result<Value, String>) -> Value {
-    let session = vault.and_then(MobileVault::session);
+    let (session, primary, generation) =
+        vault.map_or((None, false, 0), MobileVault::session_report);
     match result {
-        Ok(data) => json!({ "ok": true, "data": data, "session": session }),
+        Ok(data) => json!({
+            "ok": true,
+            "data": data,
+            "session": session,
+            "primary": primary,
+            "generation": generation,
+        }),
         Err(error) => json!({
             "ok": false,
             "code": error_code(&error),
             "error": error,
             "session": session,
+            "primary": primary,
+            "generation": generation,
         }),
     }
 }
@@ -1915,7 +2040,7 @@ mod tests {
         let api = MobileVault::new(temp.path().into()).unwrap();
         let flag: &'static Cancellation = Box::leak(Box::new(Cancellation::new()));
         // A background sync holds the turn through a long upload.
-        let _background = api.sync.lock().unwrap();
+        let _background = api.sync.try_lock().unwrap();
         let ticket = Ticket::new(Some(flag));
         let started = Instant::now();
         std::thread::scope(|scope| {
@@ -1929,6 +2054,113 @@ mod tests {
             );
         });
         assert!(started.elapsed() < SYNC_TURN_WAIT);
+    }
+
+    #[test]
+    fn a_waiting_sync_turn_is_granted_as_soon_as_it_is_released() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let api = MobileVault::new(temp.path().into()).unwrap();
+        let ticket = Ticket::new(None);
+        for patient in [false, true] {
+            let held = api.sync.try_lock().unwrap();
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    drop(held);
+                });
+                assert!(api.sync_turn(&ticket, patient).is_ok(), "{patient}");
+            });
+            let waited = started.elapsed();
+            assert!(waited >= Duration::from_millis(40), "{patient}");
+            assert!(waited < SYNC_TURN_WAIT, "{patient}");
+        }
+    }
+
+    #[test]
+    fn every_envelope_carries_a_generation_that_only_grows() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let api = MobileVault::new(temp.path().into()).unwrap();
+        let generation = |reply: &Value| reply["generation"].as_u64().expect("generation");
+        assert_eq!(generation(&envelope(None, Ok(json!({})))), 0);
+        assert_eq!(generation(&envelope(None, Err("refused".into()))), 0);
+        let mut last = 0;
+        let mut next = |reply: Value| {
+            let current = generation(&reply);
+            assert!(current > last, "{current} after {last}");
+            last = current;
+            reply
+        };
+        let locked = next(envelope(Some(&api), Err(LOCKED.into())));
+        assert!(locked["session"].is_null());
+        let created = api
+            .call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
+            .unwrap();
+        let first = next(envelope(Some(&api), Ok(json!({}))))["session"].clone();
+        assert!(first.is_string());
+        assert_eq!(next(envelope(Some(&api), Ok(json!({}))))["session"], first);
+        api.lock();
+        assert!(next(envelope(Some(&api), Err("refused".into())))["session"].is_null());
+        api.call(
+            &json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"})
+                .to_string(),
+        )
+        .unwrap();
+        let second = next(envelope(Some(&api), Ok(json!({}))))["session"].clone();
+        assert!(second.is_string() && second != first);
+        // Replies built on several threads at once still get distinct generations.
+        let mut seen: Vec<u64> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..50)
+                            .map(|_| generation(&envelope(Some(&api), Ok(json!({})))))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect()
+        });
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 200);
+        assert!(seen[0] > last);
+    }
+
+    #[test]
+    fn per_session_state_ends_with_its_session_however_it_ends() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let api = MobileVault::new(temp.path().into()).unwrap();
+        let created = api
+            .call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
+            .unwrap();
+        {
+            let mut state = api.state();
+            assert!(state.primary_unlock());
+            state.opened_mut().unwrap().import_review = Some("review".into());
+            // As when a failed change drops the session's credentials
+            // (`VaultSession::with_unlocked`), bypassing `MobileState::lock`.
+            state.session.lock();
+            assert!(!state.primary_unlock());
+            assert!(state.opened().is_none());
+        }
+        assert_eq!(envelope(Some(&api), Ok(json!({})))["primary"], json!(false));
+        let material = {
+            api.call(&json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"}).to_string())
+                .unwrap();
+            api.call(r#"{"op":"biometric_material"}"#).unwrap()
+        };
+        api.call(&json!({"op":"biometric_unlock","vault":created["vault"],"material":material["material"]}).to_string())
+            .unwrap();
+        let state = api.state();
+        let opened = state.opened().unwrap();
+        assert!(!opened.primary && opened.import_review.is_none());
     }
 
     #[test]
@@ -2347,83 +2579,171 @@ mod tests {
     }
 
     #[test]
-    fn saved_logins_match_unchanged_sign_ins_without_returning_secrets() {
+    fn login_save_review_decides_add_or_update_from_one_snapshot() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
         let mut api = MobileVault::new(temp.path().into()).unwrap();
-        let ids = |api: &MobileVault, request: &str| -> Vec<u64> {
-            api.call(request)
-                .unwrap()
+        let request = |origin: &str, hostname_only: bool, username: &str, password: &str| {
+            json!({
+                "op": "login_save_review",
+                "origin": origin,
+                "hostname_only": hostname_only,
+                "username": username,
+                "password": password,
+            })
+            .to_string()
+        };
+        let review = |api: &MobileVault, request: &str| {
+            let reply = api.call(request).unwrap();
+            assert!(!reply.to_string().contains("synthetic-secret"));
+            reply
+        };
+        let ids = |value: &Value| -> Vec<u64> {
+            value
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|entry| {
-                    assert!(!entry.to_string().contains("synthetic-secret"));
-                    entry["id"].as_u64().unwrap()
-                })
+                .map(|entry| entry.get("id").unwrap_or(entry).as_u64().unwrap())
                 .collect()
         };
-        let exact = r#"{"op":"saved_logins","origin":"https://example.com","username":" Alex@Example.com ","password":"synthetic-secret"}"#;
-        assert!(api.call(exact).is_err(), "requires an unlocked vault");
+        assert!(
+            api.call(&request("https://example.com", false, "", "x"))
+                .is_err(),
+            "requires an unlocked vault"
+        );
         api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
             .unwrap();
-        save(
-            &mut api,
-            "Site",
-            "alex@example.com",
-            "synthetic-secret",
-            "https://example.com",
-        )
-        .unwrap();
-        save(
-            &mut api,
-            "Other",
-            "sam@example.com",
-            "synthetic-secret",
-            "https://example.com",
-        )
-        .unwrap();
-        save(
-            &mut api,
-            "Port",
-            "alex@example.com",
-            "synthetic-secret",
-            "https://example.com:8443",
-        )
-        .unwrap();
-        save(
-            &mut api,
-            "Elsewhere",
-            "alex@example.com",
-            "synthetic-secret",
-            "https://other.test",
-        )
-        .unwrap();
-        // Username case and surrounding space are ignored; port and host still apply.
-        assert_eq!(ids(&api, exact), vec![1]);
-        // A changed password is not "already saved".
-        assert!(
-            ids(
+        for (name, username, password, origin) in [
+            (
+                "Site",
+                "alex@example.com",
+                "synthetic-secret",
+                "https://example.com",
+            ),
+            (
+                "Other",
+                "Sam@Example.com",
+                "synthetic-secret",
+                "https://example.com",
+            ),
+            (
+                "Port",
+                "alex@example.com",
+                "synthetic-secret-port",
+                "https://example.com:8443",
+            ),
+            (
+                "Elsewhere",
+                "alex@example.com",
+                "synthetic-secret",
+                "https://other.test",
+            ),
+        ] {
+            save(&mut api, name, username, password, origin).unwrap();
+        }
+        // Unchanged sign-in, username case and space ignored.
+        let saved = review(
+            &api,
+            &request(
+                "https://example.com",
+                false,
+                " ALEX@example.com ",
+                "synthetic-secret",
+            ),
+        );
+        assert_eq!(saved["alreadySaved"]["id"], 1);
+        // Without a captured username, any listed login holding the password
+        // is already saved; hostname-only forms also see other ports.
+        let password_only = review(
+            &api,
+            &request("https://example.com", false, "", "synthetic-secret"),
+        );
+        assert_eq!(password_only["alreadySaved"]["id"], 1);
+        let port_secret = |hostname_only| {
+            review(
                 &api,
-                &exact.replace("synthetic-secret", "synthetic-secret2")
+                &request(
+                    "https://example.com",
+                    hostname_only,
+                    "alex@example.com",
+                    "synthetic-secret-port",
+                ),
+            )["alreadySaved"]
+                .clone()
+        };
+        assert!(port_secret(false).is_null());
+        assert_eq!(port_secret(true)["id"], 3);
+        // A new password for an existing username targets that login, keeping
+        // its saved username.
+        let update = review(
+            &api,
+            &request("https://example.com", false, "sam@example.com", "changed"),
+        );
+        assert!(update["alreadySaved"].is_null());
+        assert_eq!(ids(&update["candidates"]), vec![1, 2]);
+        assert_eq!(ids(&update["usernameMatches"]), vec![2]);
+        assert_eq!(update["target"]["id"], 2);
+        assert_eq!(update["target"]["username"], "Sam@Example.com");
+        assert!(update["target"]["revision"].is_u64());
+        assert_eq!(update["preferUpdate"], false);
+        // Hostname-only: each candidate names its saved origin, as
+        // hostname_logins does, and the target carries one too.
+        let hostname = review(&api, &request("https://example.com", true, "", "changed"));
+        assert_eq!(ids(&hostname["candidates"]), vec![1, 2, 3]);
+        assert_eq!(
+            hostname["candidates"][2]["origin"],
+            "https://example.com:8443"
+        );
+        assert_eq!(hostname["target"]["origin"], "https://example.com");
+        assert_eq!(hostname["preferUpdate"], false);
+        // One login and no username: prefer updating it.
+        let port = review(
+            &api,
+            &request("https://example.com:8443", false, "", "changed"),
+        );
+        assert_eq!(port["target"]["id"], 3);
+        assert_eq!(port["preferUpdate"], true);
+    }
+
+    #[test]
+    fn list_reports_surviving_selected_ids_from_the_same_snapshot() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let mut api = MobileVault::new(temp.path().into()).unwrap();
+        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
+            .unwrap();
+        for name in ["One", "Two", "Three"] {
+            save(
+                &mut api,
+                name,
+                "alex",
+                "synthetic-secret",
+                "https://example.com",
             )
-            .is_empty()
+            .unwrap();
+        }
+        delete(&mut api, 2).unwrap();
+        let call = |api: &MobileVault, command: ServerCommand, selected: Value| {
+            api.call(
+                &json!({ "op": "vault", "command": command, "selected": selected }).to_string(),
+            )
+        };
+        let all = || ServerCommand::List(SearchFilter::default());
+        let page = call(&api, all(), json!([3, 2, 1, 99])).unwrap();
+        // Trashed and unknown IDs drop out; order follows the request.
+        assert_eq!(page["selected"], json!([3, 1]));
+        assert!(page["revision"].is_u64());
+        assert_eq!(page["total"], 2);
+        // Without a selection the page is unchanged.
+        assert!(list(&mut api).unwrap().get("selected").is_none());
+        assert!(
+            call(&api, all(), json!([1, 1])).is_err(),
+            "duplicates are refused like the selection command"
         );
-        // Without a captured username, any login holding the password matches.
-        assert_eq!(
-            ids(
-                &api,
-                r#"{"op":"saved_logins","origin":"https://example.com","password":"synthetic-secret"}"#
-            ),
-            vec![1, 2]
-        );
-        // Chrome's hostname-only forms consider every port on the host.
-        assert_eq!(
-            ids(
-                &api,
-                r#"{"op":"saved_logins","origin":"https://example.com","hostname_only":true,"username":"alex@example.com","password":"synthetic-secret"}"#
-            ),
-            vec![1, 3]
+        assert!(call(&api, all(), json!((0..1001).collect::<Vec<_>>())).is_err());
+        assert!(
+            call(&api, ServerCommand::Trash, json!([1])).is_err(),
+            "only a list checks a selection"
         );
     }
 
@@ -2611,11 +2931,22 @@ mod tests {
             "https://example.com",
         )
         .unwrap();
+        let primary = |api: &MobileVault| envelope(Some(api), Ok(json!({})))["primary"].clone();
+        assert_eq!(
+            primary(&api),
+            json!(true),
+            "a created vault is a primary unlock"
+        );
         let material = api.call(r#"{"op":"biometric_material"}"#).unwrap();
         api.lock();
+        assert_eq!(primary(&api), json!(false), "locked");
         assert!(list(&mut api).is_err());
         api.call(&json!({"op":"biometric_unlock","vault":created["vault"],"material":material["material"]}).to_string()).unwrap();
         assert_eq!(list(&mut api).unwrap()["total"], 1);
+        let reply = envelope(Some(&api), Err("refused".into()));
+        assert!(reply["session"].is_string());
+        assert_eq!(reply["primary"], json!(false), "biometric is not primary");
+        assert_eq!(envelope(None, Ok(json!({})))["primary"], json!(false));
         // Biometric sessions cannot re-export the key or replace/delete the vault.
         for request in [
             json!({"op":"biometric_material"}),
@@ -2631,6 +2962,7 @@ mod tests {
         assert!(api.call(&json!({"op":"biometric_unlock","vault":created["vault"],"material":passkey::encode(bad)}).to_string()).is_err());
         assert!(list(&mut api).is_err());
         api.call(&json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"}).to_string()).unwrap();
+        assert_eq!(primary(&api), json!(true), "password unlock is primary");
         assert_eq!(
             api.call(r#"{"op":"login","origin":"https://evil.com","id":1}"#)
                 .unwrap_err(),
@@ -2638,13 +2970,14 @@ mod tests {
         );
         // Passive status reads never extend the idle timeout; only `touch`
         // (real use of the app) and vault requests do.
-        api.state().touched = Instant::now() - Duration::from_secs(200);
+        let idle = |api: &MobileVault| api.state().opened().unwrap().touched.elapsed();
+        api.state().opened_mut().unwrap().touched = Instant::now() - Duration::from_secs(200);
         let status = api.call(r#"{"op":"status"}"#).unwrap();
         assert_eq!(status["unlocked"], true);
-        assert!(api.state().touched.elapsed() >= Duration::from_secs(200));
+        assert!(idle(&api) >= Duration::from_secs(200));
         api.call(r#"{"op":"touch"}"#).unwrap();
-        assert!(api.state().touched.elapsed() < Duration::from_secs(5));
-        api.state().touched = Instant::now() - Duration::from_secs(301);
+        assert!(idle(&api) < Duration::from_secs(5));
+        api.state().opened_mut().unwrap().touched = Instant::now() - Duration::from_secs(301);
         assert_eq!(api.call(r#"{"op":"status"}"#).unwrap()["unlocked"], false);
         assert!(list(&mut api).is_err());
     }

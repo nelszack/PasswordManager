@@ -171,6 +171,14 @@ impl VaultSession {
         self.pin_key()
             .is_some_and(|(id, key)| super::passkey_pin::is_set(dir, &id, key))
     }
+    /// Identifies the vault and key a passkey PIN belongs to, without
+    /// revealing the key. It changes when the vault's credentials change
+    /// within an unlock session (a rekey or an adopted key), so a cached
+    /// [`Self::passkey_pin`] result can be keyed by it.
+    pub(crate) fn passkey_pin_scope(&self) -> Option<[u8; 32]> {
+        self.pin_key()
+            .map(|(id, key)| *blake3::keyed_hash(key, &id).as_bytes())
+    }
     /// Whether `secret` confirms the person for a passkey request: this
     /// device's passkey PIN, or the vault's master password.
     pub(crate) fn confirms_person(&self, dir: &std::path::Path, secret: &str) -> bool {
@@ -246,6 +254,27 @@ mod tests {
             parallelism,
         };
         assert!(!VaultSession::unlock(Vault::memory(), key_file).password_check());
+    }
+    #[test]
+    fn passkey_pin_scope_follows_the_vault_key_without_exposing_it() {
+        assert_eq!(VaultSession::Locked.passkey_pin_scope(), None);
+        let mut session = VaultSession::unlock(Vault::memory(), key());
+        let scope = session.passkey_pin_scope().unwrap();
+        assert_ne!(scope, [42; 32]);
+        assert_eq!(session.passkey_pin_scope(), Some(scope));
+        session
+            .with_unlocked(|_, credentials| {
+                if let VaultCredentials::Session { encryption_key, .. } = credentials {
+                    *encryption_key = [7; 32];
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_ne!(
+            session.passkey_pin_scope(),
+            Some(scope),
+            "a rekey changes it"
+        );
     }
     #[test]
     fn only_complete_cached_credentials_can_install_an_unlocked_session() {

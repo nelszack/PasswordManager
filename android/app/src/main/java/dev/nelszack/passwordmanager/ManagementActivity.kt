@@ -169,7 +169,8 @@ abstract class ManagementActivity : VaultActivity() {
 
     internal abstract fun showHome()
 
-    internal open fun afterToolChange() = syncAfterChange()
+    /** After a local change: queue the sync and describe the save (see [queueSyncAfterChange]). */
+    internal open fun afterToolChange() = queueSyncAfterChange()
 
     private var documentAction: ((Uri) -> Unit)? = null
 
@@ -469,7 +470,7 @@ abstract class ManagementActivity : VaultActivity() {
 
                 override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
             }
-        var saving = false
+        val submission = Submission()
         fun currentDraft() =
             listOf(
                 kind.selectedItemPosition.toString(),
@@ -486,7 +487,7 @@ abstract class ManagementActivity : VaultActivity() {
             )
         val original = currentDraft()
         fun leave() {
-            if (saving) return
+            if (submission.busy) return
             if (currentDraft() != original) confirm("Discard your unsaved changes?", "Discard") { showItems() }
             else showItems()
         }
@@ -535,31 +536,21 @@ abstract class ManagementActivity : VaultActivity() {
                             tags = VaultCommands.parseTags(tags.text.toString()),
                             favorite = favorite.isChecked,
                         )
-                saving = true
-                save.isEnabled = false
-                cancel.isEnabled = false
+                if (submission.busy) return@primary
                 save.text = "Saving…"
-                task({
-                    runCatching {
+                submit(
+                    submission,
+                    listOf(save, cancel),
+                    {
                         Vault.command(command, entry?.getLong("revision"))
                         afterToolChange()
-                    }
-                }) { result ->
-                    saving = false
-                    result.fold(
-                        { message ->
-                            password.text.clear()
-                            notes.text.clear()
-                            rows.forEach { it.value.text.clear() }
-                            showItems(message)
-                        },
-                        { error ->
-                            save.isEnabled = true
-                            cancel.isEnabled = true
-                            save.text = "Save item"
-                            showFailure(error)
-                        },
-                    )
+                    },
+                    onFailed = { save.text = "Save item" },
+                ) { message ->
+                    password.text.clear()
+                    notes.text.clear()
+                    rows.forEach { it.value.text.clear() }
+                    showItems(message)
                 }
             }
         cancel = button("Cancel") { leave() }

@@ -7,7 +7,7 @@ const { nativeFields, nativeData } = require("./test_fixtures.cjs");
 function environment(options = {}) {
     const ports = [], timers = new Map();
     let timerId = 0, invalidations = 0, connectError, postError;
-    const chrome = { runtime: { connectNative() {
+    const chrome = { ...(options.storage ? { storage: options.storage } : {}), runtime: { connectNative() {
         if (connectError) throw new Error(connectError);
         const port = { requests: [],
             onMessage: { addListener(fn) { port.receive = fn; } },
@@ -287,4 +287,33 @@ test("pushed status uses its own port, validates each record and reports why it 
     assert.equal(ends.length, 3);
     assert.equal(records.length, 2);
     assert.equal(env.invalidations(), 0);
+});
+
+test("a late reply to a timed-out mutation keeps it listed for the review the caller was sent to", async () => {
+  // With session storage the identity is listed before sending; the change
+  // must still be announced when the operation becomes uncertain.
+  for (const stored of [false, true]) {
+    let changes = 0;
+    const session = { get(key, callback) { callback({}); }, set(value, callback) { callback(); } };
+    const env = environment({ onUnresolvedChange: () => changes++, ...(stored ? { storage: { session } } : {}) });
+    const save = env.bridge.request("saveCredentials");
+    await new Promise(resolve => setImmediate(resolve));
+    const rejected = assert.rejects(save, error => error.uncertain && /Review its outcome/.test(error.message));
+    env.expire(1); await rejected;
+    const [{ operationId }] = env.bridge.unresolved();
+    assert.equal(changes, 1, "an operation needing review is announced");
+    // The reply arrives within the recovery grace period: before this fix it
+    // silently removed the entry the person had been told to review.
+    env.answer(env.ports[0], 0);
+    assert.deepEqual(env.bridge.unresolved().map(record => record.operationId), [operationId]);
+    assert.equal(changes, 1);
+    // A further change still waits for that review.
+    await assert.rejects(env.bridge.request("updateCredentials", { password: "synthetic" }), /must be reconciled/);
+    // Reviewing it settles and removes it, which is announced too.
+    const review = env.bridge.reconcile(operationId);
+    env.answer(env.ports[1], -1, { data: { operationId, state: "committed" } });
+    assert.equal((await review).data.state, "committed");
+    assert.deepEqual(env.bridge.unresolved(), []);
+    assert.equal(changes, 2);
+  }
 });

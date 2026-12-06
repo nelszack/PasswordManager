@@ -45,6 +45,7 @@ mod system_lock;
 use instance_lock::acquire_server_lock;
 mod ssh_agent;
 pub use ssh_agent::socket_path as ssh_agent_socket;
+mod approvals;
 mod passkey_approvals;
 mod unlock_throttle;
 
@@ -127,6 +128,14 @@ impl crate::operations::VaultHost for DesktopHost<'_> {
                 || worker.session_id() != session
                 || revision.is_some_and(|revision| worker.vault_revision() != Some(revision))
         })
+    }
+
+    fn invalidated(
+        &self,
+        session: Option<String>,
+        revision: Option<u64>,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        self.worker.invalidated(session, revision)
     }
 
     fn blocking<T: Send + 'static>(
@@ -291,7 +300,7 @@ pub async fn server(
         Arc::clone(&background_error),
     );
     let system_lock =
-        system_lock::Monitor::start(worker.system_lock_handler(Arc::clone(&background_error)));
+        system_lock::Monitor::start(worker.system_lock_handler(), worker.unlocked_probe());
     let ssh_approvals: Arc<ssh_agent::SshApprovals> = Arc::default();
     let passkey_approvals: Arc<passkey_approvals::PasskeyApprovals> = Arc::default();
     let cloud_task = cloud::start(worker.clone(), stopping.clone());
@@ -362,8 +371,14 @@ pub async fn server(
         agent.stop();
     }
     system_lock.stop();
-    worker.lock().await;
-    let _ = crate::clipboard::clear_owned();
+    // The lock also clears the clipboard; repeat that only if it failed.
+    let locked = worker.lock().await;
+    if locked
+        .reply
+        .is_none_or(|reply| reply.code != ResponseCode::Success as i32)
+    {
+        let _ = crate::clipboard::clear_owned();
+    }
     remove_token_file_if_current(&token_path, &token);
     #[cfg(target_os = "windows")]
     let _ = fs::remove_file(directory.join(crate::file::SERVER_PID_FILE));
@@ -460,18 +475,10 @@ async fn handle_connection(mut stream: TcpStream, mut state: ConnectionState, wo
             } else {
                 // Locking (or any session change) ends the wait at once.
                 let asked = session.clone().unwrap_or_default();
-                let mut sessions = worker.changes().0;
-                let ended = async {
-                    while sessions.changed().await.is_ok() {
-                        if sessions.borrow().as_deref() != Some(asked.as_str()) {
-                            break;
-                        }
-                    }
-                };
-                tokio::select! {
-                    result = state.passkey_approvals.ask(origin.clone(), asked.clone()) => result,
-                    () = ended => Err("The vault locked; try the passkey request again".into()),
-                }
+                state
+                    .passkey_approvals
+                    .ask(origin.clone(), asked.clone(), worker.session_ended(asked))
+                    .await
             };
             let mut response = match result {
                 Ok(token) => RpcResponse::success(ResponsePayload::Message(token)),
@@ -559,8 +566,9 @@ async fn finish_external_effect(
 /// Nonsecret published state. Reading it never touches the vault queue or
 /// counts as activity, so it cannot keep a vault unlocked.
 async fn current_status(state: &ConnectionState, worker: &VaultWorker) -> RpcResponse {
+    let published = worker.published();
     let warnings = [
-        state.background_error.lock().await.clone(),
+        published.warning,
         state
             .system_lock
             .as_deref()
@@ -571,32 +579,86 @@ async fn current_status(state: &ConnectionState, worker: &VaultWorker) -> RpcRes
     .flatten()
     .collect::<Vec<_>>();
     let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
-    let session_id = worker.session_id();
-    let mut response = RpcResponse::success(ResponsePayload::Status(
-        crate::protocol::ServerStatus::new(session_id.is_none(), warning),
-    ));
-    if let ResponsePayload::Status(status) = &mut response.payload {
-        status.vault_revision = worker.vault_revision();
-        status.cloud_warning = worker.cloud_warning().await;
-        status.ssh_requests = state.ssh_approvals.list();
-        (status.passkey_verification, status.passkey_pin) = worker.passkey_confirmation();
-        status.passkey_requests = state.passkey_approvals.list_for(session_id.as_deref());
-    }
-    response.session_id = session_id;
+    let session = published.session.as_deref();
+    let mut status = crate::protocol::ServerStatus::new(session.is_none(), warning);
+    status.vault_revision = published.revision;
+    status.cloud_warning = worker.cloud_warning().await;
+    status.ssh_requests = state.ssh_approvals.list_for(session);
+    status.passkey_verification = published.can_confirm;
+    status.passkey_pin = published.pin_set;
+    status.passkey_requests = state.passkey_approvals.list_for(session);
+    let mut response = RpcResponse::success(ResponsePayload::Status(status));
+    response.session_id = published.session;
     response
 }
 
 /// Concurrent status subscribers; each also holds a connection slot.
 const MAX_STATUS_SUBSCRIBERS: usize = 8;
-/// Warnings have no change signal, so they are rechecked in memory this often.
-const STATUS_WARNING_CHECK: Duration = Duration::from_secs(2);
 /// An unchanged stream still sends a record this often, so clients detect a
 /// stopped server and refresh anything outside the published status.
 const STATUS_HEARTBEAT: Duration = Duration::from_secs(20);
 
-/// Push a status record whenever the session, revision, or warnings change.
-/// Record `n` is encrypted under its own key derived from the connection's
-/// response key, so records cannot be replayed, dropped, or reordered.
+/// Change signals for everything a status record shows. ssh_agent::UNAVAILABLE
+/// is set once before the server accepts connections, so it needs none.
+struct StatusSignals {
+    worker: tokio::sync::watch::Receiver<worker::Published>,
+    cloud: tokio::sync::watch::Receiver<Option<String>>,
+    monitor: Option<tokio::sync::watch::Receiver<std::collections::BTreeMap<&'static str, String>>>,
+    ssh: tokio::sync::watch::Receiver<u64>,
+    passkey: tokio::sync::watch::Receiver<u64>,
+}
+
+impl StatusSignals {
+    fn new(state: &ConnectionState, worker: &VaultWorker) -> Self {
+        Self {
+            worker: worker.subscribe(),
+            cloud: worker.cloud_warnings(),
+            monitor: state
+                .system_lock
+                .as_deref()
+                .map(system_lock::Monitor::subscribe),
+            ssh: state.ssh_approvals.subscribe(),
+            passkey: state.passkey_approvals.subscribe(),
+        }
+    }
+
+    /// Marks every source seen. Called before reading the state a record
+    /// shows, so a change made while it is built still wakes [`Self::changed`].
+    fn mark_seen(&mut self) {
+        self.worker.mark_unchanged();
+        self.cloud.mark_unchanged();
+        if let Some(monitor) = self.monitor.as_mut() {
+            monitor.mark_unchanged();
+        }
+        self.ssh.mark_unchanged();
+        self.passkey.mark_unchanged();
+    }
+
+    /// Waits for any change; false once the vault worker has stopped.
+    async fn changed(&mut self) -> bool {
+        /// A source that has gone away never changes again.
+        async fn or_never<T>(receiver: Option<&mut tokio::sync::watch::Receiver<T>>) {
+            if let Some(receiver) = receiver
+                && receiver.changed().await.is_ok()
+            {
+                return;
+            }
+            std::future::pending().await
+        }
+        tokio::select! {
+            changed = self.worker.changed() => changed.is_ok(),
+            () = or_never(Some(&mut self.cloud)) => true,
+            () = or_never(self.monitor.as_mut()) => true,
+            () = or_never(Some(&mut self.ssh)) => true,
+            () = or_never(Some(&mut self.passkey)) => true,
+        }
+    }
+}
+
+/// Push a status record whenever the session, revision, warnings, or waiting
+/// requests change. Record `n` is encrypted under its own key derived from the
+/// connection's response key, so records cannot be replayed, dropped, or
+/// reordered.
 async fn stream_status(
     mut stream: TcpStream,
     state: &ConnectionState,
@@ -614,7 +676,7 @@ async fn stream_status(
         let _ = write_status_record(&mut stream, &key, &response).await;
         return;
     };
-    let (mut sessions, mut revisions) = worker.changes();
+    let mut signals = StatusSignals::new(state, worker);
     let mut sequence = 0u64;
     let mut last_sent: Option<Zeroizing<Vec<u8>>> = None;
     let mut last_write = tokio::time::Instant::now();
@@ -622,6 +684,7 @@ async fn stream_status(
         if state.stopping.load(Ordering::Acquire) {
             return;
         }
+        signals.mark_seen();
         let mut response = current_status(state, worker).await;
         response.request_id = Some(request_id.to_owned());
         let Ok(encoded) = crate::protocol::encode_rpc_response(&response) else {
@@ -640,11 +703,8 @@ async fn stream_status(
             last_write = tokio::time::Instant::now();
         }
         tokio::select! {
-            changed = sessions.changed() => if changed.is_err() { return },
-            changed = revisions.changed() => if changed.is_err() { return },
-            () = state.ssh_approvals.changed.notified() => {}
-            () = state.passkey_approvals.changed.notified() => {}
-            _ = tokio::time::sleep(STATUS_WARNING_CHECK) => {}
+            changed = signals.changed() => if !changed { return },
+            () = tokio::time::sleep_until(last_write + STATUS_HEARTBEAT) => {}
             readable = stream.readable() => {
                 // Clients never write after subscribing: data or EOF ends it.
                 if readable.is_err() {

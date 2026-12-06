@@ -273,20 +273,12 @@ impl Output {
         let response = match client.request_envelope_tracked(envelope) {
             Ok(r) => r,
             Err(e) => {
-                if e.sent
-                    && let Some(id) = operation_id
-                {
-                    let message = format!(
-                        "{} The change may have completed. Do not retry blindly. Inspect the vault and run pm operation --id {id} to check its recorded outcome.",
-                        e.message
-                    );
-                    if self.json {
-                        self.print_json(serde_json::json!({"ok":false,"error":message,"uncertain":true,"operationId":id}));
-                    } else {
-                        self.print_error(&message);
-                    }
+                let uncertain = e.uncertain_operation(operation_id.as_deref()).is_some();
+                let message = e.describe(operation_id.as_deref());
+                if uncertain && self.json {
+                    self.print_json(serde_json::json!({"ok":false,"error":message,"uncertain":true,"operationId":operation_id}));
                 } else {
-                    self.print_error(&e.message);
+                    self.print_error(&message);
                 }
                 return Err(1);
             }

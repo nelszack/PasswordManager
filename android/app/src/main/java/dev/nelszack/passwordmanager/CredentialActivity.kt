@@ -88,8 +88,10 @@ class CredentialActivity : VaultActivity() {
                     label(
                         "Website: $rp\nRequested by: $origin\nAccount: ${options.getJSONObject("user").getString("name")}"
                     )
-                    button("Create and save passkey") {
-                        task({
+                    val submission = Submission()
+                    lateinit var controls: List<android.view.View>
+                    val create = button("Create and save passkey") {
+                        submit(submission, controls, {
                             val response =
                                 Vault.request(
                                     "passkey_create",
@@ -110,7 +112,7 @@ class CredentialActivity : VaultActivity() {
                             finish()
                         }
                     }
-                    button("Cancel") { finish() }
+                    controls = listOf(create, button("Cancel") { finish() })
                 }
             }
             is CreatePasswordRequest -> {
@@ -164,8 +166,10 @@ class CredentialActivity : VaultActivity() {
             }) { origin ->
                 page("Sign in with passkey")
                 label("Website: $rp\nRequested by: $origin")
-                button("Approve sign-in") {
-                    task({
+                val submission = Submission()
+                lateinit var controls: List<android.view.View>
+                val approve = button("Approve sign-in") {
+                    submit(submission, controls, {
                         Vault.request(
                             "passkey_get",
                             "id" to id,
@@ -183,7 +187,7 @@ class CredentialActivity : VaultActivity() {
                         finish()
                     }
                 }
-                button("Cancel") { finish() }
+                controls = listOf(approve, button("Cancel") { finish() })
             }
         } else {
             val option =
@@ -202,8 +206,11 @@ class CredentialActivity : VaultActivity() {
             }) { (origin, login) ->
                 page("Sign in")
                 label("Website or app: $origin\nAccount: ${login.getString("username")}")
-                button("Fill selected login") {
-                    task({ Vault.json("login", "origin" to origin, "id" to id) }) { current ->
+                val submission = Submission()
+                lateinit var controls: List<android.view.View>
+                val fill = button("Fill selected login") {
+                    submit(submission, controls, { Vault.json("login", "origin" to origin, "id" to id) }) {
+                        current ->
                         val result = Intent()
                         PendingIntentHandler.setGetCredentialResponse(
                             result,
@@ -218,7 +225,7 @@ class CredentialActivity : VaultActivity() {
                         finish()
                     }
                 }
-                button("Cancel") { finish() }
+                controls = listOf(fill, button("Cancel") { finish() })
             }
         }
     }

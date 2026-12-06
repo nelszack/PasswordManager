@@ -115,7 +115,7 @@ class ListPerformanceTest {
         screen.waitFor("Account 00001")
         screen.input("Search your vault", "Account 00120")
         screen.waitFor("1 item found")
-        screen.click("Account 00120")
+        screen.clickRow("Account 00120")
         screen.waitFor("Edit item")
         screen.back()
         screen.waitFor("1 item found")
@@ -320,26 +320,14 @@ class ListPerformanceTest {
         screen.input("Search your vault", "Account 01001")
         screen.waitFor("1 item found")
         scenario.onActivity { a ->
-            @Suppress("UNCHECKED_CAST")
-            val ids =
-                MainActivity::class
-                    .java
-                    .getDeclaredField("selectedIds")
-                    .apply { isAccessible = true }
-                    .get(a) as MutableSet<Long>
+            val ids = (listField(a, "filters") as ListFilters).selectedIds
             ids.addAll(1L..1000L)
         }
-        screen.click("Account 01001")
+        screen.clickRow("Account 01001")
         screen.waitFor("Select up to 1,000 items at a time.")
         screen.waitFor("1000 selected")
         scenario.onActivity { a ->
-            @Suppress("UNCHECKED_CAST")
-            val ids =
-                MainActivity::class
-                    .java
-                    .getDeclaredField("selectedIds")
-                    .apply { isAccessible = true }
-                    .get(a) as MutableSet<Long>
+            val ids = (listField(a, "filters") as ListFilters).selectedIds
             assertEquals(1000, ids.size)
             assertFalse(1001L in ids)
         }
@@ -399,12 +387,7 @@ class ListPerformanceTest {
         lateinit var model: VaultListModel
         lateinit var oldCursor: String
         scenario.onActivity { a ->
-            val cached =
-                MainActivity::class
-                    .java
-                    .getDeclaredField("listScreen")
-                    .apply { isAccessible = true }
-                    .get(a)!!
+            val cached = listField(a, "screen")!!
             model =
                 cached.javaClass.getDeclaredField("model").apply { isAccessible = true }.get(cached)
                     as VaultListModel
@@ -623,5 +606,12 @@ class ListPerformanceTest {
                     .toString(),
             )
         }
+    }
+
+    /** A field of the activity's list memory (its filters and cached screen). */
+    private fun listField(a: MainActivity, name: String): Any? {
+        val memory =
+            MainActivity::class.java.getDeclaredField("list").apply { isAccessible = true }.get(a)!!
+        return memory.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(memory)
     }
 }

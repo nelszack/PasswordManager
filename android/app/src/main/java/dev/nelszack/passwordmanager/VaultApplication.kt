@@ -9,6 +9,7 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONArray
 import org.json.JSONObject
 
 object NativeBridge {
@@ -54,6 +55,11 @@ class FileReply(val data: Any, private val frame: ByteArray, private val offset:
 
 object Vault {
     const val LOCKED = "dev.nelszack.passwordmanager.LOCKED"
+    /**
+     * On a [LOCKED] broadcast sent because a session ended, the session that ended. Screens that
+     * never showed it ignore the broadcast; one without it (an explicit [lock]) clears every screen.
+     */
+    const val EXTRA_ENDED_SESSION = "dev.nelszack.passwordmanager.ENDED_SESSION"
     lateinit var context: Context
     /** Screen work. Native calls may run on several threads; Rust serializes vault access. */
     val worker = Executors.newSingleThreadExecutor()
@@ -67,10 +73,14 @@ object Vault {
     /** Follow-up syncs, after the caller already has its result. */
     private val syncer = Executors.newSingleThreadExecutor()
     private val syncQueued = AtomicBoolean(false)
+    /** Waiting to hear how the next queued sync went; guarded by itself. */
+    private val syncReports = mutableListOf<(Result<Any>) -> Unit>()
     private val main = Handler(Looper.getMainLooper())
     private val expire = Runnable { lock() }
     private var lastNativeTouch = 0L
     @Volatile private var nativeUnlockSeconds: Long? = null
+    private val unlockSeconds
+        get() = (nativeUnlockSeconds ?: settings.getLong("unlock_seconds", 300)).coerceIn(15, 86400)
     @Volatile private var nativeClipboardSeconds: Int? = null
     internal val clipboardSeconds
         get() = nativeClipboardSeconds ?: settings.getInt("clipboard_seconds", 30)
@@ -82,29 +92,35 @@ object Vault {
     // into another app must survive the switch; the clipboard timer clears it.
     private val leaveLock = Runnable { lock(clearClipboard = false) }
 
-    internal val autofillSession = AutofillSession { android.os.SystemClock.elapsedRealtime() }
-    @Volatile
-    var primaryUnlock = false
-        private set
+    /** Session changes and their fan-out run one at a time, in Rust's reply order. */
+    private val sessions =
+        SessionTracker(AutofillSession { android.os.SystemClock.elapsedRealtime() }) { change ->
+            change.ended?.let { onSessionEnded(it, change.started) }
+            if (change.started != null) restartExpire()
+        }
 
-    /** Operations that end or replace the current session. */
-    private val sessionChanges =
-        setOf(
-            "unlock",
-            "biometric_unlock",
-            "lock",
-            "create",
-            "create_key",
-            "restore_backup",
-            "rekey",
-            "delete_vault",
-        )
-    private val primaryUnlocks = setOf("unlock", "create", "create_key")
+    /**
+     * A fill was returned to [scope] from [session], which the autofill sheet unlocked: later fills
+     * for the same caller and site may reuse it for 5 minutes, and the app's own screens lock first
+     * while it lasts. Ignored unless [session] is still the current one.
+     */
+    internal fun grantAutofill(session: String?, scope: AutofillScope) =
+        sessions.grantAutofill(session, scope)
+
+    /** Whether a fill for [scope] may reuse the current session without unlocking again. */
+    internal fun autofillAllows(scope: AutofillScope) = sessions.autofillAllows(scope)
+
+    /** Who opened the current session (see [AutofillSession]). */
+    internal val unlockedFor
+        get() = sessions.unlockedFor
+
+    /** The current session was opened with the original password or key file (Rust says so). */
+    val primaryUnlock
+        get() = sessions.primary
 
     /** The unlock session named by the latest reply; null while locked. */
-    @Volatile
-    var session: String? = null
-        private set
+    val session: String?
+        get() = sessions.session
 
     /** The session a screen task started in; its commands are refused in any other. */
     private val taskSession = ThreadLocal<String?>()
@@ -123,10 +139,6 @@ object Vault {
         get() = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
     private fun body(op: String, args: Array<out Pair<String, Any?>>): String {
-        if (op in sessionChanges) {
-            primaryUnlock = false
-            autofillSession.clear()
-        }
         val body = JSONObject().put("op", op)
         args.forEach { (key, value) -> if (value != null) body.put(key, value) }
         return body.toString()
@@ -136,7 +148,7 @@ object Vault {
         get() = context.filesDir.resolve("vaults").absolutePath
 
     fun request(op: String, vararg args: Pair<String, Any?>): Any =
-        handle(op, JSONObject(NativeBridge.call(context, directory, body(op, args))))
+        handle(JSONObject(NativeBridge.call(context, directory, body(op, args))))
 
     /**
      * Runs [op] with [content] (imports, restores, attachments) passed as raw bytes rather than
@@ -148,36 +160,60 @@ object Vault {
         try {
             val length = java.nio.ByteBuffer.wrap(frame, 0, 4).int
             val reply = JSONObject(String(frame, 4, length, Charsets.UTF_8))
-            return FileReply(handle(op, reply), frame, 4 + length)
+            return FileReply(handle(reply), frame, 4 + length)
         } catch (error: Throwable) {
             frame.fill(0)
             throw error
         }
     }
 
-    private fun handle(op: String, reply: JSONObject): Any {
-        session = reply.optString("session").takeUnless { reply.isNull("session") || it.isEmpty() }
+    private fun handle(reply: JSONObject): Any {
+        // Every reply, failed or not, names the session as it was when Rust numbered the reply;
+        // one older than a reply already applied changes nothing.
+        sessions.observe(
+            reply.optLong("generation", 0L),
+            reply.optString("session").takeUnless { reply.isNull("session") || it.isEmpty() },
+            if (reply.has("primary")) reply.optBoolean("primary") else null,
+        )
         if (!reply.getBoolean("ok"))
             throw VaultException(
                 reply.optString("code", "error"),
                 reply.optString("error", "Vault operation failed"),
             )
-        if (op in primaryUnlocks) primaryUnlock = true
-        if (op == "biometric_unlock" || op == "lock") primaryUnlock = false
         val data = reply.get("data")
         if (data is JSONObject && data.has("unlock_seconds") && data.has("clipboard_seconds")) {
             // Rust validated these against its settings table.
             val seconds = data.getLong("unlock_seconds")
             if (nativeUnlockSeconds != seconds) {
                 nativeUnlockSeconds = seconds
-                main.removeCallbacks(expire)
-                main.postDelayed(expire, seconds * 1000L)
+                // A locked vault has no idle timer; the next session starts one.
+                if (session != null) restartExpire()
             }
             nativeClipboardSeconds = data.getInt("clipboard_seconds")
             if (data.has("leave_lock_seconds"))
                 nativeLeaveSeconds = data.getLong("leave_lock_seconds")
         }
         return data
+    }
+
+    private fun restartExpire() {
+        main.removeCallbacks(expire)
+        main.postDelayed(expire, unlockSeconds * 1000L)
+    }
+
+    /**
+     * The one place a session ends, however it ended: [lock], a native lock from a screen, Rust's
+     * own idle expiry, a credential change, or another unlock replacing it. Runs on the thread
+     * that saw the reply, under the tracker's lock; the tracker already dropped [ended]'s autofill
+     * grant.
+     */
+    private fun onSessionEnded(ended: String, next: String?) {
+        main.removeCallbacks(expire)
+        // A pending leave-lock still applies to a session that replaced this one.
+        if (next == null) main.removeCallbacks(leaveLock)
+        context.sendBroadcast(
+            Intent(LOCKED).setPackage(context.packageName).putExtra(EXTRA_ENDED_SESSION, ended)
+        )
     }
 
     fun json(op: String, vararg args: Pair<String, Any?>) = request(op, *args) as JSONObject
@@ -227,12 +263,14 @@ object Vault {
      * refused if the item changed since it was read; from a screen task, it is also refused if the
      * vault was locked and unlocked since the task started, as on the desktop. Irreversible
      * commands (purging trash, advancing an HOTP counter) also need [confirmed], set only after the
-     * user confirms.
+     * user confirms. A list command given [selected] item IDs also returns, as `selected`, those
+     * still active in the same snapshot as the page.
      */
     fun command(
         command: JSONObject,
         expectedRevision: Long? = null,
         confirmed: Boolean = false,
+        selected: Collection<Long>? = null,
     ): Any =
         request(
             "vault",
@@ -240,25 +278,32 @@ object Vault {
             "expected_revision" to expectedRevision,
             "expected_session" to taskSession.get(),
             "confirmed" to confirmed.takeIf { it },
+            "selected" to selected?.let { JSONArray(it) },
         )
 
     fun commandJson(
         command: JSONObject,
         expectedRevision: Long? = null,
         confirmed: Boolean = false,
-    ) = command(command, expectedRevision, confirmed) as JSONObject
+        selected: Collection<Long>? = null,
+    ) = command(command, expectedRevision, confirmed, selected) as JSONObject
 
     /**
      * Queues one sync after a change, coalescing changes made while it waits. Rust snapshots the
      * encrypted vault as soon as the sync starts and may finish uploading it after the app locks;
-     * anything it would apply still needs the session that saved the change.
+     * anything it would apply still needs the session that saved the change. [report], if given,
+     * hears how that sync went, on the sync thread.
      */
-    fun queueSync() {
+    fun queueSync(report: ((Result<Any>) -> Unit)? = null) {
         val server = settings.getString("server", "").orEmpty()
-        if (server.isBlank() || !syncQueued.compareAndSet(false, true)) return
+        if (server.isBlank()) return
+        if (report != null) synchronized(syncReports) { syncReports += report }
+        if (!syncQueued.compareAndSet(false, true)) return
         syncer.execute {
             syncQueued.set(false)
-            runCatching {
+            // Reports added from here on wait for the next sync, which includes their change.
+            val reports = synchronized(syncReports) { syncReports.toList().also { syncReports.clear() } }
+            val outcome = runCatching {
                 request(
                     "sync",
                     "server" to server,
@@ -267,6 +312,7 @@ object Vault {
                     "background" to true,
                 )
             }
+            reports.forEach { runCatching { it(outcome) } }
         }
     }
 
@@ -292,29 +338,30 @@ object Vault {
     }
 
     /**
-     * Locks now. Explicit locks and screen-off also clear our clipboard copy; leaving
-     * the app ([clearClipboard] false) keeps it so it can be pasted elsewhere.
+     * Locks now: raises the native lock signal so work in flight stops, and queues the lock. The
+     * session's end is handled when the lock reply arrives ([onSessionEnded]); the autofill grant
+     * and timers are dropped at once, and every screen clears now, including locked screens with a
+     * typed password. Explicit locks and screen-off also clear our clipboard copy; leaving the app
+     * ([clearClipboard] false) keeps it so it can be pasted elsewhere.
      */
     fun lock(clearClipboard: Boolean = true) {
         main.removeCallbacks(leaveLock)
+        main.removeCallbacks(expire)
         if (clearClipboard) SecretClipboard.clearOnLock(context)
         runCatching { NativeBridge.invalidate() }
-        autofillSession.clear()
-        primaryUnlock = false
-        main.removeCallbacks(expire)
+        sessions.locking()
         worker.execute { runCatching { request("lock") } }
         context.sendBroadcast(Intent(LOCKED).setPackage(context.packageName))
     }
 
+    /** Real use extends the idle timeout; status reads elsewhere never do. Nothing while locked. */
     fun touch() {
-        val seconds =
-            (nativeUnlockSeconds ?: settings.getLong("unlock_seconds", 300)).coerceIn(15, 86400)
-        main.removeCallbacks(expire)
-        main.postDelayed(expire, seconds * 1000L)
+        if (session == null) return
+        val seconds = unlockSeconds
+        restartExpire()
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - lastNativeTouch > minOf(30000L, seconds * 500L)) {
             lastNativeTouch = now
-            // Real use extends the idle timeout; status reads elsewhere never do.
             worker.execute { runCatching { request("touch") } }
         }
     }
@@ -338,21 +385,50 @@ class VaultApplication : Application() {
 }
 
 abstract class SecureActivity : FragmentActivity() {
+    /** Bumped when the screen leaves or its session locks: work started before is stale. */
     @Volatile private var generation = 0L
+    /** Bumped only when the screen leaves (stopped without a delayed lock, or destroyed). */
+    @Volatile private var departures = 0L
     @Volatile private var active = true
     /** Bumped each time the screen leaves view, so callbacks from an earlier visit are stale. */
     @Volatile private var visit = 0L
+    /**
+     * The session whose content this screen shows (main thread). A session that ends without this
+     * screen ever showing it (one the screen ended itself for a fresh unlock) leaves it alone.
+     */
+    private var renderedSession: String? = null
+
+    /** The session whose content this screen shows; null before it shows any (main thread). */
+    protected val shownSession: String?
+        get() = renderedSession
     private val lockReceiver =
         object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                generation++
-                clearSecrets()
-                if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
-                    onSessionLocked()
+                val ended = intent.getStringExtra(Vault.EXTRA_ENDED_SESSION)
+                if (ended == null || ended == renderedSession) sessionGone()
             }
         }
     /** One handler, so callbacks posted through it can also be removed through it. */
     internal val ui = Handler(Looper.getMainLooper())
+
+    /** What this screen showed belongs to a session that ended: clear it (main thread). */
+    private fun sessionGone() {
+        renderedSession = null
+        generation++
+        clearSecrets()
+        if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
+            onSessionLocked()
+    }
+
+    /**
+     * This screen gives up what it shows from the current session, so it can end that session
+     * itself (a fresh unlock) without being torn down by its own lock. Work in flight is dropped.
+     */
+    protected fun releaseSession() {
+        renderedSession = null
+        generation++
+        clearSecrets()
+    }
 
     override fun onCreate(state: android.os.Bundle?) {
         super.onCreate(state)
@@ -377,6 +453,10 @@ abstract class SecureActivity : FragmentActivity() {
         Vault.returnedToApp()
     }
 
+    /**
+     * The screen keeps the vault and itself live when stopped: work in flight finishes and is not
+     * mistaken for abandoned work (the autofill generate sheet, a completed autofill handoff).
+     */
     protected open fun retainVaultOnStop(): Boolean = false
 
     /**
@@ -399,22 +479,23 @@ abstract class SecureActivity : FragmentActivity() {
         // While the delayed lock waits, the screen stays live: reveal timers still hide
         // secrets, codes keep refreshing, and saves finish (all hidden from screenshots and
         // recents by FLAG_SECURE). The lock broadcast clears everything when it runs.
-        if (!retainVaultOnStop()) {
-            if (delayLockOnLeave()) {
-                if (Vault.leftApp()) return
-            } else Vault.lock(clearClipboard = false)
-        }
+        if (retainVaultOnStop()) return
+        if (delayLockOnLeave()) {
+            if (Vault.leftApp()) return
+        } else Vault.lock(clearClipboard = false)
+        left()
+        clearSecrets()
+    }
+
+    private fun left() {
         active = false
         generation++
-        clearSecrets()
+        departures++
     }
 
     override fun onDestroy() {
         // A screen kept live through the leave-lock delay still ends here: late work is dropped.
-        if (!isChangingConfigurations) {
-            active = false
-            generation++
-        }
+        if (!isChangingConfigurations) left()
         ui.removeCallbacksAndMessages(null)
         unregisterReceiver(lockReceiver)
         super.onDestroy()
@@ -463,6 +544,51 @@ abstract class SecureActivity : FragmentActivity() {
     }
 
     /**
+     * What a piece of late work (a task result or a timer) was started against. It may land only
+     * while all of it still holds, checked the same way for tasks and callbacks.
+     */
+    internal inner class Ticket(
+        private val acrossVisits: Boolean,
+        /**
+         * The work itself ends or replaces the session (a fresh unlock's lock, rekey, delete,
+         * restore, create). Its result still lands after the screen clears for that session's end;
+         * only the screen leaving drops it.
+         */
+        val changesSession: Boolean = false,
+    ) {
+        private val generation = this@SecureActivity.generation
+        private val departures = this@SecureActivity.departures
+        private val revision = uiRevision()
+        private val visit = this@SecureActivity.visit
+        /** The session current when the work started. */
+        val started: String? = Vault.session
+        /** The session its commands must run in; none for work that changes the session. */
+        val session: String? = if (changesSession) null else started
+
+        /** The screen is still here for this work (it did not leave or lock). Any thread. */
+        fun screenHeld() =
+            active &&
+                (if (changesSession) departures == this@SecureActivity.departures
+                else generation == this@SecureActivity.generation)
+
+        /** Same screen, page, visit and session. Any thread. */
+        fun current() =
+            screenHeld() &&
+                (acrossVisits || visit == this@SecureActivity.visit) &&
+                (changesSession ||
+                    (revision == uiRevision() && (session == null || session == Vault.session)))
+
+        /** [current], and the activity can still show it. Main thread. */
+        fun deliverable() =
+            current() &&
+                !isFinishing &&
+                !isDestroyed &&
+                lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.CREATED)
+
+        fun countsAsWork() = generation == this@SecureActivity.generation
+    }
+
+    /**
      * Wraps a late callback so it runs only while this screen and session are current. By default
      * it must also arrive in the same visit: an authentication result started before leaving the
      * app is dropped. Timers that only hide secrets or refresh codes pass [acrossVisits] so they keep
@@ -473,31 +599,23 @@ abstract class SecureActivity : FragmentActivity() {
         acrossVisits: Boolean = false,
         action: (T) -> Unit,
     ): (T) -> Unit {
-        val ticket = generation
-        val screen = uiRevision()
-        val started = visit
+        val ticket = Ticket(acrossVisits)
         return { value ->
-            if (
-                isFinishing ||
-                    (!acrossVisits && started != visit) ||
-                    isDestroyed ||
-                    !active ||
-                    ticket != generation ||
-                    screen != uiRevision() ||
-                    !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.CREATED)
-            ) {
-                onDiscard()
-            } else {
+            if (!ticket.deliverable()) onDiscard()
+            else
                 runCatching { action(value) }
                     .onFailure { error ->
                         onDiscard()
                         showFailure(error)
                     }
-            }
         }
     }
 
     internal fun <T> task(action: () -> T, done: (T) -> Unit) = taskDiscarding(action, {}, done)
+
+    /** Like [task], for work that ends or replaces the session itself (see [Ticket.changesSession]). */
+    internal fun <T> sessionChangingTask(action: () -> T, done: (T) -> Unit) =
+        runTask(Vault.worker, action, {}, done, changesSession = true)
 
     protected fun <T> taskDiscarding(action: () -> T, onDiscard: (T) -> Unit, done: (T) -> Unit) =
         runTask(Vault.worker, action, onDiscard, done)
@@ -511,39 +629,38 @@ abstract class SecureActivity : FragmentActivity() {
         action: () -> T,
         onDiscard: (T) -> Unit,
         done: (T) -> Unit,
+        changesSession: Boolean = false,
     ) {
-        val ticket = generation
-        val screen = uiRevision()
-        // The session the user acted in: commands from this task run only within it.
-        val session = Vault.session
+        // Results run on the page they were started for, during the leave-lock delay too.
+        val ticket = Ticket(acrossVisits = true, changesSession = changesSession)
         onWorkStarted()
         executor.execute {
-            if (!active || ticket != generation || screen != uiRevision()) {
-                ui.post { if (ticket == generation) onWorkFinished() }
+            if (!ticket.current()) {
+                ui.post { if (ticket.countsAsWork()) onWorkFinished() }
                 return@execute
             }
-            val result = runCatching { Vault.inSession(session, action) }
-            if (!active || ticket != generation) {
+            // Commands from this task run only within the session the user acted in.
+            val result = runCatching { Vault.inSession(ticket.session, action) }
+            if (!ticket.screenHeld()) {
                 result.getOrNull()?.let(onDiscard)
-                runCatching { Vault.request("lock") }
+                // Work that opened a session for a screen that has gone must not leave it open.
+                val now = Vault.session
+                if (now != null && now != ticket.started) Vault.lock(clearClipboard = false)
+                ui.post { if (ticket.countsAsWork()) onWorkFinished() }
                 return@execute
             }
             ui.post {
-                if (ticket == generation) onWorkFinished()
-                if (
-                    !isFinishing &&
-                        !isDestroyed &&
-                        ticket == generation &&
-                        screen == uiRevision() &&
-                        // Still created: a screen kept during the leave-lock delay finishes its work.
-                        lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.CREATED)
-                )
+                if (ticket.countsAsWork()) onWorkFinished()
+                // The session this screen shows ended and its broadcast has not arrived yet.
+                if (renderedSession != null && renderedSession != Vault.session) sessionGone()
+                if (ticket.deliverable()) {
+                    Vault.session?.let { renderedSession = it }
                     result.fold({ value ->
                         runCatching { done(value) }.onFailure(::showFailure)
                     }) { error ->
                         showFailure(error)
                     }
-                else result.getOrNull()?.let(onDiscard)
+                } else result.getOrNull()?.let(onDiscard)
             }
         }
     }

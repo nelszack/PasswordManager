@@ -11,7 +11,6 @@
 #![cfg_attr(not(any(unix, windows)), allow(dead_code))]
 use super::*;
 use std::{path::PathBuf, time::Duration};
-use tokio::sync::oneshot;
 
 const REQUEST_IDENTITIES: u8 = 11;
 const IDENTITIES_ANSWER: u8 = 12;
@@ -71,66 +70,16 @@ fn socket_path_for(data: &std::path::Path, runtime: PathBuf) -> PathBuf {
 
 const EXTENSION: u8 = 27;
 const SUCCESS: u8 = 6;
-/// How long a signature waits for the person to allow it.
-const DECISION_WAIT: Duration = Duration::from_secs(30);
+/// A signature request is answered by allowing (true) or refusing it.
+impl super::approvals::Prompt for crate::protocol::SshRequest {
+    type Answer = bool;
+    const LIMIT: usize = 16;
+    /// How long a signature waits for the person to allow it.
+    const WAIT: Duration = Duration::from_secs(30);
+}
 
 /// Signatures waiting for a decision from the desktop app or `pm ssh-agent`.
-#[derive(Default)]
-pub(super) struct SshApprovals {
-    pending: std::sync::Mutex<Vec<(crate::protocol::SshRequest, oneshot::Sender<bool>)>>,
-    /// Wakes status subscribers so a request appears at once.
-    pub(super) changed: tokio::sync::Notify,
-}
-
-impl SshApprovals {
-    pub(super) fn list(&self) -> Vec<crate::protocol::SshRequest> {
-        self.lock()
-            .iter()
-            .map(|(request, _)| request.clone())
-            .collect()
-    }
-    fn lock(
-        &self,
-    ) -> std::sync::MutexGuard<'_, Vec<(crate::protocol::SshRequest, oneshot::Sender<bool>)>> {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner())
-    }
-    /// Waits for a decision; no answer within the wait refuses the signature.
-    async fn ask(&self, key: String, host: String) -> bool {
-        let id = hex::encode(rand::random::<[u8; 6]>());
-        let (send, receive) = oneshot::channel();
-        {
-            let mut pending = self.lock();
-            if pending.len() >= 16 {
-                return false;
-            }
-            pending.push((
-                crate::protocol::SshRequest {
-                    id: id.clone(),
-                    key,
-                    host,
-                },
-                send,
-            ));
-        }
-        self.changed.notify_waiters();
-        let allowed = tokio::time::timeout(DECISION_WAIT, receive).await;
-        self.lock().retain(|(request, _)| request.id != id);
-        self.changed.notify_waiters();
-        matches!(allowed, Ok(Ok(true)))
-    }
-    /// Answers a pending request; false if it is no longer waiting.
-    pub(super) fn decide(&self, id: &str, allow: bool) -> bool {
-        let found = {
-            let mut pending = self.lock();
-            pending
-                .iter()
-                .position(|(request, _)| request.id == id)
-                .map(|index| pending.remove(index))
-        };
-        self.changed.notify_waiters();
-        found.is_some_and(|(_, answer)| answer.send(allow).is_ok())
-    }
-}
+pub(super) type SshApprovals = super::approvals::Approvals<crate::protocol::SshRequest>;
 
 /// What the SSH client said about this connection through OpenSSH's
 /// `session-bind@openssh.com` extension.
@@ -242,8 +191,13 @@ async fn respond(
             }
             let (blob, data) = (blob.to_vec(), Zeroizing::new(data.to_vec()));
             let lookup = blob.clone();
-            let Some(found) = worker
-                .with_session(move |session| session.vault()?.ssh_key_for(&lookup))
+            // The key, any confirmation, and the signature all belong to the
+            // unlock session the key was found in.
+            let Some((found, asked)) = worker
+                .with_session(move |session| {
+                    let asked = session.session_id()?;
+                    Some((session.vault()?.ssh_key_for(&lookup)?, asked))
+                })
                 .await
                 .ok()
                 .flatten()
@@ -255,12 +209,25 @@ async fn respond(
                     .host
                     .clone()
                     .unwrap_or_else(|| "an unknown host".into());
-                if !approvals.ask(found.name.clone(), host).await {
+                let key = found.name.clone();
+                let allowed = approvals
+                    .ask(
+                        asked.clone(),
+                        |id| crate::protocol::SshRequest { id, key, host },
+                        worker.session_ended(asked.clone()),
+                    )
+                    .await;
+                if allowed != Ok(true) {
                     return vec![FAILURE];
                 }
             }
             let signature = worker
-                .with_session(move |session| session.vault()?.ssh_sign(found.id, &blob, &data))
+                .with_session(move |session| {
+                    if session.session_id().as_deref() != Some(asked.as_str()) {
+                        return None;
+                    }
+                    session.vault()?.ssh_sign(found.id, &blob, &data)
+                })
                 .await
                 .ok()
                 .flatten();
@@ -661,13 +628,23 @@ mod tests {
         let approvals = Arc::new(SshApprovals::default());
         for allow in [true, false] {
             let decider = Arc::clone(&approvals);
+            let session = worker.session_id();
             let deciding = tokio::spawn(async move {
+                let session = session.as_deref();
                 loop {
-                    if let Some(request) = decider.list().into_iter().next() {
+                    if let Some(request) = decider.list_for(session).into_iter().next() {
                         assert_eq!(request.key, "Production");
                         assert!(request.host.starts_with("SHA256:"), "{}", request.host);
-                        assert!(decider.decide(&request.id, allow));
-                        assert!(!decider.decide(&request.id, allow), "answered once");
+                        assert!(decider.list_for(None).is_empty(), "hidden while locked");
+                        assert!(
+                            !decider.decide(&request.id, None, |_, _| allow),
+                            "a locked vault cannot answer"
+                        );
+                        assert!(decider.decide(&request.id, session, |_, _| allow));
+                        assert!(
+                            !decider.decide(&request.id, session, |_, _| allow),
+                            "answered once"
+                        );
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -681,9 +658,50 @@ mod tests {
             .await;
             deciding.await.unwrap();
             assert_eq!(replies[1][0], if allow { SIGN_RESPONSE } else { FAILURE });
-            assert!(approvals.list().is_empty());
+            assert!(
+                approvals
+                    .list_for(worker.session_id().as_deref())
+                    .is_empty()
+            );
         }
-        assert!(!approvals.decide("missing", true));
+        assert!(!approvals.decide("missing", worker.session_id().as_deref(), |_, _| true));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn locking_refuses_a_waiting_signature_and_withdraws_its_request() {
+        let mut vault = Vault::memory();
+        let (key, blob) = test_key(None);
+        add_key(
+            &mut vault,
+            "Production",
+            &key,
+            None,
+            ItemKind::SshKey,
+            Some("confirm"),
+        );
+        let worker = worker_with(Some(vault));
+        let session = worker.session_id();
+        let approvals = Arc::new(SshApprovals::default());
+        let locker = {
+            let (worker, approvals) = (worker.clone(), Arc::clone(&approvals));
+            let session = session.clone();
+            tokio::spawn(async move {
+                while approvals.list_for(session.as_deref()).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                worker.lock().await;
+            })
+        };
+        let replies = tokio::time::timeout(
+            Duration::from_secs(5),
+            exchange(&worker, &approvals, &[sign_request(&blob)]),
+        )
+        .await
+        .expect("locking ends the wait at once");
+        locker.await.unwrap();
+        assert_eq!(replies[0], [FAILURE]);
+        assert!(approvals.list_for(session.as_deref()).is_empty());
+        assert!(approvals.list_for(None).is_empty());
     }
 
     #[test]
