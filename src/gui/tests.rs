@@ -2519,7 +2519,7 @@ fn tag_and_favorite_filters_narrow_the_item_list() {
     assert!(app.matching_items().is_empty());
     let _ = app.update(Message::ClearFilters);
     assert_eq!(app.matching_items().len(), 3);
-    assert!(app.vault.query.is_empty() && app.vault.tag.is_none() && !app.ui.favorites_only);
+    assert!(app.vault.query.is_empty() && app.vault.tag.is_none() && !app.vault.favorites_only);
 
     // Arrow keys select the first item, then move along the list.
     app.vault.item = None;
@@ -3101,6 +3101,7 @@ fn locking_clears_session_inputs_and_filters() {
     app.vault.items_revision = Some(4);
     app.vault.query = "bank".into();
     app.vault.kind = Some(ItemKind::Login);
+    let _ = app.update(Message::FilterFavorites(true));
     app.vault.item_page = 1;
     app.vault.item = Some(item());
     app.vault.delete_confirm = true;
@@ -3118,6 +3119,10 @@ fn locking_clears_session_inputs_and_filters() {
     assert!(app.vault.remove_attachment.is_none());
     assert!(app.vault.items.is_empty() && app.vault.items_revision.is_none());
     assert!(app.vault.query.is_empty() && app.vault.kind.is_none());
+    assert!(
+        !app.vault.favorites_only,
+        "the next session's list opens unfiltered"
+    );
     assert_eq!(app.vault.item_page, 0);
     assert!(app.vault.item.is_none() && app.vault.editor.is_none());
     assert!(!app.vault.delete_confirm && app.vault.reveal_until.is_none());

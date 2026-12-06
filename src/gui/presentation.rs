@@ -110,6 +110,7 @@ pub(super) struct VaultView {
     pub item_page: usize,
     pub kind: Option<ItemKind>,
     pub tag: Option<String>,
+    pub favorites_only: bool,
     /// The open item. Closing it also closes its editor and confirmations
     /// ([`VaultView::close_item`]).
     pub item: Option<ItemDetail>,
@@ -168,7 +169,6 @@ pub(super) struct State {
     pub shortcuts: bool,
     pub troubleshooting: bool,
     pub settings_section: SettingsSection,
-    pub favorites_only: bool,
     /// SSH agent signatures waiting for a decision.
     pub ssh_requests: Vec<password_manager::protocol::SshRequest>,
     /// Browser passkey requests waiting for the person to confirm.
@@ -252,7 +252,6 @@ impl Default for State {
             shortcuts: false,
             troubleshooting: false,
             settings_section: SettingsSection::default(),
-            favorites_only: false,
             ssh_requests: Vec::new(),
             passkey_requests: Vec::new(),
             passkey_pin: false,
@@ -486,7 +485,7 @@ impl App {
             cached.query.as_str() != self.vault.query
                 || cached.kind != self.vault.kind
                 || cached.tag != self.vault.tag
-                || cached.favorites_only != self.ui.favorites_only
+                || cached.favorites_only != self.vault.favorites_only
                 || cached.source_len != self.vault.items.len()
         }) {
             let query = zeroize::Zeroizing::new(self.vault.query.trim().to_lowercase());
@@ -499,7 +498,7 @@ impl App {
                 .enumerate()
                 .filter_map(|(index, item)| {
                     (self.vault.kind.is_none_or(|kind| kind == item.kind)
-                        && (!self.ui.favorites_only || item.favorite)
+                        && (!self.vault.favorites_only || item.favorite)
                         && self.vault.tag.as_ref().is_none_or(|tag| {
                             item.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
                         })
@@ -521,7 +520,7 @@ impl App {
                 query: zeroize::Zeroizing::new(self.vault.query.clone()),
                 kind: self.vault.kind,
                 tag: self.vault.tag.clone(),
-                favorites_only: self.ui.favorites_only,
+                favorites_only: self.vault.favorites_only,
                 source_len: self.vault.items.len(),
                 indices,
             });

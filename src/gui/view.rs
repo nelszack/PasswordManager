@@ -1403,7 +1403,7 @@ fn attachments_section<'a>(app: &'a App, item: &'a ItemDetail) -> Element<'a, Me
 fn tag_filters(app: &App) -> Element<'_, Message> {
     const ALL: &str = "All tags";
     let tags = app.available_tags();
-    let favorites = checkbox(app.ui.favorites_only)
+    let favorites = checkbox(app.vault.favorites_only)
         .label("Favorites only")
         .on_toggle(Message::FilterFavorites);
     if tags.is_empty() && app.vault.tag.is_none() {
@@ -1528,7 +1528,7 @@ fn item_entries(app: &App) -> Column<'_, Message> {
             if let Some(tag) = &app.vault.tag {
                 active.push(format!("tag {tag}"));
             }
-            if app.ui.favorites_only {
+            if app.vault.favorites_only {
                 active.push("favorites only".into());
             }
             entries = entries

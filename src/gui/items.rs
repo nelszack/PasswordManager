@@ -14,7 +14,7 @@ impl App {
                 self.vault.item_page = 0;
             }
             Message::FilterFavorites(value) => {
-                self.ui.favorites_only = value;
+                self.vault.favorites_only = value;
                 self.vault.item_page = 0;
             }
             Message::ToggleSelecting => {
@@ -97,7 +97,7 @@ impl App {
                 self.vault.query.clear();
                 self.vault.kind = None;
                 self.vault.tag = None;
-                self.ui.favorites_only = false;
+                self.vault.favorites_only = false;
                 self.vault.item_page = 0;
             }
             Message::SelectAdjacent(next)
