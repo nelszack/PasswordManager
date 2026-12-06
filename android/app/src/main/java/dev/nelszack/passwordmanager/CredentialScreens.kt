@@ -86,10 +86,15 @@ internal class CredentialScreens(private val host: ManagementActivity) {
     private fun rekey(key: String, value: String) {
         with(host) {
             check(Vault.primaryUnlock) { "Unlock with the original password or key file first" }
-            DeviceKeys.disable(this, selectedVault)
             val vault = selectedVault
+            val context = applicationContext
             // Rekeying locks the vault; the result still lands after the screen clears for it.
-            sessionChangingTask({ Vault.request("rekey", key to value) }) {
+            // The biometric enrollment wraps the old credentials, so it goes once the rekey
+            // succeeds, before anything else can fail; a failed rekey keeps it.
+            sessionChangingTask({
+                Vault.request("rekey", key to value)
+                DeviceKeys.disable(context, vault)
+            }) {
                 // Offer to delete the old-credential copy once the new credentials unlock it.
                 settings.edit().putString(RECOVERY_PROMPT, vault).apply()
                 Vault.lock()
