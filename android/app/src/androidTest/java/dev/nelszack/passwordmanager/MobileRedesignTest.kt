@@ -1,8 +1,6 @@
 package dev.nelszack.passwordmanager
 
 import android.content.DialogInterface
-import androidx.appcompat.app.AlertDialog
-import android.app.Dialog
 import android.view.*
 import android.widget.*
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -61,20 +59,6 @@ class MobileRedesignTest {
         val capture = args.getString("captureUi") == "true"
         val scenario = vault.launch(MobileRedesignFixtureActivity::class.java)
         val screen = SyntheticScreen(scenario, vault)
-        fun dialog(): AlertDialog {
-            var result: AlertDialog? = null
-            scenario.onActivity { activity ->
-                @Suppress("UNCHECKED_CAST")
-                val list =
-                    ManagementActivity::class
-                        .java
-                        .getDeclaredField("dialogs")
-                        .apply { isAccessible = true }
-                        .get(activity) as List<Dialog>
-                result = list.filterIsInstance<AlertDialog>().last()
-            }
-            return requireNotNull(result)
-        }
         fun capture(name: String) {
             if (!capture) return
             assertTrue(
@@ -132,7 +116,7 @@ class MobileRedesignTest {
         screen.waitFor("Age-based purging is off")
         capture("preferences")
         screen.click("Lock after inactivity")
-        val settingsDialog = dialog()
+        val settingsDialog = screen.latestDialog()
         instrumentation.runOnMainSync {
             val number =
                 screen
@@ -155,7 +139,7 @@ class MobileRedesignTest {
         screen.click("Add item")
         screen.input("Name", "Draft only")
         screen.back()
-        val discard = dialog()
+        val discard = screen.latestDialog()
         instrumentation.runOnMainSync {
             discard.getButton(DialogInterface.BUTTON_NEGATIVE).performClick()
         }
@@ -199,7 +183,7 @@ class MobileRedesignTest {
         }
         capture("editor")
         screen.back()
-        val confirmDiscard = dialog()
+        val confirmDiscard = screen.latestDialog()
         instrumentation.runOnMainSync {
             confirmDiscard.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
         }

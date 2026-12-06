@@ -1892,6 +1892,15 @@ pub(super) mod test_support {
     //! Builds the app's requests from typed commands, as the Kotlin layer does.
     use super::*;
 
+    /// A new, unlocked vault in a temporary directory that lives as long as the guard.
+    pub fn created_vault() -> (tempfile::TempDir, MobileVault) {
+        let temp = tempfile::tempdir().unwrap();
+        let api = MobileVault::new(temp.path().into()).unwrap();
+        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
+            .unwrap();
+        (temp, api)
+    }
+
     pub fn vault_command(api: &mut MobileVault, command: ServerCommand) -> Result<Value, String> {
         api.call(&json!({ "op": "vault", "command": command }).to_string())
     }
@@ -2165,11 +2174,7 @@ mod tests {
 
     #[test]
     fn website_otp_supports_code_only_items_and_rejects_wrong_origins_and_hotp() {
-        use super::*;
-        let temp = tempfile::tempdir().unwrap();
-        let mut api = MobileVault::new(temp.path().into()).unwrap();
-        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
+        let (_temp, mut api) = created_vault();
         for (name, origin) in [
             ("Login", "https://accounts.example.com"),
             ("Code only", "https://accounts.example.com:8443"),
@@ -2234,10 +2239,7 @@ mod tests {
     #[test]
     fn android_tag_and_favorite_requests_match_the_shared_contract() {
         use super::*;
-        let temp = tempfile::tempdir().unwrap();
-        let mut api = MobileVault::new(temp.path().into()).unwrap();
-        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
+        let (_temp, mut api) = created_vault();
         let vault = |command: Value| json!({ "op": "vault", "command": command }).to_string();
         api.call(&vault(json!({ "operation": "add", "arguments": {
             "entry": { "entry": { "name": "Tagged", "username": null, "password": "synthetic",
@@ -2290,10 +2292,7 @@ mod tests {
     #[test]
     fn binary_calls_carry_file_content_beside_the_json_both_ways() {
         use super::*;
-        let temp = tempfile::tempdir().unwrap();
-        let mut api = MobileVault::new(temp.path().into()).unwrap();
-        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
+        let (_temp, mut api) = created_vault();
         save(
             &mut api,
             "Holder",
@@ -2358,10 +2357,7 @@ mod tests {
     #[test]
     fn android_attachments_transfer_bytes_and_respect_revisions_and_limits() {
         use super::*;
-        let temp = tempfile::tempdir().unwrap();
-        let mut api = MobileVault::new(temp.path().into()).unwrap();
-        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
+        let (_temp, mut api) = created_vault();
         save(
             &mut api,
             "Holder",
@@ -2708,10 +2704,7 @@ mod tests {
     #[test]
     fn list_reports_surviving_selected_ids_from_the_same_snapshot() {
         use super::*;
-        let temp = tempfile::tempdir().unwrap();
-        let mut api = MobileVault::new(temp.path().into()).unwrap();
-        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
+        let (_temp, mut api) = created_vault();
         for name in ["One", "Two", "Three"] {
             save(
                 &mut api,

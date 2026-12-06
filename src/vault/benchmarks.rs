@@ -390,156 +390,114 @@ fn simd_search_benchmarks() {
     }
 }
 
-/// Alternate the original and candidate on the same allocations. The reference
-/// is test-only; no runtime benchmark switch is shipped in the application.
-#[test]
-#[ignore = "opt-in paired SIMD experiment; see docs/development.md#performance-benchmarks"]
-fn simd_search_paired_benchmarks() {
+/// Check that search matches a test-only reference, then alternate the reference
+/// and the shipped search on the same allocations. No runtime benchmark switch
+/// is shipped in the application. The references are generic so both sides are
+/// direct calls, as they were when each benchmark had its own copy.
+fn paired_search_benchmarks<S, L>(
+    cases: &[(&str, SearchFilter)],
+    (reference_label, candidate_label): (&str, &str),
+    search_reference: S,
+    list_reference: L,
+) where
+    S: for<'a> Fn(&'a Vault, &SearchFilter) -> Vec<&'a Item>,
+    L: Fn(&Vault, SearchFilter) -> Result<ItemPage, VaultError>,
+{
     let config = Config::read();
     for &size in &config.sizes {
         let vault = fixture(size);
-        for (name, query) in search_cases() {
-            let expected = vault.search_items_scalar(&query);
-            let actual = vault.search_items(&query);
+        for (name, query) in cases {
+            let expected = search_reference(&vault, query);
+            let actual = vault.search_items(query);
             assert_eq!(
                 actual.iter().map(|i| i.entry.id).collect::<Vec<_>>(),
                 expected.iter().map(|i| i.entry.id).collect::<Vec<_>>()
             );
             assert_eq!(
-                serde_json::to_value(vault.management_list_scalar(query.clone()).unwrap()).unwrap(),
+                serde_json::to_value(list_reference(&vault, query.clone()).unwrap()).unwrap(),
                 serde_json::to_value(vault.management_list(query.clone()).unwrap()).unwrap()
             );
             // ABBA order exposes drift; scan and whole-list operations each use
             // identical warmed vault contents without allocation layout changes.
-            for (round, scalar) in [(1, true), (1, false), (2, false), (2, true)] {
-                let label = format!("{}/{name}/{round}", if scalar { "std" } else { "finder" });
-                if scalar {
-                    config.measure(
-                        "paired-search",
-                        &label,
-                        size,
-                        || (),
-                        |_| vault.search_items_scalar(black_box(&query)),
-                    );
-                    config.measure(
-                        "paired-management",
-                        &label,
-                        size,
-                        || (),
-                        |_| {
-                            vault
-                                .management_list_scalar(black_box(query.clone()))
-                                .unwrap()
-                        },
-                    );
-                } else {
-                    config.measure(
-                        "paired-search",
-                        &label,
-                        size,
-                        || (),
-                        |_| vault.search_items(black_box(&query)),
-                    );
-                    config.measure(
-                        "paired-management",
-                        &label,
-                        size,
-                        || (),
-                        |_| vault.management_list(black_box(query.clone())).unwrap(),
-                    );
-                }
+            for (round, reference) in [(1, true), (1, false), (2, false), (2, true)] {
+                let label = format!(
+                    "{}/{name}/{round}",
+                    if reference {
+                        reference_label
+                    } else {
+                        candidate_label
+                    }
+                );
+                config.measure(
+                    "paired-search",
+                    &label,
+                    size,
+                    || (),
+                    |_| {
+                        if reference {
+                            search_reference(&vault, black_box(query))
+                        } else {
+                            vault.search_items(black_box(query))
+                        }
+                    },
+                );
+                config.measure(
+                    "paired-management",
+                    &label,
+                    size,
+                    || (),
+                    |_| {
+                        if reference {
+                            list_reference(&vault, black_box(query.clone())).unwrap()
+                        } else {
+                            vault.management_list(black_box(query.clone())).unwrap()
+                        }
+                    },
+                );
             }
         }
     }
 }
 
-/// Compare against SIMD search from 001c0eb on the same allocations. The reference
-/// is test-only; no runtime benchmark switch is shipped in the application.
+#[test]
+#[ignore = "opt-in paired SIMD experiment; see docs/development.md#performance-benchmarks"]
+fn simd_search_paired_benchmarks() {
+    paired_search_benchmarks(
+        &search_cases(),
+        ("std", "finder"),
+        Vault::search_items_scalar,
+        Vault::management_list_scalar,
+    );
+}
+
+/// Compare against SIMD search from 001c0eb.
 #[test]
 #[ignore = "opt-in paired SIMD experiment; see docs/development.md#performance-benchmarks"]
 fn notes_search_paired_benchmarks() {
-    let config = Config::read();
-    for &size in &config.sizes {
-        let vault = fixture(size);
-        let mut cases = Vec::from(search_cases());
-        cases.extend([
-            (
-                "public_field",
-                SearchFilter {
-                    query: Some("production synthetic".into()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "combined",
-                SearchFilter {
-                    query: Some("missing-account".into()),
-                    name: Some("account 000099".into()),
-                    ..Default::default()
-                },
-            ),
-        ]);
-        for (name, query) in cases {
-            let expected = vault.search_items_finder_reference(&query);
-            let actual = vault.search_items(&query);
-            assert_eq!(
-                actual.iter().map(|i| i.entry.id).collect::<Vec<_>>(),
-                expected.iter().map(|i| i.entry.id).collect::<Vec<_>>()
-            );
-            assert_eq!(
-                serde_json::to_value(
-                    vault
-                        .management_list_finder_reference(query.clone())
-                        .unwrap()
-                )
-                .unwrap(),
-                serde_json::to_value(vault.management_list(query.clone()).unwrap()).unwrap()
-            );
-            // ABBA order exposes drift; scan and whole-list operations each use
-            // identical warmed vault contents without allocation layout changes.
-            for (round, scalar) in [(1, true), (1, false), (2, false), (2, true)] {
-                let label = format!(
-                    "{}/{name}/{round}",
-                    if scalar { "previous" } else { "notes-fast" }
-                );
-                if scalar {
-                    config.measure(
-                        "paired-search",
-                        &label,
-                        size,
-                        || (),
-                        |_| vault.search_items_finder_reference(black_box(&query)),
-                    );
-                    config.measure(
-                        "paired-management",
-                        &label,
-                        size,
-                        || (),
-                        |_| {
-                            vault
-                                .management_list_finder_reference(black_box(query.clone()))
-                                .unwrap()
-                        },
-                    );
-                } else {
-                    config.measure(
-                        "paired-search",
-                        &label,
-                        size,
-                        || (),
-                        |_| vault.search_items(black_box(&query)),
-                    );
-                    config.measure(
-                        "paired-management",
-                        &label,
-                        size,
-                        || (),
-                        |_| vault.management_list(black_box(query.clone())).unwrap(),
-                    );
-                }
-            }
-        }
-    }
+    let mut cases = Vec::from(search_cases());
+    cases.extend([
+        (
+            "public_field",
+            SearchFilter {
+                query: Some("production synthetic".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "combined",
+            SearchFilter {
+                query: Some("missing-account".into()),
+                name: Some("account 000099".into()),
+                ..Default::default()
+            },
+        ),
+    ]);
+    paired_search_benchmarks(
+        &cases,
+        ("previous", "notes-fast"),
+        Vault::search_items_finder_reference,
+        Vault::management_list_finder_reference,
+    );
 }
 
 #[test]

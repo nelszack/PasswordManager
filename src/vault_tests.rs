@@ -798,29 +798,39 @@ fn normalized_search_preserves_unicode_and_combined_field_filters() {
     );
 }
 #[test]
-fn invalid_import_and_validation_errors_leave_live_state_unchanged() {
+fn rejected_imports_leave_live_state_unchanged() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("bad.json");
+    let invalid = directory.path().join("bad.json");
     fs::write(
-        &path,
+        &invalid,
         r#"[{"name":"valid","password":"one"},{"password":"missing-name"}]"#,
     )
     .unwrap();
-    let mut vault = memory();
-    let before = vault.clone();
-    assert!(
-        vault
+    // A sparse file over the limit is refused by its size, before it is read or parsed.
+    let oversize = directory.path().join("oversize.json");
+    fs::File::create(&oversize)
+        .unwrap()
+        .set_len(MAX_IMPORT_BYTES + 1)
+        .unwrap();
+    for (case, path, message) in [
+        ("one invalid entry", &invalid, ""),
+        ("oversize file", &oversize, "MiB limit"),
+    ] {
+        let mut vault = memory();
+        let before = vault.clone();
+        let error = vault
             .import_with_options(
                 path.display().to_string(),
                 ConflictPolicy::Skip,
                 false,
                 None,
                 10,
-                &mut VaultCredentials::default()
+                &mut VaultCredentials::default(),
             )
-            .is_err()
-    );
-    assert_eq!(vault, before);
+            .unwrap_err();
+        assert!(error.to_string().contains(message), "{case}: {error}");
+        assert_eq!(vault, before, "{case}");
+    }
 }
 #[test]
 fn json_and_csv_exports_refuse_clobber_and_round_trip_exact_credentials() {
@@ -1441,28 +1451,6 @@ fn typed_totp_has_correct_lifetime_without_mutating_any_revision() {
         }
         assert_eq!(vault, before);
     }
-}
-#[test]
-fn oversize_import_is_rejected_before_parsing_or_mutation() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("oversize.json");
-    let file = fs::File::create(&path).unwrap();
-    file.set_len(MAX_IMPORT_BYTES + 1).unwrap();
-    let mut vault = memory();
-    let before = vault.clone();
-    assert!(
-        vault
-            .import_with_options(
-                path.display().to_string(),
-                ConflictPolicy::Skip,
-                false,
-                None,
-                10,
-                &mut VaultCredentials::default()
-            )
-            .is_err()
-    );
-    assert_eq!(vault, before);
 }
 
 #[test]

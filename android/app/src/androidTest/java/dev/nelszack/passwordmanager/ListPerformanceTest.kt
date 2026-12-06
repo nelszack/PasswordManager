@@ -167,27 +167,13 @@ class ListPerformanceTest {
         fixture(10)
         val scenario = vault.launch(MobileRedesignFixtureActivity::class.java)
         val screen = SyntheticScreen(scenario, vault)
-        fun dialog(): androidx.appcompat.app.AlertDialog {
-            var dialog: androidx.appcompat.app.AlertDialog? = null
-            scenario.onActivity { activity ->
-                @Suppress("UNCHECKED_CAST")
-                val dialogs =
-                    ManagementActivity::class
-                        .java
-                        .getDeclaredField("dialogs")
-                        .apply { isAccessible = true }
-                        .get(activity) as List<android.app.Dialog>
-                dialog = dialogs.filterIsInstance<androidx.appcompat.app.AlertDialog>().last()
-            }
-            return requireNotNull(dialog)
-        }
         screen.waitFor("10 items in your vault")
         var revision = Vault.commandJson(VaultCommands.search(limit = 1)).getLong("revision")
         screen.click("Select items")
         screen.click("Account 00001")
         screen.click("Account 00002")
         screen.click("Add tag…")
-        val tags = dialog()
+        val tags = screen.latestDialog()
         scenario.onActivity {
             screen
                 .views(tags.window!!.decorView)
@@ -208,7 +194,7 @@ class ListPerformanceTest {
         screen.click("Account 00001")
         screen.click("Account 00002")
         screen.click("Move 2 to trash")
-        val trash = dialog()
+        val trash = screen.latestDialog()
         scenario.onActivity {
             trash.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
         }
@@ -223,7 +209,7 @@ class ListPerformanceTest {
         screen.click("Account 00003")
         screen.click("Account 00004")
         screen.click("Add tag…")
-        val stale = dialog()
+        val stale = screen.latestDialog()
         Vault.command(VaultCommands.delete(4))
         scenario.onActivity {
             screen
@@ -241,7 +227,7 @@ class ListPerformanceTest {
         assertEquals(revision + 1, page.getLong("revision"))
         assertFalse(page.getJSONArray("items").objects().any { "Stale" in VaultCommands.tags(it) })
         screen.click("Add tag…")
-        val retry = dialog()
+        val retry = screen.latestDialog()
         scenario.onActivity {
             screen
                 .views(retry.window!!.decorView)
