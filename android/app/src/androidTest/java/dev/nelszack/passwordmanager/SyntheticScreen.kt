@@ -53,6 +53,18 @@ class SyntheticScreen<A : Activity>(
         }
     }
 
+    /**
+     * Taps the list row showing [text]. After a search the search field shows the same text, and
+     * [click] would tap whichever comes first in the view tree.
+     */
+    fun clickRow(text: String) {
+        waitFor(text)
+        scenario.onActivity { activity ->
+            val row = views(activity.window.decorView).first { it !is EditText && matches(it, text) }
+            generateSequence(row) { it.parent as? View }.first { it.isClickable }.performClick()
+        }
+    }
+
     /** A field's label: Material fields keep it on the wrapping TextInputLayout. */
     fun label(input: EditText): String? {
         var parent = input.parent

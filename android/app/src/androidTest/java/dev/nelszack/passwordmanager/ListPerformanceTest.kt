@@ -115,8 +115,7 @@ class ListPerformanceTest {
         screen.waitFor("Account 00001")
         screen.input("Search your vault", "Account 00120")
         screen.waitFor("1 item found")
-        // The search field holds the same name; tap the row by its second line.
-        screen.click("synthetic-120 · Login")
+        screen.clickRow("Account 00120")
         screen.waitFor("Edit item")
         screen.back()
         screen.waitFor("1 item found")
@@ -324,8 +323,7 @@ class ListPerformanceTest {
             val ids = (listField(a, "filters") as ListFilters).selectedIds
             ids.addAll(1L..1000L)
         }
-        // The search field holds the same name; tap the row by its second line.
-        screen.click("synthetic-1001 · Login")
+        screen.clickRow("Account 01001")
         screen.waitFor("Select up to 1,000 items at a time.")
         screen.waitFor("1000 selected")
         scenario.onActivity { a ->
