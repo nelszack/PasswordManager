@@ -1069,7 +1069,17 @@ open class MainActivity : ManagementActivity() {
                                     true
                         )
                             load(model.rows.size)
-                        else throw error
+                        else {
+                            if (offset == 0 && cursor == null) {
+                                // The first page failed: say so, and let Show more (or scrolling
+                                // to the end) retry this query instead of the replaced one.
+                                count.text = "Couldn't load your items"
+                                more.text = "Try again"
+                                footer.shown = true
+                                requestNext = { load(restoreCount) }
+                            }
+                            throw error
+                        }
                         return@task
                     }
                     val (result, elapsed) = measured.getOrThrow()
