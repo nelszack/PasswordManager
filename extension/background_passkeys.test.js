@@ -551,6 +551,30 @@ test("a lock seen while a request looks up shows the locked prompt instead of en
     env.service.invalidate();
     assert.equal((await pending).error, "NotAllowedError");
 
+    // Locked and unlocked again in a new session during the lookup: the choices
+    // are looked up again in that session instead of showing a stale locked prompt.
+    {
+        const OTHER = "o".repeat(64);
+        let session = SESSION;
+        const relocked = environment({
+            responses: {
+                getPasskeys: () => ({ success: true, data: [alice], sessionId: session }),
+                status: () => ({ success: true, data: { locked: false }, sessionId: session }),
+            },
+        });
+        const request = relocked.service.request({ kind: "get", requestId: "r3", options: signIn() }, relocked.sender);
+        session = OTHER;
+        await tick();
+        await tick();
+        await tick();
+        const fresh = relocked.service.data({ token: "token-1" }, relocked.prompt);
+        assert.equal(fresh.locked, false);
+        assert.equal(fresh.choices.length, 1);
+        assert.equal(relocked.requests.filter(r => r.action === "getPasskeys").length, 2);
+        relocked.service.invalidate();
+        assert.equal((await request).error, "NotAllowedError");
+    }
+
     // A registration whose own status check is the first to see the lock: the
     // availability edge ends decisions while that check publishes.
     let service;

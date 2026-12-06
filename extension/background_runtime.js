@@ -3717,6 +3717,13 @@ const PasswordManagerBackgroundPasskeys = {
                         record.locked = true;
                         record.choices = [];
                         record.sessionId = null;
+                        // Already unlocked again in a new session: look the
+                        // choices up there now, since that unlock was announced
+                        // before the prompt could listen for it.
+                        if (status.locked !== true) {
+                            await refreshLocked(record);
+                            if (!live(record)) return;
+                        }
                     }
                 } else if (!vaultStatus.serving(status)) {
                     if (!lockedError(status.error)) return finish(record.token, FALLBACK);
