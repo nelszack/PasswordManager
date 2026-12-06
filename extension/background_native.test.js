@@ -7,7 +7,7 @@ const { nativeFields, nativeData } = require("./test_fixtures.cjs");
 function environment(options = {}) {
     const ports = [], timers = new Map();
     let timerId = 0, invalidations = 0, connectError, postError;
-    const chrome = { runtime: { connectNative() {
+    const chrome = { ...(options.storage ? { storage: options.storage } : {}), runtime: { connectNative() {
         if (connectError) throw new Error(connectError);
         const port = { requests: [],
             onMessage: { addListener(fn) { port.receive = fn; } },
@@ -290,9 +290,14 @@ test("pushed status uses its own port, validates each record and reports why it 
 });
 
 test("a late reply to a timed-out mutation keeps it listed for the review the caller was sent to", async () => {
+  // With session storage the identity is listed before sending; the change
+  // must still be announced when the operation becomes uncertain.
+  for (const stored of [false, true]) {
     let changes = 0;
-    const env = environment({ onUnresolvedChange: () => changes++ });
+    const session = { get(key, callback) { callback({}); }, set(value, callback) { callback(); } };
+    const env = environment({ onUnresolvedChange: () => changes++, ...(stored ? { storage: { session } } : {}) });
     const save = env.bridge.request("saveCredentials");
+    await new Promise(resolve => setImmediate(resolve));
     const rejected = assert.rejects(save, error => error.uncertain && /Review its outcome/.test(error.message));
     env.expire(1); await rejected;
     const [{ operationId }] = env.bridge.unresolved();
@@ -310,4 +315,5 @@ test("a late reply to a timed-out mutation keeps it listed for the review the ca
     assert.equal((await review).data.state, "committed");
     assert.deepEqual(env.bridge.unresolved(), []);
     assert.equal(changes, 2);
+  }
 });
