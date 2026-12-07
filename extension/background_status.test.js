@@ -5,7 +5,7 @@ const state = require("./background_state.js");
 
 test("idle browsers use alarms; overlapping extension views share a live monitor and release it", async () => {
     let onConnect, onAlarm, refreshes = 0, closes = 0, cleanups = 0;
-    const intervals = new Map();
+    const intervals = new Map(), timers = [];
     const event = capture => ({ addListener: capture || (() => {}) });
     const service = status.create({ chrome: {
         runtime: { onInstalled: event(), onStartup: event(), onConnect: event(fn => onConnect = fn), sendMessage() {} },
@@ -13,7 +13,8 @@ test("idle browsers use alarms; overlapping extension views share a live monitor
         action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} }, storage: { local: { set() {} } }
     }, nativeRequest: async () => { refreshes++; return { success: true, nativeVersion: "0.1.0", protocolVersion: 1, data: { locked: true, version: "0.1.0", warning: null } }; },
         state, version: "0.1.0", protocolVersion: 1, invalidate() {}, cleanupExpired() { cleanups++; }, closeIdle() { closes++; },
-        setInterval(fn, ms) { assert.equal(ms, 2000); intervals.set(1, fn); return 1; }, clearInterval(id) { intervals.delete(id); }
+        setInterval(fn, ms) { assert.equal(ms, 2000); intervals.set(1, fn); return 1; }, clearInterval(id) { intervals.delete(id); },
+        setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; }, clearTimeout(id) { if (timers[id - 1]) timers[id - 1].fn = () => {}; }
     });
     service.start(); await service.refresh();
     assert.equal(intervals.size, 0);
@@ -21,7 +22,15 @@ test("idle browsers use alarms; overlapping extension views share a live monitor
     const first = port(), second = port(); onConnect(first); onConnect(second);
     assert.equal(intervals.size, 1);
     first.close(); assert.equal(intervals.size, 1);
-    second.close(); assert.equal(intervals.size, 0); assert.equal(closes, 1);
+    second.close(); assert.equal(intervals.size, 0);
+    // Native lanes stay warm for a short grace period after the last view closes.
+    assert.equal(closes, 0);
+    assert.equal(timers.at(-1).ms, 10_000);
+    // A view that opens within the grace period keeps them.
+    const third = port(); onConnect(third); timers.at(-1).fn();
+    assert.equal(closes, 0);
+    third.close(); timers.at(-1).fn();
+    assert.equal(closes, 1);
     onAlarm({ name: "status-poll" }); await service.refresh();
     assert.equal(cleanups, 1); assert.ok(refreshes >= 2);
 });
@@ -201,8 +210,10 @@ test("open views follow pushed status, fall back to polling, and retry a failed 
     }, nativeRequest: async () => { polled++; return { success: true, nativeVersion: "0.1.0", protocolVersion: 1, data: { locked, version: "0.1.0", warning: null } }; },
         subscribeStatus(handlers) { const s = { ...handlers, closed: false, close() { s.closed = true; } }; subscriptions.push(s); return s; },
         state, version: "0.1.0", protocolVersion: 1, now: () => clock, invalidate() {}, cleanupExpired() {},
-        setInterval(fn) { intervals.set(1, fn); return 1; }, clearInterval(id) { intervals.delete(id); }
+        setInterval(fn) { intervals.set(1, fn); return 1; }, clearInterval(id) { intervals.delete(id); },
+        setTimeout(fn) { grace = fn; return 1; }, clearTimeout() {}
     });
+    let grace;
     const pushed = locked => ({ success: true, nativeVersion: "0.1.0", protocolVersion: 1, data: { locked, version: "0.1.0", warning: null } });
     let disconnect;
     onConnect({ name: "pm-ui", onDisconnect: event(fn => disconnect = fn) });
@@ -212,7 +223,7 @@ test("open views follow pushed status, fall back to polling, and retry a failed 
     subscriptions[0].onStatus(pushed(false));
     await new Promise(setImmediate);
     assert.equal(messages.at(-1).status.locked, false);
-    assert.equal(polled, 1);
+    assert.equal(polled, 0, "the subscription's first record replaces the opening status request");
     // A stream that ends after delivering falls back to polling and resubscribes once running.
     subscriptions[0].onEnd({ error: "stopped", received: 1 });
     assert.equal(intervals.size, 1);
@@ -227,8 +238,10 @@ test("open views follow pushed status, fall back to polling, and retry a failed 
     await intervals.get(1)(); await new Promise(setImmediate);
     assert.equal(subscriptions.length, 3);
     disconnect();
-    assert.ok(subscriptions[2].closed);
     assert.equal(intervals.size, 0);
+    assert.ok(!subscriptions[2].closed, "kept for the grace period");
+    grace();
+    assert.ok(subscriptions[2].closed);
 });
 
 test("a live subscription answers status and alarms without asking the service again", async () => {
@@ -248,8 +261,10 @@ test("a live subscription answers status and alarms without asking the service a
         subscribeStatus(handlers) { const s = { ...handlers, close() {} }; subscriptions.push(s); return s; },
         pendingOperations: () => operations,
         state, version: "0.1.0", protocolVersion: 1, invalidate() {}, cleanupExpired() { cleanups++; },
-        setInterval() { return 1; }, clearInterval() {}
+        setInterval() { return 1; }, clearInterval() {},
+        setTimeout(fn) { timers.push(fn); return timers.length; }, clearTimeout() {}
     });
+    const timers = [];
     // No view, no stream: status asks the service, and so does the alarm.
     await service.current();
     assert.equal(requests, 1);
@@ -259,16 +274,17 @@ test("a live subscription answers status and alarms without asking the service a
     onConnect({ name: "pm-ui", onDisconnect: event(fn => disconnect = fn) });
     await new Promise(setImmediate);
     const asked = requests;
-    // Subscribed but nothing delivered yet: still not live.
-    await service.current();
-    assert.equal(requests, asked + 1);
+    // Subscribed but nothing delivered yet: status waits for the first record.
+    const waiting = service.current();
     subscriptions[0].onStatus(response(false, { passkey_verification: true }));
+    assert.equal((await waiting).state, "unlocked");
+    assert.equal(requests, asked);
     const current = await service.current();
     assert.equal(current.state, "unlocked");
     assert.equal(current.passkeyVerification, true, "passkey confirmation is part of the status record");
     assert.equal(await service.recent(0), current);
     onAlarm({ name: "status-poll" }); await new Promise(setImmediate);
-    assert.equal(requests, asked + 1, "the pushed record answers; no native status request");
+    assert.equal(requests, asked, "the pushed record answers; no native status request");
     assert.equal(cleanups, 2, "the alarm still expires stored credentials");
     // Broadcasts carry the operations to review, and a change to them is broadcast too.
     assert.deepEqual(messages.at(-1).status.pendingOperations, []);
@@ -294,6 +310,20 @@ test("a live subscription answers status and alarms without asking the service a
     await service.current();
     assert.equal(requests, broken + 1);
     disconnect();
+    timers.at(-1)();
+    // A new stream that stays silent: status asks the service after a deadline,
+    // and a stream that ends first answers through the service at once.
+    onConnect({ name: "pm-ui", onDisconnect: event(fn => disconnect = fn) });
+    const silent = service.current();
+    timers.at(-1)();
+    await silent;
+    assert.equal(requests, broken + 2);
+    subscriptions.at(-1).onEnd({ error: "stopped", received: 0 });
+    disconnect();
+    timers.at(-1)();
+    onConnect({ name: "pm-ui", onDisconnect: event(fn => disconnect = fn) });
+    await new Promise(setImmediate);
+    assert.equal(subscriptions.length, 3, "a refused stream is retried later, not on every view");
 });
 
 test("operation changes before any status are not broadcast", () => {

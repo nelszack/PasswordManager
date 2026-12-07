@@ -278,3 +278,78 @@ test("the fill shortcut opens the focused field's picker, else the first visible
     assert.equal(controls.activateShortcut(dom.document.body), true, "unrelated focus falls back");
     assert.deepEqual(opened, ["totp", "login", "login"]);
 });
+
+test("page changes away from a field reuse its overlay hit test", t => {
+    const dom = installDom(t);
+    const wrapper = dom.document.createElement("div");
+    const input = dom.input("text", { left: 20, width: 100, height: 20, right: 120, top: 10 });
+    wrapper.appendChild(input);
+    dom.document.body.appendChild(wrapper);
+    const elsewhere = dom.document.createElement("section");
+    dom.document.body.appendChild(elsewhere);
+    let probes = 0;
+    dom.document.elementsFromPoint = () => {
+        probes++;
+        return [input];
+    };
+    const controls = create({ bridge: {}, credentials: {}, autofill: {} });
+    t.after(() => controls.dispose());
+    const { host } = controlButton("key", "Choose saved credentials");
+    controls.registerPositionedControl(input, host, positionedButton(input, host, 30));
+    dom.flushFrames();
+    dom.flushFrames();
+    let expected = probes;
+    const change = (targets, reason, probed) => {
+        controls.layoutChanged(targets);
+        dom.flushFrames();
+        if (probed) expected++;
+        assert.equal(probes, expected, reason);
+    };
+    change([elsewhere], "an unrelated subtree changed", false);
+    change([wrapper], "the field's surroundings changed", true);
+    change([dom.document.body], "an ancestor changed", true);
+    input.rect = { left: 20, width: 100, height: 20, right: 120, top: 40 };
+    change([elsewhere], "the field moved", true);
+    change(undefined, "an unknown layout change", true);
+    assert.equal(host.style.top, "36px");
+});
+
+test("off-screen fields keep their controls hidden and skip geometry reads", t => {
+    const observers = [];
+    const dom = installDom(t, {
+        IntersectionObserver: class {
+            constructor(callback) { this.callback = callback; this.targets = new Set(); observers.push(this); }
+            observe(target) { this.targets.add(target); }
+            unobserve(target) { this.targets.delete(target); }
+            disconnect() { this.targets.clear(); }
+        },
+    });
+    const input = dom.input("text", { left: 20, width: 100, height: 20, right: 120, top: 10 });
+    dom.document.body.appendChild(input);
+    const controls = create({ bridge: {}, credentials: {}, autofill: {} });
+    t.after(() => controls.dispose());
+    const reads = [];
+    const position = () => assert.fail("unbatched position");
+    position.measure = layout => {
+        reads.push(layout);
+        return () => {};
+    };
+    const { host } = controlButton("key", "Choose saved credentials");
+    const generator = controlButton("sparkle", "Generate password").host;
+    controls.registerPositionedControl(input, host, position);
+    controls.registerPositionedControl(input, generator, position);
+    dom.flushFrames();
+    assert.deepEqual(reads, [], "nothing is measured before visibility is known");
+    const [observer] = observers;
+    assert.deepEqual([...observer.targets], [input], "one observation per field");
+    observer.callback([{ target: input, isIntersecting: true }]);
+    dom.flushFrames();
+    assert.equal(reads.length, 2, "both controls of a visible field are positioned");
+    observer.callback([{ target: input, isIntersecting: false }]);
+    assert.equal(host.style.display, "none");
+    assert.equal(generator.style.display, "none");
+    reads.length = 0;
+    dom.fireWindow("resize");
+    dom.flushFrames();
+    assert.deepEqual(reads, [], "off-screen controls are not measured");
+});

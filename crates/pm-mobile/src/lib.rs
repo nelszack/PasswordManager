@@ -107,12 +107,11 @@ mod android {
                 rustls_platform_verifier::android::init_with_env(env, context)?;
                 let directory = directory.try_to_string(env)?;
                 let request = Zeroizing::new(request.try_to_string(env)?);
-                let result = vault(directory).and_then(|vault| vault.call(&request));
-                let mut envelope = envelope(result);
-                let text = Zeroizing::new(envelope.to_string());
-                let result = JString::from_str(env, &*text);
-                password_manager::mobile::wipe_response(&mut envelope);
-                result
+                let text = match vault(directory) {
+                    Ok(vault) => vault.call_json(&request),
+                    Err(error) => Zeroizing::new(envelope(Err(error)).to_string()),
+                };
+                JString::from_str(env, &*text)
             })
             .resolve::<ThrowRuntimeExAndDefault>()
     }

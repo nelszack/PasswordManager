@@ -95,6 +95,7 @@ const PasswordManagerBackgroundRouter = {
             getPasskeyPromptData: { handle: (request, sender) => passkeys.data(request, sender) },
             completePasskeyPrompt: { handle: (request, sender) => passkeys.complete(request, sender) },
             cancelPasskeyRequest: { handle: (request, sender) => passkeys.cancel(request, sender) },
+            popupOpen: { handle: (request, sender) => popup.open(request, sender) },
             popupLogins: { handle: (request, sender) => popup.logins(request, sender) },
             popupCopy: { handle: (request, sender) => popup.copy(request, sender) },
             popupSearch: { handle: (request, sender) => popup.search(request, sender) },

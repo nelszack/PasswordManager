@@ -47,3 +47,49 @@ test("picker keyboard movement wraps and supports Home/End", () => {
     assert.equal(picker.move(1, 3, "End"), 2);
     assert.equal(picker.move(1, 3, "Tab"), 1);
 });
+
+test("bucketed ranking equals the previous sort-based ranking", () => {
+    // The ranking before precomputed keys: score every item, then stable-sort.
+    const reference = (items, query) => {
+        const needle = query.trim().toLowerCase();
+        if (!needle) return items.slice();
+        const score = item => {
+            const name = picker.itemLabel(item).toLowerCase();
+            const username = String(item.username || "").toLowerCase();
+            if (name.startsWith(needle)) return 0;
+            if (name.includes(needle)) return 1;
+            if (username.includes(needle)) return 2;
+            return -1;
+        };
+        return items
+            .map((item, index) => ({ item, index, score: score(item) }))
+            .filter(entry => entry.score >= 0)
+            .sort((a, b) => a.score - b.score || a.index - b.index)
+            .map(entry => entry.item);
+    };
+    let seed = 7;
+    const random = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+    const alphabet = ["a", "b", "ab", "Ä", "ba", " ", "1"];
+    const word = () => Array.from({ length: 1 + Math.floor(random() * 4) }, () => alphabet[Math.floor(random() * alphabet.length)]).join("");
+    const items = Array.from({ length: 300 }, (_, id) => ({
+        id,
+        ...(random() < 0.8 ? { name: word() } : {}),
+        ...(random() < 0.7 ? { username: word() } : {}),
+    }));
+    for (const query of ["", " a ", "ab", "B", "ä", "1", "zz", "a b", "Unnamed"]) {
+        assert.deepEqual(picker.rank(items, query).map(item => item.id), reference(items, query).map(item => item.id), query);
+    }
+    const prepared = picker.prepare(items);
+    assert.equal(prepared[5].key, 5);
+    assert.deepEqual(picker.prepare("not a list"), []);
+});
+
+test("virtual list geometry finds the rows that intersect a band", () => {
+    const offsets = picker.layout(5, index => (index % 2 ? 20 : 10), 5, 2);
+    assert.deepEqual([...offsets], [2, 17, 42, 57, 82, 97]);
+    assert.deepEqual(picker.windowRange(offsets, 5, -100, 0), { start: 0, end: 0 });
+    assert.deepEqual(picker.windowRange(offsets, 5, 0, 20), { start: 0, end: 2 });
+    assert.deepEqual(picker.windowRange(offsets, 5, 45, 60), { start: 2, end: 4 });
+    assert.deepEqual(picker.windowRange(offsets, 5, 90, 1000), { start: 4, end: 5 });
+    assert.deepEqual(picker.windowRange(picker.layout(0, () => 1, 1, 0), 0, 0, 10), { start: 0, end: 0 });
+});

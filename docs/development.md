@@ -47,6 +47,18 @@
 - `docs/commands.template.html` - Static layout used by the command-reference generator
 - `extension/` - Browser extension (Chrome/Chromium, plus a generated Firefox build from `scripts/package_extension.cjs --browser firefox`); `ui_transport.js` shares window messaging and reports failures without retrying mutations
 
+The extension popup asks the worker once (`popupOpen`) for status, pending
+operations, and the active tab's logins; the worker starts the tab lookup and
+listing with the status request unless the vault is already known to be
+unavailable, and each listing stays bound to the session that answered it. A view
+that starts the `statusEvents` subscription takes its first record as the status
+instead of sending a separate request. After the last extension view closes, the
+native lanes and subscription stay open for 10 seconds (each idle `pm-native-host`
+is about 3 MB proportional set size); idle lanes send nothing, so they never extend
+the vault's inactivity timeout. The picker ranks with keys prepared once per
+listing and renders only the rows near its visible part (`picker_state.js`
+geometry); long popup site lists show 50 logins at a time.
+
 [Simplified boundaries](#simplified-boundaries) summarizes how the domain,
 protocol, and session layers divide responsibilities.
 
@@ -772,9 +784,43 @@ any property, type, or non-null value that path does not model exactly sends the
 document to the full `Value` decoder, which stays the definition of import
 semantics and loss reporting. Differential tests compare both paths.
 
-The content observer keeps a bounded cache of subtree membership across attribute
-changes. Structural mutations and explicit discovery invalidate it; cached elements
-are still checked for newly attached open shadow roots.
+The content observer keeps a cache of subtree membership across attribute
+changes, bounded by retained elements rather than root count so many small shadow
+trees do not evict each other. Structural mutations and explicit discovery
+invalidate it; cached elements are still checked for newly attached open shadow
+roots, and one frame's pending subtrees share a single read phase. Inside a read
+phase, each field's labels are looked up once; after a tree's first four fields,
+they come from one per-tree index of labels with `for` plus ancestors, filtered
+by each label's live `control` (`HTMLInputElement.labels` walks the whole tree
+for every field whose cached list a structural change invalidated). Picker controls, the generator and the
+extension-page bridge load only when a frame first shows a control or opens a
+prompt; credential capture listeners and Duo detection start immediately.
+Controls are positioned only while their field is near the viewport
+(IntersectionObserver). After page mutations, a field's site-icon hit test
+(`elementsFromPoint`) repeats only when the field moved or resized, an ancestor
+changed, or something changed within three levels of it (not past its form);
+window resizes and unknown layout changes still repeat it for every field.
+
+Android opens the local vault list first and queues the startup sync behind the
+first drawn page; a sync that changes the vault revision reloads the list through
+its normal selection/cursor validation, while a failed one leaves the local list in
+place. The search delay follows recently measured native search time and typing
+cadence instead of a fixed 220 ms floor. Autofill chips come from
+`login_suggestions`: at most the chip count of public fields (no URL lists or
+secrets), the same order as the full `logins`/`hostname_logins`/`otp_logins`
+reply, bound to the unlock session the grant was checked in; the secure sheet still
+loads and revalidates the full list before filling. The passkey provider verifies
+the caller (Digital Asset Links for apps) while the user unlocks, joins that result
+before any consent screen, and cancels it with the activity; pre-consent then
+validates only the selected credential (`passkey_validate`). Passkey identities are
+indexed by RP ID within the unlock session, keyed by vault ID and revision, dropped
+before every mutation path that can skip a local revision step (sync applies,
+credential changes), and wiped with the session on lock. The JNI text call parses
+secret-free hot requests (status, lists, autofill and passkey lookups) directly
+into the typed request, falling back to the general wiping parser for anything else
+or anything the typed parse refuses, and serializes its reply envelope without an
+intermediate JSON tree. Vault commands with no deferred work no longer enter (or
+build) the async runtime.
 
 ### Performance benchmarks
 
@@ -818,19 +864,51 @@ search; `audit_warm` repeats an unchanged audit and `audit_one_change` audits
 after a one-item edit (strength scores stay cached in both); `list_id_page` and
 `list_name_page` fetch a 50-item middle page with facets; `import_external`
 imports an unencrypted Bitwarden-style login export. Cold audits can make the larger benchmark sizes take substantially longer.
-These cases use workload version 2; version 1 baselines cannot be compared.
+These cases use workload version 3; earlier baselines cannot be compared.
 
-The browser discovery cases run production observer and field-detection code
-with button rendering replaced by classification counters. `controls_position`
-uses real production picker buttons and measures the animation-frame geometry
-reads and position writes after layout changes. Its primary timing is processing
-CPU time inside the observer's animation-frame callback; `wall_median_ns` also
-includes frame scheduling. Initial discovery is timed synchronously; browser fixture creation and observer
-disposal are outside timings. Subtree
-query counts and control counts help identify skipped work or lost detection.
-The largest fixture deliberately exceeds the observer snapshot cache capacity;
-attribute-only updates can therefore expose cache churn rather than always giving
-cache hits. These workloads do not measure the entire browser extension or native desktop UI.
+The browser suite has two parts. The `dom_*_shadow_N` and
+`controls_position_shadow_N` cases load production observer, detection and
+control modules through the production packer (a benchmark-only build exposes
+its module loader; shipped bundles do not) and replace button rendering with
+classification counters. N open shadow roots (1, 9, 100) cover the former
+eight-root snapshot cap. `controls_position` uses real production picker buttons
+and times the animation-frame geometry reads and position writes.
+
+The `extension_<phase>_<kind>` cases load the real unpacked extension in
+Chromium (production manifest, bundle, isolated world, `all_frames` injection)
+into script-free fixture pages: `no_form`, `login`, `checkout` (card, identity and
+new-password fields, one form per 200 elements), `shadow` (20 declarative shadow
+login forms) and `iframes` (20 same-origin frames). Phases are the page `load`
+(to 500 ms after the load event) and, per round of ten, `attributes` (class and
+style churn), `structural` (subtree replacement) and `text` (character data).
+The primary timing is CPU sampled at 100 µs whose JavaScript stack contains an
+extension frame, so native work the extension triggers (label lookup, forced
+style and layout, hit testing, DOM writes) counts, while top-level script
+compilation (no JavaScript frame yet) does not. CDP `ScriptDuration` was not
+used because it omits content-script injection. `renderer_task_median_ns` adds
+all renderer main-thread time, including the page's own parsing, style, layout
+and paint, so moving work between tasks cannot hide its cost; compare both.
+Load records also report injected script bytes. These workloads do not measure
+the background service worker, native host or desktop UI.
+
+`scripts/benchmark_extension_ui.cjs` measures the extension's own UI in
+headless Chromium against the mock native host (`extension/e2e/native_host_mock.cjs`,
+with `statusEvents` enabled as a current host has it), using synthetic accounts
+only. Run it with the same one-at-a-time care as the E2E suite:
+
+```bash
+node scripts/benchmark_extension_ui.cjs --sizes 100,1000,10000 --samples 9 --output test-results/benchmarks/ui-before
+```
+
+Each size reports popup open-to-actionable (cold worker, warm worker, reopen,
+retained view, after the idle lifetime), picker open, search filtering, arrow-key
+highlighting, the 500 ms selection guard's remaining wait, and a repeat fill.
+`*_in_page` rows are milliseconds from the page's navigation start until its list
+is actionable, without Playwright's polling; the other rows are wall time seen
+by the test. Chromium caps a native message at 1 MiB, so the 10,000-account size
+(`*_renderer_fixture`) replaces only the listing inside the page and still runs
+the production rendering code. The script refuses to finish if extension sources
+change while it runs. It has workload version 1.
 
 Ignored Rust tests in `src/vault/benchmarks.rs` hold narrower opt-in comparisons
 (search strategies, list pipelines, cursors and bulk edits). Run one by name with
@@ -844,6 +922,23 @@ cargo test --locked --release --no-default-features --lib \
 ```
 
 Compare results only from the same machine and toolchain.
+
+`mobile_latency_benchmarks` (in `src/vault/mobile_latency_tests.rs`) compares each
+Android bridge fast path with the reference path it replaced, in the same build:
+fill-request chips against the full autofill reply, list and status JNI replies,
+request parsing, passkey listing, and pre-consent validation. Sizes are matching
+logins (among 1000 others) or stored passkeys. Its "before" cases switch on a
+test-only reference route (generic parser, generic envelope, runtime always entered):
+
+```bash
+PM_BENCH_SIZES=10,100,1000 PM_BENCH_SAMPLES=15 \
+cargo test --locked --release --no-default-features --lib \
+  mobile_latency_benchmarks -- --ignored --nocapture --test-threads=1
+```
+
+Android JVM tests print `MOBILE_BENCH` lines for the fake-timed unlock-to-list,
+search-delay and passkey pre-consent flows; they assert only the ordering of the
+work, not device timings.
 
 Concurrent sync commits have a separate opt-in Go benchmark:
 
