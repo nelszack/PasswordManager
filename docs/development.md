@@ -806,6 +806,25 @@ The largest fixture deliberately exceeds the observer snapshot cache capacity;
 attribute-only updates can therefore expose cache churn rather than always giving
 cache hits. These workloads do not measure the entire browser extension or native desktop UI.
 
+`scripts/benchmark_extension_ui.cjs` measures the extension's own UI in
+headless Chromium against the mock native host (`extension/e2e/native_host_mock.cjs`,
+with `statusEvents` enabled as a current host has it), using synthetic accounts
+only. Run it with the same one-at-a-time care as the E2E suite:
+
+```bash
+node scripts/benchmark_extension_ui.cjs --sizes 100,1000,10000 --samples 9 --output test-results/benchmarks/ui-before
+```
+
+Each size reports popup open-to-actionable (cold worker, warm worker, reopen,
+retained view, after the idle lifetime), picker open, search filtering, arrow-key
+highlighting, the 500 ms selection guard's remaining wait, and a repeat fill.
+`*_in_page` rows are milliseconds from the page's navigation start until its list
+is actionable, without Playwright's polling; the other rows are wall time seen
+by the test. Chromium caps a native message at 1 MiB, so the 10,000-account size
+(`*_renderer_fixture`) replaces only the listing inside the page and still runs
+the production rendering code. The script refuses to finish if extension sources
+change while it runs. It has workload version 1.
+
 Ignored Rust tests in `src/vault/benchmarks.rs` hold narrower opt-in comparisons
 (search strategies, list pipelines, cursors and bulk edits). Run one by name with
 release optimizations; `PM_BENCH_OUTPUT` appends JSON lines, so use a fresh file:
