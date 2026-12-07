@@ -132,9 +132,23 @@ pub fn command() -> clap::Command {
 }
 
 pub fn cli_parse() -> Cli {
-    use clap::FromArgMatches;
+    use clap::{CommandFactory, FromArgMatches};
     let args: Vec<_> = std::env::args_os().collect();
-    match command()
+    // The grouped root help builds every subcommand up front. Parsing is the
+    // same either way, so only an invocation that can print help pays for it
+    // (a false positive, such as a value spelled "help", is merely slower).
+    let may_print_help = args.iter().skip(1).any(|arg| {
+        let arg = arg.to_string_lossy();
+        arg == "help"
+            || arg.starts_with("--help")
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('h'))
+    });
+    let parser = if may_print_help {
+        command()
+    } else {
+        Cli::command()
+    };
+    match parser
         .try_get_matches_from(&args)
         .and_then(|matches| Cli::from_arg_matches(&matches))
     {

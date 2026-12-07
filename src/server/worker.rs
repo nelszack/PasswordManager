@@ -147,6 +147,11 @@ impl Owner {
                     ResponsePayload::Message(message) => message.len(),
                     ResponsePayload::Authenticator(code) => code.code.len() + code.mode.len(),
                     ResponsePayload::Vault(vault) => vault.vault_file.len(),
+                    ResponsePayload::CreatedVault(vault) => {
+                        vault.vault_file.len()
+                            + vault.session_id.as_ref().map_or(0, String::len)
+                            + vault.open_error.as_ref().map_or(0, String::len)
+                    }
                     ResponsePayload::Operation(receipt) => receipt.operation_id.len(),
                     _ => return None,
                 };

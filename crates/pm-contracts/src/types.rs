@@ -98,6 +98,7 @@ impl Zeroize for ServerCommand {
                 ..
             } => tags.zeroize(),
             Self::New(key) | Self::Rekey(key) => key.zeroize(),
+            Self::CreateAndOpen { key, .. } => key.zeroize(),
             Self::Backup(request) | Self::RestoreBackup(request) => request.zeroize(),
             Self::Import(request) => request.zeroize(),
             Self::Totp(command) => command.zeroize(),
@@ -183,6 +184,12 @@ pub enum ServerCommand {
     },
     Import(ImportRequest),
     New(PasswordType),
+    /// Create durably and install the cached credentials without deriving the
+    /// key again. The reply distinguishes creation from opening the session.
+    CreateAndOpen {
+        key: PasswordType,
+        timeout: u64,
+    },
     Rekey(PasswordType),
     BrowserLogins(String),
     BrowserLogin {

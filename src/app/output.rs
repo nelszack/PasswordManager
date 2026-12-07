@@ -249,6 +249,7 @@ impl Output {
         }
     }
     pub fn exit_error(&self, error: &str, code: i32) -> ! {
+        password_manager::server::notify_startup_failure(error);
         self.print_error_code(error, code);
         std::process::exit(code);
     }
@@ -268,9 +269,9 @@ impl Output {
         command: ServerCommand,
         empty_hint: Option<&str>,
     ) -> Result<(), i32> {
-        let envelope = RequestEnvelope::new(command);
+        let envelope = zeroize::Zeroizing::new(RequestEnvelope::new(command));
         let operation_id = envelope.operation_id.clone();
-        let response = match client.request_envelope_tracked(envelope) {
+        let response = match super::request(client, &envelope, self) {
             Ok(r) => r,
             Err(e) => {
                 let uncertain = e.uncertain_operation(operation_id.as_deref()).is_some();

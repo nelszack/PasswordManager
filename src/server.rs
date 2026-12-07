@@ -47,7 +47,17 @@ mod ssh_agent;
 pub use ssh_agent::socket_path as ssh_agent_socket;
 mod approvals;
 mod passkey_approvals;
+mod startup;
 mod unlock_throttle;
+
+/// Report why a server started by [`start`] exits before it is ready,
+/// including configuration and runtime failures before the listener exists.
+/// Does nothing in processes not started that way.
+pub fn notify_startup_failure(error: &str) {
+    startup::notify(startup::Startup::Failed {
+        error: error.chars().take(2048).collect(),
+    });
+}
 
 pub use crate::protocol::{DEFAULT_PORT, server_addr};
 pub use crate::vault::VaultCredentials as ServerInfo;
@@ -204,23 +214,35 @@ impl From<StartError> for String {
 }
 
 pub fn start(port: u16) -> Result<String, StartError> {
-    if is_running(port) {
-        return Ok("Server is already running.".to_string());
+    // A running server holds the directory lock, so a free lock proves none
+    // is running without a loopback probe (Windows retries a refused connect
+    // for about two seconds). The child acquires and holds the authoritative
+    // lock itself, closing the race between this check and spawn.
+    let lock = match acquire_server_lock(&data_dir()) {
+        Ok(lock) => lock,
+        Err(_) if is_running(port) => return Ok("Server is already running.".to_string()),
+        Err(error) => return Err(error.into()),
+    };
+    // Binding answers at once whether another program listens on the port.
+    match std::net::TcpListener::bind(server_addr(port)) {
+        Ok(listener) => drop(listener),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            return Err(StartError::PortInUse(server_addr(port)));
+        }
+        Err(error) => {
+            return Err(format!("could not bind {}: {error}", server_addr(port)).into());
+        }
     }
-    if std::net::TcpStream::connect_timeout(&server_addr(port), Duration::from_millis(250)).is_ok()
-    {
-        return Err(StartError::PortInUse(server_addr(port)));
-    }
-    // Provide an actionable startup error. The child acquires and holds the
-    // authoritative lock itself, closing the race between this check and spawn.
-    drop(acquire_server_lock(&data_dir())?);
+    drop(lock);
     let executable = std::env::current_exe()
         .map_err(|error| format!("could not locate the pm executable: {error}"))?;
     let mut command = Command::new(executable);
     command
         .args(["--port", &port.to_string(), "run"])
+        .env(startup::NOTIFY_ENV, "1")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        // Carries exactly one startup record; the server then detaches it.
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(unix)]
     {
@@ -238,34 +260,45 @@ pub fn start(port: u16) -> Result<String, StartError> {
         Err(error) => return Err(format!("failed to start background process: {error}").into()),
     };
     let pid = child.id();
-    for _ in 0..20 {
-        if is_running(port) {
-            break;
+    let pipe = child.stdout.take().expect("piped server stdout");
+    // The record arrives once the authenticated listener is bound, or the
+    // pipe closes if the child exits first, so no polling interval applies.
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = send.send(startup::read(pipe));
+    });
+    let ready = match receive.recv_timeout(STARTUP_TIMEOUT) {
+        Ok(Ok(startup::Startup::Ready { pid: ready })) if ready == pid => Ok(()),
+        Ok(Ok(startup::Startup::Ready { .. })) => {
+            Err("server startup signal belongs to a different process".to_string())
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return Err(format!("server exited during startup with {status}").into());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("could not verify server startup: {error}").into());
-            }
-        }
+        Ok(Ok(startup::Startup::Failed { error })) => Err(error),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(format!(
+            "server did not become ready within {} seconds",
+            STARTUP_TIMEOUT.as_secs()
+        )),
     }
-    if !is_running(port) {
+    // The record is unauthenticated; one authenticated status exchange
+    // confirms that this server answers with the current token.
+    .and_then(|()| {
+        is_running(port)
+            .then_some(())
+            .ok_or_else(|| "server started but did not authenticate".to_string())
+    });
+    if let Err(error) = ready {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("server did not become ready within two seconds"
-            .to_string()
-            .into());
+        return Err(error.into());
     }
     std::thread::spawn(move || {
         let _ = child.wait();
     });
     Ok(format!("Server started (PID {pid})"))
 }
+
+/// Startup normally takes milliseconds; this only bounds a wedged child.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn server(
     port: u16,
@@ -322,9 +355,15 @@ pub async fn server(
             .set("The SSH agent is not available on this platform yet.".into());
     }
     let (kill_tx, mut kill_rx) = mpsc::channel::<()>(1);
-    let connection_slots = Arc::new(Semaphore::new(MAX_CLIENT_CONNECTIONS));
+    let handshakes = Arc::new(Semaphore::new(MAX_CLIENT_CONNECTIONS));
     let status_subscribers = Arc::new(Semaphore::new(MAX_STATUS_SUBSCRIBERS));
+    let budgets = Arc::new(RequestBudgets::default());
     let unlock_throttle = Arc::default();
+
+    // Clients can now connect and authenticate.
+    startup::notify(startup::Startup::Ready {
+        pid: std::process::id(),
+    });
 
     loop {
         tokio::select! {
@@ -337,6 +376,11 @@ pub async fn server(
                         continue;
                     }
                 };
+                // Waiting here would also stop this loop from seeing a stop
+                // request, so refuse a connection beyond the handshake limit.
+                let Ok(handshake) = Arc::clone(&handshakes).try_acquire_owned() else {
+                    continue;
+                };
                 let state = ConnectionState {
                     instance_lock: Some(Arc::clone(&instance_lock)),
                     kill_tx: kill_tx.clone(),
@@ -348,18 +392,15 @@ pub async fn server(
                     password_history_limit,
                     trash_retention_days,
                     status_subscribers: Arc::clone(&status_subscribers),
+                    budgets: Arc::clone(&budgets),
                     unlock_throttle: Arc::clone(&unlock_throttle),
                     ssh_approvals: Arc::clone(&ssh_approvals),
                     passkey_approvals: Arc::clone(&passkey_approvals),
                 };
-                let permit = match Arc::clone(&connection_slots).acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => break,
-                };
                 let connection_worker = worker.clone();
                 tokio::spawn(async move {
-                    let _permit = permit;
-                    handle_connection(stream, state, connection_worker).await;
+                    handle_connection_admitted(stream, state, connection_worker, Some(handshake))
+                        .await;
                 });
             }
         }
@@ -386,6 +427,43 @@ pub async fn server(
     Ok(())
 }
 
+/// Concurrent authenticated requests per class. The accept loop only bounds
+/// handshakes; a request then holds a permit from its class, so long waits for
+/// a person or the network cannot starve ordinary requests, and neither can
+/// keep a lock or stop command out. Excess requests fail at once with a busy
+/// reply instead of queueing.
+struct RequestBudgets {
+    requests: Semaphore,
+    control: Semaphore,
+    long_waits: Semaphore,
+}
+
+impl Default for RequestBudgets {
+    fn default() -> Self {
+        Self {
+            requests: Semaphore::new(MAX_CLIENT_CONNECTIONS),
+            control: Semaphore::new(8),
+            long_waits: Semaphore::new(16),
+        }
+    }
+}
+
+impl RequestBudgets {
+    fn for_command(&self, command: &ServerCommand) -> &Semaphore {
+        match command {
+            ServerCommand::Kill | ServerCommand::Lock(_) | ServerCommand::OperationStatus(_) => {
+                &self.control
+            }
+            ServerCommand::PasskeyVerification { .. }
+            | ServerCommand::Cloud(_)
+            | ServerCommand::Duo(_)
+            | ServerCommand::Totp(TotpCommand::Duo { .. })
+            | ServerCommand::Audit(_) => &self.long_waits,
+            _ => &self.requests,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ConnectionState {
     // Accepted commands retain directory ownership through blocking work and
@@ -401,6 +479,8 @@ struct ConnectionState {
     trash_retention_days: u64,
     /// Bounds long-lived status subscriptions for this server.
     status_subscribers: Arc<Semaphore>,
+    /// Bounds authenticated requests by class once their handshake finishes.
+    budgets: Arc<RequestBudgets>,
     /// Shared by every connection so repeated wrong passwords slow down.
     unlock_throttle: Arc<std::sync::Mutex<unlock_throttle::UnlockThrottle>>,
     /// SSH agent signatures waiting for a decision.
@@ -409,7 +489,17 @@ struct ConnectionState {
     passkey_approvals: Arc<passkey_approvals::PasskeyApprovals>,
 }
 
-async fn handle_connection(mut stream: TcpStream, mut state: ConnectionState, worker: VaultWorker) {
+#[cfg(test)]
+async fn handle_connection(stream: TcpStream, state: ConnectionState, worker: VaultWorker) {
+    handle_connection_admitted(stream, state, worker, None).await;
+}
+
+async fn handle_connection_admitted(
+    mut stream: TcpStream,
+    mut state: ConnectionState,
+    worker: VaultWorker,
+    handshake: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
     let instance_lock = state.instance_lock.clone();
     let Ok(Some(AuthenticatedRequest {
         request,
@@ -418,6 +508,8 @@ async fn handle_connection(mut stream: TcpStream, mut state: ConnectionState, wo
     else {
         return;
     };
+    // Authenticated work is bounded by its own budget below.
+    drop(handshake);
     if matches!(request.command, ServerCommand::StatusEvents) {
         // A subscription is long-lived and runs no command, so it must not
         // keep the data directory owned after the server stops.
@@ -428,6 +520,17 @@ async fn handle_connection(mut stream: TcpStream, mut state: ConnectionState, wo
         }
         return;
     }
+    let budgets = Arc::clone(&state.budgets);
+    let budget = budgets.for_command(&request.command);
+    let Ok(_request_permit) = budget.try_acquire() else {
+        let mut response = RpcResponse::message(
+            ResponseCode::Failure,
+            "Server is busy; try again after an active request finishes",
+        );
+        response.request_id = Some(request.request_id.clone());
+        let _ = deliver_responses(Some(response), &mut stream, &response_key).await;
+        return;
+    };
     let _instance_lock = instance_lock;
     // Bound audit-owned cold-password snapshots before the vault clones them.
     static AUDIT_REQUEST: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -592,7 +695,7 @@ async fn current_status(state: &ConnectionState, worker: &VaultWorker) -> RpcRes
     response
 }
 
-/// Concurrent status subscribers; each also holds a connection slot.
+/// Concurrent status subscribers, outside the request budgets.
 const MAX_STATUS_SUBSCRIBERS: usize = 8;
 /// An unchanged stream still sends a record this often, so clients detect a
 /// stopped server and refresh anything outside the published status.

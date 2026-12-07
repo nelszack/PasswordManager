@@ -26,6 +26,7 @@ fn test_connection_state() -> ConnectionState {
         password_history_limit: 10,
         trash_retention_days: 0,
         status_subscribers: Arc::new(Semaphore::new(MAX_STATUS_SUBSCRIBERS)),
+        budgets: Arc::default(),
         unlock_throttle: Arc::default(),
         ssh_approvals: Arc::default(),
         passkey_approvals: Arc::default(),
@@ -1977,4 +1978,50 @@ async fn selection_command_is_read_only_and_reports_only_active_ids() {
     )
     .await;
     assert_ne!(response.code, ResponseCode::Success as i32);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn create_and_open_matches_creating_then_unlocking() {
+    init_test_data_dir();
+    let state = test_connection_state();
+    let worker = test_worker(VaultSession::Locked, &state);
+    let directory = tempfile::tempdir().unwrap();
+    let key = directory.path().join("created.key").display().to_string();
+    let created = request_over_tcp(
+        &state,
+        worker.clone(),
+        RequestEnvelope::new(ServerCommand::CreateAndOpen {
+            key: PasswordType::Key(key.clone()),
+            timeout: 120,
+        }),
+    )
+    .await;
+    assert_eq!(created.code, ResponseCode::Success as i32);
+    let ResponsePayload::CreatedVault(outcome) = created.payload else {
+        panic!("expected a created vault");
+    };
+    assert_eq!(outcome.open_error, None);
+    assert!(outcome.session_id.is_some());
+    assert_eq!(outcome.session_id, worker.session_id());
+    assert_eq!(state.inactivity_timeout.load(Ordering::Acquire), 120);
+    assert!(data_dir().join(&outcome.vault_file).is_file());
+    // Reference path: the same file and key open through a separate unlock.
+    worker.lock().await;
+    let unlocked = request_over_tcp(
+        &state,
+        worker.clone(),
+        RequestEnvelope::new(ServerCommand::Unlock(crate::types::UnlockInfo {
+            key: PasswordType::Key(key),
+            timeout: 0,
+            vault_file: Some(outcome.vault_file),
+        })),
+    )
+    .await;
+    assert_eq!(
+        unlocked.code,
+        ResponseCode::Success as i32,
+        "{}",
+        unlocked.error_message()
+    );
+    assert!(worker.session_id().is_some());
 }

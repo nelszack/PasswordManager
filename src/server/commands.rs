@@ -233,6 +233,35 @@ fn handle_command(
                 Err(error) => respond_domain_error(&error, reply),
             }
         }
+        ServerCommand::CreateAndOpen { key, timeout } => {
+            if !session.is_locked()
+                && let Err(error) = lock_session(session)
+            {
+                respond_domain_error(&error, reply);
+                return;
+            }
+            let mut credentials = VaultCredentials::from(key);
+            let mut created = None;
+            match create_vault(&mut created, &mut credentials, false) {
+                Ok(vault_file) => {
+                    let opened = created
+                        .ok_or(crate::vault::VaultError::Locked)
+                        .and_then(|vault| install_unlocked(&state, session, vault, credentials));
+                    if opened.is_ok() {
+                        state.inactivity_timeout.store(timeout, Ordering::Release);
+                    }
+                    respond_ok(
+                        ResponsePayload::CreatedVault(crate::protocol::CreatedVault {
+                            vault_file,
+                            session_id: session.session_id(),
+                            open_error: opened.err().map(|error| error.to_string()),
+                        }),
+                        reply,
+                    );
+                }
+                Err(error) => respond_domain_error(&error, reply),
+            }
+        }
         ServerCommand::Delete(Target::Vault {
             mut key,
             keep_key,

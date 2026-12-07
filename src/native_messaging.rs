@@ -1046,15 +1046,39 @@ fn command_for_request(request: &mut NativeRequest) -> Result<ServerCommand, Str
 }
 
 /// The configured clipboard timeout, read without creating or rewriting the
-/// configuration file. A missing or unreadable file uses the default.
+/// configuration file. A missing or unreadable file uses the default. The
+/// long-lived host reparses only when the file's size or modification time
+/// changes, not on every copy.
 fn clipboard_timeout() -> u8 {
-    let path = crate::file::config_dir().join("config.toml");
-    std::fs::read_to_string(path)
+    clipboard_timeout_at(&crate::file::config_dir().join("config.toml"))
+}
+
+fn clipboard_timeout_at(path: &std::path::Path) -> u8 {
+    type Stamp = (std::path::PathBuf, u64, std::time::SystemTime);
+    static CACHE: std::sync::Mutex<Option<(Stamp, u8)>> = std::sync::Mutex::new(None);
+    let parse = || {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str::<crate::config::Config>(&text).ok())
+            .unwrap_or_default()
+            .clipboard
+            .timeout
+    };
+    let Some(stamp) = std::fs::metadata(path)
         .ok()
-        .and_then(|text| toml::from_str::<crate::config::Config>(&text).ok())
-        .unwrap_or_default()
-        .clipboard
-        .timeout
+        .and_then(|meta| Some((path.to_owned(), meta.len(), meta.modified().ok()?)))
+    else {
+        return parse();
+    };
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((cached, timeout)) = cache.as_ref()
+        && *cached == stamp
+    {
+        return *timeout;
+    }
+    let timeout = parse();
+    *cache = Some((stamp, timeout));
+    timeout
 }
 
 /// The page origin a browser request applies to.
