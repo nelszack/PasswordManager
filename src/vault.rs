@@ -598,6 +598,7 @@ struct MetadataUpdate<'a> {
 }
 
 pub(crate) struct AuditSnapshot {
+    cached: Option<std::sync::Arc<audit::CachedAuditReport>>,
     entries: Vec<AuditEntrySnapshot>,
 }
 

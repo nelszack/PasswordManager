@@ -759,9 +759,30 @@ still sync the file and parent before sending a mutation.
 Vault persistence streams an ordered merge of live and staged item references into
 the existing named-field document format. Search lazily caches normalized metadata;
 notes and secret custom-field values are excluded from that index. Indexes are wiped
-on invalidation or lock and never enter the encrypted document. Portable imports
-use a lightweight format probe and direct typed decoding, avoiding a generic JSON
-tree for normal portable exports while retaining duplicate-field validation.
+on invalidation or lock and never enter the encrypted document.
+
+The unlocked session keeps runtime-only read indexes beside the items
+(`ReadIndexes` in `src/vault/query.rs`): name and public-metadata search columns
+in blocks of 256 item IDs, a saved-origin index for browser and Android matching
+(exact `(scheme, host, port)` keys plus wildcard parents, so a lookup touches
+only candidate items and still re-checks each with the ordinary matcher),
+whole-vault list orders and facet counts, and audit facts (SHA-1 password
+verifiers, duplicate identities, and the last report, which expires at the next
+stale-password boundary or when the clock moves backwards). A committed
+transaction updates them by changed item ID before adopting the overlay;
+`item_mut`, data replacement, and lock drop them all. As a guard against a
+future mutation that bypasses those hooks, the indexes reset when the item count
+changes, search blocks are rebuilt whenever their ID layout differs from the
+item map, and list/audit fast paths fall back to whole-vault scans when an index
+names a missing item. Notes and secret custom fields are never indexed.
+
+Portable imports decode the document once with direct typed decoding (keeping
+duplicate-field errors), gated by a substring check so other JSON never pays for
+the attempt. Plain external login exports (generic arrays and unencrypted
+Bitwarden logins) decode into secret-owning strings without a generic JSON tree;
+any property, type, or non-null value that path does not model exactly sends the
+document to the full `Value` decoder, which stays the definition of import
+semantics and loss reporting. Differential tests compare both paths.
 
 The desktop list requests its first page (200 items with the global tag facets)
 and shows it at once, then reads the whole list in one background request that
@@ -856,7 +877,12 @@ replacement/fsync using synthetic cached session keys; initial files are created
 outside timings. The batch API applies related typed edits with one durable commit.
 `browser_matching_warm` exercises saved-site matching, `audit_cold` includes
 uncached strength evaluation, and `export_json_streamed` writes private temporary
-exports. Cold audits can make the larger benchmark sizes take substantially longer.
+exports. `search_cold_name` is a name search on a vault with no read indexes;
+`edit_first_name_search` times a committed rename followed by the first name
+search; `audit_warm` repeats an unchanged audit and `audit_one_change` audits
+after a one-item edit (strength scores stay cached in both); `list_id_page` and
+`list_name_page` fetch a 50-item middle page with facets; `import_external`
+imports an unencrypted Bitwarden-style login export. Cold audits can make the larger benchmark sizes take substantially longer.
 These cases use workload version 3; earlier baselines cannot be compared.
 
 The desktop `gui_*` cases follow the Iced runtime loop with one retained

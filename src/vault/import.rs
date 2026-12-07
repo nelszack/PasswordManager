@@ -86,37 +86,36 @@ fn import_json_with_losses(
     contents: &str,
     path: &str,
 ) -> Result<(Vec<ImportedItem>, ImportLosses), String> {
-    #[derive(Deserialize)]
-    struct FormatProbe {
-        format: Option<SecretString>,
+    // Portable exports decode directly, once, on the successful path; typed
+    // decoding keeps duplicate-field errors. The substring gate keeps this
+    // attempt off external imports, and escaped format names still reach
+    // the portable decoder through the `Value` check below.
+    if contents.contains(PORTABLE_FORMAT)
+        && let Ok(mut portable) = serde_json::from_str::<PortableExport>(contents)
+    {
+        if portable.format == PORTABLE_FORMAT {
+            return import_portable(portable, path);
+        }
+        portable.zeroize();
     }
-    // A probe skips item values without constructing a second secret-bearing
-    // tree. Keep direct typed decoding so duplicate fields retain their errors.
-    // The substring gate makes ordinary external imports take their original
-    // single-tree path; escaped format names still work through the fallback.
-    let portable = contents.contains(PORTABLE_FORMAT)
-        && serde_json::from_str::<FormatProbe>(contents)
-            .ok()
-            .and_then(|probe| probe.format)
-            .is_some_and(|format| format.expose() == PORTABLE_FORMAT);
-    if portable {
-        return import_portable(contents, path);
+    if let Some(imported) = formats::simple_json(contents, path)? {
+        return Ok(imported);
     }
     let mut root = SensitiveJson(
         serde_json::from_str(contents).map_err(|e| format!("invalid JSON in {path:?}: {e}"))?,
     );
     if root.get("format").and_then(serde_json::Value::as_str) == Some(PORTABLE_FORMAT) {
         drop(root);
-        return import_portable(contents, path);
+        let portable = serde_json::from_str(contents)
+            .map_err(|e| format!("invalid portable JSON in {path:?}: {e}"))?;
+        return import_portable(portable, path);
     }
     formats::external_json(std::mem::take(&mut root.0), path)
 }
 fn import_portable(
-    contents: &str,
+    portable: PortableExport,
     path: &str,
 ) -> Result<(Vec<ImportedItem>, ImportLosses), String> {
-    let portable: PortableExport = serde_json::from_str(contents)
-        .map_err(|e| format!("invalid portable JSON in {path:?}: {e}"))?;
     if portable.version != PORTABLE_VERSION {
         return Err(format!(
             "unsupported portable JSON version {} in {path:?}",

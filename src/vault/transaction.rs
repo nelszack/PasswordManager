@@ -89,11 +89,13 @@ impl Vault {
                         .collect(),
                 )
             });
+            self.data
+                .search_columns
+                .changed(&self.data.items, &selected, &staged.data.items);
             for id in selected {
                 self.data.items.remove(&id);
             }
             self.data.name_order.0.take();
-            self.data.search_columns.0.take();
             self.data.items.append(&mut staged.data.items);
             self.data.next_item_id = staged.data.next_item_id;
             self.data.revision = staged.data.revision;
