@@ -14,7 +14,7 @@ use crate::{
     secret::SecretString,
     types::{ServerCommand, TotpCommand},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -60,6 +60,23 @@ fn binary_reply(bytes: Payload) -> Value {
 
 fn take_outgoing() -> Option<Payload> {
     OUTGOING.with(|slot| slot.borrow_mut().take())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Benchmarks and differential tests: take the generic request parser and
+    /// always enter the runtime, as before the JNI fast paths.
+    static REFERENCE_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn reference_path() -> bool {
+    REFERENCE_PATH.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+const fn reference_path() -> bool {
+    false
 }
 
 /// One request from the app. The JSON envelope is process-local; never log it.
@@ -147,6 +164,15 @@ enum Request {
     Logins {
         origin: String,
     },
+    LoginSuggestions {
+        origin: String,
+        #[serde(default)]
+        hostname_only: bool,
+        #[serde(default)]
+        otp_only: bool,
+        limit: usize,
+        expected_session: String,
+    },
     HostnameLogins {
         origin: String,
     },
@@ -193,6 +219,10 @@ enum Request {
     BiometricMaterial,
     Passkeys {
         request: Option<Value>,
+    },
+    PasskeyValidate {
+        id: usize,
+        request: Value,
     },
     PasskeyCreate {
         request: Value,
@@ -441,6 +471,72 @@ struct Opened {
     /// The last import preview's review token (see `Vault::import_contents`),
     /// so an import must follow a preview in this session.
     import_review: Option<String>,
+    /// Stored passkey identities grouped by relying party (see
+    /// [`MobileState::passkey_identities`]). No signing keys; dropped on lock.
+    passkeys: Option<PasskeyIndex>,
+}
+
+/// Public passkey identities by RP ID, for the vault snapshot `key` names.
+/// Any vault change moves the revision; changes that arrive without a local
+/// commit (sync, deferred work, credential changes) also drop it explicitly.
+struct PasskeyIndex {
+    key: ([u8; 16], u64),
+    by_rp: std::collections::BTreeMap<String, Vec<(usize, PasskeyIdentity)>>,
+}
+
+impl Drop for PasskeyIndex {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for (mut rp, identities) in std::mem::take(&mut self.by_rp) {
+            rp.zeroize();
+            for (_, mut identity) in identities {
+                identity.credential_id.zeroize();
+                identity.rp_id.zeroize();
+                identity.user_name.zeroize();
+                identity.display_name.zeroize();
+            }
+        }
+    }
+}
+
+/// One autofill chip: the public fields of an `otp_logins`, `hostname_logins`
+/// or `logins` entry that the chip and its selection token use.
+#[derive(Serialize)]
+struct LoginChip {
+    id: usize,
+    name: String,
+    username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
+}
+
+/// A bounded prefix of the autofill choices, serialized without a JSON tree.
+#[derive(Serialize)]
+struct LoginSuggestions {
+    items: Vec<LoginChip>,
+    has_more: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum MobileReply {
+    Json(Value),
+    Suggestions(LoginSuggestions),
+}
+
+impl MobileReply {
+    fn into_json(self) -> Value {
+        match self {
+            Self::Json(value) => value,
+            Self::Suggestions(value) => serde_json::to_value(value).expect("chip serialization"),
+        }
+    }
+
+    fn wipe(&mut self) {
+        if let Self::Json(value) = self {
+            crate::secret::wipe_json(value);
+        }
+    }
 }
 
 /// A shared vault command after its vault step, waiting for deferred work.
@@ -564,7 +660,8 @@ impl MobileVault {
     /// File content travels base64url-encoded in the JSON `data` field, both
     /// ways. [`Self::call_binary`] passes it as raw bytes instead.
     pub fn call(&self, input: &str) -> Result<Value, String> {
-        let (mut value, outgoing) = self.call_inner(input, None)?;
+        let (value, outgoing) = self.call_inner(input, None)?;
+        let mut value = value.into_json();
         if let (Some(bytes), Value::Object(reply)) = (outgoing, &mut value) {
             reply.insert("data".into(), Value::String(passkey::encode(&*bytes)));
         }
@@ -587,6 +684,56 @@ impl MobileVault {
             return Err("Mobile request exceeds limit".into());
         }
         self.call_inner(input, Some(data))
+            .map(|(value, content)| (value.into_json(), content))
+    }
+
+    /// JNI text path: serialize hot replies directly, without a generic JSON tree.
+    pub fn call_json(&self, input: &str) -> Zeroizing<String> {
+        let result = self.call_inner(input, None).map(|(value, outgoing)| {
+            if let Some(bytes) = outgoing {
+                let mut value = value.into_json();
+                if let Value::Object(reply) = &mut value {
+                    reply.insert("data".into(), Value::String(passkey::encode(&*bytes)));
+                }
+                MobileReply::Json(value)
+            } else {
+                value
+            }
+        });
+        let (session, primary, generation) = self.session_report();
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            ok: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            data: Option<&'a MobileReply>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            code: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            error: Option<&'a str>,
+            session: Option<String>,
+            primary: bool,
+            generation: u64,
+        }
+        let (data, code, error) = match &result {
+            Ok(data) => (Some(data), None, None),
+            Err(error) => (None, Some(error_code(error)), Some(error.as_str())),
+        };
+        let text = Zeroizing::new(
+            serde_json::to_string(&Envelope {
+                ok: result.is_ok(),
+                data,
+                code,
+                error,
+                session,
+                primary,
+                generation,
+            })
+            .expect("mobile reply serialization"),
+        );
+        if let Ok(mut reply) = result {
+            reply.wipe();
+        }
+        text
     }
 
     /// `binary` is the raw content of a [`Self::call_binary`] request, or
@@ -595,52 +742,18 @@ impl MobileVault {
         &self,
         input: &str,
         binary: Option<Option<Payload>>,
-    ) -> Result<(Value, Option<Payload>), String> {
+    ) -> Result<(MobileReply, Option<Payload>), String> {
         if input.len() > MAX_REQUEST_BYTES {
             return Err("Mobile request exceeds limit".into());
         }
-        let mut envelope: Value =
-            serde_json::from_str(input).map_err(|_| "Invalid mobile request")?;
-        let op = envelope
-            .get("op")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let invalid = || format!("Invalid or unsupported mobile request: {op}");
-        // File content is taken out of the envelope before typed parsing,
-        // so the request owns the decoded bytes and nothing is copied twice.
-        let field = envelope.as_object_mut().and_then(|o| o.remove("data"));
-        let payload = match (binary, field) {
-            (Some(bytes), None) => bytes,
-            (None, None) => None,
-            (None, Some(Value::String(text))) => {
-                let text = Zeroizing::new(text);
-                Some(Zeroizing::new(
-                    passkey::decode(&text).map_err(|_| invalid())?,
-                ))
-            }
-            (_, Some(mut other)) => {
-                crate::secret::wipe_json(&mut other);
-                crate::secret::wipe_json(&mut envelope);
-                return Err(invalid());
-            }
-        };
-        // Deserialization errors can echo rejected values; report only the operation.
-        let request = Request::deserialize(&envelope).map_err(|_| invalid());
-        crate::secret::wipe_json(&mut envelope);
-        let mut request = request?;
-        match (request.payload_mut(), payload) {
-            (Some(slot), Some(bytes)) => *slot = bytes,
-            (None, None) => {}
-            _ => return Err(invalid()),
-        }
+        let request = parse_request(input, binary)?;
         let ticket = Ticket::new(self.cancellation);
         if matches!(request, Request::Lock) {
             if let Some(flag) = self.cancellation {
                 flag.clear();
             }
             self.lock();
-            return Ok((json!({}), None));
+            return Ok((MobileReply::Json(json!({})), None));
         }
         if ticket.cancelled() {
             self.lock();
@@ -668,7 +781,7 @@ impl MobileVault {
         let outgoing = take_outgoing();
         if ticket.cancelled() {
             if let Ok(Ok(mut value)) = result {
-                crate::secret::wipe_json(&mut value);
+                value.wipe();
             }
             drop(outgoing);
             // A session another request opened after the app's `lock` is not ours to end.
@@ -690,8 +803,22 @@ impl MobileVault {
 
     /// Routes network requests to handlers that release the vault between
     /// steps; everything else runs once under the vault mutex.
-    fn dispatch(&self, request: Request, ticket: &Ticket) -> Result<Value, String> {
-        match request {
+    fn dispatch(&self, request: Request, ticket: &Ticket) -> Result<MobileReply, String> {
+        if let Request::LoginSuggestions {
+            origin,
+            hostname_only,
+            otp_only,
+            limit,
+            expected_session,
+        } = request
+        {
+            let mut state = self.state();
+            state.open()?;
+            return state
+                .login_suggestions(&origin, hostname_only, otp_only, limit, &expected_session)
+                .map(MobileReply::Suggestions);
+        }
+        let result = match request {
             Request::Vault {
                 command,
                 expected_revision,
@@ -726,7 +853,8 @@ impl MobileVault {
                 self.state().dispatch(request)
             }
             request => self.state().dispatch(request),
-        }
+        };
+        result.map(MobileReply::Json)
     }
 
     fn cloud_request(&self, request: Request, ticket: &Ticket) -> Result<Value, String> {
@@ -772,7 +900,10 @@ impl MobileVault {
                         engine::NOT_BOUND => NOT_BOUND_HINT.to_owned(),
                         _ => error,
                     })?;
-                Ok(json!({ "synced": true, "message": message }))
+                // The vault revision afterwards, so a list opened before the sync
+                // reloads only when the sync actually changed the vault.
+                let revision = self.state().session.vault().map(Vault::vault_revision);
+                Ok(json!({ "synced": true, "message": message, "revision": revision }))
             }
             Request::SyncStatus => self.sync_status(ticket, None, false),
             Request::SyncCheck { server, token } => {
@@ -854,11 +985,15 @@ impl MobileVault {
             confirmed,
             selected,
         )?;
-        let host = self.host(ticket, None);
-        block_on(
-            ticket,
-            operations::finish_deferred(deferred, &host, session, &mut reply),
-        )?;
+        // Most commands (lists, reads, local edits) defer nothing: they need
+        // neither the runtime nor its construction on first use.
+        if !matches!(deferred, Deferred::None) || reference_path() {
+            let host = self.host(ticket, None);
+            block_on(
+                ticket,
+                operations::finish_deferred(deferred, &host, session, &mut reply),
+            )?;
+        }
         let mut value = response_value(reply, existing_update)?;
         if let (Some(ids), Some(page)) = (selected, value.as_object_mut()) {
             page.insert("selected".into(), json!(ids));
@@ -903,6 +1038,93 @@ impl MobileVault {
             "binding": status.binding,
         }))
     }
+}
+
+/// Requests on the app's hot paths (status, list/search pages, autofill and
+/// passkey lookups) carry no secrets or file content, so they deserialize
+/// straight from the text. Anything else, and any text the typed parse
+/// refuses, takes [`parse_payload_request`], so every reply and error stays
+/// exactly as before.
+fn parse_request(input: &str, binary: Option<Option<Payload>>) -> Result<Request, String> {
+    #[derive(Deserialize)]
+    struct Command<'a> {
+        #[serde(borrow)]
+        operation: Option<&'a str>,
+    }
+    #[derive(Deserialize)]
+    struct Kind<'a> {
+        #[serde(borrow)]
+        op: Option<&'a str>,
+        #[serde(borrow)]
+        command: Option<Command<'a>>,
+        /// Any `data` key, even null: the typed parse would ignore it on
+        /// operations without fields, where the general parser refuses it.
+        #[serde(default, deserialize_with = "present")]
+        data: bool,
+    }
+    fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(value).map(|_| true)
+    }
+    let direct = binary.as_ref().is_none_or(Option::is_none)
+        && !reference_path()
+        && serde_json::from_str::<Kind<'_>>(input).is_ok_and(|kind| {
+            !kind.data
+                && match kind.op {
+                    Some(
+                        "status" | "touch" | "logins" | "hostname_logins" | "otp_logins"
+                        | "login_suggestions" | "passkeys" | "passkey_validate",
+                    ) => true,
+                    Some("vault") => kind
+                        .command
+                        .and_then(|command| command.operation)
+                        .is_some_and(|operation| matches!(operation, "list" | "refresh_list")),
+                    _ => false,
+                }
+        });
+    if direct && let Ok(request) = serde_json::from_str::<Request>(input) {
+        return Ok(request);
+    }
+    parse_payload_request(input, binary)
+}
+
+/// The general parser: takes file content out of the envelope, then wipes
+/// the generic JSON tree that held any secrets.
+fn parse_payload_request(input: &str, binary: Option<Option<Payload>>) -> Result<Request, String> {
+    let mut envelope: Value = serde_json::from_str(input).map_err(|_| "Invalid mobile request")?;
+    let op = envelope
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let invalid = || format!("Invalid or unsupported mobile request: {op}");
+    // File content is taken out of the envelope before typed parsing,
+    // so the request owns the decoded bytes and nothing is copied twice.
+    let field = envelope.as_object_mut().and_then(|o| o.remove("data"));
+    let payload = match (binary, field) {
+        (Some(bytes), None) => bytes,
+        (None, None) => None,
+        (None, Some(Value::String(text))) => {
+            let text = Zeroizing::new(text);
+            Some(Zeroizing::new(
+                passkey::decode(&text).map_err(|_| invalid())?,
+            ))
+        }
+        (_, Some(mut other)) => {
+            crate::secret::wipe_json(&mut other);
+            crate::secret::wipe_json(&mut envelope);
+            return Err(invalid());
+        }
+    };
+    // Deserialization errors can echo rejected values; report only the operation.
+    let request = Request::deserialize(&envelope).map_err(|_| invalid());
+    crate::secret::wipe_json(&mut envelope);
+    let mut request = request?;
+    match (request.payload_mut(), payload) {
+        (Some(slot), Some(bytes)) => *slot = bytes,
+        (None, None) => {}
+        _ => return Err(invalid()),
+    }
+    Ok(request)
 }
 
 const MISROUTED: &str = "Mobile request was routed incorrectly";
@@ -975,6 +1197,7 @@ impl MobileState {
         &mut self,
         action: impl FnOnce(&mut Vault, &mut VaultCredentials) -> Result<T, VaultError>,
     ) -> Result<T, String> {
+        self.forget_derived();
         self.session
             .with_unlocked(action)
             .map_err(|error| match error {
@@ -985,6 +1208,13 @@ impl MobileState {
 
     fn session_id(&self) -> Option<String> {
         self.session.session_id()
+    }
+
+    /// Drops indexes derived from the vault before it may change.
+    fn forget_derived(&mut self) {
+        if let Some(opened) = self.opened.as_mut() {
+            opened.passkeys = None;
+        }
     }
 
     fn path(&self, name: &str) -> Result<PathBuf, String> {
@@ -1024,6 +1254,7 @@ impl MobileState {
             touched: Instant::now(),
             primary,
             import_review: None,
+            passkeys: None,
         });
         Ok(())
     }
@@ -1084,6 +1315,7 @@ impl MobileState {
             | Request::TypedChoices { .. }
             | Request::TypedValues { .. }) => self.autofill_request(request),
             request @ (Request::Passkeys { .. }
+            | Request::PasskeyValidate { .. }
             | Request::PasskeyCreate { .. }
             | Request::PasskeyGet { .. }) => self.passkey_request(request),
             request => self.file_request(request),
@@ -1235,7 +1467,7 @@ impl MobileState {
         match request {
             Request::Passkeys { request } => {
                 let passkeys: Vec<_> = self
-                    .passkey_identities()?
+                    .passkey_identities(request.as_ref().and_then(|q| q["rpId"].as_str()))?
                     .iter()
                     .filter(|(_, p)| request.as_ref().is_none_or(|q| p.matches(q)))
                     .map(|(id, p)| {
@@ -1250,13 +1482,21 @@ impl MobileState {
                     .collect();
                 Ok(json!(passkeys))
             }
+            // The chosen credential alone, before consent; no vault-wide scan.
+            Request::PasskeyValidate { id, request } => {
+                let identity = self.vault()?.passkey_identity(id)?;
+                if !identity.matches(&request) {
+                    return Err("Selected passkey does not match the request".into());
+                }
+                Ok(json!({ "id": id }))
+            }
             Request::PasskeyCreate {
                 request,
                 origin,
                 client_hash,
             } => {
                 let existing: Vec<_> = self
-                    .passkey_identities()?
+                    .passkey_identities(request["rp"]["id"].as_str())?
                     .into_iter()
                     .map(|(_, p)| p)
                     .collect();
@@ -1488,6 +1728,58 @@ impl MobileState {
             .collect()
     }
 
+    fn login_suggestions(
+        &self,
+        origin: &str,
+        hostname_only: bool,
+        otp_only: bool,
+        limit: usize,
+        expected_session: &str,
+    ) -> Result<LoginSuggestions, String> {
+        if !(1..=20).contains(&limit) {
+            return Err("Suggestion limit must be between 1 and 20".into());
+        }
+        let session = self.session_id().ok_or(LOCKED)?;
+        if session != expected_session {
+            return Err(operations::SESSION_CHANGED.into());
+        }
+        let vault = self.vault()?;
+        let mut items = Vec::with_capacity(limit + 1);
+        // The same sources, in the same order, as `otp_logins`, `hostname_logins`
+        // and `logins`; only the first `limit + 1` are kept.
+        if hostname_only || otp_only {
+            // TODO(perf): switch to bounded browser match iterator.
+            for (item, saved_origin) in vault
+                .mobile_browser_choices(origin, hostname_only, otp_only)
+                .into_iter()
+                .take(limit + 1)
+            {
+                items.push(LoginChip {
+                    id: item.id,
+                    name: item.name,
+                    username: item.username,
+                    origin: Some(saved_origin),
+                });
+            }
+        } else {
+            for id in self.login_ids(origin) {
+                let Some(item) = vault.item(id) else { continue };
+                items.push(LoginChip {
+                    id,
+                    name: item.entry.name.clone(),
+                    username: item.entry.username.clone(),
+                    origin: None,
+                });
+                if items.len() > limit {
+                    break;
+                }
+            }
+        }
+        let has_more = items.len() > limit;
+        items.truncate(limit);
+        Ok(LoginSuggestions { items, has_more })
+    }
+
     /// Whether one item is a login matching `origin`, without scanning the vault.
     fn login_matches_id(&self, id: usize, origin: &str) -> bool {
         self.session.vault().is_some_and(|vault| {
@@ -1616,13 +1908,47 @@ impl MobileState {
 
     /// Public identities of stored passkeys. Private keys are neither parsed
     /// nor copied, and a damaged record is skipped instead of hiding the rest.
-    fn passkey_identities(&self) -> Result<Vec<(usize, PasskeyIdentity)>, String> {
-        let (result, skipped) = self.vault()?.passkey_identities();
-        if skipped > 0 {
-            // A count only: never log a record, identity, or key.
-            eprintln!("pm-mobile: skipped {skipped} invalid stored passkey record(s)");
+    /// With `rp`, only that relying party's, from an index built once per
+    /// vault revision in this unlock session.
+    fn passkey_identities(
+        &mut self,
+        rp: Option<&str>,
+    ) -> Result<Vec<(usize, PasskeyIdentity)>, String> {
+        let key = {
+            let vault = self.vault()?;
+            (vault.vault_id(), vault.vault_revision())
+        };
+        if self
+            .opened()
+            .and_then(|o| o.passkeys.as_ref())
+            .is_none_or(|index| index.key != key)
+        {
+            let (identities, skipped) = self.vault()?.passkey_identities();
+            if skipped > 0 {
+                // A count only: never log a record, identity, or key.
+                eprintln!("pm-mobile: skipped {skipped} invalid stored passkey record(s)");
+            }
+            let mut by_rp = std::collections::BTreeMap::<_, Vec<_>>::new();
+            for (id, identity) in identities {
+                by_rp
+                    .entry(identity.rp_id.clone())
+                    .or_default()
+                    .push((id, identity));
+            }
+            self.opened_mut().ok_or(LOCKED)?.passkeys = Some(PasskeyIndex { key, by_rp });
         }
-        Ok(result)
+        let index = self
+            .opened()
+            .and_then(|o| o.passkeys.as_ref())
+            .ok_or(LOCKED)?;
+        Ok(match rp {
+            Some(rp) => index.by_rp.get(rp).cloned().unwrap_or_default(),
+            None => {
+                let mut all: Vec<_> = index.by_rp.values().flatten().cloned().collect();
+                all.sort_by_key(|(id, _)| *id);
+                all
+            }
+        })
     }
 
     /// One stored passkey with its signing key, fully validated before use.
@@ -1750,6 +2076,8 @@ impl VaultHost for MobileHost<'_> {
             if session.is_none() || owner.session_id() != session {
                 return Err(crate::server::SESSION_CHANGED.to_owned());
             }
+            // Sync may install remote items without a local revision step.
+            owner.forget_derived();
             Ok(owner.session.with_unlocked(apply))
         })();
         async move { result }
@@ -1991,6 +2319,10 @@ pub(super) mod test_support {
 #[cfg(test)]
 #[path = "mobile_sync_tests.rs"]
 mod sync_tests;
+
+#[cfg(test)]
+#[path = "mobile_latency_tests.rs"]
+mod latency_tests;
 
 #[cfg(test)]
 mod tests {

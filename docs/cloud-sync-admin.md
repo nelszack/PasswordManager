@@ -229,6 +229,29 @@ current version. Device records live under `devices/`. Only one server process
 can own a storage directory. Administrators can recover retained snapshots from
 the filesystem; there is no network history/restore API yet.
 
+Current servers store each snapshot as a v2 record: a 20-byte header (`PMS2`
+and a SHA-256 digest of the version and length, which detects torn or
+truncated records) followed by the unchanged client ciphertext, and
+`head.json` is a symbolic link to the current record. A commit is acknowledged
+only after the record and the directory holding the link are flushed to disk.
+Vaults written by older servers (a JSON `head.json`) keep working and convert on
+their next upload. To recover a retained v2 snapshot by hand, drop the header:
+`tail -c +21 VERSION.vault > recovered.vault`.
+
+Older server
+binaries refuse v2 vaults (they never misread them). Before downgrading, stop
+the service and convert the storage with the current binary:
+
+```bash
+systemctl --user stop pm-sync.service
+~/.local/bin/pm-sync --data ~/.local/share/pm-sync --rollback-storage
+```
+
+Rollback rewrites current and retained v2 records in place as legacy files,
+keeping their version identifiers, so clients notice no change. It is safe to
+rerun after an interruption; the current binary still serves a partially
+converted directory.
+
 Clients store nonsecret checkpoints next to each local vault as `.sync.json`,
 containing its server origin, expected identity, remote version, ciphertext hash,
 and enable state. An interrupted upload acknowledgement is reconciled by checking

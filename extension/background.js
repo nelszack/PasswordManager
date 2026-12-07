@@ -95,6 +95,9 @@ const popup = PasswordManagerBackgroundPopup.create({
     crypto,
     setTimeout,
     rememberFilled: pickers.rememberFilled,
+    currentStatus: () => status.current(),
+    knownStatus: () => status.known(),
+    pendingOperations: native.unresolved,
 });
 const manifest = chrome.runtime.getManifest();
 const status = PasswordManagerBackgroundStatus.create({
@@ -107,6 +110,8 @@ const status = PasswordManagerBackgroundStatus.create({
     setInterval,
     clearInterval,
     closeIdle: native.closeIdle,
+    setTimeout,
+    clearTimeout,
     pendingOperations: native.unresolved,
     invalidate: invalidateAll,
     cleanupExpired: () => {

@@ -128,6 +128,7 @@ open class MainActivity : ManagementActivity() {
         val restoreChrome: () -> Unit,
         val focusSearch: () -> Unit,
         val refresh: (String) -> Unit,
+        val status: (String) -> Unit,
         val dispose: () -> Unit,
     )
 
@@ -433,22 +434,29 @@ open class MainActivity : ManagementActivity() {
 
     private fun syncAndOpen() {
         rootNavigation("Vault", true)
-        page("Opening vault")
-        label(
-            "Checking for encrypted changes. Your local vault will stay available if the server is unreachable."
-        )
-        task({
-            if (settings.getString("server", "").isNullOrBlank()) ""
-            else
-                runCatching {
-                        val result = Vault.json("sync", *syncArgs(), "if_enabled" to true)
-                        if (result.optBoolean("disabled")) "" else "Synchronized"
-                    }
-                    .getOrElse { "Using the vault on this device; sync will retry. ${friendlyError(it)}" }
-        }) { message ->
-            items(message = message)
+        val syncing = !settings.getString("server", "").isNullOrBlank()
+        items(filters.query, if (syncing) "Syncing in the background…" else "", onLoaded = {
             offerRecoveryCleanup()
-        }
+            val ticket = Ticket(acrossVisits = true)
+            val screen = listScreen
+            val revision = screen?.model?.revision
+            LocalFirstOpen<Any>(
+                current = { ticket.deliverable() && listScreen === screen },
+                sync = { done -> Vault.queueSync { outcome -> ui.post { done(outcome) } } },
+                completed = { outcome ->
+                    val result = outcome.getOrNull() as? JSONObject
+                    val message =
+                        outcome.exceptionOrNull()?.let {
+                            "Using the vault on this device; sync will retry. ${friendlyError(it)}"
+                        } ?: if (result?.optBoolean("disabled") == true) "" else "Synchronized"
+                    // Refresh only a downloaded revision, using the existing selection/cursor
+                    // validation. An editor opened during sync retains its original revision.
+                    if (result != null && result.optLong("revision", revision ?: 0) != revision)
+                        screen?.refresh?.invoke(message)
+                    else screen?.status?.invoke(message)
+                },
+            ).localReady()
+        })
     }
 
     /** Copy actions for a list row, so a value can be copied without opening the item. */
@@ -610,11 +618,20 @@ open class MainActivity : ManagementActivity() {
         }
     }
 
-    private fun items(query: String = filters.query, message: String = "") {
-        task({ MobileItemProfiles.load() }) { profiles -> items(query, message, profiles) }
+    /**
+     * Shows the vault list. Its JVM signature `items(String, String)` is also the entry point the
+     * list instrumentation tests and the debug redesign fixture open the list with.
+     */
+    private fun items(query: String = filters.query, message: String = "") =
+        items(query, message, onLoaded = null)
+
+    /** Like [items]; [onLoaded] runs once the first page is on screen. */
+    private fun items(query: String, message: String, onLoaded: (() -> Unit)?) {
+        task({ MobileItemProfiles.load() }) { profiles -> items(query, message, profiles, onLoaded) }
     }
 
-    private fun items(query: String, message: String, profiles: Map<String, JSONObject>) {
+    private fun items(query: String, message: String, profiles: Map<String, JSONObject>, onLoaded: (() -> Unit)? = null) {
+        var firstPage = onLoaded
         pendingAddKind?.let { kind ->
             pendingAddKind = null
             typedEditor(null, JSONObject().put("kind", kind))
@@ -641,6 +658,7 @@ open class MainActivity : ManagementActivity() {
             mountVirtual(cached.recycler)
             cached.focusSearch()
             cached.refresh(message)
+            firstPage?.invoke()
             return
         }
         cached?.dispose?.invoke()
@@ -863,8 +881,7 @@ open class MainActivity : ManagementActivity() {
                 rowAdapter,
                 footer,
             )
-        var vaultSize: Int? = null
-        var lastNativeMillis: Long? = null
+        val searchTiming = SearchTiming()
         lateinit var screen: ListScreen
         fun active() = listScreen === screen && recycler.parent != null
         lateinit var load: (Int) -> Unit
@@ -927,7 +944,6 @@ open class MainActivity : ManagementActivity() {
             val facetsChanged = model.facets !== shownFacets
             if (facetsChanged) {
                 model.facets?.let { facets ->
-                    vaultSize = facets.getInt("total")
                     drawTags(facets.getJSONArray("tags"))
                 }
                 shownFacets = model.facets
@@ -1083,7 +1099,7 @@ open class MainActivity : ManagementActivity() {
                         return@task
                     }
                     val (result, elapsed) = measured.getOrThrow()
-                    if (offset == 0) lastNativeMillis = elapsed
+                    if (offset == 0) searchTiming.completed(elapsed)
                     if (!model.page(result, offset)) {
                         load(model.rows.size)
                         return@task
@@ -1099,6 +1115,10 @@ open class MainActivity : ManagementActivity() {
                         updateChosen()
                     }
                     draw {
+                        if (offset == 0) {
+                            firstPage?.invoke()
+                            firstPage = null
+                        }
                         val position = savedPosition
                         if (
                             loader.isCurrent(token) &&
@@ -1170,6 +1190,10 @@ open class MainActivity : ManagementActivity() {
                             }
                         }
                     }
+                },
+                { info ->
+                    status.text = info
+                    status.visibility = if (info.isBlank()) android.view.View.GONE else android.view.View.VISIBLE
                 },
                 {
                     cancelRestore()
@@ -1258,10 +1282,9 @@ open class MainActivity : ManagementActivity() {
                     filters.query = s?.toString().orEmpty()
                     pendingSearch?.let(pageScope::cancel)
                     val delay =
-                        SearchTiming.delayMillis(
+                        searchTiming.typed(
                             s?.toString().orEmpty(),
-                            vaultSize,
-                            lastNativeMillis,
+                            android.os.SystemClock.elapsedRealtime(),
                         )
                     pendingSearch =
                         Runnable { if (active()) load(ROW_PAGE_SIZE) }

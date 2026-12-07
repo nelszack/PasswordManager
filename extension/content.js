@@ -1,11 +1,8 @@
 "use strict";
 const detection = require("./content_detection.js");
 const PasswordManagerFormSubmission = require("./form_submission.js");
-const bridgeModule = require("./content_bridge.js");
 const credentialsModule = require("./content_credentials.js");
 const autofillModule = require("./content_autofill.js");
-const controlsModule = require("./content_controls.js");
-const generatorModule = require("./content_generator.js");
 const observerModule = require("./content_observer.js");
 const duoModule = require("./content_duo.js");
 
@@ -45,7 +42,6 @@ module.exports.create = function create({
   const handledEvents = new WeakSet();
   let disposed = false;
   let pendingAdvance = null;
-  const bridge = bridgeModule.create({ onInvalidated: () => dispose() });
   const credentials = credentialsModule.create({
     roots: () => rootControllers.keys(),
   });
@@ -58,12 +54,11 @@ module.exports.create = function create({
     credentialsFromScope,
     resolveUsername,
   } = credentials;
-  const { openCredentialPrompt } = bridge;
   const credentialAttempt =
     PasswordManagerFormSubmission.createCredentialAttempt((captured) => {
       if (captured.username)
         rememberUsernameAcrossNavigation(captured.username);
-      return openCredentialPrompt(
+      return fieldKit().bridge.openCredentialPrompt(
         resolveUsername(captured.username),
         captured.password,
       );
@@ -72,9 +67,37 @@ module.exports.create = function create({
     return disposed ? Promise.resolve() : credentialAttempt.run(captured);
   }
   let credentialUserIntent = false;
-  const autofill = autofillModule.create({ bridge });
-  const controls = controlsModule.create({ bridge, credentials, autofill });
-  const generator = generatorModule.create({ controls, bridge, credentials });
+  const autofill = autofillModule.create();
+  // Picker controls, the generator and the extension-page bridge load when a
+  // frame first shows a control or opens a prompt. Most frames (ads, widgets,
+  // pages without fields) never do, so they skip that module evaluation.
+  let kit = null;
+  function fieldKit() {
+    if (!kit) {
+      const bridge = require("./content_bridge.js").create({ onInvalidated: () => dispose() });
+      const controls = require("./content_controls.js").create({ bridge, credentials, autofill });
+      const generator = require("./content_generator.js").create({ controls, bridge, credentials });
+      kit = { bridge, controls, generator };
+      // A late caller after disposal gets inert controls, never live listeners.
+      if (disposed) {
+        generator.dispose();
+        controls.dispose();
+        bridge.dispose();
+      }
+    }
+    return kit;
+  }
+  // Removing a control that was never created needs no module load.
+  const controls = {
+    createSecureTotpButton: (input) => fieldKit().controls.createSecureTotpButton(input),
+    createSecureTypedButton: (input, kind) => fieldKit().controls.createSecureTypedButton(input, kind),
+    createSecureCredentialButton: (input) => fieldKit().controls.createSecureCredentialButton(input),
+    removeSecurePickerButton: (input) => kit?.controls.removeSecurePickerButton(input),
+  };
+  const generator = {
+    createGeneratorButton: (input) => fieldKit().generator.createGeneratorButton(input),
+    removeGeneratorButton: (input) => kit?.generator.removeGeneratorButton(input),
+  };
   // Created before the observer, which dispatches page mutations to it.
   let observer = null;
   let duo = null;
@@ -91,8 +114,8 @@ module.exports.create = function create({
     onMutations(mutations) {
       if (!alive()) return;
       duo.mutated();
-      if (mutations.some((mutation) => mutation.type !== "characterData"))
-        controls.layoutChanged();
+      const layout = mutations.filter((mutation) => mutation.type !== "characterData");
+      if (layout.length) kit?.controls.layoutChanged(layout.map((mutation) => mutation.target));
     },
   });
 
@@ -106,7 +129,7 @@ module.exports.create = function create({
   function shortcutListener(message, sender) {
     if (message?.action !== "pmShortcutFill" || sender?.id !== chrome.runtime.id) return;
     if (!alive() || !document.hasFocus()) return;
-    withVisibilityCache(() => controls.activateShortcut(deepActiveElement()));
+    withVisibilityCache(() => fieldKit().controls.activateShortcut(deepActiveElement()));
   }
   chrome.runtime.onMessage.addListener(shortcutListener);
 
@@ -122,8 +145,8 @@ module.exports.create = function create({
     if (embedded !== (message.embedded === true)) return;
     if (embedded && message.origin !== window.location.origin) return;
     const filled = withVisibilityCache(() =>
-      controls.fillFromPopup(deepActiveElement(), () =>
-        bridge.claimPopupFill(message.token),
+      fieldKit().controls.fillFromPopup(deepActiveElement(), () =>
+        fieldKit().bridge.claimPopupFill(message.token),
       ),
     );
     // An embedded frame without a form, or one that lost the claim to another
@@ -429,9 +452,9 @@ module.exports.create = function create({
     pendingAdvance = null;
     credentialAttempt.dispose();
     observer?.dispose();
-    generator.dispose();
-    controls.dispose();
-    bridge.dispose();
+    kit?.generator.dispose();
+    kit?.controls.dispose();
+    kit?.bridge.dispose();
     duo?.dispose();
     credentials.dispose();
     chrome.runtime.onMessage.removeListener(shortcutListener);

@@ -2,6 +2,7 @@ package dev.nelszack.passwordmanager
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.CancellationSignal
 import android.os.SystemClock
 import androidx.credentials.provider.CallingAppInfo
 import java.net.URI
@@ -164,7 +165,14 @@ object CallerIdentity {
 
     // Must run off the main thread. Delegated origins are checked by CallingAppInfo;
     // native applications prove their RP association through HTTPS asset links.
-    fun passkeyOrigin(context: Context, info: CallingAppInfo, rpId: String): String {
+    // [cancellation] (from an activity that is going away) also aborts the asset-links fetch.
+    fun passkeyOrigin(
+        context: Context,
+        info: CallingAppInfo,
+        rpId: String,
+        cancellation: CancellationSignal? = null,
+    ): String {
+        cancellation?.throwIfCanceled()
         info.getOrigin(allowlist(context))?.let {
             return websiteOrigin(it)
         }
@@ -173,7 +181,7 @@ object CallerIdentity {
         }
         val certs = fingerprints(context, info.packageName)
         check(certs.size == 1) { "Multiple-signature apps require explicit support" }
-        association(rpId, info.packageName, hex(certs.single()))?.let { error(it) }
+        association(rpId, info.packageName, hex(certs.single()), cancellation)?.let { error(it) }
         return "android:apk-key-hash:${DeviceKeys.encode(certs.single())}"
     }
 
@@ -181,7 +189,13 @@ object CallerIdentity {
      * Why [packageName] signed with [hash] may not use [rpId]'s passkeys, or null if it may. A
      * verdict is reused for an hour, a refusal for a few minutes; network failures are not cached.
      */
-    private fun association(rpId: String, packageName: String, hash: String): String? {
+    private fun association(
+        rpId: String,
+        packageName: String,
+        hash: String,
+        cancellation: CancellationSignal?,
+    ): String? {
+        cancellation?.throwIfCanceled()
         val key = "$rpId\n$packageName\n$hash"
         val now = SystemClock.elapsedRealtime()
         synchronized(associations) {
@@ -191,7 +205,9 @@ object CallerIdentity {
                     return it.error
                 }
         }
-        val error = fetchAssociation(rpId, packageName, hash)
+        val error = fetchAssociation(rpId, packageName, hash, cancellation)
+        // A verdict reached after cancellation may come from a disconnected read; never cache it.
+        cancellation?.throwIfCanceled()
         synchronized(associations) {
             associations[key] =
                 Association(error, now + if (error == null) ASSOCIATED_MS else REFUSED_MS)
@@ -199,10 +215,17 @@ object CallerIdentity {
         return error
     }
 
-    private fun fetchAssociation(rpId: String, packageName: String, hash: String): String? {
+    private fun fetchAssociation(
+        rpId: String,
+        packageName: String,
+        hash: String,
+        cancellation: CancellationSignal?,
+    ): String? {
         val connection =
             URL("https://$rpId/.well-known/assetlinks.json").openConnection() as HttpsURLConnection
+        cancellation?.setOnCancelListener { connection.disconnect() }
         try {
+            cancellation?.throwIfCanceled()
             connection.instanceFollowRedirects = false
             connection.connectTimeout = 10000
             connection.readTimeout = 10000
@@ -228,6 +251,7 @@ object CallerIdentity {
                 }
             return if (authorized) null else "This app is not authorized for the requested website"
         } finally {
+            cancellation?.setOnCancelListener(null)
             connection.disconnect()
         }
     }

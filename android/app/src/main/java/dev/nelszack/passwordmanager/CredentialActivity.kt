@@ -9,12 +9,56 @@ import androidx.credentials.exceptions.domerrors.InvalidStateError
 import androidx.credentials.exceptions.domerrors.NotSupportedError
 import androidx.credentials.exceptions.publickeycredential.CreatePublicKeyCredentialDomException
 import androidx.credentials.provider.PendingIntentHandler
-import org.json.JSONArray
 import org.json.JSONObject
 
 @RequiresApi(34)
 class CredentialActivity : VaultActivity() {
     private var handlingCredential = false
+    /**
+     * The caller's origin for a passkey request, verified (Digital Asset Links for apps) while the
+     * user unlocks. Consent screens join it, so nothing is shown or signed before it succeeds;
+     * leaving the activity cancels it.
+     */
+    private var association: Overlapped<String>? = null
+
+    private fun startAssociation() {
+        val rpAndCaller =
+            when (intent.getStringExtra("mode")) {
+                "create" ->
+                    PendingIntentHandler.retrieveProviderCreateCredentialRequest(intent)?.let { provider ->
+                        (provider.callingRequest as? CreatePublicKeyCredentialRequest)?.let {
+                            JSONObject(it.requestJson).getJSONObject("rp").getString("id") to
+                                provider.callingAppInfo
+                        }
+                    }
+                "get" ->
+                    PendingIntentHandler.retrieveProviderGetCredentialRequest(intent)?.let { provider ->
+                        provider.credentialOptions
+                            .filterIsInstance<GetPublicKeyCredentialOption>()
+                            .firstOrNull()
+                            ?.let { JSONObject(it.requestJson).getString("rpId") to provider.callingAppInfo }
+                    }
+                else -> null
+            } ?: return
+        val (rp, caller) = rpAndCaller
+        val context = applicationContext
+        val cancellation = android.os.CancellationSignal()
+        association =
+            Overlapped(
+                Vault.lookups,
+                { CallerIdentity.passkeyOrigin(context, caller, rp, cancellation) },
+                cancellation::cancel,
+            )
+    }
+
+    private fun verifiedOrigin(): String =
+        checkNotNull(association) { "Missing caller verification" }.await()
+
+    override fun onDestroy() {
+        association?.cancel()
+        association = null
+        super.onDestroy()
+    }
 
     private fun clientHash(origin: String, hash: ByteArray?): String? {
         if (!origin.startsWith("https://")) return null
@@ -27,6 +71,8 @@ class CredentialActivity : VaultActivity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         setResult(RESULT_CANCELED)
+        // A malformed request fails later, in the provider's own error path after authentication.
+        runCatching { startAssociation() }
         unlock({ guarded { handle() } }, fresh = true)
     }
 
@@ -82,7 +128,7 @@ class CredentialActivity : VaultActivity() {
             is CreatePublicKeyCredentialRequest -> {
                 val options = JSONObject(request.requestJson)
                 val rp = options.getJSONObject("rp").getString("id")
-                lookupTask({ CallerIdentity.passkeyOrigin(this, provider.callingAppInfo, rp) }) {
+                lookupTask({ verifiedOrigin() }) {
                     origin ->
                     page("Create passkey")
                     label(
@@ -157,11 +203,8 @@ class CredentialActivity : VaultActivity() {
             val options = JSONObject(publicKey.requestJson)
             val rp = options.getString("rpId")
             lookupTask({
-                val origin = CallerIdentity.passkeyOrigin(this, provider.callingAppInfo, rp)
-                val keys = Vault.request("passkeys", "request" to options) as JSONArray
-                check((0 until keys.length()).any { keys.getJSONObject(it).getLong("id") == id }) {
-                    "Selected passkey does not match the request"
-                }
+                val origin = verifiedOrigin()
+                Vault.request("passkey_validate", "id" to id, "request" to options)
                 origin
             }) { origin ->
                 page("Sign in with passkey")

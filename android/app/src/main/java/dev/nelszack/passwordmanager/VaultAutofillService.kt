@@ -378,7 +378,19 @@ class VaultAutofillService : AutofillService() {
                     Vault.autofillAllows(scope) &&
                         Vault.json("status").getBoolean("unlocked")
                 val builder = FillResponse.Builder()
-                val entries = if (reusable && form.ids.isNotEmpty()) AutofillSuggestions.entries(form) else null
+                val capacity =
+                    if (android.os.Build.VERSION.SDK_INT >= 30)
+                        request.inlineSuggestionsRequest?.maxSuggestionCount?.coerceIn(1, 20) ?: 20
+                    else 20
+                val session = Vault.session
+                // Only as many accounts as there are chips; a session change refuses the read.
+                val chips =
+                    if (reusable && session != null && form.ids.isNotEmpty())
+                        runCatching { AutofillSuggestions.chips(form, capacity, session) }.getOrNull()
+                    else null
+                // A lock/re-unlock or grant revocation during the native read drops all metadata.
+                val valid = session != null && session == Vault.session && Vault.autofillAllows(scope)
+                val entries = if (valid) chips?.getJSONArray("items") else null
                 var suggestions = 0
                 if (form.ids.isEmpty()) {
                     // A password-only signup can still request Android's save prompt.
@@ -400,12 +412,7 @@ class VaultAutofillService : AutofillService() {
                     )
                     suggestions = 1
                 } else {
-                    val capacity =
-                        if (android.os.Build.VERSION.SDK_INT >= 30)
-                            request.inlineSuggestionsRequest?.maxSuggestionCount?.coerceIn(1, 20)
-                                ?: 20
-                        else 20
-                    val more = entries.length() > capacity
+                    val more = chips?.getBoolean("has_more") == true
                     val count = if (more) capacity - 1 else entries.length()
                     for (i in 0 until count) {
                         val entry = entries.getJSONObject(i)

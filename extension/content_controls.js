@@ -14,12 +14,17 @@ module.exports.create = function create({ bridge, credentials, autofill }) {
     const lifecycle = new AbortController();
     // Reposition secure picker and generator buttons as the page layout changes.
     const positionedControls = new Set();
+    const controlsByInput = new Map();
+    const activeControls = new Set();
+    let intersectionObserver = null;
     let listenersStarted = false;
     let disposed = false;
     let repositionScheduled = false;
     // Scrolling moves controls with their fields; only layout changes can move a
     // site's own icon over a field, so only they repeat the overlay hit test.
     let layoutPending = false;
+    // Page nodes changed since the last frame; null when any overlay may have.
+    let layoutTargets = new Set();
     let controlResizeObserver = null;
 
     function registerPositionedControl(input, button, position, onRemove = () => {}) {
@@ -29,37 +34,52 @@ module.exports.create = function create({ bridge, credentials, autofill }) {
             position,
             remove() {
                 positionedControls.delete(record);
+                activeControls.delete(record);
                 button.remove();
-                if (![...positionedControls].some(control => control.input === input)) {
+                const siblings = controlsByInput.get(input);
+                siblings.delete(record);
+                if (!siblings.size) {
+                    controlsByInput.delete(input);
                     controlResizeObserver?.unobserve(input);
+                    intersectionObserver?.unobserve(input);
                 }
                 onRemove();
             },
         };
         positionedControls.add(record);
+        let siblings = controlsByInput.get(input);
+        if (!siblings) controlsByInput.set(input, siblings = new Set());
+        siblings.add(record);
         startListeners();
-        controlResizeObserver?.observe(input);
+        if (intersectionObserver) {
+            // A second control (password generator) shares the input's state.
+            if ([...siblings].some(sibling => activeControls.has(sibling))) activeControls.add(record);
+            if (siblings.size === 1) intersectionObserver.observe(input);
+        } else activeControls.add(record);
+        if (siblings.size === 1) controlResizeObserver.observe(input);
         schedulePosition();
         return record.remove;
     }
 
-    function reposition(layout) {
+    function reposition(layout, targets) {
         if (disposed || !positionedControls.size) return;
+        if (layout && !targets) layoutTargets = null;
+        else if (layout && layoutTargets) for (const target of targets) layoutTargets.add(target);
         layoutPending ||= layout;
         if (repositionScheduled) return;
         repositionScheduled = true;
         requestAnimationFrame(() => {
             repositionScheduled = false;
-            const full = layoutPending;
+            const full = layoutPending && (layoutTargets ? overlayStaleness(layoutTargets) : true);
             layoutPending = false;
+            layoutTargets = new Set();
             if (disposed) return;
             const writes = [];
+            for (const control of positionedControls) {
+                if (!control.input.isConnected) control.remove();
+            }
             withVisibilityCache(() => {
-                for (const control of positionedControls) {
-                    if (!control.input.isConnected) {
-                        control.remove();
-                        continue;
-                    }
+                for (const control of activeControls) {
                     if (control.position.measure) writes.push(control.position.measure(full));
                     else writes.push(control.position);
                 }
@@ -72,6 +92,39 @@ module.exports.create = function create({ bridge, credentials, autofill }) {
         });
     }
     const schedulePosition = () => reposition(true);
+    // Site icons sit beside their field. After page mutations, repeat a field's
+    // hit test only when it moved or resized (checked by the position), when one
+    // of its ancestors changed, or when something changed in its surroundings.
+    // Up to three levels up, not past the field's form and never the whole body.
+    function surroundings(input) {
+        let near = input;
+        for (let level = 0; level < 3 && !(near instanceof HTMLFormElement); level++) {
+            const parent = near.parentElement;
+            if (!parent || parent === document.body || parent === document.documentElement) break;
+            near = parent;
+        }
+        return near;
+    }
+    function overlayStaleness(targets) {
+        let touched = null;
+        return input => {
+            for (let node = input; node; node = node.parentNode || node.host) if (targets.has(node)) return true;
+            if (!touched) {
+                const near = new Set();
+                for (const control of activeControls) near.add(surroundings(control.input));
+                touched = new Set();
+                for (const target of targets) {
+                    for (let node = target; node; node = node.parentNode) {
+                        if (near.has(node)) {
+                            touched.add(node);
+                            break;
+                        }
+                    }
+                }
+            }
+            return touched.has(surroundings(input));
+        };
+    }
 
     // Page mutations reach controls through the content observer, which watches
     // the document and every registered open shadow root.
@@ -82,7 +135,21 @@ module.exports.create = function create({ bridge, credentials, autofill }) {
         window.addEventListener("scroll", () => reposition(false), { capture: true, signal: lifecycle.signal });
         window.addEventListener("resize", schedulePosition, { signal: lifecycle.signal });
         controlResizeObserver = new ResizeObserver(schedulePosition);
-        for (const control of positionedControls) controlResizeObserver.observe(control.input);
+        if (typeof IntersectionObserver === "function") {
+            intersectionObserver = new IntersectionObserver(entries => {
+                if (disposed) return;
+                for (const entry of entries) {
+                    for (const control of controlsByInput.get(entry.target) || []) {
+                        if (entry.isIntersecting) activeControls.add(control);
+                        else {
+                            activeControls.delete(control);
+                            setImportantStyles(control.button, { display: "none" });
+                        }
+                    }
+                }
+                schedulePosition();
+            }, { rootMargin: "200px" });
+        }
     }
 
     const securePickerControls = new WeakMap();
@@ -222,6 +289,7 @@ module.exports.create = function create({ bridge, credentials, autofill }) {
         disposed = true;
         lifecycle.abort();
         controlResizeObserver?.disconnect();
+        intersectionObserver?.disconnect();
         for (const control of positionedControls) control.remove();
     }
 
@@ -234,7 +302,8 @@ module.exports.create = function create({ bridge, credentials, autofill }) {
         fillFromPopup,
         registerPositionedControl,
         schedulePosition,
-        layoutChanged: schedulePosition,
+        // Mutation targets let unrelated page changes skip the overlay hit test.
+        layoutChanged: targets => reposition(true, targets),
         accountUsername,
         dispose,
     };
@@ -369,7 +438,10 @@ function containingOrigin(host) {
 // the caller should measure once more.
 function positionedButton(input, host, offset) {
     let shift = null;
+    let tested = null;
     let origin = { x: 0, y: 0 };
+    // `layout` is true, false (scrolling), or a predicate saying whether page
+    // changes may have put something over this field.
     const measure = (layout = true) => {
         const rect = isElementVisible(input) ? input.getBoundingClientRect() : null;
         let values = { display: "none" };
@@ -378,7 +450,12 @@ function positionedButton(input, host, offset) {
         if (rect?.width && rect?.height) {
             const top = rect.top + rect.height / 2 - CONTROL_SIZE / 2;
             const left = rect.right - offset;
-            if (layout || shift === null) shift = overlayShift(input, left, top);
+            const moved = !tested || tested.left !== rect.left || tested.top !== rect.top ||
+                tested.width !== rect.width || tested.height !== rect.height;
+            if (shift === null || layout === true || (layout && (moved || layout(input)))) {
+                shift = overlayShift(input, left, top);
+                tested = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+            }
             const shifted = Math.max(rect.left ?? -Infinity, left - (shift ?? 0));
             values = { display: "block", left: shifted - origin.x + "px", top: top - origin.y + "px" };
         }

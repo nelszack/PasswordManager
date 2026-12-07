@@ -30,7 +30,7 @@ for (const [key, minimum, maximum] of [["samples", 3, 100], ["sampleMs", 1, 1000
 if (!["all", "core", "desktop", "browser"].includes(options.suite) || !["release", "dev"].includes(options.profile)) throw new Error("Invalid suite or profile");
 const suites = options.suite === "all" ? ["core", "desktop", "browser"] : [options.suite];
 const previous = options.baseline ? JSON.parse(fs.readFileSync(path.resolve(root, options.baseline), "utf8")) : null;
-if (previous && (previous.schema_version !== 1 || previous.workload_version !== 2 || previous.manifest?.status !== "passed")) throw new Error("Incompatible or incomplete baseline report");
+if (previous && (previous.schema_version !== 1 || previous.workload_version !== 3 || previous.manifest?.status !== "passed")) throw new Error("Incompatible or incomplete baseline report");
 if (previous && previous.manifest.options.profile !== options.profile) throw new Error("Cannot compare Rust build profiles");
 const output = path.resolve(root, options.output || `test-results/benchmarks/${new Date().toISOString().replace(/[:.]/g, "-")}`);
 fs.mkdirSync(output, { recursive: true });
@@ -48,7 +48,7 @@ function sourceFingerprint() {
     return fingerprint.digest("hex");
 }
 const manifest = {
-    schema_version: 1, workload_version: 2, status: "running", started_at: new Date().toISOString(),
+    schema_version: 1, workload_version: 3, status: "running", started_at: new Date().toISOString(),
     options: { ...options, sizes }, suites,
     machine: { platform: process.platform, release: os.release(), arch: process.arch, cpu: os.cpus()[0]?.model, logical_cpus: os.cpus().length },
     runtime: { node: process.version, rustc: suites.some(s => s !== "browser") ? version("rustc", ["--version"]) : null },
@@ -57,6 +57,13 @@ const manifest = {
 const writeManifest = () => fs.writeFileSync(path.join(output, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
 writeManifest();
 console.log(`Benchmark report: ${output}`);
+function browserCaseNames() {
+    const { MICRO_SHADOW_ROOTS, EXTENSION_KINDS, EXTENSION_PHASES } = require("./benchmark_browser.cjs");
+    return [
+        ...MICRO_SHADOW_ROOTS.flatMap(roots => ["dom_initial", "dom_attributes", "dom_structural", "controls_position"].map(name => `${name}_shadow_${roots}`)),
+        ...EXTENSION_KINDS.flatMap(kind => EXTENSION_PHASES.map(phase => `extension_${phase}_${kind}`)),
+    ];
+}
 const records = [];
 try {
     for (const suite of suites) {
@@ -82,7 +89,7 @@ try {
             desktop: ["directory_forced_scan", "directory_cached", "gui_first_list", "gui_full_list",
                 ...["search", "editor", "scroll", "selection", "heartbeat"].flatMap(event => [480, 1440].flatMap(width =>
                     ["input", "update", "view", "layout", "draw", "rasterize", "response"].map(phase => `gui_${event}_${width}_${phase}`)))],
-            browser: ["dom_initial", "dom_attributes", "dom_structural", "controls_position"]
+            browser: browserCaseNames()
         }[suite];
         if (measured.length !== sizes.length * expectedNames.length) throw new Error(`Incomplete ${suite} results`);
         for (const size of sizes) for (const name of expectedNames) {
@@ -93,7 +100,7 @@ try {
         manifest.completed_suites = [...(manifest.completed_suites || []), suite]; writeManifest();
         console.log(`${suite}: ${measured.length} measurements saved`);
     }
-    const summary = { schema_version: 1, workload_version: 2, manifest, records };
+    const summary = { schema_version: 1, workload_version: 3, manifest, records };
     if (options.baseline) {
         const comparisons = records.map(record => {
             const base = previous.records.find(r => r.suite === record.suite && r.name === record.name && r.size === record.size);

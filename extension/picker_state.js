@@ -34,23 +34,57 @@ var PasswordManagerPickerState = (() => {
         if (/native|connect|host|not running|worker/i.test(message)) return "disconnected";
         return "other";
     }
+    // Lowercase search keys, computed once per listing instead of per keystroke.
+    // `key` is the item's position in the listing: stable across searches.
+    function prepare(items = []) {
+        return (Array.isArray(items) ? items : []).map((item, key) => ({
+            item,
+            key,
+            name: itemLabel(item).toLowerCase(),
+            username: String(item?.username || "").toLowerCase(),
+        }));
+    }
     // Filter by query, then rank: name prefix, name substring, username match.
-    function rank(items = [], query = "") {
+    // Three buckets filled in listing order keep the ranking stable without sorting.
+    function rankPrepared(entries = [], query = "") {
         const needle = query.trim().toLowerCase();
-        if (!needle) return items.slice();
-        const score = item => {
-            const name = itemLabel(item).toLowerCase();
-            const username = String(item.username || "").toLowerCase();
-            if (name.startsWith(needle)) return 0;
-            if (name.includes(needle)) return 1;
-            if (username.includes(needle)) return 2;
-            return -1;
+        if (!needle) return entries.slice();
+        const prefix = [];
+        const inName = [];
+        const inUsername = [];
+        for (const entry of entries) {
+            const at = entry.name.indexOf(needle);
+            if (at === 0) prefix.push(entry);
+            else if (at > 0) inName.push(entry);
+            else if (entry.username.includes(needle)) inUsername.push(entry);
+        }
+        return prefix.concat(inName, inUsername);
+    }
+    function rank(items = [], query = "") {
+        return rankPrepared(prepare(items), query).map(entry => entry.item);
+    }
+    // Virtual list geometry. offsets[i] is row i's top; offsets[count] is one
+    // gap past the last row's bottom, so the list is offsets[count] - gap + pad tall.
+    function layout(count, heightOf, gap, pad) {
+        const offsets = new Float64Array(count + 1);
+        offsets[0] = pad;
+        for (let index = 0; index < count; index++) offsets[index + 1] = offsets[index] + heightOf(index) + gap;
+        return offsets;
+    }
+    // The rows [start, end) that intersect the pixel band [from, to).
+    function windowRange(offsets, count, from, to) {
+        const firstAtOrAfter = (value, low) => {
+            let high = count;
+            while (low < high) {
+                const middle = (low + high) >> 1;
+                if (offsets[middle] < value) low = middle + 1;
+                else high = middle;
+            }
+            return low;
         };
-        return items
-            .map((item, index) => ({ item, index, score: score(item) }))
-            .filter(entry => entry.score >= 0)
-            .sort((a, b) => a.score - b.score || a.index - b.index)
-            .map(entry => entry.item);
+        // A row starting before `from` still shows while its bottom is below it.
+        const start = Math.max(0, firstAtOrAfter(from, 0) - 1);
+        return { start, end: Math.max(start, firstAtOrAfter(to, start)) };
     }
     // Arrow-key movement that wraps; -1 means nothing is highlighted.
     function move(index, count, key) {
@@ -62,7 +96,7 @@ var PasswordManagerPickerState = (() => {
         return index;
     }
     return {
-        failure, title, itemLabel, initial, status, rank, move };
+        failure, title, itemLabel, initial, status, prepare, rankPrepared, rank, move, layout, windowRange };
 })();
 
 module.exports = PasswordManagerPickerState;

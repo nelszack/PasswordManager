@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { installDom } = require("./test_dom.cjs");
 
 // Runs the real content modules against the fake DOM with controllable time.
-async function contentEnvironment(t) {
+async function contentEnvironment(t, { withForm = true } = {}) {
   const clock = { now: 1_000_000, timers: [] };
   t.mock.method(Date, "now", () => clock.now);
   const messages = [];
@@ -84,7 +84,7 @@ async function contentEnvironment(t) {
   const submit = document.createElement("button");
   submit.textContent = "Sign in";
   form.append(username, password, toggle, next, submit);
-  document.body.appendChild(form);
+  if (withForm) document.body.appendChild(form);
   const outside = document.createElement("button");
   outside.textContent = "Continue";
   document.body.appendChild(outside);
@@ -584,4 +584,19 @@ test("a top frame without a login form says so for the embedded-frame fallback",
   const answer = await env.ask({ action: "pmPopupFill", token: "t" });
   assert.equal(answer.noForm, true);
   assert.match(answer.error, /No sign-in form/);
+});
+
+test("frames without fields defer picker controls and their result channel", async (t) => {
+  const bare = await contentEnvironment(t, { withForm: false });
+  const bareListeners = bare.chrome.runtime._listeners.size;
+  bare.controller.dispose();
+  assert.equal(bare.chrome.runtime._listeners.size, 0, "disposal removes every listener");
+  const env = await contentEnvironment(t);
+  assert.equal(
+    env.chrome.runtime._listeners.size,
+    bareListeners + 1,
+    "showing a control adds the picker result listener",
+  );
+  env.controller.dispose();
+  assert.equal(env.chrome.runtime._listeners.size, 0);
 });
