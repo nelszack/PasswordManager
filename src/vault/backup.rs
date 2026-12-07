@@ -20,12 +20,9 @@ impl Vault {
             validate_new_password(p).map_err(|e| VaultError::Validation(e.into()))?;
         }
         let destination = Path::new(&path);
-        if let VaultStore::File {
-            directory,
-            filename,
-        } = &self.store
+        if let Some(active) = self.store.path()
             && destination.exists()
-            && fs::canonicalize(destination).ok() == fs::canonicalize(directory.join(filename)).ok()
+            && fs::canonicalize(destination).ok() == fs::canonicalize(active).ok()
         {
             return Err(VaultError::InvalidInput(
                 "backup cannot overwrite the active vault".into(),

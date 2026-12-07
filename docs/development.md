@@ -646,6 +646,15 @@ change. Secret fields wipe on drop, including validation and early-return paths.
 Memory-only mutation tests use an explicit memory store; missing credentials
 cannot silently turn a persistent write into a memory-only success.
 
+A vault migrated with `Vault::migrate_storage` (`VaultStore::Log`) instead
+commits each transaction as one authenticated, chained log frame and an atomic
+manifest replacement, compacting into a fresh checkpoint every 256 frames, on
+rekey, or on full replacement; see [storage-log.md](storage-log.md) for the
+format, crash/commit rules, threat model and which hosts support it. Unmigrated
+vaults keep the single-file writer, which refuses to overwrite a migrated
+manifest. Cloud sync sees a materialized portable snapshot (`sync_path`), so the
+engine and wire format are unchanged.
+
 The daemon's bounded worker owns `VaultSession::Locked` or a complete unlocked
 vault with cached encryption material. Wire `PasswordType` carries only a password
 or key path; local `VaultCredentials` explicitly represents locked, supplied, or
@@ -940,6 +949,17 @@ PM_BENCH_OUTPUT=test-results/simd-search.jsonl \
 cargo test --locked --release --no-default-features --lib \
   simd_search_benchmarks -- --ignored --nocapture --test-threads=1
 ```
+
+`storage_benchmarks` (`src/vault/persistence/log_benchmarks.rs`, suite
+`storage`) runs the single-file writer (`legacy_*`) and transaction storage
+(`log_*`) on the core fixture in one run: durable single and two-item
+mutations, the same mutation in an attachment-heavy vault (20 × 1 MiB), and
+post-KDF unlock (cached session key, so no Argon2) for both. Transaction-only
+cases measure unlock with a maximal 255-frame log, explicit compaction, a full
+257-commit cycle including its compaction (divide by 257 for the amortized
+cost), and snapshot materialization for sync. Fixture files and migration are
+created outside timings. Run it like the command above with
+`storage_benchmarks` as the filter.
 
 Compare results only from the same machine and toolchain.
 

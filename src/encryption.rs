@@ -18,6 +18,15 @@ const MAX_KEY_FILE_BYTES: u64 = 1024 * 1024;
 const NONCE_LEN: usize = 24;
 const VAULT_MAGIC: &[u8; 8] = b"PMVAULT\0";
 const VAULT_VERSION: u8 = 1;
+/// Encrypted file version of a transaction-storage manifest (docs/storage-log.md).
+/// Older binaries accept only [`VAULT_VERSION`], so they refuse a migrated layout
+/// before any document decode.
+const STORAGE_MANIFEST_VERSION: u8 = 2;
+const STORAGE_MANIFEST_KEY: &str = "password-manager 2026-12 storage manifest v1";
+/// Shown by clients that only understand single-file vaults.
+pub(crate) const TRANSACTION_STORAGE_UNSUPPORTED: &str = "this vault was migrated to \
+transaction storage, which this client does not support; open it with the desktop app or \
+CLI, or restore an encrypted backup";
 const KDF_KEYFILE: u8 = 0;
 const KDF_ARGON2ID: u8 = 1;
 const HEADER_LEN: usize = 8 + 1 + 1 + 4 + 4 + 4 + SALT_LEN + NONCE_LEN;
@@ -421,7 +430,69 @@ pub(crate) fn framed_payload_len(framed: &SecretBuffer) -> usize {
 /// Encrypt a [`framed_plaintext`] buffer in place, then fill in its header.
 pub(crate) fn try_encrypt_framed(
     key_pass: &mut VaultCredentials,
+    framed: SecretBuffer,
+) -> Result<Vec<u8>, String> {
+    encrypt_framed_version(key_pass, framed, VAULT_VERSION)
+}
+
+/// Turn supplied credentials into cached session credentials (running the KDF
+/// with a fresh salt, exactly as a save would). Cached credentials are unchanged.
+pub(crate) fn ensure_session(key_pass: &mut VaultCredentials) -> Result<(), String> {
+    if !key_pass.cached() {
+        encrypt_framed_version(key_pass, framed_plaintext(0), VAULT_VERSION)?;
+    }
+    Ok(())
+}
+
+/// Whether two credentials are the same cached key with the same KDF header.
+pub(crate) fn same_session(left: &VaultCredentials, right: &VaultCredentials) -> bool {
+    match (left, right) {
+        (
+            VaultCredentials::Session {
+                encryption_key: a,
+                salt: sa,
+                kdf: ka,
+                memory_kib: ma,
+                iterations: ia,
+                parallelism: pa,
+            },
+            VaultCredentials::Session {
+                encryption_key: b,
+                salt: sb,
+                kdf: kb,
+                memory_kib: mb,
+                iterations: ib,
+                parallelism: pb,
+            },
+        ) => {
+            bool::from(subtle::ConstantTimeEq::ct_eq(&a[..], &b[..]))
+                && (sa, ka, ma, ia, pa) == (sb, kb, mb, ib, pb)
+        }
+        _ => false,
+    }
+}
+
+/// Encrypt a transaction-storage manifest. It reuses the vault header (so the
+/// same password or key file opens it) with its own file version, authenticated
+/// as associated data, and a domain-separated key.
+pub(crate) fn encrypt_storage_manifest(
+    key_pass: &mut VaultCredentials,
+    bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut framed = framed_plaintext(bytes.len());
+    framed.extend_from_slice(bytes);
+    encrypt_framed_version(key_pass, framed, STORAGE_MANIFEST_VERSION)
+}
+
+/// Whether `bytes` start like a transaction-storage manifest (not authenticated).
+pub(crate) fn is_storage_manifest(bytes: &[u8]) -> bool {
+    bytes.starts_with(VAULT_MAGIC) && bytes.get(8) == Some(&STORAGE_MANIFEST_VERSION)
+}
+
+fn encrypt_framed_version(
+    key_pass: &mut VaultCredentials,
     mut framed: SecretBuffer,
+    version: u8,
 ) -> Result<Vec<u8>, String> {
     if framed.len() < HEADER_LEN {
         return Err("encryption failure".to_string());
@@ -469,12 +540,12 @@ pub(crate) fn try_encrypt_framed(
         key
     };
     let mut session_key = Zeroizing::new(enc_key);
-    let cipher = XChaCha20Poly1305::new((&enc_key).into());
+    let cipher = XChaCha20Poly1305::new((&*file_key(&enc_key, version)).into());
     enc_key.zeroize();
     let nonce = XNonce::generate();
     let mut header = [0u8; HEADER_LEN];
     header[..8].copy_from_slice(VAULT_MAGIC);
-    header[8] = VAULT_VERSION;
+    header[8] = version;
     header[9] = kdf;
     header[10..14].copy_from_slice(&parameters.memory_kib.to_be_bytes());
     header[14..18].copy_from_slice(&parameters.iterations.to_be_bytes());
@@ -522,7 +593,7 @@ impl<'a> VaultHeader<'a> {
         if encrypted.len() < HEADER_LEN + 16 || !encrypted.starts_with(VAULT_MAGIC) {
             return Err("invalid or truncated encrypted vault header");
         }
-        if encrypted[8] != VAULT_VERSION {
+        if !matches!(encrypted[8], VAULT_VERSION | STORAGE_MANIFEST_VERSION) {
             return Err("unsupported encrypted vault version");
         }
         let (header, ciphertext) = encrypted.split_at(HEADER_LEN);
@@ -586,16 +657,51 @@ impl<'a> VaultHeader<'a> {
     }
 }
 
-/// Inspect untrusted format metadata without running the password KDF.
+/// Inspect untrusted format metadata without running the password KDF. Only
+/// single-file snapshots pass: a transaction-storage manifest is never a
+/// portable, uploadable, or transferable vault.
 pub fn validate_vault_header(encrypted: &[u8]) -> Result<(), &'static str> {
+    if is_storage_manifest(encrypted) {
+        return Err(TRANSACTION_STORAGE_UNSUPPORTED);
+    }
     VaultHeader::parse(encrypted).map(|_| ())
+}
+
+/// The key that encrypts a file of `version`; manifests never share the
+/// snapshot key.
+fn file_key(encryption_key: &[u8; 32], version: u8) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(if version == STORAGE_MANIFEST_VERSION {
+        blake3::derive_key(STORAGE_MANIFEST_KEY, encryption_key)
+    } else {
+        *encryption_key
+    })
 }
 
 pub fn decrypt_file(
     key_pass: &mut VaultCredentials,
     encrypted: &[u8],
 ) -> Option<Zeroizing<Vec<u8>>> {
+    decrypt_version(key_pass, encrypted, VAULT_VERSION)
+}
+
+/// Decrypt a transaction-storage manifest, deriving and caching the session
+/// exactly like [`decrypt_file`].
+pub(crate) fn decrypt_storage_manifest(
+    key_pass: &mut VaultCredentials,
+    encrypted: &[u8],
+) -> Option<Zeroizing<Vec<u8>>> {
+    decrypt_version(key_pass, encrypted, STORAGE_MANIFEST_VERSION)
+}
+
+fn decrypt_version(
+    key_pass: &mut VaultCredentials,
+    encrypted: &[u8],
+    version: u8,
+) -> Option<Zeroizing<Vec<u8>>> {
     let header = VaultHeader::parse(encrypted).ok()?;
+    if header.header[8] != version {
+        return None;
+    }
     let cached_key = header.matches(key_pass);
     let mut enc_key = if let Some(key) = cached_key.as_ref() {
         **key
@@ -620,7 +726,7 @@ pub fn decrypt_file(
         key
     };
     let session_key = Zeroizing::new(enc_key);
-    let cipher = XChaCha20Poly1305::new((&enc_key).into());
+    let cipher = XChaCha20Poly1305::new((&*file_key(&enc_key, version)).into());
     enc_key.zeroize();
     let plaintext = Zeroizing::new(
         cipher
@@ -637,6 +743,96 @@ pub fn decrypt_file(
         *key_pass = header.session(*session_key);
     }
     Some(plaintext)
+}
+
+/// A transaction-storage subkey for `purpose`, bound to the vault identity and
+/// key epoch. Fixed, versioned BLAKE3 contexts keep every purpose, the manifest
+/// key, and the portable snapshot key independent of each other.
+pub(crate) fn storage_key(
+    credentials: &VaultCredentials,
+    purpose: &'static str,
+    vault_id: &[u8; 16],
+    epoch: &[u8; 16],
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    let VaultCredentials::Session { encryption_key, .. } = credentials else {
+        return Err("transaction storage requires an unlocked session".into());
+    };
+    let mut material = Zeroizing::new([0u8; 64]);
+    material[..32].copy_from_slice(encryption_key);
+    material[32..48].copy_from_slice(vault_id);
+    material[48..].copy_from_slice(epoch);
+    Ok(Zeroizing::new(blake3::derive_key(purpose, &*material)))
+}
+
+/// One independently authenticated storage object: a fresh random 192-bit
+/// nonce, ciphertext, and tag. `aad` carries the object's complete identity.
+pub(crate) fn seal_storage(
+    key: &[u8; 32],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
+    let nonce = XNonce::generate();
+    let mut sealed = Vec::with_capacity(NONCE_LEN + plaintext.len() + 16);
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(plaintext);
+    // Capacity is reserved for the tag, so the plaintext is never reallocated.
+    match XChaCha20Poly1305::new(key.into()).encrypt_inout_detached(
+        &nonce,
+        aad,
+        (&mut sealed[NONCE_LEN..]).into(),
+    ) {
+        Ok(tag) => {
+            sealed.extend_from_slice(&tag);
+            Ok(sealed)
+        }
+        Err(_) => {
+            sealed.zeroize();
+            Err("storage encryption failed".into())
+        }
+    }
+}
+
+/// Authenticate and decrypt a [`seal_storage`] object.
+pub(crate) fn open_storage(
+    key: &[u8; 32],
+    aad: &[u8],
+    sealed: &[u8],
+) -> Option<Zeroizing<Vec<u8>>> {
+    if sealed.len() < NONCE_LEN + 16 {
+        return None;
+    }
+    let nonce = XNonce::try_from(&sealed[..NONCE_LEN]).ok()?;
+    XChaCha20Poly1305::new(key.into())
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: &sealed[NONCE_LEN..],
+                aad,
+            },
+        )
+        .ok()
+        .map(Zeroizing::new)
+}
+
+/// [`open_storage`] without a second buffer: authenticates `sealed`, then
+/// decrypts its body in place and returns the plaintext slice. The caller owns
+/// (and wipes) the buffer; on failure it is left unchanged.
+pub(crate) fn open_storage_in_place<'a>(
+    key: &[u8; 32],
+    aad: &[u8],
+    sealed: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    if sealed.len() < NONCE_LEN + 16 {
+        return None;
+    }
+    let (nonce, rest) = sealed.split_at_mut(NONCE_LEN);
+    let (body, tag) = rest.split_at_mut(rest.len() - 16);
+    let nonce = XNonce::try_from(&nonce[..]).ok()?;
+    let tag = chacha20poly1305::Tag::try_from(&tag[..]).ok()?;
+    XChaCha20Poly1305::new(key.into())
+        .decrypt_inout_detached(&nonce, aad, body.into(), &tag)
+        .ok()?;
+    Some(&sealed[NONCE_LEN..sealed.len() - 16])
 }
 
 #[cfg(test)]
