@@ -28,6 +28,20 @@ internal object AutofillSuggestions {
         }
             as JSONArray
 
+    /**
+     * The first [limit] of [entries] (names, usernames, saved origins only) and whether more
+     * exist, read in [session]. The secure sheet still loads and revalidates the full list.
+     */
+    fun chips(form: LoginForm, limit: Int, session: String): JSONObject =
+        Vault.json(
+            "login_suggestions",
+            "origin" to form.origin,
+            "hostname_only" to form.hostnameOnly,
+            "otp_only" to form.codeOnly,
+            "limit" to limit,
+            "expected_session" to session,
+        )
+
     fun origin(form: LoginForm, entry: JSONObject): String {
         if (!form.hostnameOnly) return form.origin
         val origin = CallerIdentity.websiteOrigin(entry.getString("origin"))
