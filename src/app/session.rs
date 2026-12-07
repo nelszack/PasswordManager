@@ -22,9 +22,8 @@ impl<'a> SessionClient<'a> {
         let mut envelope = RequestEnvelope::new(command);
         envelope.expected_session = self.session_id.clone();
         let operation_id = envelope.operation_id.clone();
-        let response = self
-            .client
-            .request_envelope_tracked(envelope)
+        let envelope = zeroize::Zeroizing::new(envelope);
+        let response = super::send(self.client, &envelope)
             .map_err(|error| error.describe(operation_id.as_deref()))?;
         if response.code != 0 {
             return Err(response.error_message());

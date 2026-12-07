@@ -145,7 +145,7 @@ pub fn decrypt_record_stream(
     Ok(plaintext)
 }
 
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 /// Failure text for commands that need an unlocked vault. Clients may append
 /// their own next step (the CLI names `pm unlock`).
 pub const VAULT_LOCKED: &str = "The vault is locked. Unlock it, then try again.";
@@ -369,6 +369,16 @@ pub struct VaultReference {
     pub vault_file: String,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreatedVault {
+    pub vault_file: String,
+    pub session_id: Option<String>,
+    /// Creation succeeded durably, but installing the session failed. The
+    /// caller must preserve the file and report this rather than create again.
+    pub open_error: Option<String>,
+}
+
 /// Responses carry records; terminal and browser formatting live in adapters.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -378,6 +388,7 @@ pub enum ResponsePayload {
     Status(ServerStatus),
     Authenticator(AuthenticatorResponse),
     Vault(VaultReference),
+    CreatedVault(CreatedVault),
     ItemPage(crate::vault::ItemPage),
     ListRefresh(Option<crate::vault::ListRefresh>),
     Selection(crate::vault::ItemSelection),
@@ -408,6 +419,9 @@ impl ResponsePayload {
                 serde_json::to_value(value).expect("code is serializable")
             }
             Self::Vault(value) => serde_json::to_value(value).expect("vault reference serializes"),
+            Self::CreatedVault(value) => {
+                serde_json::to_value(value).expect("created vault serializes")
+            }
             Self::Selection(value) => {
                 serde_json::to_value(value).expect("selection is serializable")
             }

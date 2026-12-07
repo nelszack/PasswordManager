@@ -1970,7 +1970,8 @@ fn lost_mutation_replies_report_the_operation_id_without_suggesting_blind_retry(
     .unwrap();
     let server = thread::spawn(move || {
         let mut operation = None;
-        for _ in 0..2 {
+        // Lookups before the mutation get a status reply; the mutation's is lost.
+        while operation.is_none() {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))

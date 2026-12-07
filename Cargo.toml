@@ -139,7 +139,7 @@ zbus = { version = "6.1", default-features = false, features = ["tokio", "proxy"
 futures-lite = "2"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["std", "termios"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "stdio", "termios"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 pm-platform = { path = "crates/pm-platform", features = ["clipboard"] }

@@ -101,8 +101,7 @@ pub(super) async fn run(
     }
 }
 fn choose_vault(client: &AuthenticatedClient, console: &Output) -> String {
-    let response = client
-        .request_response(ServerCommand::Cloud(Action::List))
+    let response = super::send_command(client, ServerCommand::Cloud(Action::List))
         .unwrap_or_else(|e| console.exit_error(&e, 1));
     if response.code != 0 {
         console.exit_error(&response.error_message(), 1);
