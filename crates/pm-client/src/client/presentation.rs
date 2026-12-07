@@ -101,6 +101,15 @@ pub fn render(style: Style, payload: &ResponsePayload) -> String {
             "Encrypted backup restored as {}. Unlock it with the backup password/key.",
             reference.vault_file
         ),
+        ResponsePayload::CreatedVault(created) => format!(
+            "Vault {} created{}.",
+            created.vault_file,
+            if created.session_id.is_some() {
+                " and unlocked"
+            } else {
+                " but not opened"
+            }
+        ),
         ResponsePayload::Operation(receipt) => format!(
             "Operation {}: {:?}. {}",
             receipt.operation_id,

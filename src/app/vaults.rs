@@ -5,7 +5,7 @@ use password_manager::{
     config::Config,
     file::resolve_new_key_path,
     protocol::{ResponseCode, ResponsePayload},
-    types::{PasswordType, ServerCommand, UnlockInfo},
+    types::{PasswordType, ServerCommand},
     vault::list_vaults,
     vault_names::{self, Names},
 };
@@ -111,15 +111,36 @@ pub(super) fn create(
                 ))
             }
         };
-    // The server names the file it created, so the name and unlock below
-    // apply to exactly that vault.
-    let created = match client.request_response(ServerCommand::New(credential.clone())) {
+    // The server names the file it created, so the name below applies to
+    // exactly that vault. Opening it reuses the key derived for creation
+    // instead of a second Unlock request that would derive it again.
+    let command = if locked {
+        ServerCommand::New(credential)
+    } else {
+        ServerCommand::CreateAndOpen {
+            key: credential,
+            timeout: conf.unlock.timeout,
+        }
+    };
+    let envelope =
+        zeroize::Zeroizing::new(password_manager::protocol::RequestEnvelope::new(command));
+    let (created, open_error) = match super::request(client, &envelope, console) {
         Ok(response) if response.code == ResponseCode::Success as i32 => match response.payload {
-            ResponsePayload::Vault(reference) => Some(reference.vault_file),
-            _ => None,
+            ResponsePayload::Vault(reference) => (Some(reference.vault_file), None),
+            // Creation is durable even when opening failed; never create again.
+            ResponsePayload::CreatedVault(created) => {
+                let error = created.open_error.or_else(|| {
+                    created
+                        .session_id
+                        .is_none()
+                        .then(|| "the server did not open it".to_string())
+                });
+                (Some(created.vault_file), error)
+            }
+            _ => (None, None),
         },
         Ok(response) => console.exit_error(&response.error_message(), 1),
-        Err(error) => console.exit_error(&error, 1),
+        Err(error) => console.exit_error(&error.describe(envelope.operation_id.as_deref()), 1),
     };
     let after = vaults(console);
     let label = match (&created, name) {
@@ -153,23 +174,18 @@ pub(super) fn create(
         );
         return;
     }
-    let unlocked = client.request(ServerCommand::Unlock(UnlockInfo {
-        vault_file: created.clone(),
-        key: credential,
-        timeout: conf.unlock.timeout,
-    }));
-    match unlocked {
-        Ok(_) => console.print_data(
-            serde_json::json!({"file": created, "name": label, "unlocked": true}),
-            &format!(
-                "Vault \"{label}\"{file} created and unlocked.\nNext: add an item with `pm add \
-                 --name NAME`, or import with `pm import --path FILE`.\nOnce it has items, keep \
-                 a copy with `pm backup create --path FILE`."
-            ),
-        ),
-        Err(error) => console.exit_error(
+    if let Some(error) = open_error {
+        console.exit_error(
             &format!("Vault \"{label}\"{file} was created but could not be opened: {error}"),
             1,
-        ),
+        );
     }
+    console.print_data(
+        serde_json::json!({"file": created, "name": label, "unlocked": true}),
+        &format!(
+            "Vault \"{label}\"{file} created and unlocked.\nNext: add an item with `pm add \
+             --name NAME`, or import with `pm import --path FILE`.\nOnce it has items, keep \
+             a copy with `pm backup create --path FILE`."
+        ),
+    );
 }

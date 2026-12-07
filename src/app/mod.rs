@@ -71,6 +71,7 @@ pub(super) fn request(
                 && matches!(
                     envelope.command,
                     ServerCommand::New(_)
+                        | ServerCommand::CreateAndOpen { .. }
                         | ServerCommand::Unlock(_)
                 ) =>
         {
