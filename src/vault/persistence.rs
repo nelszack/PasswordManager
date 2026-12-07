@@ -2,6 +2,9 @@ use super::*;
 
 mod log;
 pub use log::LogStore;
+/// Storage fault injection for hosts' tests (mobile).
+#[cfg(test)]
+pub(super) use log::{spill_frames, with_storage_fault};
 
 /// New saves always use schema 3. Schema 2 remains readable for existing
 /// vaults, encrypted backups, and synced snapshots.
@@ -1079,6 +1082,15 @@ pub(crate) fn delete_vault(
     };
     remove_deleted_vault_files(&path, key_to_remove)?;
     storage
+}
+
+/// After a migrated vault's manifest was removed (the vault is deleted),
+/// remove its storage directory and snapshot cache.
+pub(super) fn remove_transaction_storage(
+    directory: &Path,
+    filename: &str,
+) -> Result<(), VaultError> {
+    log::remove(directory, filename)
 }
 
 /// The vault at `path` is gone: clean up its sync checkpoint and key file even

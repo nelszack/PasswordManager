@@ -667,6 +667,12 @@ pub fn validate_vault_header(encrypted: &[u8]) -> Result<(), &'static str> {
     VaultHeader::parse(encrypted).map(|_| ())
 }
 
+/// [`validate_vault_header`] for a vault in the host's own storage, which may
+/// also be a transaction-storage manifest. Never for transferred files.
+pub(crate) fn validate_stored_vault_header(encrypted: &[u8]) -> Result<(), &'static str> {
+    VaultHeader::parse(encrypted).map(|_| ())
+}
+
 /// The key that encrypts a file of `version`; manifests never share the
 /// snapshot key.
 fn file_key(encryption_key: &[u8; 32], version: u8) -> Zeroizing<[u8; 32]> {

@@ -319,7 +319,7 @@ thread_local! {
 }
 /// Tests that exercise the log file itself send every frame there.
 #[cfg(test)]
-fn spill_frames(limit: usize) {
+pub(in crate::vault) fn spill_frames(limit: usize) {
     TAIL_LIMIT.set(limit);
 }
 /// One injectable physical boundary: a fault behaves like a full disk or I/O error.
@@ -339,7 +339,10 @@ fn step() -> Result<(), VaultError> {
 /// Run `operation` with a storage fault at boundary `at`, returning its result
 /// and how many boundaries it reached.
 #[cfg(test)]
-fn with_storage_fault<T>(at: Option<usize>, operation: impl FnOnce() -> T) -> (T, usize) {
+pub(in crate::vault) fn with_storage_fault<T>(
+    at: Option<usize>,
+    operation: impl FnOnce() -> T,
+) -> (T, usize) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {

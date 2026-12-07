@@ -650,7 +650,8 @@ A vault migrated with `Vault::migrate_storage` (`VaultStore::Log`) instead
 commits each transaction as one authenticated, chained log frame and an atomic
 manifest replacement, compacting into a fresh checkpoint every 256 frames, on
 rekey, or on full replacement; see [storage-log.md](storage-log.md) for the
-format, crash/commit rules, threat model and which hosts support it. Unmigrated
+format, crash/commit rules, threat model and which hosts support it (the
+desktop and the Android host's app-private vaults). Unmigrated
 vaults keep the single-file writer, which refuses to overwrite a migrated
 manifest. Cloud sync sees a materialized portable snapshot (`sync_path`), so the
 engine and wire format are unchanged.
@@ -1012,6 +1013,13 @@ cargo test --locked --release --no-default-features --lib \
 Its `hostname_chip_match_*` cases time the chip matcher alone: the full
 choice list cut to a prefix (before) against the lazy match iterator that
 builds no summaries (after).
+
+`mobile_storage_benchmarks` (in `src/vault/mobile_storage_tests.rs`) runs on a
+file-backed vault of `size` logins: biometric unlock (cached key, no Argon2)
+reading the vault once against the reference route's second read, a one-item
+save before and after migrating that vault to transaction storage, and
+biometric unlock of the migrated layout. Run it like the command above with
+`PM_BENCH_SIZES=1000,10000` and `mobile_storage_benchmarks` as the filter.
 
 Android JVM tests print `MOBILE_BENCH` lines for the fake-timed unlock-to-list,
 search-delay and passkey pre-consent flows; they assert only the ordering of the

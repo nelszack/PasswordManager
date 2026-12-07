@@ -41,6 +41,11 @@ const MAX_REQUEST_BYTES: usize = 180 * 1024 * 1024;
 /// 38-byte format/KDF/salt prefix, so a re-keyed vault invalidates it.
 const KEY_BYTES: usize = 32;
 const HEADER_PREFIX_BYTES: usize = 38;
+/// A system file picker hands over one document; transaction storage is a
+/// manifest plus a directory, so its manifest alone is refused.
+const MANIFEST_IMPORT: &str = "This file is the manifest of a vault that uses transaction \
+storage and cannot be imported on its own. On the desktop, export an encrypted vault snapshot \
+or an encrypted backup and import that file instead";
 
 /// File content sent with a request: raw bytes from [`MobileVault::call_binary`],
 /// or the base64url `data` field of a JSON request, decoded before routing.
@@ -1222,8 +1227,8 @@ impl MobileState {
         Ok(self.directory.join(name))
     }
 
-    /// A vault's file in app-private storage: a regular file, never a
-    /// symlink, read once per unlock.
+    /// A vault's file in app-private storage (the manifest of a migrated
+    /// vault): a regular file, never a symlink, read once per unlock.
     fn read_vault_file(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, String> {
         persistence::read_vault_contents(&self.directory, name).map_err(|error| match error {
             VaultError::NotFound(_) => "Vault not found".into(),
@@ -1233,7 +1238,8 @@ impl MobileState {
     }
 
     /// Opens `name` from `contents`, the bytes `read_vault_file` returned.
-    /// A migrated vault fails closed (docs/storage-log.md).
+    /// App-private vaults may use transaction storage (docs/storage-log.md):
+    /// only this process's Rust core ever reads or writes that directory.
     fn unlock_contents(
         &mut self,
         name: &str,
@@ -1243,7 +1249,7 @@ impl MobileState {
     ) -> Result<(), String> {
         self.lock();
         let vault =
-            persistence::open_vault_contents(&self.directory, name, contents, &mut key, false)
+            persistence::open_vault_contents(&self.directory, name, contents, &mut key, true)
                 .map_err(|e| e.to_string())?;
         self.adopt(vault, key, primary).map_err(|e| e.to_string())
     }
@@ -1379,6 +1385,11 @@ impl MobileState {
             }
             Request::NewKeyFile => Ok(tools::new_key_file()),
             Request::ImportVault { data } => {
+                // A picked document is one portable file. A transaction-storage
+                // manifest is meaningless without its storage directory.
+                if crate::encryption::is_storage_manifest(&data) {
+                    return Err(MANIFEST_IMPORT.into());
+                }
                 crate::encryption::validate_vault_header(&data)?;
                 if data.len() > MAX_MOBILE_TRANSFER_BYTES {
                     return Err("Vault exceeds the 16 MiB mobile transfer limit".into());
@@ -1692,7 +1703,7 @@ impl MobileState {
         self.lock();
         let data = Zeroizing::new(passkey::decode(material)?);
         let encrypted = self.read_vault_file(name)?;
-        crate::encryption::validate_vault_header(&encrypted)?;
+        crate::encryption::validate_stored_vault_header(&encrypted)?;
         if data.len() != KEY_BYTES + HEADER_PREFIX_BYTES
             || data[KEY_BYTES..] != encrypted[..HEADER_PREFIX_BYTES]
         {
@@ -1718,8 +1729,9 @@ impl MobileState {
             );
         }
         let vault = self.vault()?;
-        let encrypted = crate::file::read_bounded_file(&vault.sync_path()?, MAX_VAULT_BYTES)
-            .map_err(|_| "Could not read vault")?;
+        // The file biometric unlock reads: for transaction storage the
+        // manifest, whose header (format 2) differs from a portable snapshot's.
+        let encrypted = self.read_vault_file(&vault.metadata.filename)?;
         let Some(VaultCredentials::Session { encryption_key, .. }) = self.session.credentials()
         else {
             return Err(LOCKED.into());
@@ -2356,6 +2368,10 @@ mod sync_tests;
 #[cfg(test)]
 #[path = "mobile_latency_tests.rs"]
 mod latency_tests;
+
+#[cfg(test)]
+#[path = "mobile_storage_tests.rs"]
+mod storage_tests;
 
 #[cfg(test)]
 mod tests {
