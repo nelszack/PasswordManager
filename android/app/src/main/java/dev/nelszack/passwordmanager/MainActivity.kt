@@ -435,7 +435,7 @@ open class MainActivity : ManagementActivity() {
     private fun syncAndOpen() {
         rootNavigation("Vault", true)
         val syncing = !settings.getString("server", "").isNullOrBlank()
-        items(message = if (syncing) "Syncing in the background…" else "", onLoaded = {
+        items(filters.query, if (syncing) "Syncing in the background…" else "", onLoaded = {
             offerRecoveryCleanup()
             val ticket = Ticket(acrossVisits = true)
             val screen = listScreen
@@ -618,7 +618,15 @@ open class MainActivity : ManagementActivity() {
         }
     }
 
-    private fun items(query: String = filters.query, message: String = "", onLoaded: (() -> Unit)? = null) {
+    /**
+     * Shows the vault list. Its JVM signature `items(String, String)` is also the entry point the
+     * list instrumentation tests and the debug redesign fixture open the list with.
+     */
+    private fun items(query: String = filters.query, message: String = "") =
+        items(query, message, onLoaded = null)
+
+    /** Like [items]; [onLoaded] runs once the first page is on screen. */
+    private fun items(query: String, message: String, onLoaded: (() -> Unit)?) {
         task({ MobileItemProfiles.load() }) { profiles -> items(query, message, profiles, onLoaded) }
     }
 
