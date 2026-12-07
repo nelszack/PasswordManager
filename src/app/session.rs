@@ -90,6 +90,7 @@ mod tests {
                     io_timeout: Duration::from_secs(2),
                     max_response: 1024 * 1024,
                     breach_timeout: Duration::from_secs(2),
+                    persistent: Default::default(),
                 };
                 let expected = original.clone();
                 let server = thread::spawn(move || {
