@@ -23,6 +23,19 @@ impl Vault {
         (result, skipped)
     }
 
+    /// Read and validate only the selected public identity before consent.
+    pub(crate) fn passkey_identity(&self, id: usize) -> Result<PasskeyIdentity, String> {
+        let field = self
+            .item(id)
+            .filter(|item| item.active())
+            .and_then(|item| item.passkey_field())
+            .ok_or("Passkey not found")?;
+        let identity: PasskeyIdentity =
+            serde_json::from_str(&field.value).map_err(|_| "Invalid stored passkey")?;
+        identity.validate()?;
+        Ok(identity)
+    }
+
     /// One stored passkey with its signing key, fully validated before use.
     pub(crate) fn stored_passkey(&self, id: usize) -> Result<Passkey, String> {
         let field = self
