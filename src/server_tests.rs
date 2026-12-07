@@ -2025,3 +2025,160 @@ async fn create_and_open_matches_creating_then_unlocking() {
     );
     assert!(worker.session_id().is_some());
 }
+
+#[test]
+fn new_vault_storage_is_read_without_writing_and_defaults_to_single_file() {
+    use crate::types::StorageFormat;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    assert_eq!(
+        commands::new_vault_storage_at(&path),
+        StorageFormat::SingleFile
+    );
+    assert!(!path.exists(), "reading must not create a configuration");
+    std::fs::write(&path, "[storage]\nnew_vaults = \"transaction\"\n").unwrap();
+    assert_eq!(
+        commands::new_vault_storage_at(&path),
+        StorageFormat::Transaction
+    );
+    std::fs::write(&path, "[storage]\nnew_vaults = \"unknown\"\n").unwrap();
+    assert_eq!(
+        commands::new_vault_storage_at(&path),
+        StorageFormat::SingleFile
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn storage_commands_reverify_the_person_and_report_the_format() {
+    use crate::types::{StorageCommand, StorageFormat};
+    init_test_data_dir();
+    let state = test_connection_state();
+    let worker = test_worker(VaultSession::Locked, &state);
+    let directory = tempfile::tempdir().unwrap();
+    let key = directory.path().join("storage.key").display().to_string();
+    let other = directory.path().join("other.key").display().to_string();
+    crate::encryption::try_keyfile_master_key(&other, true).unwrap();
+    let created = request_over_tcp(
+        &state,
+        worker.clone(),
+        RequestEnvelope::new(ServerCommand::CreateAndOpen {
+            key: PasswordType::Key(key.clone()),
+            timeout: 0,
+        }),
+    )
+    .await;
+    let ResponsePayload::CreatedVault(created) = created.payload else {
+        panic!("expected a created vault");
+    };
+    let send = |command: StorageCommand| {
+        in_session(
+            state.clone(),
+            worker.clone(),
+            ServerCommand::Storage(command),
+        )
+    };
+    let status = || async {
+        match send(StorageCommand::Status).await.payload {
+            ResponsePayload::Storage(status) => status,
+            other => panic!("expected storage status, got {other:?}"),
+        }
+    };
+    let before = status().await;
+    assert_eq!(before.vault_file, created.vault_file);
+    assert!(before.footprint_bytes > 0);
+    // Whatever the local configuration chose for new vaults, start from a
+    // single file (the default) to exercise migration.
+    if before.format == StorageFormat::Transaction {
+        return;
+    }
+    assert_eq!((before.frames, before.recovery_copy), (0, false));
+    let compact = send(StorageCommand::Compact).await;
+    assert!(compact.error_message().contains("Only transaction storage"));
+
+    // Wrong credentials change nothing.
+    for wrong in [
+        PasswordType::Key(other.clone()),
+        PasswordType::Password("synthetic-wrong".into()),
+    ] {
+        let refused = send(StorageCommand::Migrate { key: wrong }).await;
+        assert_ne!(refused.code, ResponseCode::Success as i32);
+        assert!(refused.error_message().contains("does not open"));
+    }
+    state.unlock_throttle.lock().unwrap().succeeded();
+    assert_eq!(status().await.format, StorageFormat::SingleFile);
+
+    let migrated = send(StorageCommand::Migrate {
+        key: PasswordType::Key(key.clone()),
+    })
+    .await;
+    assert_eq!(
+        migrated.code,
+        ResponseCode::Success as i32,
+        "{}",
+        migrated.error_message()
+    );
+    let after = status().await;
+    assert_eq!(after.format, StorageFormat::Transaction);
+    assert!(after.recovery_copy);
+    assert_eq!(after.vault_file, created.vault_file);
+
+    // Saves append frames; compaction folds them into a checkpoint.
+    let added = in_session(
+        state.clone(),
+        worker.clone(),
+        ServerCommand::Add {
+            entry: crate::types::TypedEntry {
+                entry: crate::types::PasswordEntry {
+                    name: "Stored".into(),
+                    username: None,
+                    password: "synthetic-secret".into(),
+                    url: None,
+                    notes: None,
+                    copy: false,
+                },
+                kind: crate::types::ItemKind::Login,
+                additional_urls: Vec::new(),
+                custom_fields: Vec::new(),
+                tags: Vec::new(),
+                favorite: false,
+            },
+            copy_timeout: 0,
+        },
+    )
+    .await;
+    assert_eq!(added.code, ResponseCode::Success as i32);
+    assert_eq!(status().await.frames, 1);
+    let compacted = send(StorageCommand::Compact).await;
+    assert_eq!(compacted.code, ResponseCode::Success as i32);
+    assert_eq!(status().await.frames, 0);
+
+    let refused = send(StorageCommand::DiscardRecovery {
+        key: PasswordType::Key(other),
+    })
+    .await;
+    assert!(refused.error_message().contains("does not open"));
+    assert!(status().await.recovery_copy);
+    let discarded = send(StorageCommand::DiscardRecovery {
+        key: PasswordType::Key(key.clone()),
+    })
+    .await;
+    assert_eq!(discarded.code, ResponseCode::Success as i32);
+    assert!(!status().await.recovery_copy);
+
+    // The migrated vault opens again with the same key and keeps its item.
+    worker.lock().await;
+    let locked = send(StorageCommand::Status).await;
+    assert!(locked.error_message().contains("locked"));
+    let unlocked = request_over_tcp(
+        &state,
+        worker.clone(),
+        RequestEnvelope::new(ServerCommand::Unlock(crate::types::UnlockInfo {
+            key: PasswordType::Key(key),
+            timeout: 0,
+            vault_file: Some(created.vault_file),
+        })),
+    )
+    .await;
+    assert_eq!(unlocked.code, ResponseCode::Success as i32);
+    assert_eq!(status().await.format, StorageFormat::Transaction);
+}

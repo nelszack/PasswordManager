@@ -467,6 +467,7 @@ enum Message {
     /// Lock (`true`) or keep the vault unlocked, then close the asking window.
     CloseWindow(bool),
     CloseBehavior(password_manager::config::CloseAction),
+    NewVaultStorage(password_manager::types::StorageFormat),
     SettingChanged(SettingsField, String),
     SettingToggled(SettingsToggle, bool),
     SaveSettings,
@@ -1310,6 +1311,7 @@ impl App {
             message @ (Message::SettingsSection(..)
             | Message::Appearance(..)
             | Message::CloseBehavior(..)
+            | Message::NewVaultStorage(..)
             | Message::InterfaceScale(..)
             | Message::SettingChanged(..)
             | Message::SettingToggled(..)
