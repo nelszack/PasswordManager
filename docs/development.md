@@ -767,6 +767,27 @@ The content observer keeps a bounded cache of subtree membership across attribut
 changes. Structural mutations and explicit discovery invalidate it; cached elements
 are still checked for newly attached open shadow roots.
 
+Android opens the local vault list first and queues the startup sync behind the
+first drawn page; a sync that changes the vault revision reloads the list through
+its normal selection/cursor validation, while a failed one leaves the local list in
+place. The search delay follows recently measured native search time and typing
+cadence instead of a fixed 220 ms floor. Autofill chips come from
+`login_suggestions`: at most the chip count of public fields (no URL lists or
+secrets), the same order as the full `logins`/`hostname_logins`/`otp_logins`
+reply, bound to the unlock session the grant was checked in; the secure sheet still
+loads and revalidates the full list before filling. The passkey provider verifies
+the caller (Digital Asset Links for apps) while the user unlocks, joins that result
+before any consent screen, and cancels it with the activity; pre-consent then
+validates only the selected credential (`passkey_validate`). Passkey identities are
+indexed by RP ID within the unlock session, keyed by vault ID and revision, dropped
+before every mutation path that can skip a local revision step (sync applies,
+credential changes), and wiped with the session on lock. The JNI text call parses
+secret-free hot requests (status, lists, autofill and passkey lookups) directly
+into the typed request, falling back to the general wiping parser for anything else
+or anything the typed parse refuses, and serializes its reply envelope without an
+intermediate JSON tree. Vault commands with no deferred work no longer enter (or
+build) the async runtime.
+
 ### Performance benchmarks
 
 Run the opt-in suite with `npm run bench`. Rust workloads use optimized release
@@ -849,6 +870,23 @@ cargo test --locked --release --no-default-features --lib \
 ```
 
 Compare results only from the same machine and toolchain.
+
+`mobile_latency_benchmarks` (in `src/vault/mobile_latency_tests.rs`) compares each
+Android bridge fast path with the reference path it replaced, in the same build:
+fill-request chips against the full autofill reply, list and status JNI replies,
+request parsing, passkey listing, and pre-consent validation. Sizes are matching
+logins (among 1000 others) or stored passkeys. Its "before" cases switch on a
+test-only reference route (generic parser, generic envelope, runtime always entered):
+
+```bash
+PM_BENCH_SIZES=10,100,1000 PM_BENCH_SAMPLES=15 \
+cargo test --locked --release --no-default-features --lib \
+  mobile_latency_benchmarks -- --ignored --nocapture --test-threads=1
+```
+
+Android JVM tests print `MOBILE_BENCH` lines for the fake-timed unlock-to-list,
+search-delay and passkey pre-consent flows; they assert only the ordering of the
+work, not device timings.
 
 Concurrent sync commits have a separate opt-in Go benchmark:
 
