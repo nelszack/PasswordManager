@@ -18,48 +18,29 @@ impl Vault {
                     .is_none_or(|days| password_is_stale_at(item.password_changed(), days, now))
         });
         match options.sort {
+            SortField::Id => {} // Search already traverses stable ID order.
+            // Walk the cached whole-vault order when it exists or when most
+            // items match; a selective search sorts only its own matches.
             SortField::Name
                 if items.len() >= 128
-                    && (self.data.name_order.0.get().is_some()
+                    && (self.has_ordered_ids(SortField::Name)
                         || items.len() >= self.data.items.len().div_ceil(2)) =>
             {
-                let ranks = self.data.name_order.0.get_or_init(|| {
-                    let mut ordered: Vec<_> = self.active_items().collect();
-                    ordered.sort_by(|a, b| a.search_metadata().name.cmp(&b.search_metadata().name));
-                    ordered
-                        .into_iter()
-                        .enumerate()
-                        .map(|(rank, item)| (item.entry.id, rank))
-                        .collect()
-                });
-                items.sort_by_cached_key(|item| {
-                    ranks.get(&item.entry.id).copied().unwrap_or(usize::MAX)
-                });
-                // A missing rank sorts last; recover if a future mutation misses invalidation.
-                if items
-                    .last()
-                    .is_some_and(|item| !ranks.contains_key(&item.entry.id))
-                {
-                    items.sort_by(|a, b| {
-                        a.search_metadata()
-                            .name
-                            .cmp(&b.search_metadata().name)
-                            .then_with(|| a.entry.id.cmp(&b.entry.id))
-                    });
+                let wanted: HashSet<_> = items.iter().map(|item| item.entry.id).collect();
+                let ordered: Vec<_> = self
+                    .ordered_ids(SortField::Name)
+                    .iter()
+                    .filter(|id| wanted.contains(id))
+                    .filter_map(|id| self.item(*id))
+                    .collect();
+                // An order missing a match is stale: sort directly instead.
+                if ordered.len() == items.len() {
+                    items = ordered;
+                } else {
+                    list_cache::sort_items(&mut items, SortField::Name);
                 }
             }
-            SortField::Name => {
-                items.sort_by(|a, b| a.search_metadata().name.cmp(&b.search_metadata().name));
-            }
-            // Search traverses the ID-ordered item map and retain preserves order.
-            SortField::Id => {}
-            _ => items.sort_by_cached_key(|item| {
-                crate::clock::parse(match options.sort {
-                    SortField::Created => &item.entry.created,
-                    SortField::Modified => &item.entry.modified,
-                    _ => item.password_changed(),
-                })
-            }),
+            sort => list_cache::sort_items(&mut items, sort),
         }
         if options.descending {
             items.reverse();
@@ -86,18 +67,9 @@ impl Vault {
             return match name.as_ref() {
                 Some(needle) => {
                     let finder = memchr::memmem::Finder::new(needle.as_bytes());
-                    let columns = self.search_columns();
-                    let hits = columns.names.hits(&finder);
-                    self.active_items()
-                        .enumerate()
-                        .filter(|&(position, item)| {
-                            columns.hit(&hits, position, item).unwrap_or_else(|| {
-                                finder
-                                    .find(item.search_metadata().name.as_bytes())
-                                    .is_some()
-                            })
-                        })
-                        .map(|(_, item)| item)
+                    self.column_hits(&finder, false)
+                        .into_iter()
+                        .filter_map(|id| self.item(id))
                         .collect()
                 }
                 None => self.active_items().collect(),
@@ -122,29 +94,35 @@ impl Vault {
         // item's values in one buffer; notes are still searched per item.
         // Kind, favorite, tag, and code filters reject items first instead, so
         // those searches never index the items they skip.
-        let columns = (!metadata_filter && (name.is_some() || query.is_some()))
-            .then(|| self.search_columns());
-        let column_hits = |column: fn(&SearchColumns) -> &Column, finder: &Option<_>| {
-            columns.zip(finder.as_ref()).map(|(c, f)| column(c).hits(f))
-        };
-        let name_hits = column_hits(|c| &c.names, &name);
-        // A one-byte query usually matches early in each item's name, where a
-        // direct check is already cheap; the column pays off for longer ones.
-        let query_hits = query
-            .as_ref()
-            .is_some_and(|q| q.needle().len() > 1)
-            .then(|| column_hits(|c| &c.metadata, &query))
+        let name_hits = (!metadata_filter)
+            .then(|| name.as_ref().map(|finder| self.column_hits(finder, false)))
             .flatten();
+        let query_hits = (!metadata_filter)
+            .then(|| {
+                query
+                    .as_ref()
+                    .filter(|q| q.needle().len() > 1)
+                    .map(|finder| self.column_hits(finder, true))
+            })
+            .flatten();
+        // Hits and items are both in ID order: one forward cursor per column
+        // answers each membership check in amortized constant time.
+        let cursors = [std::cell::Cell::new(0), std::cell::Cell::new(0)];
         self.active_items()
-            .enumerate()
-            .filter(|&(position, item)| {
+            .filter(|item| {
                 if !item.matches_list_metadata(&filter.list) {
                     return false;
                 }
-                let column_hit = |hits: &Option<Vec<bool>>| {
-                    columns
-                        .zip(hits.as_ref())
-                        .and_then(|(c, hits)| c.hit(hits, position, item))
+                let column_hit = |hits: &Option<Vec<usize>>| {
+                    let cursor = &cursors[usize::from(std::ptr::eq(hits, &query_hits))];
+                    hits.as_ref().map(|hits| {
+                        let mut at = cursor.get();
+                        while hits.get(at).is_some_and(|&hit| hit < item.entry.id) {
+                            at += 1;
+                        }
+                        cursor.set(at);
+                        hits.get(at) == Some(&item.entry.id)
+                    })
                 };
                 let metadata = metadata_needed.then(|| item.search_metadata());
                 let contains =
@@ -179,7 +157,6 @@ impl Vault {
                         })
                 }) && notes.as_ref().is_none_or(notes_match)
             })
-            .map(|(_, item)| item)
             .collect()
     }
     pub fn get_secret(&self, target: &Target) -> Result<Zeroizing<String>, VaultError> {
@@ -213,7 +190,22 @@ impl Vault {
 // Only normalized metadata is retained. Notes and secret field values are never
 // indexed; even the metadata index is wiped when an item changes or locks.
 #[derive(Default)]
-pub(super) struct CachedSearch(pub std::sync::OnceLock<SearchMetadata>);
+pub(super) struct CachedSearch(pub ItemSearch);
+#[derive(Default)]
+pub(super) struct ItemSearch {
+    metadata: std::sync::OnceLock<SearchMetadata>,
+    name: std::sync::OnceLock<Zeroizing<String>>,
+}
+impl ItemSearch {
+    /// The full normalized metadata, if computed (the name alone may be).
+    pub fn get(&self) -> Option<&SearchMetadata> {
+        self.metadata.get()
+    }
+    pub fn take(&mut self) {
+        self.metadata.take();
+        self.name.take();
+    }
+}
 // Staged mutations don't need copies of the normalized index they invalidate.
 impl Clone for CachedSearch {
     fn clone(&self) -> Self {
@@ -239,16 +231,25 @@ pub(super) struct SearchMetadata {
     fields: Vec<(Zeroizing<String>, Option<Zeroizing<String>>)>,
 }
 impl Item {
+    pub(super) fn search_name(&self) -> &str {
+        self.search
+            .0
+            .name
+            .get_or_init(|| Zeroizing::new(self.entry.name.to_lowercase()))
+    }
     /// Lowercased searchable fields, computed once until the item changes.
     pub(super) fn search_metadata(&self) -> &SearchMetadata {
-        self.search.0.get_or_init(|| SearchMetadata::new(self))
+        self.search
+            .0
+            .metadata
+            .get_or_init(|| SearchMetadata::new(self))
     }
 }
 impl SearchMetadata {
     fn new(item: &Item) -> Self {
         let lower = |v: &str| Zeroizing::new(v.to_lowercase());
         Self {
-            name: lower(&item.entry.name),
+            name: Zeroizing::new(item.search_name().to_owned()),
             username: item.entry.username.as_deref().map(lower),
             urls: item.urls().map(lower).collect(),
             tags: item.metadata.tags.iter().map(|t| lower(t)).collect(),
@@ -295,7 +296,91 @@ impl SearchMetadata {
 /// each short value. Holds the same normalized public metadata as each item's
 /// `CachedSearch`, never notes or secret values, and is wiped with the vault.
 #[derive(Default)]
-pub(super) struct CachedColumns(pub std::sync::OnceLock<SearchColumns>);
+pub(super) struct CachedColumns(pub std::sync::OnceLock<ReadIndexes>);
+/// Runtime-only indexes live under the existing wiped session owner. Staged
+/// overlays and clones start empty; full replacement and lock drop all indexes.
+/// Committed overlays update them by changed ID (`CachedColumns::changed`).
+#[derive(Default)]
+pub(super) struct ReadIndexes {
+    /// The item-map length the indexes describe. A mutation that bypasses
+    /// the update hooks and changes the length resets every index (O(1)).
+    items: std::sync::atomic::AtomicUsize,
+    search: std::sync::Mutex<SearchColumns>,
+    pub browser: std::sync::Mutex<Option<browser::OriginIndex>>,
+    pub lists: std::sync::Mutex<list_cache::ListIndexes>,
+    pub audit: std::sync::Mutex<audit::AuditCache>,
+}
+pub(super) fn cache_lock<T: Default>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| {
+        let mut cache = poison.into_inner();
+        *cache = T::default();
+        cache
+    })
+}
+impl ReadIndexes {
+    fn reset(&self, items: usize) {
+        *cache_lock(&self.search) = SearchColumns::default();
+        *cache_lock(&self.browser) = None;
+        *cache_lock(&self.lists) = list_cache::ListIndexes::default();
+        *cache_lock(&self.audit) = audit::AuditCache::default();
+        self.items
+            .store(items, std::sync::atomic::Ordering::Release);
+    }
+}
+impl Vault {
+    /// The session's read indexes, reset if the item map visibly changed
+    /// without passing through `item_mut` or a committed transaction.
+    pub(super) fn read_indexes(&self) -> &ReadIndexes {
+        let items = self.data.items.len();
+        let indexes = self.data.search_columns.0.get_or_init(|| ReadIndexes {
+            items: items.into(),
+            ..Default::default()
+        });
+        if indexes.items.load(std::sync::atomic::Ordering::Acquire) != items {
+            indexes.reset(items);
+        }
+        indexes
+    }
+}
+impl CachedColumns {
+    /// Apply a committed overlay before it is adopted: `old` is the live map,
+    /// `selected` the IDs the transaction replaces or removes, and `new` the
+    /// staged items. Only changed IDs are reindexed.
+    pub fn changed(
+        &self,
+        old: &BTreeMap<ItemId, Item>,
+        selected: &HashSet<ItemId>,
+        new: &BTreeMap<ItemId, Item>,
+    ) {
+        let Some(indexes) = self.0.get() else { return };
+        if indexes.items.load(std::sync::atomic::Ordering::Acquire) != old.len() {
+            // Already stale; the next read resets everything anyway.
+            return;
+        }
+        let changed: std::collections::BTreeSet<_> =
+            selected.iter().chain(new.keys()).copied().collect();
+        let mut search = cache_lock(&indexes.search);
+        for id in &changed {
+            search.blocks.remove(&(id.0 / SEARCH_BLOCK_SIZE));
+        }
+        drop(search);
+        cache_lock(&indexes.lists).changed(old, &changed, new);
+        cache_lock(&indexes.audit).changed(&changed, new);
+        if let Some(browser) = cache_lock(&indexes.browser).as_mut() {
+            for id in &changed {
+                browser.replace(old.get(id), new.get(id));
+            }
+        }
+        // The adopted map keeps unselected old IDs and adds every staged one.
+        let kept = old
+            .keys()
+            .filter(|id| !selected.contains(id) && !new.contains_key(id))
+            .count();
+        indexes
+            .items
+            .store(kept + new.len(), std::sync::atomic::Ordering::Release);
+    }
+}
 // Staged mutations don't need copies of the columns they invalidate.
 impl Clone for CachedColumns {
     fn clone(&self) -> Self {
@@ -312,11 +397,18 @@ impl PartialEq for CachedColumns {
         true
     }
 }
-pub(super) struct SearchColumns {
-    /// The active items, in `active_items` order, that each position describes.
+const SEARCH_BLOCK_SIZE: u64 = 256;
+/// Active items in fixed ID ranges, each with lazily built columns, so an
+/// edit rebuilds one block instead of the whole vault's columns.
+#[derive(Default)]
+struct SearchColumns {
+    blocks: BTreeMap<u64, SearchBlock>,
+}
+#[derive(Default)]
+struct SearchBlock {
     ids: Vec<usize>,
-    names: Column,
-    metadata: Column,
+    names: std::sync::OnceLock<Column>,
+    metadata: std::sync::OnceLock<Column>,
 }
 /// Values separated by `0xFF`, which never occurs in UTF-8: a match cannot
 /// span two values or two items.
@@ -327,16 +419,16 @@ pub(super) struct Column {
 }
 const COLUMN_SEPARATOR: u8 = 0xFF;
 impl Column {
-    fn new(items: &[&Item], values: impl Fn(&SearchMetadata, &mut dyn FnMut(&[u8]))) -> Self {
+    fn new(items: &[&Item], values: impl Fn(&Item, &mut dyn FnMut(&[u8]))) -> Self {
         // Size exactly first: growing would free unwiped copies of the text.
         let mut len = 0;
         for item in items {
-            values(item.search_metadata(), &mut |value| len += value.len() + 1);
+            values(item, &mut |value| len += value.len() + 1);
         }
         let mut bytes = Zeroizing::new(Vec::with_capacity(len));
         let mut ends = Vec::with_capacity(items.len());
         for item in items {
-            values(item.search_metadata(), &mut |value| {
+            values(item, &mut |value| {
                 bytes.extend_from_slice(value);
                 bytes.push(COLUMN_SEPARATOR);
             });
@@ -366,27 +458,61 @@ impl Column {
         hits
     }
 }
-impl SearchColumns {
-    fn new(vault: &Vault) -> Self {
-        let items: Vec<&Item> = vault.active_items().collect();
-        Self {
-            ids: items.iter().map(|item| item.entry.id).collect(),
-            names: Column::new(&items, |m, push| push(m.name.as_bytes())),
-            metadata: Column::new(&items, |m, push| m.public_values(|value| push(value))),
-        }
-    }
-    /// The column result for `item` at `position`, or `None` when the columns
-    /// no longer describe that item and the caller must check it directly.
-    fn hit(&self, hits: &[bool], position: usize, item: &Item) -> Option<bool> {
-        (*self.ids.get(position)? == item.entry.id).then(|| hits[position])
-    }
-}
 impl Vault {
-    fn search_columns(&self) -> &SearchColumns {
-        self.data
-            .search_columns
-            .0
-            .get_or_init(|| SearchColumns::new(self))
+    /// IDs of active items whose name (or public metadata) column matches,
+    /// in ID order. Each block's ID layout is checked against the item map
+    /// on every search, so a stale layout is rebuilt, never trusted.
+    fn column_hits(&self, finder: &memchr::memmem::Finder<'_>, metadata: bool) -> Vec<usize> {
+        let mut search = cache_lock(&self.read_indexes().search);
+        let mut matches = Vec::new();
+        let mut items = self.active_items().peekable();
+        let mut block_items: Vec<&Item> = Vec::with_capacity(SEARCH_BLOCK_SIZE as usize);
+        let mut live = 0;
+        while let Some(first) = items.peek() {
+            let number = first.entry.id as u64 / SEARCH_BLOCK_SIZE;
+            block_items.clear();
+            while let Some(item) = items.next_if(|item| item.entry.id as u64 / SEARCH_BLOCK_SIZE == number) {
+                block_items.push(item);
+            }
+            live += 1;
+            let block = search.blocks.entry(number).or_insert_with(SearchBlock::default);
+            if !block.ids.iter().copied().eq(block_items.iter().map(|item| item.entry.id)) {
+                *block = SearchBlock {
+                    ids: block_items.iter().map(|item| item.entry.id).collect(),
+                    ..Default::default()
+                };
+            }
+            let column = if metadata {
+                &block.metadata
+            } else {
+                &block.names
+            };
+            let column = column.get_or_init(|| {
+                Column::new(&block_items, |item, push| {
+                    if metadata {
+                        item.search_metadata().public_values(|value| push(value));
+                    } else {
+                        push(item.search_name().as_bytes());
+                    }
+                })
+            });
+            matches.extend(
+                block
+                    .ids
+                    .iter()
+                    .zip(column.hits(finder))
+                    .filter_map(|(&id, hit)| hit.then_some(id)),
+            );
+        }
+        if search.blocks.len() != live {
+            // Drop blocks whose items were all deleted or trashed.
+            let numbers: HashSet<u64> = self
+                .active_items()
+                .map(|item| item.entry.id as u64 / SEARCH_BLOCK_SIZE)
+                .collect();
+            search.blocks.retain(|number, _| numbers.contains(number));
+        }
+        matches
     }
 }
 
@@ -465,3 +591,7 @@ mod list_reference;
 #[cfg(test)]
 #[path = "query_dispatch_reference.rs"]
 mod dispatch_reference;
+
+#[cfg(test)]
+#[path = "query_read_reference.rs"]
+pub(super) mod read_reference;

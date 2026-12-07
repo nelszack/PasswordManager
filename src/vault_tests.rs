@@ -1970,14 +1970,15 @@ fn paged_lists_preserve_totals_order_and_invalidate_cached_names() {
             );
         }
     }
-    assert!(vault.data.name_order.0.get().is_some());
+    assert!(vault.has_ordered_ids(SortField::Name));
     let mut key = VaultCredentials::default();
     let mut change = update(1, "changed-synthetic");
     change.entry.update.name = Some("AAA first".into());
     vault
         .update_typed_entry_with_limit(change, &mut key, 10)
         .unwrap();
-    assert!(vault.data.name_order.0.get().is_none());
+    // Committed edits update the cached order in place.
+    assert!(vault.has_ordered_ids(SortField::Name));
     let page = vault
         .management_list(SearchFilter {
             list: ListOptions {
@@ -2015,7 +2016,7 @@ fn paged_lists_preserve_totals_order_and_invalidate_cached_names() {
     assert_eq!(page.total, 300);
     assert!(page.items.is_empty());
     vault.zeroize();
-    assert!(vault.data.name_order.0.get().is_none());
+    assert!(vault.data.search_columns.0.get().is_none());
 }
 
 #[test]
@@ -2114,7 +2115,7 @@ fn selective_name_search_does_not_build_a_whole_vault_order() {
     };
     let page = vault.management_list(filter.clone()).unwrap();
     assert_eq!(page.total, 200);
-    assert!(vault.data.name_order.0.get().is_none());
+    assert!(!vault.has_ordered_ids(SortField::Name));
     let all = vault
         .management_list(SearchFilter {
             list: ListOptions {
@@ -2125,7 +2126,7 @@ fn selective_name_search_does_not_build_a_whole_vault_order() {
         })
         .unwrap();
     assert_eq!(all.total, 1000);
-    assert!(vault.data.name_order.0.get().is_some());
+    assert!(vault.has_ordered_ids(SortField::Name));
     assert_eq!(
         serde_json::to_value(page).unwrap(),
         serde_json::to_value(vault.management_list(filter).unwrap()).unwrap()
