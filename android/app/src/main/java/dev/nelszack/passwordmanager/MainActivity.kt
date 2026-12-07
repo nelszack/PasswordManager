@@ -863,8 +863,7 @@ open class MainActivity : ManagementActivity() {
                 rowAdapter,
                 footer,
             )
-        var vaultSize: Int? = null
-        var lastNativeMillis: Long? = null
+        val searchTiming = SearchTiming()
         lateinit var screen: ListScreen
         fun active() = listScreen === screen && recycler.parent != null
         lateinit var load: (Int) -> Unit
@@ -927,7 +926,6 @@ open class MainActivity : ManagementActivity() {
             val facetsChanged = model.facets !== shownFacets
             if (facetsChanged) {
                 model.facets?.let { facets ->
-                    vaultSize = facets.getInt("total")
                     drawTags(facets.getJSONArray("tags"))
                 }
                 shownFacets = model.facets
@@ -1083,7 +1081,7 @@ open class MainActivity : ManagementActivity() {
                         return@task
                     }
                     val (result, elapsed) = measured.getOrThrow()
-                    if (offset == 0) lastNativeMillis = elapsed
+                    if (offset == 0) searchTiming.completed(elapsed)
                     if (!model.page(result, offset)) {
                         load(model.rows.size)
                         return@task
@@ -1258,10 +1256,9 @@ open class MainActivity : ManagementActivity() {
                     filters.query = s?.toString().orEmpty()
                     pendingSearch?.let(pageScope::cancel)
                     val delay =
-                        SearchTiming.delayMillis(
+                        searchTiming.typed(
                             s?.toString().orEmpty(),
-                            vaultSize,
-                            lastNativeMillis,
+                            android.os.SystemClock.elapsedRealtime(),
                         )
                     pendingSearch =
                         Runnable { if (active()) load(ROW_PAGE_SIZE) }
