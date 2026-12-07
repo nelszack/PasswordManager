@@ -17,6 +17,7 @@ TARGETS = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", action="store_true")
+    parser.add_argument("--instrumentation", action="store_true", help="build the debug instrumentation APK in the same Gradle invocation")
     parser.add_argument("--abi", choices=TARGETS, action="append")
     parser.add_argument("--install", action="store_true", help="install/update on the connected ADB device")
     parser.add_argument(
@@ -83,7 +84,10 @@ def main():
     gradle = os.environ.get("GRADLE") or shutil.which("gradle")
     if not gradle:
         parser.error("Install Gradle 8.13 or set GRADLE to its executable")
-    subprocess.run([gradle, "--console=plain", "-PpmAbis=" + ",".join(abis), ":app:assemble" + mode.capitalize(), ":app:testDebugUnitTest", ":app:lintDebug"], cwd=ROOT / "android", check=True)
+    tasks = [":app:assemble" + mode.capitalize(), ":app:testDebugUnitTest", ":app:lintDebug"]
+    if args.instrumentation:
+        tasks.append(":app:assembleDebugAndroidTest")
+    subprocess.run([gradle, "--console=plain", "-PpmAbis=" + ",".join(abis), *tasks], cwd=ROOT / "android", check=True)
     print(f"APK: {apk}")
     if install:
         install_apk(parser, Path(sdk) / "platform-tools/adb", apk, args.device)

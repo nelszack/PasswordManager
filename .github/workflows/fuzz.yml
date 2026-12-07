@@ -77,12 +77,15 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: rust-cache
         with:
           workspaces: . -> target
-          # All targets use the same instrumented dependencies. One main job
-          # populates the cache; PRs and the other targets only restore it.
+          # All targets share instrumented dependencies; one writer per main/PR
+          # cache scope avoids racing saves and lets warm PRs restore their work.
           shared-key: fuzz-dependencies
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.target == 'encrypted_headers' }}
+          save-if: ${{ matrix.target == 'encrypted_headers' }}
+      - name: Summarize Rust cache
+        run: echo 'Fuzz Rust cache ${{ steps.rust-cache.outputs.cache-hit == 'true' && 'hit' || 'miss (possible partial restore)' }}' >> "$GITHUB_STEP_SUMMARY"
       - name: Restore fuzz corpus
         id: corpus
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

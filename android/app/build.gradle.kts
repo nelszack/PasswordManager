@@ -83,7 +83,9 @@ dependencies {
  * from the companion's own policy, lets DigiCert answer by OCSP and never downloads that CRL.
  * Revocation checking is soft-fail either way.
  */
+@CacheableTask
 abstract class RevocationPolicy : DefaultTask() {
+    @get:PathSensitive(PathSensitivity.NONE)
     @get:InputFiles abstract val companion: ConfigurableFileCollection
     @get:OutputDirectory abstract val output: DirectoryProperty
     @get:Inject abstract val archives: ArchiveOperations
@@ -134,11 +136,15 @@ androidComponents.onVariants { variant ->
     variant.sources.res?.addGeneratedSourceDirectory(revocationPolicy, RevocationPolicy::output)
 }
 
+val nativeLibraries =
+    providers.gradleProperty("pmAbis").orElse("arm64-v8a,x86_64").get().split(',').map { abi ->
+        layout.projectDirectory.file("src/main/jniLibs/$abi/libpm_mobile.so").asFile
+    }
 val verifyNativeLibraries by tasks.registering {
+    inputs.files(nativeLibraries)
     doLast {
-        for (abi in
-            providers.gradleProperty("pmAbis").orElse("arm64-v8a,x86_64").get().split(',')) {
-            check(file("src/main/jniLibs/$abi/libpm_mobile.so").isFile) {
+        for (library in nativeLibraries) {
+            check(library.isFile) {
                 "Build Rust first: python3 scripts/build_android.py"
             }
         }

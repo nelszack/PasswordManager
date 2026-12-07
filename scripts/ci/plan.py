@@ -9,7 +9,26 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-SUITES = ("rust", "extension", "browser", "cloud", "fuzz", "rust_audit", "npm_audit")
+SUITES = ("rust", "extension", "browser", "cloud", "fuzz", "rust_audit", "npm_audit", "mobile_contract")
+
+
+# Audited dedicated Rust test modules; new/unrecognized source paths keep the
+# conservative production-source rule. Integration fixtures cannot ship either.
+RUST_TEST_INPUTS = frozenset((
+    "src/encryption_tests.rs", "src/config_tests.rs", "src/cli_tests.rs",
+    "src/benchmarks.rs", "src/vault_tests.rs", "src/server_tests.rs",
+    "src/password_tests.rs", "src/native_messaging_tests.rs",
+    "src/vault/mobile_sync_tests.rs", "src/vault/benchmarks.rs",
+))
+
+
+def cache_inputs_changed(paths):
+    """Refresh default-branch caches even when identical-tree proofs reuse tests."""
+    return paths is None or any(
+        Path(path).name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain")
+        or path.startswith((".cargo/", ".github/", "scripts/ci/"))
+        for path in paths
+    )
 
 
 def select(paths):
@@ -26,7 +45,9 @@ def select(paths):
             selected.add("rust")
         elif path.startswith("crates/"):
             selected.update(("rust", "browser", "cloud", "fuzz", "rust_audit"))
-        elif path.startswith(("src/", "tests/", "vendor/")):
+        elif path.startswith("tests/") or path in RUST_TEST_INPUTS:
+            selected.add("rust")
+        elif path.startswith(("src/", "vendor/")):
             selected.update(("rust", "browser", "cloud", "fuzz"))
         elif path.startswith("fuzz/"):
             selected.add("fuzz")
@@ -38,11 +59,17 @@ def select(paths):
                 # A Rust test checks its vault size limit against the shared one.
                 selected.add("rust")
         elif path.startswith("android/"):
-            # The Android workflow selects itself by path. Kotlin sources also
-            # feed a Rust test that checks every app request is a known operation.
+            # Run the existing headless contract consistency test independently
+            # of platform/desktop validation. Android builds select themselves.
             if path.endswith(".kt"):
+                selected.add("mobile_contract")
+            elif path == "android/app/src/test/resources/login_field_rules.json":
+                # pm-contracts checks its autofill rules against this fixture.
                 selected.add("rust")
         elif path.startswith("extension/"):
+            if path.endswith(".test.js") or path in ("extension/test_harness.cjs", "extension/check_unit_coverage.cjs"):
+                selected.add("extension")
+                continue
             selected.update(("extension", "browser"))
             if path in ("extension/command_contract.js", "extension/command_contract.d.ts",
                         "extension/shared_rules.js"):
@@ -170,8 +197,9 @@ def reusable_run(api, repo, sha, tree, run_id, workflow, required):
 # build) are not listed: their failure still fails the result job, and their
 # dependents would then be unexpectedly skipped.
 WORKFLOW_JOBS = {
-    "ci": {"test": "rust", "extension": "extension", "cloud-sync": "cloud",
-           "browser-e2e": "browser"},
+    "ci": {"test": "rust", "rust-checks": "rust", "macos-intel": "rust",
+           "mobile-contract": "mobile_contract", "extension": "extension", "cloud-sync": "cloud",
+           "browser-e2e": "browser", "browser-real": "browser", "browser-coverage": "browser"},
     "security": {"rustsec": "rust_audit", "npm-audit": "npm_audit"},
     "fuzz": {"fuzz": "fuzz"},
 }
@@ -233,7 +261,17 @@ def main():
             print(f"Could not verify prior PR result; running selected tests: {error}")
     if reused:
         selected.clear()
+    cache_warm = (event_name == "push" and os.environ["GITHUB_REF"] == "refs/heads/main"
+                  and cache_inputs_changed(paths))
+    if cache_warm:
+        # Main owns the caches future PRs can restore. A successful PR proof
+        # does not populate that cache scope, so do not skip these builds.
+        if args.workflow == "ci":
+            selected.add("rust")
+        elif args.workflow == "fuzz":
+            selected.add("fuzz")
     outputs = {suite: str(suite in selected).lower() for suite in SUITES}
+    outputs["cache_warm"] = str(cache_warm).lower()
     outputs["reused"] = str(bool(reused)).lower()
     outputs["self_test"] = str(planner_changed(paths)).lower()
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
@@ -241,6 +279,8 @@ def main():
             output.write(f"{key}={value}\n")
     summary = (f"Reused successful PR tests for identical tree `{tree}`: {reused}\n"
                if reused else f"Selected suites: {', '.join(sorted(selected)) or 'none (documentation only)'}\n")
+    if cache_warm:
+        summary += "Main cache warming required by build-input changes (independent of PR proof reuse).\n"
     print(summary)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
         output.write(summary)

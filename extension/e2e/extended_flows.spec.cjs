@@ -158,57 +158,58 @@ async function observeAutomaticPrompts(context) {
     return worker;
 }
 
-// Tests outside the shared-browser group each start their own extension, server,
-// profile, and coverage file, so they may run on another worker. The group stays serial.
+// Each domain owns a worker fixture, including its native log and browser profile.
+// Tests within a domain remain serial; independent domains can use other workers.
 test.describe.configure({ mode: "parallel" });
-
-test.describe("extended credential flows", () => {
-    test.describe.configure({ mode: "serial", timeout: 90_000 });
-    let server;
-    let origin;
-    let browser;
-    let page;
-
-    test.beforeAll(async () => {
-        test.skip(process.platform !== "linux");
-        server = await startServer();
-        origin = `http://127.0.0.1:${server.address().port}`;
-        browser = await launchExtension({ env: {
-            PM_E2E_NATIVE_AUTOFILL_ITEMS: JSON.stringify([
-                // The native host sends values the vault computed for each field role.
-                { id: 9, name: "Test Visa", kind: "payment-card", values: { "cc-number": "4111111111111111" } },
-                { id: 10, name: "Home identity", kind: "identity", username: "Alice Example", values: {
-                    name: "Alice Example",
-                    "given-name": "Alice",
-                    "family-name": "Example",
-                    email: "alice@example.com",
-                    "address-line1": "123 Example Street"
-                } }
-            ])
-        }, accounts: [
-            { id: 7, name: "Alice", username: "alice@example.com", password: "saved-password", has_totp: true, domain: origin },
-            { id: 8, name: "Bob", username: "bob@example.com", password: "bob-password", has_totp: false, domain: origin },
-            // Saved under an older address, so lookups for this site never return it.
-            { id: 11, name: "Dana", username: "dana@example.com", password: "dana-old-password", has_totp: false,
-              domain: "https://old.example.org" }
-        ] });
-        page = browser.context.pages()[0] || await browser.context.newPage();
-        await observeAutomaticPrompts(browser.context);
+function extendedTests() {
+    return test.extend({
+        extendedFlow: [async ({}, use) => {
+            const server = await startServer();
+            const origin = `http://127.0.0.1:${server.address().port}`;
+            let browser;
+            try {
+                browser = await launchExtension({ env: {
+                    PM_E2E_NATIVE_AUTOFILL_ITEMS: JSON.stringify([
+                        // The native host sends values the vault computed for each field role.
+                        { id: 9, name: "Test Visa", kind: "payment-card", values: { "cc-number": "4111111111111111" } },
+                        { id: 10, name: "Home identity", kind: "identity", username: "Alice Example", values: {
+                            name: "Alice Example",
+                            "given-name": "Alice",
+                            "family-name": "Example",
+                            email: "alice@example.com",
+                            "address-line1": "123 Example Street"
+                        } }
+                    ])
+                }, accounts: [
+                    { id: 7, name: "Alice", username: "alice@example.com", password: "saved-password", has_totp: true, domain: origin },
+                    { id: 8, name: "Bob", username: "bob@example.com", password: "bob-password", has_totp: false, domain: origin },
+                    // Saved under an older address, so lookups for this site never return it.
+                    { id: 11, name: "Dana", username: "dana@example.com", password: "dana-old-password", has_totp: false,
+                      domain: "https://old.example.org" }
+                ] });
+                const page = browser.context.pages()[0] || await browser.context.newPage();
+                await observeAutomaticPrompts(browser.context);
+                await use({ server, origin, browser, page });
+            } finally {
+                try { await browser?.close(); }
+                finally { await new Promise(resolve => server.close(resolve)); }
+            }
+        }, { scope: "worker" }]
     });
+}
+async function recordExtendedCoverage({ extendedFlow }) {
+    const { browser, page } = extendedFlow;
+    // Save content-script coverage before the next navigation discards its context.
+    if (page && !page.isClosed()) await browser.coverPage(page, true);
+}
 
-    test.afterAll(async () => {
-        try { await browser?.close(); }
-        finally { if (server) await new Promise(resolve => server.close(resolve)); }
-    });
-
-    test.afterEach(async () => {
-        // Save coverage before the next test navigates and V8 discards this
-        // document's content-script execution contexts.
-        if (page && !page.isClosed()) await browser.coverPage(page, true);
-    });
-
-
-    test("a changing input role replaces its picker instead of stacking controls", async () => {
+test.describe("login selection", () => {
+    const domainTest = extendedTests();
+    domainTest.describe.configure({ mode: "serial", timeout: 90_000 });
+    domainTest.skip(process.platform !== "linux");
+    domainTest.afterEach(recordExtendedCoverage);
+    domainTest("a changing input role replaces its picker instead of stacking controls", async ({ extendedFlow }) => {
+        const { origin, page } = extendedFlow;
         await page.goto(`${origin}/changing-role`);
         await expect(page.getByRole("button", { name: "Choose identity" })).toHaveCount(1);
         await page.evaluate(() => window.changeToLogin());
@@ -216,7 +217,8 @@ test.describe("extended credential flows", () => {
         await expect(page.getByRole("button", { name: "Choose saved credentials" })).toHaveCount(2);
     });
 
-    test("submitting unchanged saved credentials proceeds without a save prompt", async () => {
+    domainTest("submitting unchanged saved credentials proceeds without a save prompt", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/login`);
         const loginPicker = await openPicker(browser.context,
             page.getByRole("button", { name: "Choose saved credentials" }).first());
@@ -233,7 +235,8 @@ test.describe("extended credential flows", () => {
         expect(browser.context.pages().filter(p => p.url().includes("credential_prompt.html") && !p.isClosed())).toHaveLength(0);
     });
 
-    test("selection fills the current password field after username handlers replace inputs", async () => {
+    domainTest("selection fills the current password field after username handlers replace inputs", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/login`);
         await page.evaluate(() => {
             document.querySelector("#username").addEventListener("input", () => {
@@ -248,7 +251,8 @@ test.describe("extended credential flows", () => {
         await expect(page.locator("#password")).toHaveValue("saved-password");
     });
 
-    test("selection fills replacement inputs within the original form while the picker is open", async () => {
+    domainTest("selection fills replacement inputs within the original form while the picker is open", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/login`);
         const picker = await openPicker(browser.context,
             page.getByRole("button", { name: "Choose saved credentials" }).first());
@@ -262,7 +266,8 @@ test.describe("extended credential flows", () => {
         await expect(page.locator("#password")).toHaveValue("saved-password");
     });
 
-    test("selection does not follow a removed form into another login form", async () => {
+    domainTest("selection does not follow a removed form into another login form", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/login`);
         const picker = await openPicker(browser.context,
             page.getByRole("button", { name: "Choose saved credentials" }).first());
@@ -276,7 +281,8 @@ test.describe("extended credential flows", () => {
         await expect(page.locator("#password")).toHaveValue("");
     });
 
-    test("login selection pairs the nearest username and password in a shared form", async () => {
+    domainTest("login selection pairs the nearest username and password in a shared form", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/login`);
         await page.evaluate(() => {
             document.querySelector("form").insertAdjacentHTML("beforeend", `
@@ -300,7 +306,8 @@ test.describe("extended credential flows", () => {
         await prompt.locator("#cancel").click();
     });
 
-    test("edited autofilled passwords still offer an update", async () => {
+    domainTest("edited autofilled passwords still offer an update", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/login`);
         const picker = await openPicker(browser.context,
             page.getByRole("button", { name: "Choose saved credentials" }).first());
@@ -313,7 +320,8 @@ test.describe("extended credential flows", () => {
         await prompt.locator("#cancel").click();
     });
 
-    test("a selected login survives navigation to a password-only step without prompting", async () => {
+    domainTest("a selected login survives navigation to a password-only step without prompting", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/picker-username`);
         const picker = await openPicker(browser.context,
             page.getByRole("button", { name: "Choose saved credentials" }));
@@ -333,9 +341,10 @@ test.describe("extended credential flows", () => {
         expect(browser.context.pages().filter(p => p.url().includes("credential_prompt.html") && !p.isClosed())).toHaveLength(0);
     });
 
-    test("script-driven submits cannot trigger vault lookups or block the page", async () => {
+    domainTest("script-driven submits cannot trigger vault lookups or block the page", async ({ extendedFlow }) => {
+        let { origin, browser, page } = extendedFlow;
         const previousPage = page;
-        page = await browser.context.newPage();
+        page = extendedFlow.page = await browser.context.newPage();
         await previousPage.close();
         const session = await browser.context.newCDPSession(page);
         for (const password of ["saved-password", "wrong-password"]) {
@@ -380,7 +389,15 @@ test.describe("extended credential flows", () => {
         await session.detach();
     });
 
-    test("a submitted username selects the matching update target", async () => {
+});
+
+test.describe("credential capture", () => {
+    const domainTest = extendedTests();
+    domainTest.describe.configure({ mode: "serial", timeout: 90_000 });
+    domainTest.skip(process.platform !== "linux");
+    domainTest.afterEach(recordExtendedCoverage);
+    domainTest("a submitted username selects the matching update target", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/simple`);
         await expect(page.getByRole("button", { name: "Choose saved credentials" }).first()).toBeVisible();
         await page.locator("#username").fill("alice@example.com");
@@ -394,7 +411,8 @@ test.describe("extended credential flows", () => {
         expect(updateRequest.entryId).toBe(7);
     });
 
-    test("updating another account from an unmatched username keeps that account's username", async () => {
+    domainTest("updating another account from an unmatched username keeps that account's username", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/simple`);
         await expect(page.getByRole("button", { name: "Choose saved credentials" }).first()).toBeVisible();
         await page.locator("#username").fill("carol@example.com");
@@ -412,7 +430,8 @@ test.describe("extended credential flows", () => {
         expect(update).toMatchObject({ entryId: 7, username: "alice@example.com" });
     });
 
-    test("a new password can update a login saved for another site, which gains this site", async () => {
+    domainTest("a new password can update a login saved for another site, which gains this site", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/simple`);
         await expect(page.getByRole("button", { name: "Choose saved credentials" }).first()).toBeVisible();
         await page.locator("#username").fill("dana@example.com");
@@ -447,7 +466,8 @@ test.describe("extended credential flows", () => {
             .toBe(false);
     });
 
-    test("TOTP is fetched only after secure picker selection", async () => {
+    domainTest("TOTP is fetched only after secure picker selection", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/totp`);
         const totpPicker = await openPicker(browser.context,
             page.getByRole("button", { name: "Choose one-time code" }));
@@ -455,7 +475,8 @@ test.describe("extended credential flows", () => {
         await expect(page.locator("#totp")).toHaveValue("123456");
     });
 
-    test("SPA credential transitions retain the captured username", async () => {
+    domainTest("SPA credential transitions retain the captured username", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/spa`);
         await expect(page.getByRole("button", { name: "Choose saved credentials" })).toBeVisible();
         await page.locator("#username").fill("spa@example.com");
@@ -468,7 +489,8 @@ test.describe("extended credential flows", () => {
         await spaPrompt.locator("#cancel").click();
     });
 
-    test("show-password toggles do not open the save prompt before the real submit", async () => {
+    domainTest("show-password toggles do not open the save prompt before the real submit", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/eye-toggle`);
         await expect(page.getByRole("button", { name: "Choose saved credentials" }).first()).toBeVisible();
         await browser.context.serviceWorkers()[0].evaluate(() => { globalThis.lastAutomaticPromptResult = null; });
@@ -488,7 +510,8 @@ test.describe("extended credential flows", () => {
         await prompt.locator("#cancel").click();
     });
 
-    test("a login that navigates from a scripted div is captured on real page hide", async () => {
+    domainTest("a login that navigates from a scripted div is captured on real page hide", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/div-signin`);
         await expect(page.getByRole("button", { name: "Choose saved credentials" }).first()).toBeVisible();
         await page.locator("#username").fill("dana@example.com");
@@ -501,7 +524,15 @@ test.describe("extended credential flows", () => {
         await prompt.locator("#cancel").click();
     });
 
-    test("registration captures the primary password once", async () => {
+});
+
+test.describe("registration and frames", () => {
+    const domainTest = extendedTests();
+    domainTest.describe.configure({ mode: "serial", timeout: 90_000 });
+    domainTest.skip(process.platform !== "linux");
+    domainTest.afterEach(recordExtendedCoverage);
+    domainTest("registration captures the primary password once", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/registration`);
         await page.locator("#email").fill("new@example.com");
         await page.locator("#newPassword").fill("registration-password");
@@ -515,7 +546,8 @@ test.describe("extended credential flows", () => {
         );
     });
 
-    test("password generation fills matching registration fields", async () => {
+    domainTest("password generation fills matching registration fields", async ({ extendedFlow }) => {
+        const { origin, page } = extendedFlow;
         await page.goto(`${origin}/registration`);
         await page.getByRole("button", { name: "Generate a strong password" }).first().click();
         const generated = await page.locator("#newPassword").inputValue();
@@ -525,7 +557,8 @@ test.describe("extended credential flows", () => {
         await page.locator("#confirmPassword").fill("");
     });
 
-    test("click and submit handling creates one prompt", async () => {
+    domainTest("click and submit handling creates one prompt", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/duplicate`);
         await page.locator("#username").fill("duplicate@example.com");
         await page.locator("#password").fill("duplicate-password");
@@ -537,7 +570,8 @@ test.describe("extended credential flows", () => {
         await duplicatePrompt.locator("#cancel").click();
     });
 
-    test("same-origin frames fill their own fields", async () => {
+    domainTest("same-origin frames fill their own fields", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/iframe-same`);
         const sameFrame = page.frameLocator("#loginFrame");
         const framePicker = await openPicker(browser.context,
@@ -546,7 +580,8 @@ test.describe("extended credential flows", () => {
         await expect(sameFrame.locator("#username")).toHaveValue("alice@example.com");
     });
 
-    test("cross-origin frames cannot reuse top-origin authorization", async () => {
+    domainTest("cross-origin frames cannot reuse top-origin authorization", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/iframe-cross`);
         const crossFrame = page.frameLocator("#loginFrame");
         const crossPicker = await openPicker(browser.context,
@@ -557,7 +592,8 @@ test.describe("extended credential flows", () => {
         await crossPicker.locator("#cancel").click();
     });
 
-    test("navigating to another origin expires a reviewed picker before a secret is fetched", async () => {
+    domainTest("navigating to another origin expires a reviewed picker before a secret is fetched", async ({ extendedFlow }) => {
+        const { server, origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/simple`);
         const picker = await openPicker(browser.context,
             page.getByRole("button", { name: "Choose saved credentials" }).first());
@@ -573,7 +609,8 @@ test.describe("extended credential flows", () => {
         await expect(page.locator("#password")).toHaveValue("");
     });
 
-    test("nested open shadow forms fill selected credentials and capture a changed-password save", async () => {
+    domainTest("nested open shadow forms fill selected credentials and capture a changed-password save", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/dynamic-shadow`);
         await expect(page.locator("#shadowHost")).toBeAttached();
         const picker = await openPicker(browser.context, page.getByRole("button", { name: "Choose saved credentials" }).first());
@@ -589,7 +626,8 @@ test.describe("extended credential flows", () => {
         expect(save.domain).toBe(origin); expect(save.expectedRevision).toBeGreaterThan(0);
     });
 
-    test("hidden forms and reinserted inputs regain picker and generator controls", async () => {
+    domainTest("hidden forms and reinserted inputs regain picker and generator controls", async ({ extendedFlow }) => {
+        const { origin, page } = extendedFlow;
         await page.goto(`${origin}/dynamic-controls`);
         const pickers = page.getByRole("button", { name: "Choose saved credentials" });
         const generators = page.getByRole("button", { name: "Generate a strong password" });
@@ -625,7 +663,15 @@ test.describe("extended credential flows", () => {
         await expect(pickers).toHaveCount(3);
     });
 
-    test("identity selection recognizes first and last name labels", async () => {
+});
+
+test.describe("identity and card filling", () => {
+    const domainTest = extendedTests();
+    domainTest.describe.configure({ mode: "serial", timeout: 90_000 });
+    domainTest.skip(process.platform !== "linux");
+    domainTest.afterEach(recordExtendedCoverage);
+    domainTest("identity selection recognizes first and last name labels", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/identity-names`);
         const picker = await openPicker(browser.context,
             page.getByRole("button", { name: "Choose identity" }).first());
@@ -634,7 +680,8 @@ test.describe("extended credential flows", () => {
         await expect(page.locator("#f2")).toHaveValue("Example");
     });
 
-    test("identity fields fill only after secure picker selection, even when inputs are replaced", async () => {
+    domainTest("identity fields fill only after secure picker selection, even when inputs are replaced", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/identity`);
         const picker = await openPicker(browser.context,
             page.getByRole("button", { name: "Choose identity" }).first());
@@ -658,7 +705,8 @@ test.describe("extended credential flows", () => {
         await expect(page.locator("#address")).toHaveValue("123 Example Street");
     });
 
-    test("identity filling respects sections and leaves credentials, codes and unmatched selects alone", async () => {
+    domainTest("identity filling respects sections and leaves credentials, codes and unmatched selects alone", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/identity`);
         await page.evaluate(() => {
             document.querySelector("form").innerHTML = `
@@ -684,7 +732,8 @@ test.describe("extended credential flows", () => {
         await expect(page.locator("#address")).toHaveValue("keep");
     });
 
-    test("profile filling never overwrites credentials or codes in the same unsectioned form", async () => {
+    domainTest("profile filling never overwrites credentials or codes in the same unsectioned form", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/identity`);
         await page.evaluate(() => {
             document.querySelector("form").insertAdjacentHTML("beforeend", `
@@ -701,7 +750,8 @@ test.describe("extended credential flows", () => {
         await expect(page.locator("#emailCode")).toHaveValue("123456");
     });
 
-    test("identity pickers work on textareas and selects and preserve unmatched options", async () => {
+    domainTest("identity pickers work on textareas and selects and preserve unmatched options", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/identity`);
         await page.evaluate(() => {
             document.querySelector("form").innerHTML = `
@@ -722,7 +772,8 @@ test.describe("extended credential flows", () => {
         await expect(page.locator("#nameSelect")).toHaveValue("example");
     });
 
-    test("cross-origin card autofill displays both sites and requires confirmation", async () => {
+    domainTest("cross-origin card autofill displays both sites and requires confirmation", async ({ extendedFlow }) => {
+        const { server, origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/iframe-card-cross`);
         const frame = page.frameLocator("#cardFrame");
         const picker = await openPicker(browser.context,
@@ -738,7 +789,15 @@ test.describe("extended credential flows", () => {
         await expect(frame.locator("#card")).toHaveValue("4111111111111111");
     });
 
-    test("popup and picker entry points render without leaking page state", async () => {
+});
+
+test.describe("decision pages", () => {
+    const domainTest = extendedTests();
+    domainTest.describe.configure({ mode: "serial", timeout: 90_000 });
+    domainTest.skip(process.platform !== "linux");
+    domainTest.afterEach(recordExtendedCoverage);
+    domainTest("popup and picker entry points render without leaking page state", async ({ extendedFlow }) => {
+        const { browser } = extendedFlow;
         const popup = await browser.context.newPage();
         await browser.coverPage(popup);
         await popup.goto(`chrome-extension://${browser.extensionId}/popup.html`);
@@ -758,7 +817,8 @@ test.describe("extended credential flows", () => {
         await expect(prompt.locator("#credentials")).toBeHidden();
     });
 
-    test("a save prompt retains its metadata across reloading", async () => {
+    domainTest("a save prompt retains its metadata across reloading", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
         await page.goto(`${origin}/simple`);
         await page.locator("#username").fill("reload@example.com");
         await page.locator("#password").fill("reload-password");
@@ -773,6 +833,7 @@ test.describe("extended credential flows", () => {
         await expect(prompt.locator("#username")).toHaveValue("reload@example.com");
     });
 });
+
 
 const productionTest = test.extend({ extensionOptions: { allowHttp: false } });
 productionTest("production manifest does not inject credential controls after an HTTP downgrade", async ({ isolatedExtension }) => {
