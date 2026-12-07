@@ -29,7 +29,7 @@ impl widget::Operation for Controls {
 }
 
 /// The window loads the icon font at startup; offscreen renders need it too.
-fn load_icon_font() {
+pub(super) fn load_icon_font() {
     iced::advanced::graphics::text::font_system()
         .write()
         .expect("font system")

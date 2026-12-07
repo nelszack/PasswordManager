@@ -794,6 +794,20 @@ uncached strength evaluation, and `export_json_streamed` writes private temporar
 exports. Cold audits can make the larger benchmark sizes take substantially longer.
 These cases use workload version 2; version 1 baselines cannot be compared.
 
+The desktop `gui_*` cases follow the Iced runtime loop with one retained
+renderer and widget cache, at 480 px (compact) and 1440 px wide, 800 px high:
+typing in the search field, typing an item name in the editor, wheel-scrolling
+the list, toggling selections, and an unchanged pushed status heartbeat. An
+input event reaches the previous frame's interface; when it (or a synthetic
+keystroke) produces messages, `update` includes dropping the previous widget
+tree, the app update and recomputing subscriptions, then `view` and `layout`
+(`UserInterface::build`) follow. `response` is input through layout, the CPU
+cost before drawing; `draw` and `rasterize` (a full software-rendered
+screenshot, without the window's damage tracking) are reported separately.
+`gui_first_list` runs a real server in a sandboxed child process and measures
+the list request made after unlocking until the first items are laid out;
+`gui_full_list` ends when every item is loaded. Key derivation is excluded.
+
 The browser discovery cases run production observer and field-detection code
 with button rendering replaced by classification counters. `controls_position`
 uses real production picker buttons and measures the animation-frame geometry
