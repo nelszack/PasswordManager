@@ -30,6 +30,7 @@ use tokio::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+mod channel;
 mod cloud;
 mod commands;
 use commands::execute_command;
@@ -166,6 +167,7 @@ pub(crate) const SESSION_CHANGED: &str = "Vault locked or switched; nothing was 
 
 struct AuthenticatedRequest {
     request: RequestEnvelope,
+    request_key: Zeroizing<[u8; 32]>,
     response_key: Zeroizing<[u8; 32]>,
 }
 pub fn is_running(port: u16) -> bool {
@@ -358,6 +360,8 @@ pub async fn server(
     let handshakes = Arc::new(Semaphore::new(MAX_CLIENT_CONNECTIONS));
     let status_subscribers = Arc::new(Semaphore::new(MAX_STATUS_SUBSCRIBERS));
     let budgets = Arc::new(RequestBudgets::default());
+    let channels = Arc::new(Semaphore::new(crate::protocol::channel::MAX_CHANNELS));
+    let shutdown = Arc::new(tokio::sync::watch::Sender::new(false));
     let unlock_throttle = Arc::default();
 
     // Clients can now connect and authenticate.
@@ -393,6 +397,9 @@ pub async fn server(
                     trash_retention_days,
                     status_subscribers: Arc::clone(&status_subscribers),
                     budgets: Arc::clone(&budgets),
+                    channels: Arc::clone(&channels),
+                    shutdown: Arc::clone(&shutdown),
+                    channel_idle: Duration::from_secs(crate::protocol::channel::CHANNEL_IDLE_SECONDS),
                     unlock_throttle: Arc::clone(&unlock_throttle),
                     ssh_approvals: Arc::clone(&ssh_approvals),
                     passkey_approvals: Arc::clone(&passkey_approvals),
@@ -406,6 +413,7 @@ pub async fn server(
         }
     }
     stopping.store(true, Ordering::Release);
+    shutdown.send_replace(true);
     cloud_task.abort();
     #[cfg(any(unix, windows))]
     if let Some(agent) = agent {
@@ -481,6 +489,12 @@ struct ConnectionState {
     status_subscribers: Arc<Semaphore>,
     /// Bounds authenticated requests by class once their handshake finishes.
     budgets: Arc<RequestBudgets>,
+    /// Bounds open persistent channels.
+    channels: Arc<Semaphore>,
+    /// Set once the server stops accepting connections; closes channels.
+    shutdown: Arc<tokio::sync::watch::Sender<bool>>,
+    /// A channel with nothing in flight closes after this long without a request.
+    channel_idle: Duration,
     /// Shared by every connection so repeated wrong passwords slow down.
     unlock_throttle: Arc<std::sync::Mutex<unlock_throttle::UnlockThrottle>>,
     /// SSH agent signatures waiting for a decision.
@@ -503,6 +517,7 @@ async fn handle_connection_admitted(
     let instance_lock = state.instance_lock.clone();
     let Ok(Some(AuthenticatedRequest {
         request,
+        request_key,
         response_key,
     })) = tokio::time::timeout(CLIENT_IO_TIMEOUT, handler(&mut stream, &state.token)).await
     else {
@@ -510,42 +525,70 @@ async fn handle_connection_admitted(
     };
     // Authenticated work is bounded by its own budget below.
     drop(handshake);
-    if matches!(request.command, ServerCommand::StatusEvents) {
-        // A subscription is long-lived and runs no command, so it must not
-        // keep the data directory owned after the server stops.
+    if matches!(
+        request.command,
+        ServerCommand::StatusEvents | ServerCommand::OpenChannel
+    ) {
+        // Subscriptions and channels are long-lived, so they must not keep the
+        // data directory owned after the server stops; channel requests take
+        // the lock for their own duration.
         drop(instance_lock);
-        state.instance_lock = None;
-        if request.validate().is_ok() {
+        if request.validate().is_err() {
+            return;
+        }
+        if matches!(request.command, ServerCommand::OpenChannel) {
+            channel::serve(stream, state, worker, request_key, response_key).await;
+        } else {
+            state.instance_lock = None;
             stream_status(stream, &state, &worker, &response_key, &request.request_id).await;
         }
         return;
     }
+    drop(request_key);
+    let _instance_lock = instance_lock;
+    let kill_tx = state.kill_tx.clone();
+    let (reply, stop_server) = run_request(request, state, worker).await;
+    if let Err(error) = deliver_responses(reply, &mut stream, &response_key).await {
+        eprintln!("Could not deliver authenticated response: {error}");
+    }
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+    if stop_server {
+        let _ = kill_tx.send(()).await;
+    }
+}
+
+/// Run one authenticated request under its class budget, returning its reply
+/// (bound to the request ID) and whether it asked the server to stop.
+async fn run_request(
+    request: RequestEnvelope,
+    state: ConnectionState,
+    worker: VaultWorker,
+) -> (Option<RpcResponse>, bool) {
+    let busy = |message: &str, session_id: Option<String>| {
+        let mut response = RpcResponse::message(ResponseCode::Failure, message);
+        response.request_id = Some(request.request_id.clone());
+        response.session_id = session_id;
+        (Some(response), false)
+    };
     let budgets = Arc::clone(&state.budgets);
     let budget = budgets.for_command(&request.command);
     let Ok(_request_permit) = budget.try_acquire() else {
-        let mut response = RpcResponse::message(
-            ResponseCode::Failure,
+        return busy(
             "Server is busy; try again after an active request finishes",
+            None,
         );
-        response.request_id = Some(request.request_id.clone());
-        let _ = deliver_responses(Some(response), &mut stream, &response_key).await;
-        return;
     };
-    let _instance_lock = instance_lock;
     // Bound audit-owned cold-password snapshots before the vault clones them.
     static AUDIT_REQUEST: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let _audit_permit = if matches!(request.command, ServerCommand::Audit(_)) {
         match AUDIT_REQUEST.try_acquire() {
             Ok(permit) => Some(permit),
             Err(_) => {
-                let mut response = RpcResponse::message(
-                    ResponseCode::Failure,
+                return busy(
                     "An audit is already running; try again after it finishes",
+                    worker.session_id(),
                 );
-                response.request_id = Some(request.request_id.clone());
-                response.session_id = worker.session_id();
-                let _ = deliver_responses(Some(response), &mut stream, &response_key).await;
-                return;
             }
         }
     } else {
@@ -554,7 +597,6 @@ async fn handle_connection_admitted(
     let operation_id = request.operation_id.clone();
     let stopping = state.stopping.clone();
     let request_id = request.request_id.clone();
-    let kill_tx = state.kill_tx.clone();
     let mut result =
         if matches!(request.command, ServerCommand::Status) && request.validate().is_ok() {
             // Status is nonsecret published state; it remains responsive while
@@ -637,14 +679,7 @@ async fn handle_connection_admitted(
     if let Some(response) = result.reply.as_mut() {
         response.request_id = Some(request_id.clone());
     }
-    if let Err(error) = deliver_responses(result.reply, &mut stream, &response_key).await {
-        eprintln!("Could not deliver authenticated response: {error}");
-    }
-    let _ = stream.flush().await;
-    let _ = stream.shutdown().await;
-    if stop_server {
-        let _ = kill_tx.send(()).await;
-    }
+    (result.reply, stop_server)
 }
 
 /// Finish asynchronous work through the same session check and response
@@ -881,6 +916,7 @@ async fn handle_tcp_with_budget(
     buf.zeroize();
     parsed.map(|request| AuthenticatedRequest {
         request,
+        request_key: Zeroizing::new(keys.request),
         response_key: Zeroizing::new(keys.response),
     })
 }
