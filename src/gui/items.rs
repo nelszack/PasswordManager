@@ -352,15 +352,34 @@ impl App {
                 }
             }
             (Job::List, ResponsePayload::ItemPage(page)) => {
+                // The first page arrives with the vault's tags; the whole list
+                // follows without blocking the window.
+                self.vault.loading =
+                    (page.items.len() < page.total).then(|| presentation::ListLoading {
+                        total: page.total,
+                        generation: presentation::next_epoch(),
+                    });
+                self.vault.facets = self
+                    .vault
+                    .loading
+                    .as_ref()
+                    .and(page.facets)
+                    .map(|facets| facets.tags);
                 self.replace_items(page.items);
                 // An item asked for while locked (`pm gui --open`, or the extension's
                 // "Open in desktop app") opens once the unlocked list arrives.
                 if let Some(id) = self.ui.open_after_unlock.take() {
-                    if self.vault.items.iter().any(|item| item.id == id) {
-                        return self.navigate(Navigate::Select(id));
+                    // A later page may hold it; the server answers for the whole vault.
+                    if self.vault.loading.is_some()
+                        || self.vault.items.iter().any(|item| item.id == id)
+                    {
+                        return self
+                            .navigate(Navigate::Select(id))
+                            .chain(self.load_rest_of_list());
                     }
                     self.notice = "That item is not in this vault.".into();
                 }
+                return self.load_rest_of_list();
             }
             (Job::SavedList, ResponsePayload::ItemPage(page)) => {
                 let selected = saved.and_then(|saved| {
@@ -651,12 +670,153 @@ impl App {
         self.request(Job::Bulk, command, Some(revision))
     }
 
+    /// The item IDs of the current page, in list order.
+    pub(super) fn page_rows(&self) -> Vec<usize> {
+        let matching = self.matching_items();
+        let count = matching.len();
+        presentation::Page::items(self.vault.item_page, count)
+            .range
+            .map(|offset| {
+                let index = if self.ui.reverse_items {
+                    count - 1 - offset
+                } else {
+                    offset
+                };
+                self.vault.items[matching[index]].id
+            })
+            .collect()
+    }
+
+    /// Focus the row after (or before) the focused row `id`, scrolling it into
+    /// view first so it is built. At either end of the page, focus leaves the list.
+    pub(super) fn move_list_focus(&mut self, id: usize, backwards: bool) -> Task<Message> {
+        let rows = self.page_rows();
+        let target = rows.iter().position(|&row| row == id).and_then(|position| {
+            if backwards {
+                position.checked_sub(1)
+            } else {
+                Some(position + 1).filter(|&next| next < rows.len())
+            }
+        });
+        let Some(position) = target else {
+            return Task::done(Message::FocusOutsideList(backwards));
+        };
+        let top = position as f32 * view::ROW_PITCH;
+        let height = self.vault.viewport_height.max(view::ROW_HEIGHT);
+        let scroll_y = if top < self.vault.scroll_y {
+            top
+        } else if top + view::ROW_HEIGHT > self.vault.scroll_y + height {
+            top + view::ROW_HEIGHT - height
+        } else {
+            self.vault.scroll_y
+        };
+        let focus = iced::widget::operation::focus(view::item_row_id(rows[position]));
+        if scroll_y == self.vault.scroll_y {
+            return focus;
+        }
+        self.vault.scroll_y = scroll_y;
+        iced::widget::operation::scroll_to(
+            "item-list",
+            iced::widget::operation::AbsoluteOffset {
+                x: 0.0,
+                y: scroll_y,
+            },
+        )
+        .chain(focus)
+    }
+
     pub(super) fn load_items(&mut self) -> Task<Message> {
         self.load_items_for(Job::List)
     }
 
     pub(super) fn load_items_for(&mut self, job: Job) -> Task<Message> {
-        self.request(job, list_command(), None)
+        let mut command = list_command();
+        if job == Job::List
+            && let ServerCommand::List(filter) = &mut command
+        {
+            // Show the first page at once; the whole list follows in the background.
+            filter.list.limit = Some(presentation::ITEM_PAGE_SIZE);
+            filter.list.include_facets = true;
+        }
+        self.request(job, command, None)
+    }
+
+    /// Request the whole list after its first page is shown, without marking
+    /// the window busy.
+    fn load_rest_of_list(&self) -> Task<Message> {
+        let (Some(loading), Some(session)) = (&self.vault.loading, &self.connection.session) else {
+            return Task::none();
+        };
+        let envelope = self.envelope(Job::List, list_command(), None);
+        let client = self.connection.client.clone();
+        let (endpoint, session, generation) = (
+            self.connection.endpoint,
+            session.clone(),
+            loading.generation,
+        );
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || backend::request(&client, envelope))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(Failure::from("The item list stopped loading.".to_owned()))
+                    })
+            },
+            move |result| {
+                Message::ListRest(endpoint, session.clone(), generation, Arc::new(result))
+            },
+        )
+    }
+
+    /// Replace the first page with the whole list loaded by
+    /// [`Self::load_rest_of_list`], if it still belongs to the list on screen:
+    /// the same service, session and load. Any newer list reply ends the load.
+    pub(super) fn complete_list_rest(
+        &mut self,
+        endpoint: u64,
+        session: &str,
+        generation: u64,
+        result: &Result<Reply, Failure>,
+    ) -> Task<Message> {
+        if self.vault.loading.as_ref().is_none_or(|loading| {
+            loading.generation != generation
+                || endpoint != self.connection.endpoint
+                || self.connection.session.as_deref() != Some(session)
+        }) {
+            return Task::none();
+        }
+        let page = match result {
+            Ok(Reply::Server { response, .. })
+                if response.code == ResponseCode::Success as i32
+                    && response.session_id.as_deref() == Some(session) =>
+            {
+                match &response.payload {
+                    ResponsePayload::ItemPage(page) => Some(page),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        self.list_loaded();
+        match page {
+            Some(page) => {
+                self.replace_items(page.items.clone());
+                self.vault.items_revision = Some(page.revision);
+                self.vault_revision = Some(page.revision).max(self.vault_revision);
+            }
+            None => {
+                self.report_error("Some items could not be loaded. Refresh the vault to try again.")
+            }
+        }
+        Task::none()
+    }
+
+    /// The load ended: tags come from the items again, as without a first page.
+    fn list_loaded(&mut self) {
+        self.vault.loading = None;
+        self.vault.facets = None;
+        self.vault.items_epoch = presentation::next_epoch();
+        self.forget_tags();
     }
 
     /// Reload the list after saving a new item; the reply carries the saved

@@ -985,7 +985,51 @@ fn unlock(app: &App) -> Element<'_, Message> {
 }
 
 fn vault(app: &App) -> Element<'_, Message> {
-    let entries = item_entries(app);
+    // Choose the visible pane first: a compact window showing an item or the
+    // editor never builds the item list, its filters, or its rows.
+    let detail = || {
+        if let Some(draft) = app.vault.editor.as_ref() {
+            editor(app, draft)
+        } else if let Some(item) = &app.vault.item {
+            details(app, item)
+        } else {
+            vault_welcome(app)
+        }
+    };
+    let panes: Element<'_, Message> = if app.compact() {
+        if app.vault.editor.is_some() {
+            detail()
+        } else if app.vault.item.is_some() {
+            column![
+                action(
+                    "Back to items",
+                    Message::Navigate(Navigate::Close),
+                    !app.busy()
+                ),
+                detail()
+            ]
+            .spacing(10)
+            .height(Fill)
+            .into()
+        } else {
+            item_sidebar(app).width(Fill).into()
+        }
+    } else {
+        row![
+            // Wider windows give names, usernames, and tags more room.
+            item_sidebar(app).width((app.ui.width * 0.32).clamp(310.0, 460.0)),
+            container(detail()).width(Fill).height(Fill)
+        ]
+        .spacing(20)
+        .height(Fill)
+        .into()
+    };
+    let body = column![].spacing(12).height(Fill);
+    body.push(panes).into()
+}
+
+/// The item list with its search, filters, selection bar and pager.
+fn item_sidebar(app: &App) -> Column<'_, Message> {
     let count = app.matching_items().len();
     let window = presentation::Page::items(app.vault.item_page, count);
     let (pages, page) = (window.pages, window.index);
@@ -1034,10 +1078,18 @@ fn vault(app: &App) -> Element<'_, Message> {
         .spacing(8),
         tag_filters(app),
         row![
-            text(if app.compact() {
-                format!("{count} / {}", app.vault.items.len())
-            } else {
-                format!("{count} of {} items", app.vault.items.len())
+            text({
+                // While the rest of the list loads, count the whole vault.
+                let total = app
+                    .vault
+                    .loading
+                    .as_ref()
+                    .map_or(app.vault.items.len(), |loading| loading.total);
+                if app.compact() {
+                    format!("{count} / {total}")
+                } else {
+                    format!("{count} of {total} items")
+                }
             })
             .size(13)
             .width(Fill),
@@ -1074,50 +1126,14 @@ fn vault(app: &App) -> Element<'_, Message> {
         .align_y(Alignment::Center)
         .wrap(),
         bulk_bar(app),
-        scrollable(entries).id("item-list").spacing(8).height(Fill),
+        item_list(app),
     ]
     .spacing(10)
     .height(Fill);
     if pages > 1 {
         sidebar = item_pager(sidebar, app, page, pages);
     }
-    let detail = if let Some(draft) = app.vault.editor.as_ref() {
-        editor(app, draft)
-    } else if let Some(item) = &app.vault.item {
-        details(app, item)
-    } else {
-        vault_welcome(app)
-    };
-    let panes: Element<'_, Message> = if app.compact() {
-        if app.vault.editor.is_some() {
-            detail
-        } else if app.vault.item.is_some() {
-            column![
-                action(
-                    "Back to items",
-                    Message::Navigate(Navigate::Close),
-                    !app.busy()
-                ),
-                detail
-            ]
-            .spacing(10)
-            .height(Fill)
-            .into()
-        } else {
-            sidebar.width(Fill).into()
-        }
-    } else {
-        row![
-            // Wider windows give names, usernames, and tags more room.
-            sidebar.width((app.ui.width * 0.32).clamp(310.0, 460.0)),
-            container(detail).width(Fill).height(Fill)
-        ]
-        .spacing(20)
-        .height(Fill)
-        .into()
-    };
-    let body = column![].spacing(12).height(Fill);
-    body.push(panes).into()
+    sidebar
 }
 
 /// Selection mode: what is chosen, and what to do with it.
@@ -1427,14 +1443,82 @@ fn tag_filters(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-/// The current page of matching items, or guidance when nothing matches.
-fn item_entries(app: &App) -> Column<'_, Message> {
-    let mut entries = Column::new().spacing(6);
+/// Each item row's fixed height and its distance from the next row.
+pub(super) const ROW_HEIGHT: f32 = 64.0;
+pub(super) const ROW_PITCH: f32 = ROW_HEIGHT + 6.0;
+/// Rows built beyond the visible ones, so short scrolls and keyboard moves land
+/// on rows that already exist.
+const OVERSCAN: usize = 4;
+
+/// The rows of a page of `count` that are visible in the list, with overscan.
+pub(super) fn row_window(app: &App, count: usize) -> std::ops::Range<usize> {
+    let height = if app.vault.viewport_height > 0.0 {
+        app.vault.viewport_height
+    } else {
+        app.ui.height
+    };
+    // The list clamps its offset when the page shrinks; notice it before it reports.
+    let bottom = (count as f32 * ROW_PITCH - height).max(0.0);
+    let first = (app.vault.scroll_y.clamp(0.0, bottom) / ROW_PITCH) as usize;
+    let start = first.saturating_sub(OVERSCAN).min(count);
+    let end = (first + (height / ROW_PITCH).ceil() as usize + OVERSCAN).clamp(start, count);
+    start..end
+}
+
+/// Everything the list's rows depend on, so [`iced::widget::lazy`] rebuilds them
+/// only when one of these changes. Revealed secrets never appear in rows.
+#[derive(Hash)]
+struct RowsKey<'a> {
+    items: u64,
+    matches: u64,
+    open: Option<usize>,
+    selection: Option<&'a std::collections::BTreeSet<usize>>,
+    enabled: bool,
+    reverse: bool,
+    page: usize,
+    width: u32,
+    rows: std::ops::Range<usize>,
+}
+
+/// The current page of matching items, or guidance when nothing matches. Only
+/// rows near the visible part of the list are built; spacers keep the others'
+/// place, so the scrollbar and scroll offsets match a fully built page.
+fn item_entries(app: &App) -> Element<'_, Message> {
     let matching = app.matching_items();
     let count = matching.len();
     let window = presentation::Page::items(app.vault.item_page, count);
+    let key = RowsKey {
+        items: app.vault.items_epoch,
+        matches: app.vault.matches_epoch.get(),
+        open: app.vault.item.as_ref().map(|item| item.id),
+        selection: app.vault.selection.as_ref().map(|selection| &selection.ids),
+        enabled: !app.busy(),
+        reverse: app.ui.reverse_items,
+        page: window.index,
+        width: app.ui.width.to_bits(),
+        rows: row_window(app, window.range.len()),
+    };
+    drop(matching);
+    iced::widget::lazy(key, move |key| item_rows(app, key.rows.clone())).into()
+}
+
+fn item_rows(app: &App, rows: std::ops::Range<usize>) -> Element<'static, Message> {
+    let matching = app.matching_items();
+    let count = matching.len();
+    if count == 0 {
+        return empty_list(app);
+    }
+    let window = presentation::Page::items(app.vault.item_page, count);
     let selecting = app.vault.selection.is_some();
-    for offset in window.range {
+    let list_width = if app.compact() {
+        app.ui.width
+    } else {
+        (app.ui.width * 0.32).clamp(310.0, 460.0)
+    };
+    // Room beside the avatar and padding, at about 0.55 em per character.
+    let room = (list_width - 100.0).max(120.0);
+    let mut entries = iced::widget::keyed::Column::new().spacing(6);
+    for offset in window.range.start + rows.start..window.range.start + rows.end {
         let index = if app.ui.reverse_items {
             count - 1 - offset
         } else {
@@ -1473,13 +1557,6 @@ fn item_entries(app: &App) -> Column<'_, Message> {
         };
         // Screen readers get the whole row; the visible text fits the list's width.
         let spoken = format!("{title}, {subtitle}");
-        let list_width = if app.compact() {
-            app.ui.width
-        } else {
-            (app.ui.width * 0.32).clamp(310.0, 460.0)
-        };
-        // Room beside the avatar and padding, at about 0.55 em per character.
-        let room = (list_width - 100.0).max(120.0);
         let (title, subtitle) = (
             clip(&title, (room / 8.8) as usize),
             clip(&subtitle, (room / 7.2) as usize),
@@ -1491,76 +1568,111 @@ fn item_entries(app: &App) -> Column<'_, Message> {
         .spacing(12)
         .align_y(Alignment::Center);
         entries = entries.push(
-            button(entry_content)
-                .selected(selected)
-                .accessible_name(spoken)
-                .width(Fill)
-                .padding([10, 12])
-                .style(move |theme: &Theme, status| {
-                    let mut style = quiet_button(theme, status);
-                    if selected {
-                        let palette = theme.extended_palette();
-                        style.background = Some(palette.primary.weak.color.into());
-                        style.text_color = palette.primary.weak.text;
-                        style.border.color = palette.primary.base.color;
-                        style.border.width = 2.0;
-                    }
-                    style
-                })
-                .on_press_maybe((!app.busy()).then_some(if selecting {
-                    Message::SelectItem(item.id)
-                } else {
-                    Message::Navigate(Navigate::Select(item.id))
-                })),
+            item.id,
+            container(
+                button(entry_content)
+                    .id(item_row_id(item.id))
+                    .selected(selected)
+                    .accessible_name(spoken)
+                    .width(Fill)
+                    .padding([10, 12])
+                    .style(move |theme: &Theme, status| {
+                        let mut style = quiet_button(theme, status);
+                        if selected {
+                            let palette = theme.extended_palette();
+                            style.background = Some(palette.primary.weak.color.into());
+                            style.text_color = palette.primary.weak.text;
+                            style.border.color = palette.primary.base.color;
+                            style.border.width = 2.0;
+                        }
+                        style
+                    })
+                    .on_press_maybe((!app.busy()).then_some(if selecting {
+                        Message::SelectItem(item.id)
+                    } else {
+                        Message::Navigate(Navigate::Select(item.id))
+                    })),
+            )
+            .height(ROW_HEIGHT),
         );
     }
-    if count == 0 {
-        if app.vault.items.is_empty() {
-            entries = entries.push(text("Your first item starts here.").size(15));
-        } else {
-            let mut active = Vec::new();
-            if !app.vault.query.trim().is_empty() {
-                active.push(format!("search “{}”", app.vault.query.trim()));
-            }
-            if let Some(kind) = app.vault.kind {
-                active.push(format!("type {}", model::profile(kind).title));
-            }
-            if let Some(tag) = &app.vault.tag {
-                active.push(format!("tag {tag}"));
-            }
-            if app.vault.favorites_only {
-                active.push("favorites only".into());
-            }
-            entries = entries
-                .push(text("No items match.").size(15))
-                .push(text(format!("Active filters: {}.", active.join(", "))).size(13))
-                .push(action(
-                    "Clear all filters",
-                    Message::ClearFilters,
-                    !app.busy(),
-                ))
-                .push(text("This list searches names, usernames, websites, and tags.").size(13))
-                .push(action(
-                    "Search notes and custom fields too",
-                    Message::SearchEverything,
-                    !app.busy(),
-                ));
-        }
-    }
-    entries
+    let spacer = |rows: usize| iced::widget::Space::new().height(rows as f32 * ROW_PITCH);
+    column![
+        spacer(rows.start),
+        entries,
+        spacer(window.range.len() - rows.end)
+    ]
+    .width(Fill)
+    .into()
 }
 
-fn secret_phrase(kind: ItemKind) -> String {
-    model::profile(kind).secret_phrase()
+/// The scrolling item list. Its offset decides which rows are built.
+fn item_list(app: &App) -> Element<'_, Message> {
+    scrollable(item_entries(app))
+        .id("item-list")
+        .on_scroll(|viewport| {
+            Message::ListViewport(viewport.absolute_offset().y, viewport.bounds().height)
+        })
+        .spacing(8)
+        .height(Fill)
+        .into()
+}
+
+/// The widget ID of an item's row in the list.
+pub(super) fn item_row_id(id: usize) -> iced::widget::Id {
+    iced::widget::Id::from(format!("item-row-{id}"))
+}
+
+/// Guidance shown instead of rows when no item matches.
+fn empty_list(app: &App) -> Element<'static, Message> {
+    let mut entries = Column::new().spacing(6);
+    if app.vault.loading.is_some() {
+        entries = entries.push(text("Loading more items…").size(15));
+    } else if app.vault.items.is_empty() {
+        entries = entries.push(text("Your first item starts here.").size(15));
+    } else {
+        let mut active = Vec::new();
+        if !app.vault.query.trim().is_empty() {
+            active.push(format!("search “{}”", app.vault.query.trim()));
+        }
+        if let Some(kind) = app.vault.kind {
+            active.push(format!("type {}", model::profile(kind).title));
+        }
+        if let Some(tag) = &app.vault.tag {
+            active.push(format!("tag {tag}"));
+        }
+        if app.vault.favorites_only {
+            active.push("favorites only".into());
+        }
+        entries = entries
+            .push(text("No items match.").size(15))
+            .push(text(format!("Active filters: {}.", active.join(", "))).size(13))
+            .push(action(
+                "Clear all filters",
+                Message::ClearFilters,
+                !app.busy(),
+            ))
+            .push(text("This list searches names, usernames, websites, and tags.").size(13))
+            .push(action(
+                "Search notes and custom fields too",
+                Message::SearchEverything,
+                !app.busy(),
+            ));
+    }
+    entries.into()
 }
 
 /// At most `limit` characters, ending in "…" when shortened.
 fn clip(value: &str, limit: usize) -> String {
-    if value.chars().count() <= limit {
+    if value.chars().nth(limit).is_none() {
         value.to_owned()
     } else {
         value.chars().take(limit - 1).collect::<String>() + "…"
     }
+}
+
+fn secret_phrase(kind: ItemKind) -> String {
+    model::profile(kind).secret_phrase()
 }
 
 /// "Copy password", "Copy card number", "Copy API key or token".

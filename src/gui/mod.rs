@@ -483,6 +483,11 @@ enum Message {
     ItemPage(usize),
     SortItems(bool),
     ScrollPane(String, f32),
+    ListViewport(f32, f32),
+    MoveListFocus(usize, bool),
+    /// More of the list after its first page: endpoint, session, load and reply.
+    ListRest(u64, String, u64, Arc<Result<Reply, Failure>>),
+    FocusOutsideList(bool),
     SettingsSection(presentation::SettingsSection),
     Appearance(password_manager::config::Appearance),
     InterfaceScale(u16),
@@ -1145,6 +1150,9 @@ impl App {
             | Message::CloudVault(..)
             | Message::ConnectCloud) => return self.update_cloud(message),
             Message::Finished(serial, job, result) => return self.finish(serial, job, result),
+            Message::ListRest(endpoint, session, generation, result) => {
+                return self.complete_list_rest(endpoint, &session, generation, &result);
+            }
             Message::StatusEvent(endpoint, event) => return self.status_event(endpoint, event),
             Message::Tick(now) => return self.tick(now),
             Message::Lock if self.connection.running => {
@@ -1171,7 +1179,24 @@ impl App {
                 }
             }
             Message::RevealMaster(visible) => self.ui.master_visible = visible,
+            Message::ListViewport(y, height) => {
+                self.vault.scroll_y = y;
+                self.vault.viewport_height = height;
+            }
+            Message::MoveListFocus(id, backwards) => return self.move_list_focus(id, backwards),
+            // Only rows near the visible part of the list exist, so Tab from a row
+            // moves to the next row of the page itself (see `move_list_focus`).
+            Message::FocusNext(backwards) if self.tab == Tab::Vault => {
+                let rows = self
+                    .page_rows()
+                    .into_iter()
+                    .map(|id| (view::item_row_id(id), id));
+                return widgets::tab_from_list(backwards, rows.collect());
+            }
             Message::FocusNext(backwards) => {
+                return self.update(Message::FocusOutsideList(backwards));
+            }
+            Message::FocusOutsideList(backwards) => {
                 let focus = if backwards {
                     iced::widget::operation::focus_previous()
                 } else {
@@ -2095,6 +2120,9 @@ impl App {
         if matches!(job, Job::List | Job::SavedList | Job::RefreshItem(..))
             && matches!(response.payload, ResponsePayload::ItemPage(_))
         {
+            // A new list replaces the rest of an older one still loading.
+            self.vault.loading = None;
+            self.vault.facets = None;
             self.vault.items_revision = response.vault_revision;
             self.vault_revision = response.vault_revision.or(self.vault_revision);
         }

@@ -479,6 +479,7 @@ fn large_synthetic_vault_search_finds_metadata_without_hiding_advanced_search() 
     assert!(first.1.iter().any(|label| label == "Next 200"));
     assert!(!first.1.iter().any(|label| label == "Account 1999"));
     app.vault.item_page = 9;
+    app.vault.scroll_y = 199.0 * view::ROW_PITCH;
     let last = render(&app, "large-vault-last", 1060, 800, 1.0);
     assert!(last.1.iter().any(|label| label == "Account 1999"));
     assert!(!last.1.iter().any(|label| label == "Account 0000"));

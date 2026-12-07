@@ -3170,3 +3170,173 @@ fn attachment_removal_is_bound_to_the_item_it_was_asked_on() {
         "the confirmation never removes another item's file"
     );
 }
+
+fn list_page(
+    ids: std::ops::RangeInclusive<usize>,
+    total: usize,
+    cursor: Option<&str>,
+    revision: u64,
+) -> Reply {
+    reply(
+        ResponsePayload::ItemPage(password_manager::vault::ItemPage {
+            cursor: cursor.map(str::to_owned),
+            revision,
+            facets: Some(pm_contracts::vault::ListFacets {
+                total,
+                tags: vec!["Zeta".into(), "alpha".into(), "ALPHA".into()],
+                duo_accounts: vec![],
+            }),
+            items: ids.map(summary).collect(),
+            total,
+        }),
+        Some(&"a".repeat(64)),
+    )
+}
+
+/// An idle, unlocked app showing the first 200 of `total` items at revision 7.
+fn first_page(total: usize) -> (App, u64) {
+    let mut app = app();
+    app.connection.running = true;
+    app.connection.session = Some("a".repeat(64));
+    let _ = app.complete(Job::List, list_page(1..=200, total, Some("cursor"), 7));
+    let generation = app.vault.loading.as_ref().unwrap().generation;
+    (app, generation)
+}
+
+fn list_rest(app: &mut App, generation: u64, result: Result<Reply, Failure>) {
+    let message = Message::ListRest(
+        app.connection.endpoint,
+        "a".repeat(64),
+        generation,
+        Arc::new(result),
+    );
+    let _ = app.update(message);
+}
+
+#[test]
+fn the_list_shows_its_first_page_then_the_whole_list_without_blocking() {
+    let (mut app, generation) = first_page(450);
+    assert!(!app.busy());
+    assert_eq!(app.vault.items.len(), 200);
+    // The first page's facets name every tag, deduplicated and sorted as usual.
+    assert_eq!(*app.available_tags(), ["alpha", "Zeta"]);
+    // A reply for an older load is ignored.
+    list_rest(
+        &mut app,
+        generation + 1000,
+        Ok(list_page(1..=450, 450, None, 7)),
+    );
+    assert_eq!(app.vault.items.len(), 200);
+    list_rest(&mut app, generation, Ok(list_page(1..=452, 452, None, 8)));
+    let ids: Vec<_> = app.vault.items.iter().map(|item| item.id).collect();
+    assert_eq!(ids, (1..=452).collect::<Vec<_>>());
+    assert!(app.vault.loading.is_none());
+    assert_eq!(app.vault.items_revision, Some(8));
+    // Once loaded, tags come from the items again (these have none).
+    assert!(app.available_tags().is_empty());
+}
+
+#[test]
+fn a_list_that_cannot_finish_loading_says_so() {
+    let (mut app, generation) = first_page(300);
+    list_rest(
+        &mut app,
+        generation,
+        Err(Failure::from("refused".to_owned())),
+    );
+    assert!(app.vault.loading.is_none());
+    assert_eq!(app.vault.items.len(), 200);
+    assert!(app.notice.contains("Some items could not be loaded"));
+}
+
+#[test]
+fn a_new_list_replaces_one_still_loading() {
+    let (mut app, generation) = first_page(450);
+    let _ = app.complete(
+        Job::RefreshItem(1, ItemIntent::View),
+        list_page(1..=10, 10, None, 9),
+    );
+    assert!(app.vault.loading.is_none());
+    list_rest(&mut app, generation, Ok(list_page(1..=450, 450, None, 7)));
+    assert_eq!(app.vault.items.len(), 10);
+}
+
+#[test]
+fn narrowing_a_search_matches_the_same_items_as_a_fresh_search() {
+    let mut app = app();
+    app.replace_items(
+        (1..=300)
+            .map(|id| ItemSummary {
+                name: format!("Account {id}"),
+                username: Some(format!("user{}", id % 7)),
+                tags: vec![format!("T{}", id % 3)],
+                favorite: id % 5 == 0,
+                ..summary(id)
+            })
+            .collect(),
+    );
+    for (query, tag, favorites) in [
+        ("", None, false),
+        ("a", None, false),
+        ("ac", None, false),
+        ("account 1", None, false),
+        ("account 12", None, false),
+        ("account 1", None, false),
+        ("account 1", Some("t1"), false),
+        ("account 11", Some("t1"), false),
+        ("account 11", Some("t1"), true),
+        ("user", None, false),
+        ("user3", None, false),
+        ("  USER3 ", None, false),
+        ("t2", None, false),
+    ] {
+        app.vault.query = query.into();
+        app.vault.tag = tag.map(str::to_owned);
+        app.vault.favorites_only = favorites;
+        let refined = app.matching_items().clone();
+        let items = std::mem::take(&mut app.vault.items);
+        app.replace_items(items);
+        assert_eq!(
+            *app.matching_items(),
+            refined,
+            "{query:?} {tag:?} {favorites}"
+        );
+    }
+}
+
+#[test]
+fn only_rows_near_the_visible_part_of_the_list_are_built() {
+    let mut app = app();
+    app.ui.height = 800.0;
+    app.vault.viewport_height = 10.0 * view::ROW_PITCH;
+    app.vault.scroll_y = 50.0 * view::ROW_PITCH;
+    let rows = view::row_window(&app, 200);
+    assert!(
+        rows.start <= 50 && rows.end >= 60 && rows.len() < 30,
+        "{rows:?}"
+    );
+    // A shrunken page clamps the offset before the list reports it.
+    app.vault.scroll_y = 1e6;
+    let rows = view::row_window(&app, 200);
+    assert!(rows.end == 200 && rows.start <= 190, "{rows:?}");
+    assert_eq!(view::row_window(&app, 5), 0..5);
+}
+
+#[test]
+fn tab_between_rows_scrolls_only_when_the_next_row_is_hidden() {
+    let mut app = app();
+    app.replace_items((1..=300).map(summary).collect());
+    app.vault.viewport_height = 10.0 * view::ROW_PITCH;
+    let rows = app.page_rows();
+    assert_eq!(rows.len(), presentation::ITEM_PAGE_SIZE);
+    let _ = app.move_list_focus(rows[3], false);
+    assert_eq!(app.vault.scroll_y, 0.0);
+    let _ = app.move_list_focus(rows[9], false);
+    assert_eq!(
+        app.vault.scroll_y,
+        view::ROW_HEIGHT,
+        "row 10 scrolls just into view"
+    );
+    let _ = app.move_list_focus(rows[1], true);
+    assert_eq!(app.vault.scroll_y, 0.0);
+}

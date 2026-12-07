@@ -518,3 +518,32 @@ fn saved_settings_reach_the_config_file() {
         );
     });
 }
+
+#[test]
+fn a_large_vault_lists_its_first_page_then_the_rest() {
+    sandboxed("a_large_vault_lists_its_first_page_then_the_rest", || {
+        let mut flow = Flow::start();
+        create_vault(&mut flow);
+        import_logins(&flow, 1..=1450);
+        let task = flow.app.load_items();
+        flow.queue(task);
+        flow.settle_until(|app| !app.vault.items.is_empty());
+        assert_eq!(flow.app.vault.items.len(), presentation::ITEM_PAGE_SIZE);
+        assert!(
+            !flow.app.busy(),
+            "the rest loads without blocking the window"
+        );
+        flow.expect_shows("200 of 1450 items");
+        flow.settle();
+        assert!(flow.app.vault.loading.is_none());
+        let names = flow.item_names();
+        assert_eq!(names.len(), 1450);
+        assert!(
+            names.windows(2).all(|pair| pair[0] < pair[1]),
+            "pages keep name order"
+        );
+        assert_eq!(flow.app.available_tags().len(), 8);
+        flow.send(Message::Search("account 0145".into()));
+        assert_eq!(flow.app.matching_items().len(), 1);
+    });
+}
