@@ -7,7 +7,7 @@ const protocol = require("./native_protocol.js");
 const EXTENSION = "abcdefghijklmnopabcdefghijklmnop";
 const SESSION = "a".repeat(64);
 
-function environment({ url = "https://example.com/login", answer = { success: true }, failing = [] } = {}) {
+function environment({ url = "https://example.com/login", answer = { success: true }, failing = [], status = {} } = {}) {
     const requests = [];
     const remembered = [];
     const timers = [];
@@ -41,6 +41,7 @@ function environment({ url = "https://example.com/login", answer = { success: tr
         rememberFilled(...args) {
             remembered.push(args);
         },
+        ...status,
         async nativeRequest(action, fields) {
             requests.push({ action, ...fields });
             if (failing.includes(action)) return { success: false };
@@ -89,7 +90,7 @@ function environment({ url = "https://example.com/login", answer = { success: tr
 test("popup requests need the popup page as sender", async () => {
     const env = environment();
     const outsider = { id: EXTENSION, url: `chrome-extension://${EXTENSION}/picker.html` };
-    for (const method of ["logins", "copy", "copyGenerated", "save", "fill"]) {
+    for (const method of ["open", "logins", "copy", "copyGenerated", "save", "fill"]) {
         await assert.rejects(env.service[method]({ id: 4, field: "password" }, outsider), /Invalid popup request/);
     }
     assert.deepEqual(env.requests, []);
@@ -288,4 +289,65 @@ test("native refusals become readable errors for every popup action", async () =
     const listFails = environment({ failing: ["getLoginItems"] });
     const listed = await listFails.service.logins({}, listFails.popup).catch(error => error);
     assert.ok(listed);
+});
+
+test("popupOpen returns status and, while unlocked, this tab's logins in one answer", async () => {
+    const unlocked = { native: true, running: true, locked: false, sessionId: SESSION };
+    const order = [];
+    let answerStatus;
+    const env = environment({
+        status: {
+            currentStatus: () => new Promise(resolve => { answerStatus = resolve; order.push("status"); }),
+            knownStatus: () => null,
+            pendingOperations: () => [{ operationId: "op-1", action: "saveCredentials" }],
+        },
+    });
+    const opening = env.service.open({}, env.popup);
+    await new Promise(setImmediate);
+    // Unknown status: the listing starts alongside the status request.
+    assert.deepEqual(order, ["status"]);
+    assert.equal(env.requests[0].action, "getLoginItems");
+    answerStatus(unlocked);
+    const result = await opening;
+    assert.equal(result.status.locked, false);
+    assert.deepEqual(result.status.pendingOperations, [{ operationId: "op-1", action: "saveCredentials" }]);
+    assert.equal(result.site.site, "https://example.com");
+    assert.equal(result.site.items[0].id, 4);
+    // The listing it returned is the one copies bind to.
+    await env.service.copy({ id: 4, field: "password" }, env.popup);
+    assert.equal(env.requests.at(-1).expectedSession, SESSION);
+
+    // Known to be locked: no listing at all.
+    const locked = environment({ status: {
+        currentStatus: async () => ({ native: true, running: true, locked: true }),
+        knownStatus: () => ({ native: true, running: true, locked: true }),
+    } });
+    const closed = await locked.service.open({}, locked.popup);
+    assert.equal(closed.site, null);
+    assert.equal(closed.status.locked, true);
+    assert.deepEqual(locked.requests, []);
+
+    // Known locked but unlocked by now: listed after the status answer.
+    const reopened = environment({ status: {
+        currentStatus: async () => unlocked,
+        knownStatus: () => ({ native: true, running: true, locked: true }),
+    } });
+    assert.equal((await reopened.service.open({}, reopened.popup)).site.items.length, 1);
+
+    // Unknown, then locked: the speculative listing is not shown; failures are data.
+    const stale = environment({ failing: ["getLoginItems"], status: {
+        currentStatus: async () => ({ native: true, running: true, locked: true }),
+    } });
+    assert.equal((await stale.service.open({}, stale.popup)).site, null);
+    const failed = environment({ failing: ["getLoginItems"], status: { currentStatus: async () => unlocked } });
+    const answer = await failed.service.open({}, failed.popup);
+    assert.equal(answer.site.success, false);
+    const broken = environment({ status: { currentStatus: async () => { throw new Error("worker gone"); } } });
+    const lost = await broken.service.open({}, broken.popup);
+    assert.equal(lost.status.native, false);
+    assert.equal(lost.status.error, "worker gone");
+    assert.deepEqual(lost.status.pendingOperations, []);
+    // Defaults without status wiring: an empty status, nothing listed.
+    const bare = environment();
+    assert.equal((await bare.service.open({}, bare.popup)).site, null);
 });

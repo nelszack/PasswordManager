@@ -47,6 +47,18 @@
 - `docs/commands.template.html` - Static layout used by the command-reference generator
 - `extension/` - Browser extension (Chrome/Chromium, plus a generated Firefox build from `scripts/package_extension.cjs --browser firefox`); `ui_transport.js` shares window messaging and reports failures without retrying mutations
 
+The extension popup asks the worker once (`popupOpen`) for status, pending
+operations, and the active tab's logins; the worker starts the tab lookup and
+listing with the status request unless the vault is already known to be
+unavailable, and each listing stays bound to the session that answered it. A view
+that starts the `statusEvents` subscription takes its first record as the status
+instead of sending a separate request. After the last extension view closes, the
+native lanes and subscription stay open for 10 seconds (each idle `pm-native-host`
+is about 3 MB proportional set size); idle lanes send nothing, so they never extend
+the vault's inactivity timeout. The picker ranks with keys prepared once per
+listing and renders only the rows near its visible part (`picker_state.js`
+geometry); long popup site lists show 50 logins at a time.
+
 [Simplified boundaries](#simplified-boundaries) summarizes how the domain,
 protocol, and session layers divide responsibilities.
 

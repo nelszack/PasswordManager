@@ -142,7 +142,7 @@ async function popupEnvironment(responses) {
         "addForm", "addName", "addUsername", "addPassword", "addRegenerate", "addSave", "addCancel",
         "genUppercase", "genDigits", "genAmbiguous", "genSeparator", "shortcuts",
         "vaultSearch", "vaultQuery", "vaultResults", "vaultEmpty", "reconnectBtn",
-        "addOwn", "addOwnPassword", "addOwnRow", "addGeneratedRow"
+        "addOwn", "addOwnPassword", "addOwnRow", "addGeneratedRow", "siteMore"
     ], responses);
     env.page = execute("popup.js", env.context);
     env.documentListeners.get("DOMContentLoaded")();
@@ -580,6 +580,56 @@ test("a long picker renders a window of keyed rows and keeps keyboard and screen
     items.children[1].children[1].dispatch("click", { isTrusted: true });
     await settle();
     assert.equal(env.messages.at(-1).id, 991);
+});
+
+test("popup opens with one request for status and logins, and pages long site lists", async () => {
+    const items = Array.from({ length: 120 }, (_, i) => ({ id: i + 1, name: `Login ${i}`, username: `user${i}` }));
+    const unlocked = { native: true, running: true, locked: false, pendingOperations: [{ operationId: "op-123456", action: "saveCredentials" }] };
+    const env = await popupEnvironment({
+        // A stale stored status never replaces the opening answer.
+        pmStatus: { native: true, running: true, locked: true },
+        popupOpen: { success: true, status: unlocked, site: { success: true, site: "https://example.com", items } },
+    });
+    await env.page.bootstrap;
+    assert.deepEqual(env.messages.map(message => message.action), ["popupOpen"]);
+    assert.equal(env.elements.statusText.innerText, "Unlocked");
+    assert.equal(env.elements.recovery.hidden, false);
+    assert.equal(env.elements.siteList.children.length, 50);
+    assert.equal(env.elements.siteMore.hidden, false);
+    assert.equal(env.elements.siteMore.textContent, "Show 50 more (70 not shown)");
+    env.elements.siteMore.dispatch("click");
+    assert.equal(env.elements.siteList.children.length, 100);
+    assert.equal(env.elements.siteList.children[50].querySelector("button").focused, true);
+    env.elements.siteMore.dispatch("click");
+    assert.equal(env.elements.siteList.children.length, 120);
+    assert.equal(env.elements.siteMore.hidden, true);
+    // Searching starts again from the first page.
+    env.elements.siteSearch.value = "user1";
+    env.elements.siteSearch.dispatch("input");
+    assert.equal(env.elements.siteList.children.length, 31);
+    // Fills use the listing the opening request returned.
+    env.elements.siteList.children[0].children[1].children[0].dispatch("click");
+    await settle();
+    assert.equal(env.messages.at(-1).action, "popupFill");
+
+    // Locked: status only, and no listing until it unlocks.
+    const locked = await popupEnvironment({
+        popupOpen: { success: true, status: { native: true, running: true, locked: true }, site: null },
+        popupLogins: { success: true, site: "https://example.com", items: items.slice(0, 1) },
+    });
+    await locked.page.bootstrap;
+    assert.equal(locked.elements.siteSection.hidden, true);
+    locked.runtimeListener()({ action: "statusChanged", status: { native: true, running: true, locked: false } });
+    await settle();
+    assert.deepEqual(locked.messages.map(message => message.action), ["popupOpen", "popupLogins"]);
+    assert.equal(locked.elements.siteList.children.length, 1);
+
+    // A listing failure is shown in place of the logins.
+    const failed = await popupEnvironment({
+        popupOpen: { success: true, status: unlocked, site: { success: false } },
+    });
+    await failed.page.bootstrap;
+    assert.equal(failed.elements.siteEmpty.textContent, "Could not load logins");
 });
 
 test("popup generator persists settings and copies the visible password", async () => {

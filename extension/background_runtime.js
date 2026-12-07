@@ -100,6 +100,9 @@ const popup = PasswordManagerBackgroundPopup.create({
     crypto,
     setTimeout,
     rememberFilled: pickers.rememberFilled,
+    currentStatus: () => status.current(),
+    knownStatus: () => status.known(),
+    pendingOperations: native.unresolved,
 });
 const manifest = chrome.runtime.getManifest();
 const status = PasswordManagerBackgroundStatus.create({
@@ -3134,6 +3137,7 @@ const PasswordManagerBackgroundRouter = {
             getPasskeyPromptData: { handle: (request, sender) => passkeys.data(request, sender) },
             completePasskeyPrompt: { handle: (request, sender) => passkeys.complete(request, sender) },
             cancelPasskeyRequest: { handle: (request, sender) => passkeys.cancel(request, sender) },
+            popupOpen: { handle: (request, sender) => popup.open(request, sender) },
             popupLogins: { handle: (request, sender) => popup.logins(request, sender) },
             popupCopy: { handle: (request, sender) => popup.copy(request, sender) },
             popupSearch: { handle: (request, sender) => popup.search(request, sender) },
@@ -3988,8 +3992,21 @@ module.exports = PasswordManagerBackgroundPasskeys;
 // timed clipboard so secrets never reach the browser for a copy.
 const vaultItems = require("vault_items.js");
 const credentialFields = require("credential_fields.js");
+const vaultState = require("background_state.js");
 const PasswordManagerBackgroundPopup = {
-    create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, rememberFilled = () => {} }) {
+    create({
+        chrome,
+        security,
+        protocol,
+        nativeRequest,
+        crypto,
+        setTimeout,
+        rememberFilled = () => {},
+        // Status for popupOpen (background_status.js): current, and last known.
+        currentStatus = async () => ({}),
+        knownStatus = () => null,
+        pendingOperations = () => [],
+    }) {
         const FILL_LIFETIME = 15_000;
         const FIELDS = new Set(["username", "password", "totp"]);
         const pendingFills = new Map();
@@ -4032,6 +4049,32 @@ const PasswordManagerBackgroundPopup = {
                 success: true,
                 site: site.origin,
                 items: items.map(({ id, name, username, hasTotp }) => ({ id, name, username, hasTotp })),
+            };
+        }
+
+        // Everything the popup shows first, in one message: status and, while
+        // unlocked, this tab's logins. The tab lookup and listing start with the
+        // status request unless the vault is already known to be unavailable;
+        // the listing still binds to the session that answered it.
+        async function open(request, sender) {
+            if (!popupSender(sender)) throw new Error("Invalid popup request");
+            const known = knownStatus();
+            const listingFor = () =>
+                logins(request, sender).catch(error => ({ success: false, error: error.message, items: [] }));
+            let site = known && !vaultState.unlocked(known) ? null : listingFor();
+            const status = await currentStatus().catch(error => ({
+                native: false,
+                running: false,
+                locked: false,
+                error: error.message,
+            }));
+            const unlocked = vaultState.unlocked(status);
+            // Unlocked meanwhile: list now. No longer unlocked: the listing is not shown.
+            if (unlocked && !site) site = listingFor();
+            return {
+                success: true,
+                status: { ...status, pendingOperations: pendingOperations() },
+                site: unlocked ? await site : null,
             };
         }
 
@@ -4218,7 +4261,7 @@ const PasswordManagerBackgroundPopup = {
             found = null;
         }
 
-        return { logins, search, copyItem, copy, copyGenerated, save, fill, claim, invalidate };
+        return { open, logins, search, copyItem, copy, copyGenerated, save, fill, claim, invalidate };
     },
 };
 

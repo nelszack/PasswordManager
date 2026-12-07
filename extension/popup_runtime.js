@@ -19,6 +19,11 @@ let site = { items: [] };
 let siteRequest = 0;
 let searchRequest = 0;
 let localCopyArmed = 0;
+// The opening popupOpen request is in flight; it brings the site's logins.
+let bootPending = true;
+// Long site lists show this many rows at a time.
+const SITE_PAGE = 50;
+let siteLimit = SITE_PAGE;
 const sendMessage = PasswordManagerUiTransport.send;
 const element = id => document.getElementById(id);
 const State = PasswordManagerPopupState;
@@ -68,7 +73,7 @@ function renderStatus(status) {
     const section = element("siteSection");
     if (section) {
         section.hidden = !unlocked;
-        if (unlocked && !wasUnlocked) loadSite();
+        if (unlocked && !wasUnlocked && !bootPending) loadSite();
         if (!unlocked) {
             site = { items: [] };
             // Results still in flight belong to the session that just ended.
@@ -131,6 +136,25 @@ async function refreshStatus() {
     renderStatus(status);
 }
 
+// One message brings what the popup shows first: status and this tab's logins.
+// It is sent as the script runs, before stored settings are read.
+function applyBootstrap(response) {
+    if (!response?.success || !response.status) {
+        bootPending = false;
+        return refreshStatus();
+    }
+    renderStatus(response.status);
+    bootPending = false;
+    if (!State.usable(response.status)) return;
+    siteRequest++;
+    siteLimit = SITE_PAGE;
+    site = response.site?.success
+        ? response.site
+        : { items: [], error: response.site?.error || "Could not load logins" };
+    renderSite();
+}
+const bootstrap = sendMessage({ action: "popupOpen" }).then(applyBootstrap);
+
 chrome.runtime.onMessage.addListener(message => {
     if (message.action === "statusChanged" && message.status) {
         renderStatus(message.status);
@@ -144,6 +168,7 @@ async function loadSite() {
     const response = await sendMessage({ action: "popupLogins" });
     if (request !== siteRequest) return;
     site = response?.success ? response : { items: [], error: response?.error || "Could not load logins" };
+    siteLimit = SITE_PAGE;
     renderSite();
 }
 
@@ -230,13 +255,29 @@ function renderSite() {
     // Search helps once a site has several accounts.
     search.hidden = (site.items || []).length < 4;
     const shown = State.filterLogins(site.items || [], search.hidden ? "" : search.value || "");
-    list.replaceChildren(...shown.map(loginRow));
+    list.replaceChildren(...shown.slice(0, siteLimit).map(loginRow));
+    const more = element("siteMore");
+    if (more) {
+        const remaining = shown.length - Math.min(siteLimit, shown.length);
+        more.hidden = remaining === 0;
+        more.textContent = `Show ${Math.min(remaining, SITE_PAGE)} more (${remaining} not shown)`;
+    }
     const empty = element("siteEmpty");
     empty.textContent =
         site.items?.length && !shown.length ? "No logins match your search." : State.siteMessage(site);
     empty.hidden = !empty.textContent;
 }
-element("siteSearch")?.addEventListener("input", renderSite);
+element("siteSearch")?.addEventListener("input", () => {
+    siteLimit = SITE_PAGE;
+    renderSite();
+});
+element("siteMore")?.addEventListener("click", () => {
+    const first = Math.min(siteLimit, element("siteList").children.length);
+    siteLimit += SITE_PAGE;
+    renderSite();
+    // Keyboard focus continues at the first newly shown login.
+    element("siteList").children[first]?.querySelector?.("button")?.focus();
+});
 
 // Adding a login uses a generated password; typing an existing one belongs to the
 // site's own form, where the save prompt captures it.
@@ -570,8 +611,8 @@ document.addEventListener("DOMContentLoaded", () => {
         generatorStored = result.pmGenerator && typeof result.pmGenerator === "object" ? result.pmGenerator : {};
         generatorView();
         renderNeverSave(State.neverSaveSites(result.pmNeverSave));
-        if (result.pmStatus) renderStatus(result.pmStatus);
-        refreshStatus();
+        // The stored status shows only until the opening request answers.
+        if (result.pmStatus && !lastStatus) renderStatus(result.pmStatus);
     });
 });
 
@@ -628,7 +669,7 @@ element("openDesktopBtn").addEventListener("click", async () => {
 });
 
 // Entry points the unit tests drive directly.
-module.exports = { refreshStatus, searchVault };
+module.exports = { refreshStatus, searchVault, bootstrap };
 
 },
 "ui_transport.js": (module, exports, require) => {
