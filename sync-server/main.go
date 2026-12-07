@@ -35,7 +35,8 @@ func versionInfo() serverVersion { return serverVersion{1, version, buildID} }
 
 const maxVault = 128 << 20
 
-// Upper bound for the JSON head (32 hex version characters and a bounded size).
+// Upload overhead bound: legacy JSON head, or the 20-byte v2 metadata header
+// plus its 38-byte head symlink. Retained metadata is included in actual usage.
 const maxHeadBytes = 64
 
 // Requests get a short deadline; vault transfers instead fail only after a
@@ -101,6 +102,7 @@ func uploadFailure(disk, err error) (int, string) {
 type snapshot struct {
 	Version string `json:"version"`
 	Size    int64  `json:"size"`
+	record  bool   // v2 immutable record; never part of the HTTP representation
 }
 type vaultInfo struct {
 	ID string `json:"id"`
@@ -270,6 +272,13 @@ func randomID() string {
 	return hex.EncodeToString(b)
 }
 
+// syncFile flushes snapshot data before publishing a head. A variable for fault injection.
+var syncFile = func(f *os.File) error { return f.Sync() }
+
+// Filesystem operations used by commit/retention, injectable in fault tests.
+var renameSnapshot = os.Rename
+var removeSnapshot = os.Remove
+
 // syncDirectory flushes a directory's entries. A variable so tests can fail it.
 var syncDirectory = func(path string) error {
 	d, err := os.Open(path)
@@ -344,7 +353,7 @@ func (s *server) reclaimHistory(id string, current snapshot, exists bool, need i
 		if fits {
 			break
 		}
-		if os.Remove(filepath.Join(dir, old.Name())) != nil {
+		if removeSnapshot(filepath.Join(dir, old.Name())) != nil {
 			break
 		}
 		removed = true
@@ -372,7 +381,7 @@ func removeAbandoned(root string) error {
 			continue
 		}
 		dir := filepath.Join(vaults, e.Name())
-		_, err := os.Stat(filepath.Join(dir, "head.json"))
+		_, err := os.Lstat(filepath.Join(dir, "head.json"))
 		headless := errors.Is(err, os.ErrNotExist)
 		if err != nil && !headless {
 			return err
@@ -412,14 +421,28 @@ func writeJSON(w http.ResponseWriter, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 func (s *server) head(id string) (snapshot, error) {
+	dir := filepath.Join(s.root, "vaults", id)
+	if target, err := os.Readlink(filepath.Join(dir, "head.json")); err == nil {
+		return s.recordHead(dir, target)
+	}
 	var h snapshot
-	b, err := os.ReadFile(filepath.Join(s.root, "vaults", id, "head.json"))
+	b, err := os.ReadFile(filepath.Join(dir, "head.json"))
 	if err != nil {
 		return h, err
 	}
 	err = json.Unmarshal(b, &h)
 	if err == nil && (!validID(h.Version, 16) || h.Size <= 0 || h.Size > maxVault) {
 		err = errors.New("invalid snapshot metadata")
+	}
+	if err == nil {
+		// An interrupted --rollback-storage can leave a legacy head naming a
+		// still-wrapped record of the same version and size.
+		name := h.Version + ".vault"
+		if info, statErr := os.Stat(filepath.Join(dir, name)); statErr == nil && info.Size() == h.Size+recordHeaderSize {
+			if r, recErr := s.recordHead(dir, name); recErr == nil && r.Size == h.Size {
+				h.record = true
+			}
+		}
 	}
 	return h, err
 }
@@ -577,7 +600,11 @@ func (s *server) getVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.Size() != h.Size {
+	offset := int64(0)
+	if h.record {
+		offset = recordHeaderSize
+	}
+	if err != nil || info.Size() != h.Size+offset {
 		http.Error(w, "invalid snapshot", 500)
 		return
 	}
@@ -585,7 +612,7 @@ func (s *server) getVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 	// commit prunes its directory entry while this client is downloading.
 	v.unlock()
 	_ = rc.SetWriteDeadline(transferDeadline(h.Size))
-	http.ServeContent(w, r, "vault", time.Time{}, f)
+	http.ServeContent(w, r, "vault", time.Time{}, io.NewSectionReader(f, offset, h.Size))
 }
 
 func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultRequest) {
@@ -632,6 +659,12 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		return
 	}
 	defer os.Remove(f.Name())
+	// Reserve space for the authenticated header; publish it only after CAS.
+	if _, err = f.Write(make([]byte, recordHeaderSize)); err != nil {
+		f.Close()
+		http.Error(w, "could not save upload", 500)
+		return
+	}
 	finish := transferDeadline(maxVault)
 	_ = rc.SetWriteDeadline(finish)
 	disk := &diskWriter{f: f}
@@ -659,15 +692,9 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		}
 		return
 	}
-	if err = f.Sync(); err != nil {
-		f.Close()
-		http.Error(w, "could not save upload", 500)
-		return
-	}
-	if err = f.Close(); err != nil {
-		http.Error(w, "could not save upload", 500)
-		return
-	}
+	// Keep the staged descriptor until the commit-time CAS check, so losing
+	// writers never force their unused bodies to stable storage.
+	defer f.Close()
 	// Serialize the durable commit, not the network transfer. A competing
 	// writer may have advanced this vault while this body was arriving.
 	v.release, v.locked = s.lockVault(id), true
@@ -676,7 +703,8 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		http.Error(w, "storage unavailable", 500)
 		return
 	}
-	if !uploadMatches(r, current, err == nil) {
+	present := err == nil
+	if !uploadMatches(r, current, present) {
 		http.Error(w, "vault changed; reconcile both copies", 412)
 		return
 	}
@@ -685,24 +713,38 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		http.Error(w, "storage unavailable", 500)
 		return
 	}
-	if err = os.MkdirAll(dir, 0700); err != nil {
+	// A visible head proves an earlier commit flushed this directory's entry
+	// in its parent before publishing; only a headless directory (new, or
+	// left by a failed first commit) needs its parent flushed now.
+	if err = os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		http.Error(w, "storage unavailable", 500)
 		return
 	}
-	if err = syncDirectory(filepath.Dir(dir)); err != nil {
-		http.Error(w, "could not save vault directory", 500)
-		return
+	if !present {
+		if err = syncDirectory(filepath.Dir(dir)); err != nil {
+			http.Error(w, "could not save vault directory", 500)
+			return
+		}
 	}
 	version := randomID()
-	if err = os.Rename(f.Name(), filepath.Join(dir, version+".vault")); err != nil {
+	if _, err = f.WriteAt(recordHeader(version, n), 0); err == nil {
+		err = syncFile(f)
+	}
+	if err != nil {
+		http.Error(w, "could not save upload", 500)
+		return
+	}
+	if err = f.Close(); err != nil {
+		http.Error(w, "could not save upload", 500)
+		return
+	}
+	if err = renameSnapshot(f.Name(), filepath.Join(dir, version+".vault")); err != nil {
 		http.Error(w, "could not save snapshot", 500)
 		return
 	}
-	next := snapshot{version, n}
-	b, _ := json.Marshal(next)
-	if err = atomicWrite(filepath.Join(dir, "head.json"), b); err != nil {
+	next := snapshot{Version: version, Size: n, record: true}
+	if err = publishHead(dir, version); err != nil {
 		if errors.Is(err, errNotDurable) {
-			// The new head is already served; event listeners must hear of it.
 			s.notifyChanged()
 		}
 		http.Error(w, "commit outcome uncertain; check current version", 500)
@@ -711,7 +753,7 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 	// Keep current plus a small number of previous versions. Never delete current.
 	previous := history(dir, version)
 	for i := 0; i < len(previous)-max(s.keep-1, 0); i++ {
-		_ = os.Remove(filepath.Join(dir, previous[i].Name()))
+		_ = removeSnapshot(filepath.Join(dir, previous[i].Name()))
 	}
 	s.notifyChanged()
 	w.Header().Set("ETag", `"`+version+`"`)
@@ -722,6 +764,7 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 }
 
 func main() {
+	rollback := flag.Bool("rollback-storage", false, "Convert current snapshots to the legacy storage format, then exit (offline)")
 	showVersion := flag.Bool("version", false, "Print sync server version and protocol as JSON")
 	healthCheck := flag.String("health-check", "", "Verify a running local server matches this executable")
 	root := flag.String("data", "./sync-data", "Private storage directory")
@@ -817,6 +860,12 @@ func main() {
 	s, err := newServer(*root, *budget, *keep)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if *rollback {
+		if err := s.rollbackStorage(); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	// Body deadlines are per request (see ServeHTTP); headers stay short.
 	srv := &http.Server{Addr: *listen, Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
