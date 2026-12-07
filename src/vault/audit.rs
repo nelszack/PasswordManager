@@ -384,9 +384,9 @@ impl Vault {
                     let stale = now.duration_since(changed) >= duration;
                     // The report stays valid until the next item turns stale.
                     if !stale && let Ok(boundary) = changed.checked_add(duration) {
-                        expires = Some(expires.map_or(boundary, |old: jiff::Timestamp| {
-                            old.min(boundary)
-                        }));
+                        expires = Some(
+                            expires.map_or(boundary, |old: jiff::Timestamp| old.min(boundary)),
+                        );
                     }
                     stale
                 })

@@ -472,12 +472,19 @@ impl Vault {
         while let Some(first) = items.peek() {
             let number = first.entry.id as u64 / SEARCH_BLOCK_SIZE;
             block_items.clear();
-            while let Some(item) = items.next_if(|item| item.entry.id as u64 / SEARCH_BLOCK_SIZE == number) {
+            while let Some(item) =
+                items.next_if(|item| item.entry.id as u64 / SEARCH_BLOCK_SIZE == number)
+            {
                 block_items.push(item);
             }
             live += 1;
             let block = search.blocks.entry(number).or_default();
-            if !block.ids.iter().copied().eq(block_items.iter().map(|item| item.entry.id)) {
+            if !block
+                .ids
+                .iter()
+                .copied()
+                .eq(block_items.iter().map(|item| item.entry.id))
+            {
                 *block = SearchBlock {
                     ids: block_items.iter().map(|item| item.entry.id).collect(),
                     ..Default::default()

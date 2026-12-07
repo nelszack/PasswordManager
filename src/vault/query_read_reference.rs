@@ -117,7 +117,11 @@ pub(in crate::vault) fn read_fixture(size: usize, seed: u64) -> Vault {
         .collect();
     let mut vault = Vault::from_entries(entries, None);
     for id in 1..=size {
-        let item = vault.data.items.get_mut(&ItemId::from_public(id).unwrap()).unwrap();
+        let item = vault
+            .data
+            .items
+            .get_mut(&ItemId::from_public(id).unwrap())
+            .unwrap();
         item.metadata.kind = *rng.choose(KINDS);
         item.metadata.additional_urls = (0..rng.pick(3))
             .map(|_| (*rng.choose(URLS)).to_owned())
@@ -126,8 +130,7 @@ pub(in crate::vault) fn read_fixture(size: usize, seed: u64) -> Vault {
             .map(|_| (*rng.choose(TAGS)).to_owned())
             .collect();
         item.metadata.favorite = rng.pick(4) == 0;
-        item.metadata.password_changed =
-            (rng.pick(2) == 0).then(|| (*rng.choose(TIMES)).into());
+        item.metadata.password_changed = (rng.pick(2) == 0).then(|| (*rng.choose(TIMES)).into());
         item.metadata.custom_fields = vec![CustomField {
             name: "Token".into(),
             value: "hidden-field-value".into(),
@@ -220,7 +223,10 @@ impl Vault {
         }
     }
     /// The page `management_list` returned before, without a cursor.
-    pub(in crate::vault) fn management_list_read_reference(&self, filter: &SearchFilter) -> ItemPage {
+    pub(in crate::vault) fn management_list_read_reference(
+        &self,
+        filter: &SearchFilter,
+    ) -> ItemPage {
         let matches = self.apply_list_options_read_reference(
             self.search_items_finder_reference(filter),
             &filter.list,
@@ -332,11 +338,13 @@ pub(in crate::vault) fn read_edits() -> Vec<Box<dyn Fn(&mut Vault, &mut Lcg)>> {
             // A kind change leaves or enters the browser and audit indexes.
             let id = some_active(vault, rng);
             let mut update = change(id);
-            update.kind = Some(if vault.item(id).unwrap().metadata.kind == ItemKind::Login {
-                ItemKind::SecureNote
-            } else {
-                ItemKind::Login
-            });
+            update.kind = Some(
+                if vault.item(id).unwrap().metadata.kind == ItemKind::Login {
+                    ItemKind::SecureNote
+                } else {
+                    ItemKind::Login
+                },
+            );
             edit(vault, update);
         }),
         Box::new(|vault, rng| {
@@ -418,7 +426,11 @@ pub(in crate::vault) fn read_edits() -> Vec<Box<dyn Fn(&mut Vault, &mut Lcg)>> {
             first.entry.update.name = Some("Zeta last".into());
             let mut second = change(b);
             second.entry.password = Some("password".into());
-            let changes = if a == b { vec![first] } else { vec![first, second] };
+            let changes = if a == b {
+                vec![first]
+            } else {
+                vec![first, second]
+            };
             vault.update_many(changes, &mut key(), 5).unwrap();
         }),
         Box::new(|vault, rng| {
@@ -442,7 +454,12 @@ fn indexed_lists_match_whole_vault_scans_across_edits() {
             SortField::PasswordAge,
         ] {
             for descending in [false, true] {
-                for (offset, limit) in [(0, None), (0, Some(7)), (size / 2, Some(50)), (usize::MAX, Some(3))] {
+                for (offset, limit) in [
+                    (0, None),
+                    (0, Some(7)),
+                    (size / 2, Some(50)),
+                    (usize::MAX, Some(3)),
+                ] {
                     filters.push(SearchFilter {
                         list: ListOptions {
                             sort,
@@ -474,7 +491,11 @@ fn indexed_lists_match_whole_vault_scans_across_edits() {
                 query: Some(query.into()),
                 list: ListOptions {
                     sort: SortField::Name,
-                    tags: if query == "e" { vec!["work".into()] } else { vec![] },
+                    tags: if query == "e" {
+                        vec!["work".into()]
+                    } else {
+                        vec![]
+                    },
                     ..Default::default()
                 },
                 ..Default::default()
@@ -510,7 +531,11 @@ fn indexed_lists_match_whole_vault_scans_across_edits() {
                             },
                             ..Default::default()
                         };
-                        let cursor = vault.management_list(filter.clone()).unwrap().cursor.unwrap();
+                        let cursor = vault
+                            .management_list(filter.clone())
+                            .unwrap()
+                            .cursor
+                            .unwrap();
                         (filter, cursor)
                     })
                     .collect();
@@ -526,7 +551,12 @@ fn indexed_lists_match_whole_vault_scans_across_edits() {
                     assert_eq!(refresh.total, expected.total, "{step}");
                     assert_eq!(
                         refresh.order,
-                        expected.items.iter().take(40).map(|item| item.id).collect::<Vec<_>>(),
+                        expected
+                            .items
+                            .iter()
+                            .take(40)
+                            .map(|item| item.id)
+                            .collect::<Vec<_>>(),
                         "{step}: {filter:?}"
                     );
                 }
@@ -574,9 +604,11 @@ fn cached_audits_match_full_audits_across_edits_and_clock_changes() {
                     for breached in [None, Some(&breached)] {
                         assert_eq!(
                             serde_json::to_value(snapshot.findings(breached, None)).unwrap(),
-                            serde_json::to_value(
-                                vault.audit_read_reference(&options, at(now), breached)
-                            )
+                            serde_json::to_value(vault.audit_read_reference(
+                                &options,
+                                at(now),
+                                breached
+                            ))
                             .unwrap(),
                             "{step}: {options:?} at {now}"
                         );

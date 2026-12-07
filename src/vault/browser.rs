@@ -491,12 +491,16 @@ mod origin_index_tests {
                         .collect()
                 })
                 .unwrap_or_default();
-            assert_eq!(vault.site_login_ids(origin), with_password, "{step}: {origin}");
+            assert_eq!(
+                vault.site_login_ids(origin),
+                with_password,
+                "{step}: {origin}"
+            );
             for (username, password) in [("alice", "password"), ("", "x"), ("nobody", "")] {
-                let expected = parse_site(origin, false).map_or_else(
-                    LoginSaveReview::default,
-                    |requested| vault.login_save_review(&linear(&requested), username, password),
-                );
+                let expected = parse_site(origin, false)
+                    .map_or_else(LoginSaveReview::default, |requested| {
+                        vault.login_save_review(&linear(&requested), username, password)
+                    });
                 assert_eq!(
                     json(&vault.browser_login_save_review(origin, username, password)),
                     json(&expected),

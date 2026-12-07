@@ -306,17 +306,18 @@ pub(super) fn simple_json(
         });
         item.kind = ItemKind::Login;
         item.additional_urls = urls.into_iter().skip(1).collect();
-        item.password_changed = value
-            .password_changed
-            .or(login.password_revision_date)
-            .map(|value| {
-                imported_timestamp(
-                    Some(value.expose_owned()),
-                    index,
-                    "password change timestamp",
-                    &mut losses,
-                )
-            });
+        item.password_changed =
+            value
+                .password_changed
+                .or(login.password_revision_date)
+                .map(|value| {
+                    imported_timestamp(
+                        Some(value.expose_owned()),
+                        index,
+                        "password change timestamp",
+                        &mut losses,
+                    )
+                });
         totp(
             &mut item,
             login.totp.or(value.totp).map(SecretString::expose_owned),
@@ -1297,7 +1298,9 @@ mod typed_fast_path_tests {
     fn time(value: &Timestamp) -> String {
         let value = value.to_string();
         match crate::clock::parse(&value) {
-            Some(at) if crate::clock::now().duration_since(at).as_secs().abs() < 600 => "NOW".into(),
+            Some(at) if crate::clock::now().duration_since(at).as_secs().abs() < 600 => {
+                "NOW".into()
+            }
             _ => value,
         }
     }
@@ -1410,7 +1413,9 @@ mod typed_fast_path_tests {
         ];
         for item in ITEMS {
             documents.push(format!("[{item}]"));
-            documents.push(format!(r#"{{"encrypted": false, "folders": [], "items": [{item}]}}"#));
+            documents.push(format!(
+                r#"{{"encrypted": false, "folders": [], "items": [{item}]}}"#
+            ));
         }
         documents.push(format!("[{}]", ITEMS[..5].join(",")));
         documents.push(format!(r#"{{"items": [{}, {}]}}"#, ITEMS[15], ITEMS[16]));
@@ -1432,7 +1437,11 @@ mod typed_fast_path_tests {
                     accepted += 1;
                     assert_eq!(project(Ok(fast)), project(reference()), "{document}");
                 }
-                Err(error) => assert_eq!(json!({ "error": error }), project(reference()), "{document}"),
+                Err(error) => assert_eq!(
+                    json!({ "error": error }),
+                    project(reference()),
+                    "{document}"
+                ),
             }
             assert_eq!(
                 project(import_json_with_losses(&document, "t.json")),
@@ -1442,8 +1451,16 @@ mod typed_fast_path_tests {
         }
         // The common shapes, including a real Bitwarden login, use the fast path.
         assert!(accepted >= 25, "{accepted}");
-        assert!(simple_json(&format!(r#"{{"encrypted": false, "folders": [], "items": [{}]}}"#, ITEMS[15]), "t")
+        assert!(
+            simple_json(
+                &format!(
+                    r#"{{"encrypted": false, "folders": [], "items": [{}]}}"#,
+                    ITEMS[15]
+                ),
+                "t"
+            )
             .unwrap()
-            .is_some());
+            .is_some()
+        );
     }
 }
