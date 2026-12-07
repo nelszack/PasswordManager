@@ -53,7 +53,10 @@ Linux shortcuts are platform-specific and do not need mobile equivalents.
   breach-check network transfers run between a snapshot/prepare step and an apply step that
   re-checks the unlock session (and, for sync, the engine's file/checkpoint digest), so they
   never block autofill or passkey requests. Autofill and credential-provider service requests
-  (including form parsing) use their own thread; asset-link checks use another.
+  (including form parsing) use their own thread; asset-link checks use another. A passkey
+  request's asset-link check starts while the user unlocks and is joined before consent.
+- [x] Unlocking opens the local list at once; the startup sync follows in the background and
+  reloads the list only if it changed the vault.
 - [x] Passkey creation and saves from other apps return their result first; a coalescing
   follow-up sync then runs on a separate thread. It snapshots the encrypted vault while still
   unlocked and may finish that upload after the app locks; anything it would apply still needs
