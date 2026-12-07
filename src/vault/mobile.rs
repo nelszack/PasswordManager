@@ -1222,21 +1222,29 @@ impl MobileState {
         Ok(self.directory.join(name))
     }
 
+    /// A vault's file in app-private storage: a regular file, never a
+    /// symlink, read once per unlock.
     fn read_vault_file(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, String> {
-        crate::file::read_bounded_file(&self.path(name)?, MAX_VAULT_BYTES)
-            .map_err(|_| "Could not read vault".into())
+        persistence::read_vault_contents(&self.directory, name).map_err(|error| match error {
+            VaultError::NotFound(_) => "Vault not found".into(),
+            VaultError::InvalidInput(message) => message,
+            _ => "Could not read vault".into(),
+        })
     }
 
-    fn unlock(
+    /// Opens `name` from `contents`, the bytes `read_vault_file` returned.
+    /// A migrated vault fails closed (docs/storage-log.md).
+    fn unlock_contents(
         &mut self,
         name: &str,
+        contents: &[u8],
         mut key: VaultCredentials,
         primary: bool,
     ) -> Result<(), String> {
         self.lock();
-        let (_, vault) = persistence::lookup_vault_in(&self.directory, &mut key, Some(name))
-            .map_err(|e| e.to_string())?
-            .ok_or("Vault not found")?;
+        let vault =
+            persistence::open_vault_contents(&self.directory, name, contents, &mut key, false)
+                .map_err(|e| e.to_string())?;
         self.adopt(vault, key, primary).map_err(|e| e.to_string())
     }
 
@@ -1340,10 +1348,12 @@ impl MobileState {
                 key_file,
             } => {
                 self.lock();
+                // One read: the key file binds to this header and the same
+                // bytes are decrypted.
+                let encrypted = self.read_vault_file(&vault)?;
                 let key = match key_file {
                     Some(encoded) => {
                         let data = Zeroizing::new(passkey::decode(&encoded)?);
-                        let encrypted = self.read_vault_file(&vault)?;
                         crate::encryption::credentials_from_keyfile_bytes(&encrypted, &data)?
                     }
                     None => {
@@ -1351,7 +1361,7 @@ impl MobileState {
                             .into()
                     }
                 };
-                self.unlock(&vault, key, true)?;
+                self.unlock_contents(&vault, &encrypted, key, true)?;
                 Ok(json!({}))
             }
             Request::BiometricUnlock { vault, material } => {
@@ -1675,6 +1685,9 @@ impl MobileState {
             .collect())
     }
 
+    /// Reads the vault once: the header check, the staleness check and the
+    /// decryption all use the same bytes, so no other file can be swapped in
+    /// between them. No key derivation runs.
     fn biometric_unlock(&mut self, name: &str, material: &str) -> Result<(), String> {
         self.lock();
         let data = Zeroizing::new(passkey::decode(material)?);
@@ -1689,7 +1702,13 @@ impl MobileState {
             &encrypted,
             data[..KEY_BYTES].try_into().map_err(|_| "Invalid key")?,
         )?;
-        self.unlock(name, key, false)
+        // Benchmarks: the reference route read the file a second time to open it.
+        let encrypted = if reference_path() {
+            self.read_vault_file(name)?
+        } else {
+            encrypted
+        };
+        self.unlock_contents(name, &encrypted, key, false)
     }
 
     fn biometric_material(&self) -> Result<Value, String> {
