@@ -7,6 +7,7 @@ const {
     isExtensionUi = () => false,
     withVisibilityCache = action => action(),
 } = require("./content_detection.js");
+const FORM_CONTROL_NAMES = new Set(["input", "select", "textarea"]);
 // The one subtree observer per frame. Discovery uses it directly; other page
 // mutations (control layout, Duo text) are dispatched through onMutations.
 module.exports.create = function create({
@@ -27,18 +28,32 @@ module.exports.create = function create({
     let scan = () => {};
     let disposed = false;
     const registeredRoots = new Set();
-    // Attribute churn does not change subtree membership. Keep a small LRU of
-    // static discovery snapshots; child-list mutations invalidate affected trees.
+    // Bound retained elements, not root count: many small shadow trees must not
+    // evict each other on every scan. Detached/changed trees are invalidated below.
     const snapshots = new Map();
+    const ELEMENT_BUDGET = 32768;
+    let snapshotElements = 0;
+    function forget(root) {
+        const result = snapshots.get(root);
+        if (result) snapshotElements -= result.cost;
+        snapshots.delete(root);
+    }
+    function clearSnapshots() {
+        snapshots.clear();
+        snapshotElements = 0;
+    }
     function snapshot(root) {
         let result = snapshots.get(root);
-        snapshots.delete(root);
+        forget(root);
         if (!result) {
             const elements = [...(root.querySelectorAll?.("*") || [])];
-            result = { elements, inputs: elements.filter(isFormControl) };
+            result = { elements, inputs: elements.filter(isFormControl), cost: elements.length + 1 };
         }
-        snapshots.set(root, result);
-        if (snapshots.size > 8) snapshots.delete(snapshots.keys().next().value);
+        if (result.cost <= ELEMENT_BUDGET) {
+            while (snapshotElements + result.cost > ELEMENT_BUDGET) forget(snapshots.keys().next().value);
+            snapshots.set(root, result);
+            snapshotElements += result.cost;
+        }
         return result;
     }
     function dispose() {
@@ -46,10 +61,12 @@ module.exports.create = function create({
         observer?.disconnect();
         for (const root of registeredRoots) onRemoveRoot(root);
         registeredRoots.clear();
-        snapshots.clear();
+        clearSnapshots();
     }
+    // Discovery tests every element; compare the tag name first so ordinary
+    // elements (and input-less frames) never touch the interface objects.
     function isFormControl(element) {
-        return (
+        return FORM_CONTROL_NAMES.has(element.localName) && (
             element instanceof HTMLInputElement ||
             element instanceof HTMLSelectElement ||
             element instanceof HTMLTextAreaElement
@@ -78,10 +95,11 @@ module.exports.create = function create({
     }
 
     // Visit each light DOM / open shadow DOM subtree once for both discovery and
-    // observation. No credentials are fetched during this scan.
+    // observation. No credentials are fetched during this scan. `root` may be a
+    // list, so one frame's pending subtrees share a single read phase.
     function attachToInputs(root = document, observeRoot = () => {}) {
         return withVisibilityCache(() => {
-            const roots = [root];
+            const roots = Array.isArray(root) ? [...root] : [root];
             // Form classification is shared within this scan, then discarded so later
             // DOM changes and user interactions always inspect the current fields.
             const formUsernames = new WeakMap();
@@ -131,15 +149,15 @@ module.exports.create = function create({
                 if (mutation.type !== "childList") continue;
                 // Mutation targets invalidate ancestor snapshots, including across shadow hosts.
                 if (!mutation.target) {
-                    snapshots.clear();
+                    clearSnapshots();
                     continue;
                 }
-                for (let node = mutation.target; node; node = node.parentNode || node.host) snapshots.delete(node);
+                for (let node = mutation.target; node; node = node.parentNode || node.host) forget(node);
                 // Detached trees may change outside observation. Invalidate cached
                 // descendants too when they leave or reenter an observed tree.
                 const changedRoots = new Set([...(mutation.addedNodes || []), ...(mutation.removedNodes || [])]);
                 for (const root of snapshots.keys()) {
-                    if (changedRoots.has(root) || coveredByPendingRoot(root, changedRoots)) snapshots.delete(root);
+                    if (changedRoots.has(root) || coveredByPendingRoot(root, changedRoots)) forget(root);
                 }
             }
             let removedRoot = false;
@@ -208,16 +226,16 @@ module.exports.create = function create({
                     pendingRoots.clear();
                     return;
                 }
-                for (const pending of pendingRoots) {
-                    if (!pending.isConnected || coveredByPendingRoot(pending, pendingRoots)) continue;
-                    attachToInputs(pending, observeRoot);
-                }
+                const roots = [...pendingRoots].filter(
+                    pending => pending.isConnected && !coveredByPendingRoot(pending, pendingRoots)
+                );
                 pendingRoots.clear();
+                if (roots.length) attachToInputs(roots, observeRoot);
             });
         };
 
         scan = root => {
-            snapshots.clear();
+            clearSnapshots();
             attachToInputs(root, observeRoot);
         };
         scan(document);
