@@ -1009,6 +1009,10 @@ cargo test --locked --release --no-default-features --lib \
   mobile_latency_benchmarks -- --ignored --nocapture --test-threads=1
 ```
 
+Its `hostname_chip_match_*` cases time the chip matcher alone: the full
+choice list cut to a prefix (before) against the lazy match iterator that
+builds no summaries (after).
+
 Android JVM tests print `MOBILE_BENCH` lines for the fake-timed unlock-to-list,
 search-delay and passkey pre-consent flows; they assert only the ordering of the
 work, not device timings.

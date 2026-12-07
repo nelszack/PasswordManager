@@ -6,7 +6,7 @@ use crate::benchmarks::Config;
 use std::hint::black_box;
 
 /// Runs `work` on the pre-optimization route (see `REFERENCE_PATH`).
-fn reference<T>(work: impl FnOnce() -> T) -> T {
+pub(super) fn reference<T>(work: impl FnOnce() -> T) -> T {
     REFERENCE_PATH.with(|flag| flag.set(true));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
     REFERENCE_PATH.with(|flag| flag.set(false));
@@ -153,6 +153,97 @@ fn login_suggestions_are_bound_to_the_session_and_a_sane_limit() {
     api.lock();
     let locked = comparable(&api.call_json(&request(5, &current)));
     assert_eq!(locked["code"], "locked");
+}
+
+/// Logins with several saved origins each (ports, duplicates, wildcards,
+/// other schemes), codes on some and a trashed match, for comparing the
+/// bounded chip path with the full list it replaced.
+fn multi_origin_vault() -> (tempfile::TempDir, MobileVault) {
+    let (temp, api) = created_vault();
+    let key = api.state().session.credentials().unwrap().clone();
+    let entries = (1..=120)
+        .map(|id| VaultEntry {
+            id,
+            name: format!("Synthetic {id:03}"),
+            username: (id % 5 != 0).then(|| format!("person-{id}@example.invalid")),
+            password: if id % 7 == 0 {
+                String::new().into()
+            } else {
+                format!("synthetic-password-{id}").into()
+            },
+            url: Some(match id % 4 {
+                0 => "https://shop.example.invalid/login".into(),
+                1 => "https://shop.example.invalid:8443/".into(),
+                2 => format!("https://other-{id}.example.invalid/"),
+                _ => "http://shop.example.invalid/".into(),
+            }),
+            notes: None,
+            created: "2026-01-01T00:00:00Z".into(),
+            modified: "2026-01-01T00:00:00Z".into(),
+        })
+        .collect();
+    let mut vault = Vault::from_entries(entries, None);
+    for id in 1..=120 {
+        if id % 3 == 0 {
+            vault.set_test_metadata(
+                id,
+                ItemKind::Login,
+                vec![
+                    "https://shop.example.invalid:9443/a".into(),
+                    "https://shop.example.invalid/again".into(),
+                    "https://*.example.invalid".into(),
+                    "https://SHOP.example.invalid:8443".into(),
+                ],
+                vec![],
+            );
+        }
+        if id % 2 == 0 {
+            vault.set_test_totp(
+                id,
+                "otpauth://totp/Example?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            );
+        }
+    }
+    vault.set_test_trashed(4, "2026-01-02T00:00:00Z");
+    api.state().adopt(vault, key, true).unwrap();
+    (temp, api)
+}
+
+#[test]
+fn bounded_chip_matching_equals_the_full_choice_list_prefix() {
+    let (_temp, api) = multi_origin_vault();
+    let session = session(&api);
+    let mut compared = 0;
+    for origin in [
+        "https://shop.example.invalid",
+        "https://shop.example.invalid:8443",
+        "https://shop.example.invalid:9443",
+        "https://SHOP.example.invalid.",
+        "http://shop.example.invalid",
+        "https://other-2.example.invalid",
+        "https://missing.example.invalid",
+        "androidapp://com.example.app",
+    ] {
+        for (hostname_only, otp_only) in [(true, false), (false, true), (true, true)] {
+            for limit in [1, 2, 7, 20] {
+                let run = || {
+                    let state = api.state();
+                    serde_json::to_value(
+                        state
+                            .login_suggestions(origin, hostname_only, otp_only, limit, &session)
+                            .unwrap(),
+                    )
+                    .unwrap()
+                };
+                let fast = run();
+                let before = reference(run);
+                let context = format!("{origin} {hostname_only} {otp_only} {limit}");
+                assert_eq!(fast, before, "{context}");
+                compared += usize::from(!fast["items"].as_array().unwrap().is_empty());
+            }
+        }
+    }
+    assert!(compared > 30, "only {compared} non-empty comparisons");
 }
 
 /// What a request parsed into, for comparing the two parsers.
@@ -531,6 +622,20 @@ fn mobile_latency_benchmarks() {
         measure("fill_hostname_chips_after", size, &mut || {
             api.call_json(&hostname_chips).len()
         });
+        // The matcher alone, without request parsing: the full choice list
+        // cut to a prefix (before) against the lazy match iterator (after).
+        let current = session(&api);
+        let matched = || {
+            let state = api.state();
+            let chips = state
+                .login_suggestions(site, true, false, 20, &current)
+                .unwrap();
+            chips.items.len() + usize::from(chips.has_more)
+        };
+        measure("hostname_chip_match_before", size, &mut || {
+            reference(matched)
+        });
+        measure("hostname_chip_match_after", size, &mut || matched());
         let list = json!({"op": "vault", "command": ServerCommand::List(SearchFilter::default())})
             .to_string();
         measure("list_page_before", size, &mut || {

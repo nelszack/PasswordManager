@@ -23,6 +23,23 @@ impl Vault {
         hostname_only: bool,
         otp_only: bool,
     ) -> impl Iterator<Item = (ItemSummary, String)> + '_ {
+        self.mobile_browser_matches_iter(origin, hostname_only, otp_only)
+            .map(|(item, origin)| {
+                let mut summary = self.summary(item);
+                summary.has_totp = item.has_time_otp();
+                (summary, origin)
+            })
+    }
+
+    /// The items and saved origins behind `mobile_browser_choices_iter`, in
+    /// the same order, without building summaries: callers that only show a
+    /// name and username (suggestion chips) stop after the first few.
+    pub(super) fn mobile_browser_matches_iter(
+        &self,
+        origin: &str,
+        hostname_only: bool,
+        otp_only: bool,
+    ) -> impl Iterator<Item = (&Item, String)> + '_ {
         mobile_request(origin)
             .into_iter()
             .flat_map(move |requested| {
@@ -41,11 +58,7 @@ impl Vault {
                                     }
                                 })
                                 .collect();
-                        origins.into_iter().map(move |origin| {
-                            let mut summary = self.summary(item);
-                            summary.has_totp = item.has_time_otp();
-                            (summary, origin)
-                        })
+                        origins.into_iter().map(move |origin| (item, origin))
                     })
             })
     }

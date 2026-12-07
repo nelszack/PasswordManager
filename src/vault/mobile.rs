@@ -1748,18 +1748,33 @@ impl MobileState {
         // The same sources, in the same order, as `otp_logins`, `hostname_logins`
         // and `logins`; only the first `limit + 1` are kept.
         if hostname_only || otp_only {
-            // TODO(perf): switch to bounded browser match iterator.
-            for (item, saved_origin) in vault
-                .mobile_browser_choices(origin, hostname_only, otp_only)
-                .into_iter()
-                .take(limit + 1)
-            {
-                items.push(LoginChip {
-                    id: item.id,
-                    name: item.name,
-                    username: item.username,
-                    origin: Some(saved_origin),
-                });
+            // Lazy: only the first `limit + 1` matches are formatted, and no
+            // summaries (URLs, tags) are built for chips.
+            if reference_path() {
+                for (item, saved_origin) in vault
+                    .mobile_browser_choices(origin, hostname_only, otp_only)
+                    .into_iter()
+                    .take(limit + 1)
+                {
+                    items.push(LoginChip {
+                        id: item.id,
+                        name: item.name,
+                        username: item.username,
+                        origin: Some(saved_origin),
+                    });
+                }
+            } else {
+                for (item, saved_origin) in vault
+                    .mobile_browser_matches_iter(origin, hostname_only, otp_only)
+                    .take(limit + 1)
+                {
+                    items.push(LoginChip {
+                        id: item.entry.id,
+                        name: item.entry.name.clone(),
+                        username: item.entry.username.clone(),
+                        origin: Some(saved_origin),
+                    });
+                }
             }
         } else {
             for id in self.login_ids(origin) {
@@ -1803,9 +1818,8 @@ impl MobileState {
         let vault = self.vault()?;
         let entries: Vec<(usize, Option<String>)> = if hostname_only {
             vault
-                .mobile_browser_choices(origin, true, false)
-                .into_iter()
-                .map(|(item, origin)| (item.id, Some(origin)))
+                .mobile_browser_matches_iter(origin, true, false)
+                .map(|(item, origin)| (item.entry.id, Some(origin)))
                 .collect()
         } else {
             self.login_ids(origin)
