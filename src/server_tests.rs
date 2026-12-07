@@ -26,6 +26,7 @@ fn test_connection_state() -> ConnectionState {
         password_history_limit: 10,
         trash_retention_days: 0,
         status_subscribers: Arc::new(Semaphore::new(MAX_STATUS_SUBSCRIBERS)),
+        budgets: Arc::default(),
         unlock_throttle: Arc::default(),
         ssh_approvals: Arc::default(),
         passkey_approvals: Arc::default(),
