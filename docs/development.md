@@ -751,6 +751,25 @@ on invalidation or lock and never enter the encrypted document. Portable imports
 use a lightweight format probe and direct typed decoding, avoiding a generic JSON
 tree for normal portable exports while retaining duplicate-field validation.
 
+The desktop list requests its first page (200 items with the global tag facets)
+and shows it at once, then reads the whole list in one background request that
+never marks the window busy. That reply replaces the first page only for the same
+service endpoint, session and load; any other list reply (refresh, save) ends the
+load, and a failed read reports that some items could not be loaded. Searches and
+filters apply to the loaded part until the whole list arrives. Paging the rest
+through 1000-item cursor pages measured twice as slow as one whole read.
+
+Item rows are built inside `lazy`, keyed on the item/match epochs, the open
+item, the selection, the enabled state, sort, page, width, and the visible row
+window. Only rows near the scroll offset (plus four rows of overscan) are built;
+fixed-height rows and spacers keep the scrollbar and offsets of a full page.
+Tab from a row moves focus to the next row of the page, scrolling it into view
+first (`move_list_focus`). Rows never contain revealed secrets. A narrow window
+showing an item or the editor does not build the list. Lengthening the search
+query refines the previous matches instead of rescanning every item. Revealed
+secrets and generated values hide at a single deadline wake rather than through
+one-second ticks; shown one-time codes keep their per-second countdown.
+
 The content observer keeps a bounded cache of subtree membership across attribute
 changes. Structural mutations and explicit discovery invalidate it; cached elements
 are still checked for newly attached open shadow roots.
