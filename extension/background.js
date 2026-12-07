@@ -107,6 +107,8 @@ const status = PasswordManagerBackgroundStatus.create({
     setInterval,
     clearInterval,
     closeIdle: native.closeIdle,
+    setTimeout,
+    clearTimeout,
     pendingOperations: native.unresolved,
     invalidate: invalidateAll,
     cleanupExpired: () => {
