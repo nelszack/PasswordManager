@@ -656,6 +656,26 @@ boundary before locking. Duo and breach network waits run outside the owner;
 Duo finalization rechecks the unlock session and item revision. Connections carry
 an explicit response encryption key, with no plaintext-response fallback.
 
+The accept loop never waits: it refuses connections beyond the
+handshake limit, and an authenticated request then takes a permit from its class
+(ordinary requests; lock/stop/operation-status control; person or network waits
+such as passkey confirmation, Duo, cloud sync and audits) or gets an immediate
+busy reply. Status subscriptions have their own limit.
+
+CLI commands send their request directly instead of probing status first. A
+failed connection (nothing sent) is reported as a stopped server; `pm new` and
+`pm unlock` then start the server and send the same request once more. Requests
+that may have reached the server are never resent. `pm new` uses
+`CreateAndOpen`, which installs the key derived for creation as the unlock
+session; its `CreatedVault` reply distinguishes "created and opened" from
+"created but could not be opened", and the CLI never creates again after the
+latter. `pm start` takes the directory lock to prove no server is running
+(no loopback probes), then reads one JSON readiness record from the child's
+inherited stdout pipe, written after the authenticated listener is bound; the
+child then points stdout at the null device. The record is unauthenticated, so
+`start` confirms it with one authenticated status request. Ordinary CLI
+commands use a single-threaded Tokio runtime; only `pm run` uses worker threads.
+
 The protocol uses versioned envelopes, explicit operation tags and named fields.
 Domain reads return records; `crates/pm-client/src/client/presentation.rs` formats human output,
 and the native host only adapts browser framing and validated operations. CLI
