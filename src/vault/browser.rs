@@ -11,29 +11,43 @@ impl Vault {
         hostname_only: bool,
         otp_only: bool,
     ) -> Vec<(ItemSummary, String)> {
-        let Some(requested) = mobile_request(origin) else {
-            return vec![];
-        };
-        self.active_items()
-            .filter(|item| mobile_candidate(item, otp_only))
-            .flat_map(|item| {
-                let origins: std::collections::BTreeSet<_> =
-                    mobile_matches(item, &requested, hostname_only)
-                        .map(|saved| {
-                            if saved.port == 443 {
-                                format!("https://{}", saved.host)
-                            } else {
-                                format!("https://{}:{}", saved.host, saved.port)
-                            }
-                        })
-                        .collect();
-                origins.into_iter().map(move |origin| {
-                    let mut summary = self.summary(item);
-                    summary.has_totp = item.has_time_otp();
-                    (summary, origin)
-                })
-            })
+        self.mobile_browser_choices_iter(origin, hostname_only, otp_only)
             .collect()
+    }
+
+    /// Ordered, lazy summaries for bounded mobile suggestion surfaces. Stop
+    /// after limit + 1 choices to detect overflow without rendering the vault.
+    pub(crate) fn mobile_browser_choices_iter(
+        &self,
+        origin: &str,
+        hostname_only: bool,
+        otp_only: bool,
+    ) -> impl Iterator<Item = (ItemSummary, String)> + '_ {
+        mobile_request(origin)
+            .into_iter()
+            .flat_map(move |requested| {
+                self.origin_candidates(&requested, hostname_only)
+                    .into_iter()
+                    .filter_map(|id| self.item(id))
+                    .filter(move |item| item.active() && mobile_candidate(item, otp_only))
+                    .flat_map(move |item| {
+                        let origins: std::collections::BTreeSet<_> =
+                            mobile_matches(item, &requested, hostname_only)
+                                .map(|saved| {
+                                    if saved.port == 443 {
+                                        format!("https://{}", saved.host)
+                                    } else {
+                                        format!("https://{}:{}", saved.host, saved.port)
+                                    }
+                                })
+                                .collect();
+                        origins.into_iter().map(move |origin| {
+                            let mut summary = self.summary(item);
+                            summary.has_totp = item.has_time_otp();
+                            (summary, origin)
+                        })
+                    })
+            })
     }
 
     /// Whether `mobile_browser_choices` would offer item `id` for this origin.
@@ -84,8 +98,10 @@ impl Vault {
         let Some(requested) = parse_site(domain, false) else {
             return vec![];
         };
-        self.active_items()
-            .filter(|i| item_matches_site(i, &requested))
+        self.origin_candidates(&requested, false)
+            .into_iter()
+            .filter_map(|id| self.item(id))
+            .filter(|i| i.active() && item_matches_site(i, &requested))
             .map(|i| self.summary(i))
             .collect()
     }
@@ -95,8 +111,12 @@ impl Vault {
         let Some(requested) = parse_site(domain, false) else {
             return vec![];
         };
-        self.active_items()
-            .filter(|i| !i.entry.password.is_empty() && item_matches_site(i, &requested))
+        self.origin_candidates(&requested, false)
+            .into_iter()
+            .filter_map(|id| self.item(id))
+            .filter(|i| {
+                i.active() && !i.entry.password.is_empty() && item_matches_site(i, &requested)
+            })
             .map(|i| i.entry.id)
             .collect()
     }
@@ -133,8 +153,10 @@ impl Vault {
             return LoginSaveReview::default();
         };
         let candidates: Vec<&Item> = self
-            .active_items()
-            .filter(|item| item_matches_site(item, &requested))
+            .origin_candidates(&requested, false)
+            .into_iter()
+            .filter_map(|id| self.item(id))
+            .filter(|item| item.active() && item_matches_site(item, &requested))
             .collect();
         self.login_save_review(&candidates, username, password)
     }
@@ -191,6 +213,101 @@ impl Vault {
         })
     }
 }
+/// Keys contain normalized public origins only and wipe their host on drop.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+struct OriginKey {
+    scheme: u8,
+    host: String,
+    port: u16,
+}
+impl OriginKey {
+    fn new(site: &Site, host: &str, port: u16) -> Self {
+        Self {
+            scheme: u8::from(site.scheme == "https"),
+            host: host.to_owned(),
+            port,
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct OriginIndex {
+    exact: BTreeMap<OriginKey, std::collections::BTreeSet<usize>>,
+    wildcard: BTreeMap<OriginKey, std::collections::BTreeSet<usize>>,
+}
+impl OriginIndex {
+    fn item(&mut self, item: &Item, add: bool) {
+        if !item.active() || item.metadata.kind != ItemKind::Login {
+            return;
+        }
+        for site in cached_sites(item) {
+            let entries = if site.wildcard {
+                &mut self.wildcard
+            } else {
+                &mut self.exact
+            };
+            let key = OriginKey::new(site, &site.host, site.port);
+            if add {
+                entries.entry(key).or_default().insert(item.entry.id);
+            } else if let Some(ids) = entries.get_mut(&key) {
+                ids.remove(&item.entry.id);
+                if ids.is_empty() {
+                    entries.remove(&key);
+                }
+            }
+        }
+    }
+    pub(super) fn replace(&mut self, old: Option<&Item>, new: Option<&Item>) {
+        if let Some(old) = old {
+            self.item(old, false);
+        }
+        if let Some(new) = new {
+            self.item(new, true);
+        }
+    }
+    fn candidates(&self, requested: &Site, hostname_only: bool) -> Vec<usize> {
+        let mut ids = std::collections::BTreeSet::new();
+        if hostname_only {
+            let first = OriginKey::new(requested, &requested.host, 0);
+            let last = OriginKey::new(requested, &requested.host, u16::MAX);
+            for (_, matches) in self.exact.range(first..=last) {
+                ids.extend(matches);
+            }
+        } else {
+            if let Some(matches) =
+                self.exact
+                    .get(&OriginKey::new(requested, &requested.host, requested.port))
+            {
+                ids.extend(matches);
+            }
+            // Only strict suffixes are considered: a wildcard never offers its apex.
+            for (offset, _) in requested.host.match_indices('.') {
+                let host = &requested.host[offset + 1..];
+                if let Some(matches) =
+                    self.wildcard
+                        .get(&OriginKey::new(requested, host, requested.port))
+                {
+                    ids.extend(matches);
+                }
+            }
+        }
+        ids.into_iter().collect()
+    }
+}
+impl Vault {
+    fn origin_candidates(&self, requested: &Site, hostname_only: bool) -> Vec<usize> {
+        let mut index = query::cache_lock(&self.read_indexes().browser);
+        index
+            .get_or_insert_with(|| {
+                let mut index = OriginIndex::default();
+                for item in self.active_items() {
+                    index.item(item, true);
+                }
+                index
+            })
+            .candidates(requested, hostname_only)
+    }
+}
+
 // Normalized sites contain metadata only and are erased with the item/session.
 #[derive(Debug, Default, Clone)]
 pub(super) struct CachedSites(std::sync::Arc<std::sync::OnceLock<Vec<Site>>>);
@@ -344,4 +461,105 @@ fn site_matches(saved: &Site, requested: &Site) -> bool {
                 .is_some_and(|prefix| prefix.ends_with('.'));
     }
     saved.host == requested.host
+}
+
+#[cfg(test)]
+mod origin_index_tests {
+    use super::*;
+    use crate::vault::query::read_reference::{Lcg, ORIGINS, read_edits, read_fixture};
+
+    /// The whole-vault scans these lookups used before the origin index.
+    fn check(vault: &Vault, step: &str) {
+        for origin in ORIGINS {
+            let linear = |requested: &Site| -> Vec<&Item> {
+                vault
+                    .active_items()
+                    .filter(|item| item_matches_site(item, requested))
+                    .collect()
+            };
+            let expected: Vec<usize> = parse_site(origin, false)
+                .map(|requested| linear(&requested).iter().map(|i| i.entry.id).collect())
+                .unwrap_or_default();
+            let logins: Vec<usize> = vault.browser_logins(origin).iter().map(|s| s.id).collect();
+            assert_eq!(logins, expected, "{step}: {origin}");
+            let with_password: Vec<usize> = parse_site(origin, false)
+                .map(|requested| {
+                    linear(&requested)
+                        .iter()
+                        .filter(|item| !item.entry.password.is_empty())
+                        .map(|i| i.entry.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(
+                vault.site_login_ids(origin),
+                with_password,
+                "{step}: {origin}"
+            );
+            for (username, password) in [("alice", "password"), ("", "x"), ("nobody", "")] {
+                let expected = parse_site(origin, false)
+                    .map_or_else(LoginSaveReview::default, |requested| {
+                        vault.login_save_review(&linear(&requested), username, password)
+                    });
+                assert_eq!(
+                    json(&vault.browser_login_save_review(origin, username, password)),
+                    json(&expected),
+                    "{step}: {origin}"
+                );
+            }
+            for hostname_only in [false, true] {
+                for otp_only in [false, true] {
+                    let expected: Vec<_> = mobile_request(origin)
+                        .into_iter()
+                        .flat_map(|requested| {
+                            vault
+                                .active_items()
+                                .filter(|item| mobile_candidate(item, otp_only))
+                                .flat_map(|item| {
+                                    let origins: std::collections::BTreeSet<_> =
+                                        mobile_matches(item, &requested, hostname_only)
+                                            .map(|saved| {
+                                                if saved.port == 443 {
+                                                    format!("https://{}", saved.host)
+                                                } else {
+                                                    format!("https://{}:{}", saved.host, saved.port)
+                                                }
+                                            })
+                                            .collect();
+                                    origins.into_iter().map(move |origin| {
+                                        let mut summary = vault.summary(item);
+                                        summary.has_totp = item.has_time_otp();
+                                        (summary, origin)
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect();
+                    assert_eq!(
+                        json(&vault.mobile_browser_choices(origin, hostname_only, otp_only)),
+                        json(&expected),
+                        "{step}: {origin} {hostname_only} {otp_only}"
+                    );
+                }
+            }
+        }
+    }
+    fn json<T: serde::Serialize>(value: &T) -> serde_json::Value {
+        serde_json::to_value(value).unwrap()
+    }
+
+    #[test]
+    fn origin_index_matches_whole_vault_scans_across_edits() {
+        for (size, seed) in [(60, 11), (400, 12)] {
+            let mut vault = read_fixture(size, seed);
+            let mut rng = Lcg(seed);
+            check(&vault, "initial");
+            for round in 0..2 {
+                for (index, edit) in read_edits().iter().enumerate() {
+                    edit(&mut vault, &mut rng);
+                    check(&vault, &format!("round {round} edit {index}"));
+                }
+            }
+        }
+    }
 }

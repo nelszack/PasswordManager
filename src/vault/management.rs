@@ -82,6 +82,8 @@ impl Vault {
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| VaultError::Conflict(list_cache::CURSOR_EXPIRED.into()))?;
             (items, set.ids.len(), Some(set.token()))
+        } else if let Some(page) = self.unfiltered_page(&filter) {
+            page
         } else {
             let matches = self.apply_list_options(self.search_items(&filter), &filter.list);
             let total = matches.len();
@@ -114,27 +116,57 @@ impl Vault {
             facets,
         })
     }
-    pub(super) fn list_facets(&self) -> pm_contracts::vault::ListFacets {
-        let mut total = 0;
-        let mut tags = std::collections::BTreeSet::new();
-        let mut duo_accounts = Vec::new();
-        for item in self.active_items() {
-            total += 1;
-            tags.extend(item.metadata.tags.iter().map(String::as_str));
-            if item.duo.is_some() {
-                duo_accounts.push(pm_contracts::vault::ItemLabel {
-                    id: item.entry.id,
-                    name: item.entry.name.clone(),
-                });
+    /// An unfiltered page straight from the cached whole-vault order: no
+    /// search, filter, or sort runs, and only the requested rows are summarized.
+    fn unfiltered_page(
+        &self,
+        filter: &SearchFilter,
+    ) -> Option<(Vec<ItemSummary>, usize, Option<String>)> {
+        if !list_cache::unfiltered(filter) {
+            return None;
+        }
+        let ids = self.ordered_ids(filter.list.sort);
+        let total = ids.len();
+        let position = |index: usize| {
+            if filter.list.descending {
+                total - 1 - index
+            } else {
+                index
             }
-        }
-        duo_accounts.sort_by_cached_key(|item| item.name.to_lowercase());
-        pm_contracts::vault::ListFacets {
-            total,
-            tags: tags.into_iter().map(str::to_owned).collect(),
-            duo_accounts,
-        }
+        };
+        let items = (filter.list.offset.min(total)..total)
+            .take(filter.list.limit.unwrap_or(usize::MAX))
+            .map(|index| {
+                self.item(ids[position(index)])
+                    .filter(|item| item.active())
+                    .map(|item| self.summary(item))
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(items) = items else {
+            // The order missed an invalidation; never serve it again.
+            debug_assert!(false, "cached list order names a missing item");
+            query::cache_lock(&self.read_indexes().lists).clear();
+            return None;
+        };
+        let cursor = (filter.list.cache_results && filter.list.limit.is_some())
+            .then(|| {
+                let ordered = if filter.list.descending {
+                    std::sync::Arc::new(Zeroizing::new(ids.iter().rev().copied().collect()))
+                } else {
+                    ids
+                };
+                self.data
+                    .list_results
+                    .insert_shared(self.data.revision, ordered, filter)
+                    .map(|set| set.token())
+            })
+            .flatten();
+        Some((items, total, cursor))
     }
+    pub(super) fn list_facets(&self) -> pm_contracts::vault::ListFacets {
+        self.cached_facets()
+    }
+
     pub fn management_item(&self, id: usize, reveal: bool) -> Result<ItemDetail, VaultError> {
         let item = self
             .item(id)
