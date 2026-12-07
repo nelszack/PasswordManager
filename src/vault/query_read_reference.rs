@@ -300,10 +300,13 @@ impl Vault {
     }
 }
 
+/// One committed edit applied to a fixture vault.
+pub(in crate::vault) type ReadEdit = Box<dyn Fn(&mut Vault, &mut Lcg)>;
+
 /// Committed edits that touch every indexed property: names, passwords,
 /// kinds, URLs, tags, favorites, lifecycle, new IDs in a new search block,
 /// deletions, and a direct `item_mut` (which drops every index).
-pub(in crate::vault) fn read_edits() -> Vec<Box<dyn Fn(&mut Vault, &mut Lcg)>> {
+pub(in crate::vault) fn read_edits() -> Vec<ReadEdit> {
     fn key() -> VaultCredentials {
         VaultCredentials::default()
     }
