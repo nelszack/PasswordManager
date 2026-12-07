@@ -137,7 +137,12 @@ messaging I/O; GUI dispatch releases an automatically created console only when
 no other process shares it, preserving existing command prompts.
 
 The desktop GUI calls `AuthenticatedClient` from blocking workers dispatched
-through Iced tasks. It never owns a second decrypted vault. A running server
+through Iced tasks, over one shared persistent channel (see
+[Persistent channels](#persistent-channels)). It never owns a second decrypted
+vault. An unlock fetches the status and vault list in the same worker, both at
+once over the channel, and the app applies the three replies in order as one
+message (`Reply::Bootstrap`), so the list appears after one pass of the event
+loop instead of three. A running server
 pushes status over an authenticated `StatusEvents` subscription: each record
 (lock state, session, revision, warnings; never item data) triggers the ordinary
 status request, and polling drops to a 30-second safety check. Record `n` is
@@ -672,6 +677,54 @@ handshake limit, and an authenticated request then takes a permit from its class
 such as passkey confirmation, Duo, cloud sync and audits) or gets an immediate
 busy reply. Status subscriptions have their own limit.
 
+#### Persistent channels
+
+The desktop app and the native host keep one authenticated connection open
+and send many requests over it (`ServerCommand::OpenChannel`, protocol 11);
+one-shot CLI commands still use a connection per request. A channel starts
+with the unchanged handshake: the server proves knowledge of the token over its
+fresh random challenge, both sides derive the connection's request and response
+keys, and the client's first record (`OpenChannel`, under the request key) shows
+it holds the token too. The server answers with an `opened` record and from then
+on:
+
+- **Per-direction sequences.** Request record `n` is encrypted under
+  `BLAKE3-keyed(request key, "password-manager-channel-request-v1" ‖ n)` and
+  response record `n` under the response key with the `…-response-v1` label.
+  A replayed, reordered, dropped, or reflected record (or one from another
+  connection or the status stream) fails authentication, and the first record
+  that fails closes the channel. Records keep the 16 MiB size limit and the
+  shared request memory budget, and a started record must arrive completely
+  within 10 seconds.
+- **Session binding.** The channel is bound to the unlock session current when
+  it opened (or to the locked state). A lock, inactivity or OS lock, another
+  unlock, a vault switch, or a server stop closes every channel bound to the
+  old state. No reply is written once the published session differs from the
+  binding (checked before each write), so no reply outlives a lock. Requests
+  still running are not cancelled (their own session checks and receipts stay
+  authoritative), but their replies are dropped. Commands that start, end, or
+  replace the session (`Unlock`, `New`, `CreateAndOpen`, `Lock`, `Kill`,
+  vault deletion, new-vault import) and `StatusEvents` are refused on a channel;
+  clients send them on their own connection. A server restart ends the TCP
+  connection, and the new server's token is read when reconnecting.
+- **Closing.** The server's last record is `closed`, naming how many request
+  records it accepted. Later records were never executed, so the client sends
+  them again on a new connection, exactly as if the connection had failed
+  before sending. A request that was accepted but got no reply is uncertain,
+  like a lost one-shot reply: a mutation is never resent and stays reviewable
+  through its operation ID. A connection that ends without a `closed` record
+  makes every request in flight uncertain.
+- **Limits.** At most 16 channels per server (more are refused; the client then
+  uses one-shot connections for 30 seconds), 8 requests in flight per channel
+  (more get a busy reply; the client never sends them), and a 60-second idle
+  timeout with nothing in flight. Every request still takes a permit from its
+  class budget, shared with one-shot requests. A channel holds no handshake
+  permit after authentication. Status subscriptions remain separate
+  connections with their own limit; a channel carries no pushed status.
+- **Version mismatch.** Protocol 11 peers only: an older server cannot decode
+  `OpenChannel` and closes the connection before `opened`, so the client sends
+  that request one-shot and gets the ordinary version error.
+
 CLI commands send their request directly instead of probing status first. A
 failed connection (nothing sent) is reported as a stopped server; `pm new` and
 `pm unlock` then start the server and send the same request once more. Requests
@@ -762,7 +815,7 @@ an unknown operation plus explicit inspection; it never replays the original wri
 retired editor operations remain reviewable after an extension upgrade.
 
 CLI `list` and `search` and desktop search translate into one `List(SearchFilter)`
-RPC. The current local protocol version is **10**, defined by
+RPC. The current local protocol version is **11**, defined by
 `crates/pm-contracts/src/protocol.rs`; older contracts are rejected. Stop the
 daemon with the previous build before replacing it, then update the native host (`pm native-host update`),
 reload the extension, and start the new daemon. An older daemon cannot accept a
@@ -1034,8 +1087,10 @@ node scripts/benchmark_ipc.cjs --samples 15 --output test-results/benchmarks/ipc
 
 It reports `pm start` until ready, `pm new` until the vault is open and `pm unlock`
 (both with production Argon2id parameters), whole `pm status`/`list`/`get`
-processes, warm native-host status messages, and raw authenticated request
-round trips from one and four client threads (`examples/ipc_latency.rs`).
+processes, warm native-host `status` and `getAutofillItems` messages (one host
+process each), and raw authenticated request round trips from one and four
+client threads (`examples/ipc_latency.rs`), both one-shot (`rpc_mixed_N_lanes`)
+and over one persistent channel per thread (`rpc_mixed_N_lanes_persistent`).
 CLI timings include process creation and output collection. Rows hold
 individual sample latencies (median, p95, p99), unlike the batch means above.
 `--bin-dir DIR` measures prebuilt `pm` and `examples/ipc_latency` binaries
@@ -1055,6 +1110,16 @@ It imports the same synthetic CSV into two key-file vaults, migrates one with
 `pm storage migrate`, and times `pm add` and `pm update` processes against each
 (process creation, authenticated request and durable save). `--bin-dir DIR`
 measures a prebuilt `pm`.
+
+`gui::flow_tests::unlock_to_first_list_benchmark` times the desktop app from
+submitting an unlock until the first list is laid out, against a real server
+in a sandboxed child, running view and layout after every message as the
+window's event loop does. The vault uses a key file, so no Argon2 runs:
+
+```bash
+PM_BENCH_SIZES=100,1000 PM_BENCH_SAMPLES=15 PM_BENCH_OUTPUT=$PWD/test-results/gui-unlock.jsonl \
+cargo test --locked --release --bin pm unlock_to_first_list_benchmark -- --ignored --nocapture
+```
 
 Concurrent sync commits have a separate opt-in Go benchmark:
 
