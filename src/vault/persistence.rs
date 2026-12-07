@@ -518,6 +518,37 @@ impl Vault {
             _ => Ok(()),
         }
     }
+    /// How this vault is saved on disk (`pm storage status`).
+    pub fn storage_status(&self) -> Result<crate::vault::StorageStatus, VaultError> {
+        use crate::types::StorageFormat;
+        let path = self
+            .store
+            .path()
+            .ok_or_else(|| VaultError::Persistence("vault has no durable store".into()))?;
+        let vault_file = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(match &self.store {
+            VaultStore::Log(store) => {
+                let (frames, footprint_bytes, recovery_copy) = store.status()?;
+                crate::vault::StorageStatus {
+                    vault_file,
+                    format: StorageFormat::Transaction,
+                    frames,
+                    footprint_bytes,
+                    recovery_copy,
+                }
+            }
+            _ => crate::vault::StorageStatus {
+                vault_file,
+                format: StorageFormat::SingleFile,
+                frames: 0,
+                footprint_bytes: run_blocking_io(|| fs::metadata(&path).map_or(0, |m| m.len())),
+                recovery_copy: false,
+            },
+        })
+    }
     /// Delete the encrypted pre-migration copy kept by [`Self::migrate_storage`].
     pub fn discard_storage_recovery(&self) -> Result<bool, VaultError> {
         match &self.store {

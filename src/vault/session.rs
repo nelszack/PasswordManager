@@ -189,6 +189,14 @@ impl VaultSession {
             .is_some_and(|(id, key)| super::passkey_pin::matches(dir, &id, key, secret))
             || crate::encryption::password_matches(&live.credentials, secret)
     }
+    /// Whether `key` re-verifies the person for an irreversible change to the
+    /// unlocked vault: its own master password or key file.
+    pub(crate) fn confirms_credentials(&self, key: &PasswordType) -> bool {
+        match self {
+            Self::Unlocked(live) => crate::encryption::credentials_match(&live.credentials, key),
+            Self::Locked => false,
+        }
+    }
     /// Set or remove this device's passkey PIN for the unlocked vault.
     pub(crate) fn set_passkey_pin(
         &self,

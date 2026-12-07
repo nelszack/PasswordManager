@@ -40,7 +40,7 @@ mod list_cache;
 mod management;
 pub use pm_contracts::vault::{
     AttachmentInfo, HistoryPage, ItemChanges, ItemDetail, ItemField, ItemPage, ItemSummary,
-    TrashPage, TrashSummary,
+    StorageStatus, TrashPage, TrashSummary,
 };
 pub use pm_contracts::vault::{AutofillItem, BrowserLogin};
 mod query;

@@ -973,6 +973,31 @@ impl LogStore {
         })
     }
 
+    /// For `pm storage status`: committed frames since the checkpoint, bytes
+    /// on disk (manifest, storage directory, sync snapshot) and whether the
+    /// pre-migration recovery copy remains. Reads the manifest without the
+    /// writer lock: it is replaced atomically and authenticated here.
+    pub(super) fn status(&self) -> Result<(u64, u64, bool), VaultError> {
+        run_blocking_io(|| {
+            let paths = self.paths();
+            let mut key = self.state()?.credentials.clone();
+            if !key.cached() {
+                return Err(VaultError::Locked);
+            }
+            let manifest = read_manifest(&paths, &mut key)?;
+            let beside: u64 = [&paths.manifest, &paths.snapshot]
+                .into_iter()
+                .filter_map(|path| fs::metadata(path).ok())
+                .map(|metadata| metadata.len())
+                .sum();
+            Ok((
+                manifest.sequence - manifest.base_sequence,
+                beside + self.footprint(),
+                fs::symlink_metadata(paths.recovery()).is_ok_and(|m| m.is_file()),
+            ))
+        })
+    }
+
     /// Remove the pre-migration recovery copy. Returns whether one existed.
     pub(super) fn discard_recovery(&self) -> Result<bool, VaultError> {
         let paths = self.paths();

@@ -396,3 +396,51 @@ fn a_session_reverifies_only_its_own_password_without_the_vault_file() {
     );
     keyed.zeroize();
 }
+
+#[test]
+fn storage_reverification_accepts_only_the_sessions_own_password_or_key_file() {
+    crate::file::init_test_data_dir();
+    let directory = tempfile::tempdir().unwrap();
+    let key = |name: &str| {
+        let path = directory.path().join(name);
+        try_keyfile_master_key(path.to_str().unwrap(), true).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let (own, other) = (key("own.key"), key("other.key"));
+    let mut keyed = VaultCredentials::from(PasswordType::Key(own.clone()));
+    try_encrypt_file_in_place(&mut keyed, b"payload".to_vec()).unwrap();
+    assert!(credentials_match(&keyed, &PasswordType::Key(own.clone())));
+    assert!(!credentials_match(&keyed, &PasswordType::Key(other)));
+    assert!(!credentials_match(
+        &keyed,
+        &PasswordType::Key(directory.path().join("missing.key").display().to_string())
+    ));
+    assert!(!credentials_match(
+        &keyed,
+        &PasswordType::Password("anything".into())
+    ));
+    assert!(!credentials_match(
+        &VaultCredentials::Locked,
+        &PasswordType::Key(own.clone())
+    ));
+
+    let parameters = KdfParameters {
+        memory_kib: 8 * 1024,
+        iterations: 1,
+        parallelism: 1,
+    };
+    let mut password = VaultCredentials::from(PasswordType::Password("storage-check".into()));
+    with_test_kdf_parameters(parameters, || {
+        try_encrypt_file_in_place(&mut password, b"payload".to_vec()).unwrap()
+    });
+    assert!(credentials_match(
+        &password,
+        &PasswordType::Password("storage-check".into())
+    ));
+    assert!(!credentials_match(
+        &password,
+        &PasswordType::Password("storage-Check".into())
+    ));
+    // A key file never confirms a password vault, even one whose bytes match.
+    assert!(!credentials_match(&password, &PasswordType::Key(own)));
+}

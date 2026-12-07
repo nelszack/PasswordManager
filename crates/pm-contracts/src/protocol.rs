@@ -145,7 +145,7 @@ pub fn decrypt_record_stream(
     Ok(plaintext)
 }
 
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 /// Failure text for commands that need an unlocked vault. Clients may append
 /// their own next step (the CLI names `pm unlock`).
 pub const VAULT_LOCKED: &str = "The vault is locked. Unlock it, then try again.";
@@ -408,6 +408,7 @@ pub enum ResponsePayload {
     Passkeys(Vec<crate::vault::PasskeyChoice>),
     /// A WebAuthn `PublicKeyCredential` in its `toJSON()` form, as JSON text.
     PasskeyCredential(String),
+    Storage(crate::vault::StorageStatus),
 }
 impl ResponsePayload {
     pub fn into_json(self) -> serde_json::Value {
@@ -456,6 +457,7 @@ impl ResponsePayload {
             Self::PasskeyCredential(value) => {
                 serde_json::from_str(&value).unwrap_or(serde_json::Value::Null)
             }
+            Self::Storage(value) => serde_json::to_value(value).expect("storage status serializes"),
         }
     }
 }

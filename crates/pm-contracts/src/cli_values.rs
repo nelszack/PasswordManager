@@ -33,6 +33,10 @@ cli_values!(crate::types::ConflictPolicy,
     crate::types::ConflictPolicy::Replace => ("replace", "Replace the existing item"),
     crate::types::ConflictPolicy::KeepBoth => ("keep-both", "Import a separate item with a distinct name"),
 );
+cli_values!(crate::types::StorageFormat,
+    crate::types::StorageFormat::SingleFile => ("single-file", "One encrypted file that every app opens"),
+    crate::types::StorageFormat::Transaction => ("transaction", "Faster saves; desktop only, not older releases or Android"),
+);
 cli_values!(crate::types::ExportFormat,
     crate::types::ExportFormat::Json => ("json", "This application's portable JSON, with every detail"),
     crate::types::ExportFormat::Csv => ("csv", "Interoperable CSV for other password managers"),
