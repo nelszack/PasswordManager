@@ -940,6 +940,25 @@ Android JVM tests print `MOBILE_BENCH` lines for the fake-timed unlock-to-list,
 search-delay and passkey pre-consent flows; they assert only the ordering of the
 work, not device timings.
 
+Local IPC latency has its own opt-in runner, which builds release binaries and
+runs them against a synthetic profile in a fresh temporary data directory:
+
+```bash
+node scripts/benchmark_ipc.cjs --samples 15 --output test-results/benchmarks/ipc-before
+```
+
+It reports `pm start` until ready, `pm new` until the vault is open and `pm unlock`
+(both with production Argon2id parameters), whole `pm status`/`list`/`get`
+processes, warm native-host status messages, and raw authenticated request
+round trips from one and four client threads (`examples/ipc_latency.rs`).
+CLI timings include process creation and output collection. Rows hold
+individual sample latencies (median, p95, p99), unlike the batch means above.
+`--bin-dir DIR` measures prebuilt `pm` and `examples/ipc_latency` binaries
+without building, so two builds can be run in alternating rounds; on a shared or
+throttling machine, compare only interleaved runs. Starting the server runs with
+ignored output: on Windows the detached server inherits `pm start`'s
+inheritable handles, so a captured output pipe would stay open.
+
 Concurrent sync commits have a separate opt-in Go benchmark:
 
 ```bash
