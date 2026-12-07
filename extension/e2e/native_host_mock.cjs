@@ -41,6 +41,9 @@ function handle(request) {
     }
     if (request.action === "operationStatus") {
         write({ id: request.id, success: true, data: outcomes[request.operationId] || { operationId: request.operationId, state: "unknown", revision: null } });
+    } else if (request.action === "statusEvents" && process.env.PM_E2E_NATIVE_STATUS_EVENTS === "1") {
+        // Opt-in, as a current host: the subscription's first record is the status.
+        write({ id: request.id, success: true, nativeVersion: "0.1.0", data: { locked, version: "0.1.0", warning: null } });
     } else if (request.action === "status") {
         write({
             id: request.id,

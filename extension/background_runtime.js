@@ -100,6 +100,9 @@ const popup = PasswordManagerBackgroundPopup.create({
     crypto,
     setTimeout,
     rememberFilled: pickers.rememberFilled,
+    currentStatus: () => status.current(),
+    knownStatus: () => status.known(),
+    pendingOperations: native.unresolved,
 });
 const manifest = chrome.runtime.getManifest();
 const status = PasswordManagerBackgroundStatus.create({
@@ -112,6 +115,8 @@ const status = PasswordManagerBackgroundStatus.create({
     setInterval,
     clearInterval,
     closeIdle: native.closeIdle,
+    setTimeout,
+    clearTimeout,
     pendingOperations: native.unresolved,
     invalidate: invalidateAll,
     cleanupExpired: () => {
@@ -1726,6 +1731,8 @@ const PasswordManagerBackgroundStatus = {
         setInterval,
         clearInterval = globalThis.clearInterval,
         closeIdle = () => {},
+        setTimeout = globalThis.setTimeout,
+        clearTimeout = globalThis.clearTimeout,
         protocolVersion,
         // The operations that need review (background_native.js); every status
         // broadcast carries them so open popups list them without asking.
@@ -1737,6 +1744,18 @@ const PasswordManagerBackgroundStatus = {
         // A subscription that delivers nothing (an older native host, or the
         // server's subscriber limit) is retried only this often.
         const EVENTS_RETRY_MS = 30_000;
+        // After the last view closes, native lanes and the subscription stay open
+        // this long, so reopening the popup or the next picker skips process
+        // start-up and a status round trip. Idle lanes send nothing, so they
+        // never extend the vault's inactivity timeout.
+        const LANE_GRACE_MS = 10_000;
+        // How long a view waits for a new subscription's first record before
+        // asking for status separately.
+        const FIRST_RECORD_MS = 2000;
+        let graceTimer = null;
+        // Resolves with a new subscription's first status, or null if it ended first.
+        let firstRecord = null;
+        let settleFirst = () => {};
         let cachedStatus = null;
         let lastStatus = null;
         let lastStatusAt = -Infinity;
@@ -1754,17 +1773,25 @@ const PasswordManagerBackgroundStatus = {
         chrome.runtime.onConnect?.addListener(port => {
             if (port.name !== "pm-ui") return;
             views.add(port);
-            refreshStatus();
+            clearTimeout(graceTimer);
+            graceTimer = null;
             startLive();
+            // A live subscription is current; a new one's first record is the status.
+            if (!subscription) refreshStatus();
             port.onDisconnect.addListener(() => {
                 views.delete(port);
-                if (!views.size) {
-                    stopPolling();
+                if (views.size) return;
+                stopPolling();
+                clearTimeout(graceTimer);
+                graceTimer = setTimeout(() => {
+                    graceTimer = null;
+                    if (views.size) return;
                     subscription?.close();
                     subscription = null;
                     live = false;
+                    settleFirst(null);
                     closeIdle();
-                }
+                }, LANE_GRACE_MS);
             });
         });
 
@@ -1786,20 +1813,30 @@ const PasswordManagerBackgroundStatus = {
                 return;
             }
             stopPolling();
+            firstRecord = new Promise(resolve => {
+                settleFirst = status => {
+                    firstRecord = null;
+                    settleFirst = () => {};
+                    resolve(status);
+                };
+            });
             subscription = subscribeStatus({
                 onStatus: response => {
                     pushes++;
                     try {
                         publishStatus(statusFrom(response));
                         live = true;
+                        settleFirst(lastStatus);
                     } catch (_) {
                         live = false;
+                        settleFirst(null);
                         refreshStatus();
                     }
                 },
                 onEnd: ({ received }) => {
                     subscription = null;
                     live = false;
+                    settleFirst(null);
                     if (!received) retryEventsAt = now() + EVENTS_RETRY_MS;
                     if (!views.size) return;
                     // The server may have stopped: show that now, then poll until it returns.
@@ -1984,10 +2021,35 @@ const PasswordManagerBackgroundStatus = {
         // The current status: the pushed record while a subscription is live,
         // otherwise a fresh answer from the service.
         function currentStatus() {
-            return live && lastStatus ? Promise.resolve(lastStatus) : refreshStatus();
+            if (live && lastStatus) return Promise.resolve(lastStatus);
+            // A subscription is starting: its first record answers, unless it ends
+            // or stays silent, when the service is asked directly.
+            if (firstRecord) {
+                let timer;
+                const deadline = new Promise(resolve => {
+                    timer = setTimeout(() => resolve(null), FIRST_RECORD_MS);
+                });
+                return Promise.race([firstRecord, deadline]).then(status => {
+                    clearTimeout(timer);
+                    return status || refreshStatus();
+                });
+            }
+            return refreshStatus();
         }
 
-        return { refresh: refreshStatus, recent: recentStatus, current: currentStatus, operationsChanged, start };
+        // The last published status, without asking; null before the first.
+        function knownStatus() {
+            return cachedStatus;
+        }
+
+        return {
+            refresh: refreshStatus,
+            recent: recentStatus,
+            current: currentStatus,
+            known: knownStatus,
+            operationsChanged,
+            start,
+        };
     },
 };
 
@@ -3075,6 +3137,7 @@ const PasswordManagerBackgroundRouter = {
             getPasskeyPromptData: { handle: (request, sender) => passkeys.data(request, sender) },
             completePasskeyPrompt: { handle: (request, sender) => passkeys.complete(request, sender) },
             cancelPasskeyRequest: { handle: (request, sender) => passkeys.cancel(request, sender) },
+            popupOpen: { handle: (request, sender) => popup.open(request, sender) },
             popupLogins: { handle: (request, sender) => popup.logins(request, sender) },
             popupCopy: { handle: (request, sender) => popup.copy(request, sender) },
             popupSearch: { handle: (request, sender) => popup.search(request, sender) },
@@ -3929,8 +3992,21 @@ module.exports = PasswordManagerBackgroundPasskeys;
 // timed clipboard so secrets never reach the browser for a copy.
 const vaultItems = require("vault_items.js");
 const credentialFields = require("credential_fields.js");
+const vaultState = require("background_state.js");
 const PasswordManagerBackgroundPopup = {
-    create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, rememberFilled = () => {} }) {
+    create({
+        chrome,
+        security,
+        protocol,
+        nativeRequest,
+        crypto,
+        setTimeout,
+        rememberFilled = () => {},
+        // Status for popupOpen (background_status.js): current, and last known.
+        currentStatus = async () => ({}),
+        knownStatus = () => null,
+        pendingOperations = () => [],
+    }) {
         const FILL_LIFETIME = 15_000;
         const FIELDS = new Set(["username", "password", "totp"]);
         const pendingFills = new Map();
@@ -3973,6 +4049,32 @@ const PasswordManagerBackgroundPopup = {
                 success: true,
                 site: site.origin,
                 items: items.map(({ id, name, username, hasTotp }) => ({ id, name, username, hasTotp })),
+            };
+        }
+
+        // Everything the popup shows first, in one message: status and, while
+        // unlocked, this tab's logins. The tab lookup and listing start with the
+        // status request unless the vault is already known to be unavailable;
+        // the listing still binds to the session that answered it.
+        async function open(request, sender) {
+            if (!popupSender(sender)) throw new Error("Invalid popup request");
+            const known = knownStatus();
+            const listingFor = () =>
+                logins(request, sender).catch(error => ({ success: false, error: error.message, items: [] }));
+            let site = known && !vaultState.unlocked(known) ? null : listingFor();
+            const status = await currentStatus().catch(error => ({
+                native: false,
+                running: false,
+                locked: false,
+                error: error.message,
+            }));
+            const unlocked = vaultState.unlocked(status);
+            // Unlocked meanwhile: list now. No longer unlocked: the listing is not shown.
+            if (unlocked && !site) site = listingFor();
+            return {
+                success: true,
+                status: { ...status, pendingOperations: pendingOperations() },
+                site: unlocked ? await site : null,
             };
         }
 
@@ -4159,7 +4261,7 @@ const PasswordManagerBackgroundPopup = {
             found = null;
         }
 
-        return { logins, search, copyItem, copy, copyGenerated, save, fill, claim, invalidate };
+        return { open, logins, search, copyItem, copy, copyGenerated, save, fill, claim, invalidate };
     },
 };
 
