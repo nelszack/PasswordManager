@@ -80,7 +80,7 @@ pub const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
         "Vault and session",
         &[
-            "unlock", "lock", "status", "new", "vaults", "rekey", "gui", "start", "kill",
+            "unlock", "lock", "status", "new", "vaults", "rekey", "storage", "gui", "start", "kill",
         ],
     ),
     (
@@ -403,6 +403,20 @@ pub enum CliCommands {
         /// Operation identifier reported by the original command.
         #[arg(long, value_parser = parse_operation_id)]
         id: String,
+    },
+    /// Show or change how the unlocked vault is saved on disk.
+    ///
+    /// Single-file vaults rewrite the whole encrypted file on every save.
+    /// Transaction storage saves each change as a small encrypted record and
+    /// rewrites the vault only when it compacts. See `pm storage migrate --help`.
+    #[command(
+        after_help = "Examples:\n  pm storage status\n  pm storage migrate\n  pm storage \
+                      migrate --key ./keys/work.key --yes\n  pm storage compact\n  pm storage \
+                      discard-recovery"
+    )]
+    Storage {
+        #[command(subcommand)]
+        command: StorageCommands,
     },
     /// List vaults by name and file without decrypting them or requiring a server.
     ///
@@ -882,7 +896,8 @@ pub struct ConfigArgs {
             "server_port",
             "default_vault",
             "ssh_agent",
-            "sync_automatic"
+            "sync_automatic",
+            "new_vault_storage"
         ]
     )]
     pub reset: bool,
@@ -925,6 +940,11 @@ pub struct ConfigArgs {
     /// Vault opened by default when unlocking: its .enc file from `pm vaults`.
     #[arg(long)]
     pub default_vault: Option<String>,
+    /// Storage format of vaults created from now on. Transaction storage saves
+    /// faster but older releases and the Android app cannot open it; existing
+    /// vaults keep their format (see `pm storage migrate`).
+    #[arg(long, value_enum)]
+    pub new_vault_storage: Option<crate::types::StorageFormat>,
 }
 
 impl ConfigArgs {
@@ -942,6 +962,7 @@ impl ConfigArgs {
             || self.default_vault.is_some()
             || self.ssh_agent.is_some()
             || self.sync_automatic.is_some()
+            || self.new_vault_storage.is_some()
     }
 }
 
@@ -961,6 +982,7 @@ impl From<ConfigArgs> for crate::config::ConfigChanges {
             default_vault: args.default_vault,
             ssh_agent: args.ssh_agent,
             sync_automatic: args.sync_automatic,
+            new_vault_storage: args.new_vault_storage,
             clear_default_vault: false,
             ..Default::default()
         }
@@ -1392,6 +1414,56 @@ pub enum AttachmentCommands {
 #[cfg(test)]
 #[path = "cli_tests.rs"]
 mod test;
+
+#[derive(Subcommand, Debug)]
+pub enum StorageCommands {
+    /// Show the unlocked vault's storage format, size on disk, saves since the
+    /// last compaction, and whether a pre-migration recovery copy is kept.
+    Status,
+    /// Switch the unlocked vault to transaction storage (faster saves, desktop only).
+    ///
+    /// Each later save writes one small encrypted record instead of rewriting
+    /// the whole vault. The vault keeps its master password or key file and its
+    /// file name; backups, exports and cloud sync still produce portable
+    /// copies. Older releases of this app and the Android app cannot open a
+    /// migrated vault, and there is no command to switch back (restore an
+    /// encrypted backup to get a single-file vault). An encrypted copy of the
+    /// vault as it was before migration is kept until `pm storage
+    /// discard-recovery`. Asks you to type `yes` and to re-enter the vault's
+    /// master password (or uses --key).
+    #[command(
+        after_help = "Examples:\n  pm storage migrate\n  pm storage migrate --key ./keys/work.key \
+                      --yes"
+    )]
+    Migrate {
+        /// The unlocked vault's key file; otherwise prompts for its master password.
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        key: Option<String>,
+        /// Confirm without prompting (required for scripts).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Rewrite transaction storage as one fresh checkpoint and remove the
+    /// superseded log. Saves compact automatically; this is rarely needed.
+    Compact,
+    /// Delete the encrypted copy of the vault kept from before migration.
+    ///
+    /// The copy still opens with the credentials the vault had before
+    /// migration. Asks you to type `yes` and to re-enter the vault's master
+    /// password (or uses --key).
+    #[command(
+        after_help = "Examples:\n  pm storage discard-recovery\n  pm storage discard-recovery \
+                      --key ./keys/work.key --yes"
+    )]
+    DiscardRecovery {
+        /// The unlocked vault's key file; otherwise prompts for its master password.
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        key: Option<String>,
+        /// Confirm without prompting (required for scripts).
+        #[arg(long)]
+        yes: bool,
+    },
+}
 
 #[derive(Subcommand, Debug)]
 pub enum SyncCommands {

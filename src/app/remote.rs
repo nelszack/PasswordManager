@@ -345,6 +345,7 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
             })
         }
         CliCommands::Status => ServerCommand::Status,
+        CliCommands::Storage { command } => storage_command(command, console),
         CliCommands::SshAgent {
             command: Some(command),
         } => match command {
@@ -855,6 +856,70 @@ fn delete_vault(
         keep_key,
         vault_file,
     })
+}
+
+/// `pm storage`. Migration and discarding the recovery copy cannot be undone:
+/// both explain the change, ask for `yes`, and re-verify the vault's own
+/// master password or key file (checked by the service, never stored).
+fn storage_command(
+    command: password_manager::cli::StorageCommands,
+    console: &Output,
+) -> ServerCommand {
+    use password_manager::{cli::StorageCommands, types::StorageCommand};
+    let key = |key: Option<String>| match key {
+        Some(path) => resolved_key(path, console),
+        None => PasswordType::Password(hidden(
+            console,
+            "Master password of the unlocked vault: ",
+            "master password",
+        )),
+    };
+    ServerCommand::Storage(match command {
+        StorageCommands::Status => StorageCommand::Status,
+        StorageCommands::Compact => StorageCommand::Compact,
+        StorageCommands::Migrate { key: path, yes } => {
+            confirm_irreversible(
+                yes,
+                "Switch the unlocked vault to transaction storage? Saves become small encrypted \
+                 records instead of rewriting the whole vault. Older releases of this app and the \
+                 Android app cannot open it afterwards, and it cannot be switched back (restore an \
+                 encrypted backup for a single-file copy). An encrypted copy of the current vault \
+                 is kept until `pm storage discard-recovery`.",
+                "Migration canceled; nothing was changed.",
+                console,
+            );
+            StorageCommand::Migrate { key: key(path) }
+        }
+        StorageCommands::DiscardRecovery { key: path, yes } => {
+            confirm_irreversible(
+                yes,
+                "Delete the encrypted copy of this vault kept from before migration? It still \
+                 opens with the credentials the vault had then.",
+                "Canceled; the recovery copy was kept.",
+                console,
+            );
+            StorageCommand::DiscardRecovery { key: key(path) }
+        }
+    })
+}
+
+fn confirm_irreversible(yes: bool, prompt: &str, canceled: &str, console: &Output) {
+    use std::io::{self, Write};
+    if yes {
+        return;
+    }
+    if !console.can_prompt() || password_manager::prompt::from_stdin() {
+        console.exit_error(
+            "This change cannot be undone and requires confirmation. Rerun with --yes to confirm.",
+            2,
+        );
+    }
+    eprint!("{prompt} This cannot be undone. Type yes to continue: ");
+    let _ = io::stderr().flush();
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+        console.exit_error(canceled, 2);
+    }
 }
 
 fn confirm_permanent(yes: bool, prompt: &str, console: &Output) {

@@ -120,6 +120,49 @@ fn test_delete_vault_keep_key_requires_a_key_file() {
 }
 
 #[test]
+fn storage_commands_parse_and_migration_keys_are_optional() {
+    use crate::cli::StorageCommands;
+    for (args, expected) in [
+        (vec!["pm", "storage", "status"], "status"),
+        (vec!["pm", "storage", "compact"], "compact"),
+        (vec!["pm", "storage", "migrate", "--yes"], "migrate"),
+        (
+            vec!["pm", "storage", "discard-recovery", "--key", "a.key"],
+            "discard",
+        ),
+    ] {
+        let Some(CliCommands::Storage { command }) = Cli::try_parse_from(args).unwrap().command
+        else {
+            panic!("expected a storage command");
+        };
+        let name = match command {
+            StorageCommands::Status => "status",
+            StorageCommands::Compact => "compact",
+            StorageCommands::Migrate {
+                key: None,
+                yes: true,
+            } => "migrate",
+            StorageCommands::DiscardRecovery {
+                key: Some(_),
+                yes: false,
+            } => "discard",
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(name, expected);
+    }
+    assert!(Cli::try_parse_from(["pm", "storage"]).is_err());
+    assert!(Cli::try_parse_from(["pm", "storage", "compact", "--yes"]).is_err());
+    let cli = Cli::try_parse_from(["pm", "config", "--new-vault-storage", "transaction"]).unwrap();
+    let Some(CliCommands::Config(args)) = cli.command else {
+        panic!("expected config");
+    };
+    assert_eq!(
+        args.new_vault_storage,
+        Some(crate::types::StorageFormat::Transaction)
+    );
+}
+
+#[test]
 fn obsolete_cli_selectors_are_rejected() {
     for args in [
         vec!["pm", "delete", "--vault"],
