@@ -859,6 +859,26 @@ service is contacted. Runtime quota accounting assumes this process exclusively
 owns its storage directory (enforced by the server lock); startup reconstructs
 usage, and each commit reconciles its own vault even after a partial failure.
 
+`BenchmarkUploadV2` (upload workload version 2) adds 64 KiB, 1 MiB and 8 MiB
+bodies in four modes: `single` (sequential commits to one vault), `distinct-16`
+(16 concurrent writers, one vault each), `same-vault-16` (16 simultaneous
+uploads of one base, exactly one wins the compare-and-swap; the rest get 412)
+and `quota` (the budget only fits by reclaiming history each commit). Besides
+ns/op it reports `commits/s` and per-request `p50-ns/request`/`p95-ns/request`.
+Compare it only between branches on the same machine and filesystem:
+
+```bash
+cd sync-server
+go test -run '^$' -bench BenchmarkUploadV2 -benchmem -count=5 -timeout 60m
+```
+
+Snapshot commits use the v2 record layout (see `sync-server/snapshot_store.go`
+and docs/cloud-sync-admin.md): a commit to an existing vault costs one file and
+one directory fsync, instead of the legacy data sync, parent-directory sync and
+separate `head.json` file and directory syncs. Legacy vaults are read unchanged
+and migrate on their next commit; `pm-sync --rollback-storage` converts back
+offline before installing an older binary.
+
 Reports go to a new directory under `test-results/benchmarks/` (gitignored), with
 per-suite logs/JSONL, a machine/runtime/build manifest and source fingerprint, and
 `summary.json`. A run fails if relevant source files change while it executes. Each row contains median, p95 and minimum **sample means**, raw
