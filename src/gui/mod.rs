@@ -729,6 +729,7 @@ impl App {
             #[cfg(target_os = "linux")]
             Subscription::run(tray::events),
             self.status_subscription(),
+            self.expiry_subscription(),
             iced::event::listen_with(|event, status, _| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     match key {
@@ -825,8 +826,7 @@ impl App {
     fn tick_interval(&self) -> Duration {
         let timed = self.busy()
             || self.connection.feed.deferred()
-            || self.vault.reveal_until.is_some()
-            || self.generation.value.deadline().is_some()
+            // A shown one-time code counts down its remaining seconds.
             || self.workspace.result_until.is_some()
             || self.workspace.watch.is_active()
             || self.workspace.duo.result.is_some();
@@ -834,6 +834,24 @@ impl App {
             Duration::from_secs(1)
         } else {
             self.status_interval()
+        }
+    }
+    /// Revealed secrets and generated values show no countdown: instead of
+    /// one-second ticks, wake once at the nearest deadline to hide them.
+    fn expiry_subscription(&self) -> Subscription<Message> {
+        let deadline = [self.vault.reveal_until, self.generation.value.deadline()]
+            .into_iter()
+            .flatten()
+            .min();
+        match deadline {
+            Some(deadline) => Subscription::run_with(deadline, |deadline| {
+                let deadline = *deadline;
+                iced::futures::stream::once(async move {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    Message::Tick(Instant::now())
+                })
+            }),
+            None => Subscription::none(),
         }
     }
     /// Pushed status needs only an occasional safety poll.

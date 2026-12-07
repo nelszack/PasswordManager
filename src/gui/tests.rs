@@ -2407,8 +2407,8 @@ fn idle_ticks_follow_the_status_cadence_and_ignore_status_requests() {
     app.request_state = RequestState::busy(Job::Save, "Testing…");
     assert_eq!(app.tick_interval(), Duration::from_secs(1));
     app.request_state = RequestState::Idle;
-    app.generation.value = "counting down".into();
-    assert_eq!(app.tick_interval(), Duration::from_secs(1));
+    app.generation.value = "expires without a countdown".into();
+    assert_eq!(app.tick_interval(), SUBSCRIBED_STATUS_INTERVAL);
 }
 
 #[test]
