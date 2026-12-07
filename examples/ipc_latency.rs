@@ -38,7 +38,9 @@ fn main() {
         kdf_times.push(start.elapsed().as_nanos());
     }
     let mut rows = vec![row("argon2id_production", kdf_times)];
-    for concurrency in [1, 4] {
+    // One-shot connections (the CLI), then one persistent channel per client
+    // thread (the desktop app and native host).
+    for (concurrency, persistent) in [(1, false), (4, false), (1, true), (4, true)] {
         let times = Arc::new(Mutex::new(Vec::new()));
         let barrier = Arc::new(Barrier::new(concurrency));
         std::thread::scope(|scope| {
@@ -47,6 +49,11 @@ fn main() {
                 let barrier = barrier.clone();
                 scope.spawn(move || {
                     let client = AuthenticatedClient::new(port);
+                    let client = if persistent {
+                        client.persistent()
+                    } else {
+                        client
+                    };
                     client.request_response(ServerCommand::Status).unwrap();
                     barrier.wait();
                     let mut measured = Vec::new();
@@ -69,7 +76,10 @@ fn main() {
             }
         });
         rows.push(row(
-            &format!("rpc_mixed_{concurrency}_lanes"),
+            &format!(
+                "rpc_mixed_{concurrency}_lanes{}",
+                if persistent { "_persistent" } else { "" }
+            ),
             Arc::try_unwrap(times).unwrap().into_inner().unwrap(),
         ));
     }
