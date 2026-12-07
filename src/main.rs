@@ -144,7 +144,14 @@ fn run(invoked_as_native_host: bool) {
     let port = cli.port.unwrap_or(conf.server.port);
     let client = client::AuthenticatedClient::new(port);
     let command = cli.command.expect("GUI dispatch handles a missing command");
-    tokio::runtime::Builder::new_multi_thread()
+    // Only the server needs worker threads; a one-request CLI process would
+    // otherwise start (and tear down) a thread per core.
+    let mut runtime = if matches!(command, CliCommands::Run) {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    runtime
         .enable_all()
         .build()
         .unwrap_or_else(|error| output.exit_error(&format!("could not start runtime: {error}"), 1))
