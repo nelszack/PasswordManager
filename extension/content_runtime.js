@@ -39,11 +39,8 @@ mount();
 "use strict";
 const detection = require("content_detection.js");
 const PasswordManagerFormSubmission = require("form_submission.js");
-const bridgeModule = require("content_bridge.js");
 const credentialsModule = require("content_credentials.js");
 const autofillModule = require("content_autofill.js");
-const controlsModule = require("content_controls.js");
-const generatorModule = require("content_generator.js");
 const observerModule = require("content_observer.js");
 const duoModule = require("content_duo.js");
 
@@ -83,7 +80,6 @@ module.exports.create = function create({
   const handledEvents = new WeakSet();
   let disposed = false;
   let pendingAdvance = null;
-  const bridge = bridgeModule.create({ onInvalidated: () => dispose() });
   const credentials = credentialsModule.create({
     roots: () => rootControllers.keys(),
   });
@@ -96,12 +92,11 @@ module.exports.create = function create({
     credentialsFromScope,
     resolveUsername,
   } = credentials;
-  const { openCredentialPrompt } = bridge;
   const credentialAttempt =
     PasswordManagerFormSubmission.createCredentialAttempt((captured) => {
       if (captured.username)
         rememberUsernameAcrossNavigation(captured.username);
-      return openCredentialPrompt(
+      return fieldKit().bridge.openCredentialPrompt(
         resolveUsername(captured.username),
         captured.password,
       );
@@ -110,9 +105,37 @@ module.exports.create = function create({
     return disposed ? Promise.resolve() : credentialAttempt.run(captured);
   }
   let credentialUserIntent = false;
-  const autofill = autofillModule.create({ bridge });
-  const controls = controlsModule.create({ bridge, credentials, autofill });
-  const generator = generatorModule.create({ controls, bridge, credentials });
+  const autofill = autofillModule.create();
+  // Picker controls, the generator and the extension-page bridge load when a
+  // frame first shows a control or opens a prompt. Most frames (ads, widgets,
+  // pages without fields) never do, so they skip that module evaluation.
+  let kit = null;
+  function fieldKit() {
+    if (!kit) {
+      const bridge = require("content_bridge.js").create({ onInvalidated: () => dispose() });
+      const controls = require("content_controls.js").create({ bridge, credentials, autofill });
+      const generator = require("content_generator.js").create({ controls, bridge, credentials });
+      kit = { bridge, controls, generator };
+      // A late caller after disposal gets inert controls, never live listeners.
+      if (disposed) {
+        generator.dispose();
+        controls.dispose();
+        bridge.dispose();
+      }
+    }
+    return kit;
+  }
+  // Removing a control that was never created needs no module load.
+  const controls = {
+    createSecureTotpButton: (input) => fieldKit().controls.createSecureTotpButton(input),
+    createSecureTypedButton: (input, kind) => fieldKit().controls.createSecureTypedButton(input, kind),
+    createSecureCredentialButton: (input) => fieldKit().controls.createSecureCredentialButton(input),
+    removeSecurePickerButton: (input) => kit?.controls.removeSecurePickerButton(input),
+  };
+  const generator = {
+    createGeneratorButton: (input) => fieldKit().generator.createGeneratorButton(input),
+    removeGeneratorButton: (input) => kit?.generator.removeGeneratorButton(input),
+  };
   // Created before the observer, which dispatches page mutations to it.
   let observer = null;
   let duo = null;
@@ -129,8 +152,8 @@ module.exports.create = function create({
     onMutations(mutations) {
       if (!alive()) return;
       duo.mutated();
-      if (mutations.some((mutation) => mutation.type !== "characterData"))
-        controls.layoutChanged();
+      const layout = mutations.filter((mutation) => mutation.type !== "characterData");
+      if (layout.length) kit?.controls.layoutChanged(layout.map((mutation) => mutation.target));
     },
   });
 
@@ -144,7 +167,7 @@ module.exports.create = function create({
   function shortcutListener(message, sender) {
     if (message?.action !== "pmShortcutFill" || sender?.id !== chrome.runtime.id) return;
     if (!alive() || !document.hasFocus()) return;
-    withVisibilityCache(() => controls.activateShortcut(deepActiveElement()));
+    withVisibilityCache(() => fieldKit().controls.activateShortcut(deepActiveElement()));
   }
   chrome.runtime.onMessage.addListener(shortcutListener);
 
@@ -160,8 +183,8 @@ module.exports.create = function create({
     if (embedded !== (message.embedded === true)) return;
     if (embedded && message.origin !== window.location.origin) return;
     const filled = withVisibilityCache(() =>
-      controls.fillFromPopup(deepActiveElement(), () =>
-        bridge.claimPopupFill(message.token),
+      fieldKit().controls.fillFromPopup(deepActiveElement(), () =>
+        fieldKit().bridge.claimPopupFill(message.token),
       ),
     );
     // An embedded frame without a form, or one that lost the claim to another
@@ -467,9 +490,9 @@ module.exports.create = function create({
     pendingAdvance = null;
     credentialAttempt.dispose();
     observer?.dispose();
-    generator.dispose();
-    controls.dispose();
-    bridge.dispose();
+    kit?.generator.dispose();
+    kit?.controls.dispose();
+    kit?.bridge.dispose();
     duo?.dispose();
     credentials.dispose();
     chrome.runtime.onMessage.removeListener(shortcutListener);
@@ -943,157 +966,6 @@ module.exports = (function () {
 })();
 
 },
-"content_bridge.js": (module, exports, require) => {
-"use strict";
-const { isUsableInput } = require("content_detection.js");
-
-const { setControlValue } = require("content_value.js");
-
-// An extension update or reload leaves this script running with a dead runtime.
-function contextInvalidated(error) {
-    return /extension context invalidated/i.test(String(error?.message || error || ""));
-}
-module.exports.contextInvalidated = contextInvalidated;
-
-module.exports.create = function create({ onInvalidated = () => {} } = {}) {
-    let disposed = false;
-    // Use the native value setter and input/change events to synchronize form frameworks.
-    function fillInput(input, value) {
-        if (!input || !isUsableInput(input)) return;
-        setControlValue(input, value);
-    }
-
-    // Result delivery and the opening callback use separate Chrome message
-    // channels. A fast selection/cancellation can arrive before its callback.
-    function windowRequests(action, resultAction, timeout, cancelled) {
-        const opening = new Set();
-        const active = new Set();
-        const resolvers = new Map();
-        const early = new Map();
-        function open(fields) {
-            if (disposed) return Promise.resolve(cancelled);
-            return new Promise((resolve, reject) => {
-                const request = {
-                    token: null,
-                    timer: null,
-                    finish(value, error) {
-                        if (!active.delete(request)) return;
-                        opening.delete(request);
-                        if (request.token) resolvers.delete(request.token);
-                        clearTimeout(request.timer);
-                        if (!opening.size) early.clear();
-                        if (error) reject(error);
-                        else resolve(value);
-                    },
-                };
-                opening.add(request);
-                active.add(request);
-                try {
-                    chrome.runtime.sendMessage({ action, ...fields }, response => {
-                        if (!active.has(request)) return;
-                        if (chrome.runtime.lastError) {
-                            request.finish(null, new Error(chrome.runtime.lastError.message));
-                            return;
-                        }
-                        if (response?.skipped) {
-                            request.finish({ action: "skipped" });
-                            return;
-                        }
-                        if (!response?.success || !response.token) {
-                            request.finish(null, new Error(response?.error || "Could not open secure window"));
-                            return;
-                        }
-                        request.token = response.token;
-                        opening.delete(request);
-                        if (early.has(request.token)) {
-                            const value = early.get(request.token);
-                            early.delete(request.token);
-                            request.finish(value);
-                        } else {
-                            resolvers.set(request.token, value => request.finish(value));
-                            request.timer = setTimeout(() => request.finish(cancelled), timeout);
-                        }
-                        if (!opening.size) early.clear();
-                    });
-                } catch (error) {
-                    request.finish(null, error);
-                    if (contextInvalidated(error)) onInvalidated();
-                }
-            });
-        }
-        function receive(message) {
-            if (message.action !== resultAction) return;
-            const value = action === "openSecurePicker" ? message.payload : message.result;
-            const resolver = resolvers.get(message.token);
-            if (resolver) resolver(value);
-            else if (typeof message.token === "string" && opening.size && early.size < opening.size) {
-                early.set(message.token, value);
-            }
-        }
-        function dispose() {
-            for (const request of active) request.finish(cancelled);
-            early.clear();
-        }
-        return { open, receive, dispose };
-    }
-
-    const pickers = windowRequests("openSecurePicker", "securePickerResult", 65_000, null);
-    const prompts = windowRequests("openCredentialPrompt", "credentialPromptResult", 125_000, { action: "cancel" });
-    const listener = message => {
-        pickers.receive(message);
-        prompts.receive(message);
-    };
-    chrome.runtime.onMessage.addListener(listener);
-    function dispose() {
-        disposed = true;
-        chrome.runtime.onMessage.removeListener(listener);
-        pickers.dispose();
-        prompts.dispose();
-    }
-
-    return {
-        fillInput,
-        openSecurePicker: kind => pickers.open({ kind }),
-        openCredentialPrompt: (username, password) => prompts.open({ username, password }),
-        // Fetch a login the toolbar popup asked this page to fill.
-        claimPopupFill: token =>
-            new Promise((resolve, reject) => {
-                try {
-                    chrome.runtime.sendMessage({ action: "claimPopupFill", token }, response => {
-                        if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
-                        // Another frame of the page already filled this login.
-                        else if (response?.duplicate === true) resolve(null);
-                        else if (!response?.success) reject(new Error(response?.error || "Could not fill"));
-                        else resolve(response.payload);
-                    });
-                } catch (error) {
-                    reject(error);
-                }
-            }),
-        dispose,
-    };
-};
-
-},
-"content_value.js": (module, exports, require) => {
-"use strict";
-// Callers validate eligibility and resolve select options before setting a value.
-function setControlValue(control, value) {
-    const prototype =
-        control instanceof HTMLInputElement
-            ? HTMLInputElement.prototype
-            : control instanceof HTMLTextAreaElement
-              ? HTMLTextAreaElement.prototype
-              : HTMLSelectElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
-    if (setter) setter.call(control, value);
-    else control.value = value;
-    control.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-    control.dispatchEvent(new Event("change", { bubbles: true }));
-}
-module.exports = { setControlValue };
-
-},
 "content_credentials.js": (module, exports, require) => {
 const {
     scopeInputs,
@@ -1276,7 +1148,7 @@ const { autocompleteTokens, inputDescriptors, isElementVisible } = require("cont
 const { setControlValue } = require("content_value.js");
 const PasswordManagerContentFields = require("content_fields.js");
 const { autofill: rules } = require("shared_rules.js");
-module.exports.create = function create({ bridge }) {
+module.exports.create = function create() {
     const CARD_AUTOCOMPLETE_FIELDS = new Set(rules.cardRoles);
     // Name and address fields establish identity context for email/phone fields.
     const IDENTITY_CONTEXT_FIELDS = new Set(rules.identityContextRoles);
@@ -1426,6 +1298,529 @@ module.exports.create = function create({ bridge }) {
     }
 
     return { typedAutofillKind, fillTypedItem, typedFillContext };
+};
+
+},
+"content_value.js": (module, exports, require) => {
+"use strict";
+// Callers validate eligibility and resolve select options before setting a value.
+function setControlValue(control, value) {
+    const prototype =
+        control instanceof HTMLInputElement
+            ? HTMLInputElement.prototype
+            : control instanceof HTMLTextAreaElement
+              ? HTMLTextAreaElement.prototype
+              : HTMLSelectElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
+    if (setter) setter.call(control, value);
+    else control.value = value;
+    control.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    control.dispatchEvent(new Event("change", { bubbles: true }));
+}
+module.exports = { setControlValue };
+
+},
+"content_observer.js": (module, exports, require) => {
+"use strict";
+const {
+    isTotpInput,
+    isCredentialInput,
+    isUsableInput,
+    isNewPasswordInput,
+    isExtensionUi = () => false,
+    withVisibilityCache = action => action(),
+} = require("content_detection.js");
+const FORM_CONTROL_NAMES = new Set(["input", "select", "textarea"]);
+// The one subtree observer per frame. Discovery uses it directly; other page
+// mutations (control layout, Duo text) are dispatched through onMutations.
+module.exports.create = function create({
+    controls,
+    generator,
+    autofill,
+    onRoot = () => {},
+    onRemoveRoot = () => {},
+    onMutations = () => {},
+    observeText = false,
+}) {
+    const { createSecureTotpButton, createSecureTypedButton, createSecureCredentialButton, removeSecurePickerButton } =
+        controls;
+    const { createGeneratorButton, removeGeneratorButton } = generator;
+    const { typedAutofillKind } = autofill;
+    let observer;
+    let handleMutations = () => {};
+    let scan = () => {};
+    let disposed = false;
+    const registeredRoots = new Set();
+    // Bound retained elements, not root count: many small shadow trees must not
+    // evict each other on every scan. Detached/changed trees are invalidated below.
+    const snapshots = new Map();
+    const ELEMENT_BUDGET = 32768;
+    let snapshotElements = 0;
+    function forget(root) {
+        const result = snapshots.get(root);
+        if (result) snapshotElements -= result.cost;
+        snapshots.delete(root);
+    }
+    function clearSnapshots() {
+        snapshots.clear();
+        snapshotElements = 0;
+    }
+    function snapshot(root) {
+        let result = snapshots.get(root);
+        forget(root);
+        if (!result) {
+            const elements = [...(root.querySelectorAll?.("*") || [])];
+            result = { elements, inputs: elements.filter(isFormControl), cost: elements.length + 1 };
+        }
+        if (result.cost <= ELEMENT_BUDGET) {
+            while (snapshotElements + result.cost > ELEMENT_BUDGET) forget(snapshots.keys().next().value);
+            snapshots.set(root, result);
+            snapshotElements += result.cost;
+        }
+        return result;
+    }
+    function dispose() {
+        disposed = true;
+        observer?.disconnect();
+        for (const root of registeredRoots) onRemoveRoot(root);
+        registeredRoots.clear();
+        clearSnapshots();
+    }
+    // Discovery tests every element; compare the tag name first so ordinary
+    // elements (and input-less frames) never touch the interface objects.
+    function isFormControl(element) {
+        return FORM_CONTROL_NAMES.has(element.localName) && (
+            element instanceof HTMLInputElement ||
+            element instanceof HTMLSelectElement ||
+            element instanceof HTMLTextAreaElement
+        );
+    }
+    // Classify one control (style and layout reads only) and queue the matching
+    // control changes, so a scan never interleaves page writes with later reads.
+    function attachInput(input, formUsernames, typedContext, writes) {
+        // Ignore extension UI elements
+        if (!isFormControl(input) || isExtensionUi(input)) return;
+        const typedKind = typedAutofillKind(input, typedContext);
+        if (isTotpInput(input)) {
+            writes.push(() => createSecureTotpButton(input));
+        } else if (typedKind) {
+            writes.push(() => createSecureTypedButton(input, typedKind));
+        } else if (isCredentialInput(input, formUsernames)) {
+            writes.push(() => createSecureCredentialButton(input));
+        } else {
+            writes.push(() => removeSecurePickerButton(input));
+        }
+        if (isUsableInput(input) && input.type === "password" && isNewPasswordInput(input)) {
+            writes.push(() => createGeneratorButton(input));
+        } else {
+            writes.push(() => removeGeneratorButton(input));
+        }
+    }
+
+    // Visit each light DOM / open shadow DOM subtree once for both discovery and
+    // observation. No credentials are fetched during this scan. `root` may be a
+    // list, so one frame's pending subtrees share a single read phase.
+    function attachToInputs(root = document, observeRoot = () => {}) {
+        return withVisibilityCache(() => {
+            const roots = Array.isArray(root) ? [...root] : [root];
+            // Form classification is shared within this scan, then discarded so later
+            // DOM changes and user interactions always inspect the current fields.
+            const formUsernames = new WeakMap();
+            const typedContext = new WeakMap();
+            const writes = [];
+            for (let index = 0; index < roots.length; index++) {
+                const openRoot = roots[index];
+                observeRoot(openRoot);
+                if (isFormControl(openRoot)) attachInput(openRoot, formUsernames, typedContext, writes);
+                if (openRoot.shadowRoot) roots.push(openRoot.shadowRoot);
+                // Ordinary controls are leaves; unusual author-created descendants
+                // still receive full discovery.
+                if (isFormControl(openRoot) && !openRoot.children?.length && !openRoot.shadowRoot) continue;
+                const discovered = snapshot(openRoot);
+                for (const input of discovered.inputs) attachInput(input, formUsernames, typedContext, writes);
+                // Inspect existing elements even on cache hits: a page may attach an
+                // open shadow root without a child-list mutation on its host.
+                for (const candidate of discovered.elements) {
+                    if (candidate.shadowRoot) roots.push(candidate.shadowRoot);
+                }
+            }
+            for (const write of writes) write();
+        });
+    }
+
+    // Follow shadow hosts too: Node.contains does not cross shadow boundaries.
+    function coveredByPendingRoot(root, pendingRoots) {
+        for (let parent = root.parentNode || root.host; parent; parent = parent.parentNode || parent.host) {
+            if (pendingRoots.has(parent)) return true;
+        }
+        return false;
+    }
+
+    function observeInputs() {
+        const pendingRoots = new Set();
+        let attachScheduled = false;
+        handleMutations = mutations => {
+            // Ignore the extension's own controls being added, removed or moved.
+            mutations = mutations.filter(mutation => {
+                if (mutation.type === "attributes") return !isExtensionUi(mutation.target);
+                if (mutation.type !== "childList") return true;
+                const changed = [...(mutation.addedNodes || []), ...(mutation.removedNodes || [])];
+                return !changed.length || !changed.every(isExtensionUi);
+            });
+            if (!mutations.length) return;
+            for (const mutation of mutations) {
+                if (mutation.type !== "childList") continue;
+                // Mutation targets invalidate ancestor snapshots, including across shadow hosts.
+                if (!mutation.target) {
+                    clearSnapshots();
+                    continue;
+                }
+                for (let node = mutation.target; node; node = node.parentNode || node.host) forget(node);
+                // Detached trees may change outside observation. Invalidate cached
+                // descendants too when they leave or reenter an observed tree.
+                const changedRoots = new Set([...(mutation.addedNodes || []), ...(mutation.removedNodes || [])]);
+                for (const root of snapshots.keys()) {
+                    if (changedRoots.has(root) || coveredByPendingRoot(root, changedRoots)) forget(root);
+                }
+            }
+            let removedRoot = false;
+            for (const root of registeredRoots) {
+                if (root.host && !root.host.isConnected) {
+                    onRemoveRoot(root);
+                    registeredRoots.delete(root);
+                    removedRoot = true;
+                }
+            }
+            if (removedRoot) {
+                observer.disconnect();
+                for (const root of registeredRoots) observer.observe(root, observationOptions);
+            }
+            for (const mutation of mutations) {
+                if (mutation.type === "attributes") {
+                    if (
+                        isFormControl(mutation.target) ||
+                        ["class", "style", "hidden", "open"].includes(mutation.attributeName)
+                    ) {
+                        scheduleAttach(mutation.target);
+                    }
+                }
+                for (const node of mutation.addedNodes || []) {
+                    if (node.nodeType === 1) scheduleAttach(node);
+                }
+            }
+            onMutations(mutations);
+        };
+        observer = new MutationObserver(records => handleMutations(records));
+        const observationOptions = {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: [
+                "class",
+                "style",
+                "hidden",
+                "open",
+                "type",
+                "autocomplete",
+                "disabled",
+                "readonly",
+                "id",
+                "name",
+                "placeholder",
+                "aria-label",
+                "role",
+            ],
+            ...(observeText ? { characterData: true } : {}),
+        };
+        const observeRoot = root => {
+            if (disposed || (root !== document && !root.host) || registeredRoots.has(root)) return;
+            registeredRoots.add(root);
+            onRoot(root);
+            observer.observe(root, observationOptions);
+        };
+        const scheduleAttach = root => {
+            if (disposed) return;
+            pendingRoots.add(root);
+            if (attachScheduled) return;
+            attachScheduled = true;
+            requestAnimationFrame(() => {
+                attachScheduled = false;
+                if (disposed) {
+                    pendingRoots.clear();
+                    return;
+                }
+                const roots = [...pendingRoots].filter(
+                    pending => pending.isConnected && !coveredByPendingRoot(pending, pendingRoots)
+                );
+                pendingRoots.clear();
+                if (roots.length) attachToInputs(roots, observeRoot);
+            });
+        };
+
+        scan = root => {
+            clearSnapshots();
+            attachToInputs(root, observeRoot);
+        };
+        scan(document);
+    }
+
+    // Deliver queued records now, for readers that must not use stale state.
+    function flush() {
+        const records = observer?.takeRecords?.() || [];
+        if (records.length) handleMutations(records);
+    }
+
+    return { attachToInputs, coveredByPendingRoot, observeInputs, dispose, flush, scan: root => scan(root) };
+};
+
+},
+"content_duo.js": (module, exports, require) => {
+// Detection only asks the background to check. Request details and decisions
+// stay in extension pages; verification numbers are never extracted from this page.
+const PasswordManagerDuoDetection = require("duo_detection.js");
+const inactive = { enabled: false, mutated() {}, dispose() {} };
+module.exports.create = function create({
+    flushMutations = () => {},
+    alive = () => true,
+    enabled = window === window.top || PasswordManagerDuoDetection.duoOrigin(location.href),
+} = {}) {
+    // Duo challenges appear in the top-level page or a Duo-hosted frame. Other
+    // embedded frames (ads, widgets) never poll.
+    if (!enabled) return inactive;
+    let activeSince = 0,
+        checking = false,
+        timer = null,
+        disposed = false;
+    let dirty = true,
+        cached = false,
+        scannedUrl;
+    // Mutations reach this module through the content observer and only mark the
+    // cached result stale; the poll interval coalesces reads. Authorization
+    // requests always inspect the live rendered page instead.
+    function mutated() {
+        dirty = true;
+    }
+    function scan() {
+        const body = document.body;
+        if (!body) return false;
+        const url = location.href;
+        // textContent needs no layout. Outside Duo's own pages a challenge always
+        // names Duo, so skip the rendered-text read for every other page.
+        if (!PasswordManagerDuoDetection.duoOrigin(url) && !/duo/i.test(body.textContent || "")) return false;
+        return PasswordManagerDuoDetection.challenge(body.innerText, url);
+    }
+    function active(fresh = false) {
+        if (disposed || document.visibilityState === "hidden") return false;
+        flushMutations();
+        if (fresh || dirty || scannedUrl !== location.href) {
+            cached = scan();
+            scannedUrl = location.href;
+            dirty = false;
+        }
+        return cached;
+    }
+    function schedule() {
+        clearTimeout(timer);
+        timer = disposed || document.visibilityState === "hidden" ? null : setTimeout(check, 5000);
+    }
+    function check() {
+        clearTimeout(timer);
+        timer = null;
+        // Hidden pages stop polling; becoming visible starts a new check.
+        if (disposed || !alive() || document.visibilityState === "hidden") return;
+        if (!active()) {
+            activeSince = 0;
+            schedule();
+            return;
+        }
+        if (!activeSince) activeSince = Date.now();
+        if (Date.now() - activeSince >= 5 * 60_000) return;
+        if (checking) return;
+        checking = true;
+        chrome.runtime.sendMessage({ action: "observeDuoChallenge" }, () => {
+            void chrome.runtime.lastError;
+            checking = false;
+            schedule();
+        });
+    }
+    const listener = (message, _sender, respond) => {
+        if (message.action === "getDuoChallengeState") respond({ active: active(true) });
+    };
+    chrome.runtime.onMessage.addListener(listener);
+    const visibilityChanged = () => {
+        dirty = true;
+        check();
+    };
+    document.addEventListener("visibilitychange", visibilityChanged);
+    check();
+    return {
+        enabled: true,
+        mutated,
+        dispose() {
+            disposed = true;
+            clearTimeout(timer);
+            timer = null;
+            document.removeEventListener("visibilitychange", visibilityChanged);
+            chrome.runtime.onMessage.removeListener(listener);
+        },
+    };
+};
+
+},
+"duo_detection.js": (module, exports, require) => {
+module.exports = (function () {
+    function duoOrigin(value) {
+        try {
+            const url = new URL(value);
+            return url.protocol === "https:" && !url.port && url.hostname.toLowerCase().endsWith(".duosecurity.com");
+        } catch (_) {
+            return false;
+        }
+    }
+    function challenge(text, url) {
+        const words = String(text || "")
+            .slice(0, 32_000)
+            .replace(/\s+/g, " ");
+        if (/\bduo\s+push\b/i.test(words)) {
+            return /check for (?:a )?duo push|send (?:me )?a push|push (?:sent|notification)|check (?:your |the )?(?:phone|device)|open duo mobile|approve (?:the |this )?(?:request|login)|waiting for|verify (?:your |the )?identity/i.test(
+                words
+            );
+        }
+        return duoOrigin(url) && /push sent|check (?:your |the )?(?:phone|device)|open duo mobile/i.test(words);
+    }
+    return { duoOrigin, challenge };
+})();
+
+},
+"content_bridge.js": (module, exports, require) => {
+"use strict";
+const { isUsableInput } = require("content_detection.js");
+
+const { setControlValue } = require("content_value.js");
+
+// An extension update or reload leaves this script running with a dead runtime.
+function contextInvalidated(error) {
+    return /extension context invalidated/i.test(String(error?.message || error || ""));
+}
+module.exports.contextInvalidated = contextInvalidated;
+
+module.exports.create = function create({ onInvalidated = () => {} } = {}) {
+    let disposed = false;
+    // Use the native value setter and input/change events to synchronize form frameworks.
+    function fillInput(input, value) {
+        if (!input || !isUsableInput(input)) return;
+        setControlValue(input, value);
+    }
+
+    // Result delivery and the opening callback use separate Chrome message
+    // channels. A fast selection/cancellation can arrive before its callback.
+    function windowRequests(action, resultAction, timeout, cancelled) {
+        const opening = new Set();
+        const active = new Set();
+        const resolvers = new Map();
+        const early = new Map();
+        function open(fields) {
+            if (disposed) return Promise.resolve(cancelled);
+            return new Promise((resolve, reject) => {
+                const request = {
+                    token: null,
+                    timer: null,
+                    finish(value, error) {
+                        if (!active.delete(request)) return;
+                        opening.delete(request);
+                        if (request.token) resolvers.delete(request.token);
+                        clearTimeout(request.timer);
+                        if (!opening.size) early.clear();
+                        if (error) reject(error);
+                        else resolve(value);
+                    },
+                };
+                opening.add(request);
+                active.add(request);
+                try {
+                    chrome.runtime.sendMessage({ action, ...fields }, response => {
+                        if (!active.has(request)) return;
+                        if (chrome.runtime.lastError) {
+                            request.finish(null, new Error(chrome.runtime.lastError.message));
+                            return;
+                        }
+                        if (response?.skipped) {
+                            request.finish({ action: "skipped" });
+                            return;
+                        }
+                        if (!response?.success || !response.token) {
+                            request.finish(null, new Error(response?.error || "Could not open secure window"));
+                            return;
+                        }
+                        request.token = response.token;
+                        opening.delete(request);
+                        if (early.has(request.token)) {
+                            const value = early.get(request.token);
+                            early.delete(request.token);
+                            request.finish(value);
+                        } else {
+                            resolvers.set(request.token, value => request.finish(value));
+                            request.timer = setTimeout(() => request.finish(cancelled), timeout);
+                        }
+                        if (!opening.size) early.clear();
+                    });
+                } catch (error) {
+                    request.finish(null, error);
+                    if (contextInvalidated(error)) onInvalidated();
+                }
+            });
+        }
+        function receive(message) {
+            if (message.action !== resultAction) return;
+            const value = action === "openSecurePicker" ? message.payload : message.result;
+            const resolver = resolvers.get(message.token);
+            if (resolver) resolver(value);
+            else if (typeof message.token === "string" && opening.size && early.size < opening.size) {
+                early.set(message.token, value);
+            }
+        }
+        function dispose() {
+            for (const request of active) request.finish(cancelled);
+            early.clear();
+        }
+        return { open, receive, dispose };
+    }
+
+    const pickers = windowRequests("openSecurePicker", "securePickerResult", 65_000, null);
+    const prompts = windowRequests("openCredentialPrompt", "credentialPromptResult", 125_000, { action: "cancel" });
+    const listener = message => {
+        pickers.receive(message);
+        prompts.receive(message);
+    };
+    chrome.runtime.onMessage.addListener(listener);
+    function dispose() {
+        disposed = true;
+        chrome.runtime.onMessage.removeListener(listener);
+        pickers.dispose();
+        prompts.dispose();
+    }
+
+    return {
+        fillInput,
+        openSecurePicker: kind => pickers.open({ kind }),
+        openCredentialPrompt: (username, password) => prompts.open({ username, password }),
+        // Fetch a login the toolbar popup asked this page to fill.
+        claimPopupFill: token =>
+            new Promise((resolve, reject) => {
+                try {
+                    chrome.runtime.sendMessage({ action: "claimPopupFill", token }, response => {
+                        if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+                        // Another frame of the page already filled this login.
+                        else if (response?.duplicate === true) resolve(null);
+                        else if (!response?.success) reject(new Error(response?.error || "Could not fill"));
+                        else resolve(response.payload);
+                    });
+                } catch (error) {
+                    reject(error);
+                }
+            }),
+        dispose,
+    };
 };
 
 },
@@ -2032,378 +2427,6 @@ const PasswordManagerGenerator = (() => {
     return { defaults, validate, generate, stored };
 })();
 module.exports = PasswordManagerGenerator;
-
-},
-"content_observer.js": (module, exports, require) => {
-"use strict";
-const {
-    isTotpInput,
-    isCredentialInput,
-    isUsableInput,
-    isNewPasswordInput,
-    isExtensionUi = () => false,
-    withVisibilityCache = action => action(),
-} = require("content_detection.js");
-const FORM_CONTROL_NAMES = new Set(["input", "select", "textarea"]);
-// The one subtree observer per frame. Discovery uses it directly; other page
-// mutations (control layout, Duo text) are dispatched through onMutations.
-module.exports.create = function create({
-    controls,
-    generator,
-    autofill,
-    onRoot = () => {},
-    onRemoveRoot = () => {},
-    onMutations = () => {},
-    observeText = false,
-}) {
-    const { createSecureTotpButton, createSecureTypedButton, createSecureCredentialButton, removeSecurePickerButton } =
-        controls;
-    const { createGeneratorButton, removeGeneratorButton } = generator;
-    const { typedAutofillKind } = autofill;
-    let observer;
-    let handleMutations = () => {};
-    let scan = () => {};
-    let disposed = false;
-    const registeredRoots = new Set();
-    // Bound retained elements, not root count: many small shadow trees must not
-    // evict each other on every scan. Detached/changed trees are invalidated below.
-    const snapshots = new Map();
-    const ELEMENT_BUDGET = 32768;
-    let snapshotElements = 0;
-    function forget(root) {
-        const result = snapshots.get(root);
-        if (result) snapshotElements -= result.cost;
-        snapshots.delete(root);
-    }
-    function clearSnapshots() {
-        snapshots.clear();
-        snapshotElements = 0;
-    }
-    function snapshot(root) {
-        let result = snapshots.get(root);
-        forget(root);
-        if (!result) {
-            const elements = [...(root.querySelectorAll?.("*") || [])];
-            result = { elements, inputs: elements.filter(isFormControl), cost: elements.length + 1 };
-        }
-        if (result.cost <= ELEMENT_BUDGET) {
-            while (snapshotElements + result.cost > ELEMENT_BUDGET) forget(snapshots.keys().next().value);
-            snapshots.set(root, result);
-            snapshotElements += result.cost;
-        }
-        return result;
-    }
-    function dispose() {
-        disposed = true;
-        observer?.disconnect();
-        for (const root of registeredRoots) onRemoveRoot(root);
-        registeredRoots.clear();
-        clearSnapshots();
-    }
-    // Discovery tests every element; compare the tag name first so ordinary
-    // elements (and input-less frames) never touch the interface objects.
-    function isFormControl(element) {
-        return FORM_CONTROL_NAMES.has(element.localName) && (
-            element instanceof HTMLInputElement ||
-            element instanceof HTMLSelectElement ||
-            element instanceof HTMLTextAreaElement
-        );
-    }
-    // Classify one control (style and layout reads only) and queue the matching
-    // control changes, so a scan never interleaves page writes with later reads.
-    function attachInput(input, formUsernames, typedContext, writes) {
-        // Ignore extension UI elements
-        if (!isFormControl(input) || isExtensionUi(input)) return;
-        const typedKind = typedAutofillKind(input, typedContext);
-        if (isTotpInput(input)) {
-            writes.push(() => createSecureTotpButton(input));
-        } else if (typedKind) {
-            writes.push(() => createSecureTypedButton(input, typedKind));
-        } else if (isCredentialInput(input, formUsernames)) {
-            writes.push(() => createSecureCredentialButton(input));
-        } else {
-            writes.push(() => removeSecurePickerButton(input));
-        }
-        if (isUsableInput(input) && input.type === "password" && isNewPasswordInput(input)) {
-            writes.push(() => createGeneratorButton(input));
-        } else {
-            writes.push(() => removeGeneratorButton(input));
-        }
-    }
-
-    // Visit each light DOM / open shadow DOM subtree once for both discovery and
-    // observation. No credentials are fetched during this scan. `root` may be a
-    // list, so one frame's pending subtrees share a single read phase.
-    function attachToInputs(root = document, observeRoot = () => {}) {
-        return withVisibilityCache(() => {
-            const roots = Array.isArray(root) ? [...root] : [root];
-            // Form classification is shared within this scan, then discarded so later
-            // DOM changes and user interactions always inspect the current fields.
-            const formUsernames = new WeakMap();
-            const typedContext = new WeakMap();
-            const writes = [];
-            for (let index = 0; index < roots.length; index++) {
-                const openRoot = roots[index];
-                observeRoot(openRoot);
-                if (isFormControl(openRoot)) attachInput(openRoot, formUsernames, typedContext, writes);
-                if (openRoot.shadowRoot) roots.push(openRoot.shadowRoot);
-                // Ordinary controls are leaves; unusual author-created descendants
-                // still receive full discovery.
-                if (isFormControl(openRoot) && !openRoot.children?.length && !openRoot.shadowRoot) continue;
-                const discovered = snapshot(openRoot);
-                for (const input of discovered.inputs) attachInput(input, formUsernames, typedContext, writes);
-                // Inspect existing elements even on cache hits: a page may attach an
-                // open shadow root without a child-list mutation on its host.
-                for (const candidate of discovered.elements) {
-                    if (candidate.shadowRoot) roots.push(candidate.shadowRoot);
-                }
-            }
-            for (const write of writes) write();
-        });
-    }
-
-    // Follow shadow hosts too: Node.contains does not cross shadow boundaries.
-    function coveredByPendingRoot(root, pendingRoots) {
-        for (let parent = root.parentNode || root.host; parent; parent = parent.parentNode || parent.host) {
-            if (pendingRoots.has(parent)) return true;
-        }
-        return false;
-    }
-
-    function observeInputs() {
-        const pendingRoots = new Set();
-        let attachScheduled = false;
-        handleMutations = mutations => {
-            // Ignore the extension's own controls being added, removed or moved.
-            mutations = mutations.filter(mutation => {
-                if (mutation.type === "attributes") return !isExtensionUi(mutation.target);
-                if (mutation.type !== "childList") return true;
-                const changed = [...(mutation.addedNodes || []), ...(mutation.removedNodes || [])];
-                return !changed.length || !changed.every(isExtensionUi);
-            });
-            if (!mutations.length) return;
-            for (const mutation of mutations) {
-                if (mutation.type !== "childList") continue;
-                // Mutation targets invalidate ancestor snapshots, including across shadow hosts.
-                if (!mutation.target) {
-                    clearSnapshots();
-                    continue;
-                }
-                for (let node = mutation.target; node; node = node.parentNode || node.host) forget(node);
-                // Detached trees may change outside observation. Invalidate cached
-                // descendants too when they leave or reenter an observed tree.
-                const changedRoots = new Set([...(mutation.addedNodes || []), ...(mutation.removedNodes || [])]);
-                for (const root of snapshots.keys()) {
-                    if (changedRoots.has(root) || coveredByPendingRoot(root, changedRoots)) forget(root);
-                }
-            }
-            let removedRoot = false;
-            for (const root of registeredRoots) {
-                if (root.host && !root.host.isConnected) {
-                    onRemoveRoot(root);
-                    registeredRoots.delete(root);
-                    removedRoot = true;
-                }
-            }
-            if (removedRoot) {
-                observer.disconnect();
-                for (const root of registeredRoots) observer.observe(root, observationOptions);
-            }
-            for (const mutation of mutations) {
-                if (mutation.type === "attributes") {
-                    if (
-                        isFormControl(mutation.target) ||
-                        ["class", "style", "hidden", "open"].includes(mutation.attributeName)
-                    ) {
-                        scheduleAttach(mutation.target);
-                    }
-                }
-                for (const node of mutation.addedNodes || []) {
-                    if (node.nodeType === 1) scheduleAttach(node);
-                }
-            }
-            onMutations(mutations);
-        };
-        observer = new MutationObserver(records => handleMutations(records));
-        const observationOptions = {
-            childList: true,
-            subtree: true,
-            attributes: true,
-            attributeFilter: [
-                "class",
-                "style",
-                "hidden",
-                "open",
-                "type",
-                "autocomplete",
-                "disabled",
-                "readonly",
-                "id",
-                "name",
-                "placeholder",
-                "aria-label",
-                "role",
-            ],
-            ...(observeText ? { characterData: true } : {}),
-        };
-        const observeRoot = root => {
-            if (disposed || (root !== document && !root.host) || registeredRoots.has(root)) return;
-            registeredRoots.add(root);
-            onRoot(root);
-            observer.observe(root, observationOptions);
-        };
-        const scheduleAttach = root => {
-            if (disposed) return;
-            pendingRoots.add(root);
-            if (attachScheduled) return;
-            attachScheduled = true;
-            requestAnimationFrame(() => {
-                attachScheduled = false;
-                if (disposed) {
-                    pendingRoots.clear();
-                    return;
-                }
-                const roots = [...pendingRoots].filter(
-                    pending => pending.isConnected && !coveredByPendingRoot(pending, pendingRoots)
-                );
-                pendingRoots.clear();
-                if (roots.length) attachToInputs(roots, observeRoot);
-            });
-        };
-
-        scan = root => {
-            clearSnapshots();
-            attachToInputs(root, observeRoot);
-        };
-        scan(document);
-    }
-
-    // Deliver queued records now, for readers that must not use stale state.
-    function flush() {
-        const records = observer?.takeRecords?.() || [];
-        if (records.length) handleMutations(records);
-    }
-
-    return { attachToInputs, coveredByPendingRoot, observeInputs, dispose, flush, scan: root => scan(root) };
-};
-
-},
-"content_duo.js": (module, exports, require) => {
-// Detection only asks the background to check. Request details and decisions
-// stay in extension pages; verification numbers are never extracted from this page.
-const PasswordManagerDuoDetection = require("duo_detection.js");
-const inactive = { enabled: false, mutated() {}, dispose() {} };
-module.exports.create = function create({
-    flushMutations = () => {},
-    alive = () => true,
-    enabled = window === window.top || PasswordManagerDuoDetection.duoOrigin(location.href),
-} = {}) {
-    // Duo challenges appear in the top-level page or a Duo-hosted frame. Other
-    // embedded frames (ads, widgets) never poll.
-    if (!enabled) return inactive;
-    let activeSince = 0,
-        checking = false,
-        timer = null,
-        disposed = false;
-    let dirty = true,
-        cached = false,
-        scannedUrl;
-    // Mutations reach this module through the content observer and only mark the
-    // cached result stale; the poll interval coalesces reads. Authorization
-    // requests always inspect the live rendered page instead.
-    function mutated() {
-        dirty = true;
-    }
-    function scan() {
-        const body = document.body;
-        if (!body) return false;
-        const url = location.href;
-        // textContent needs no layout. Outside Duo's own pages a challenge always
-        // names Duo, so skip the rendered-text read for every other page.
-        if (!PasswordManagerDuoDetection.duoOrigin(url) && !/duo/i.test(body.textContent || "")) return false;
-        return PasswordManagerDuoDetection.challenge(body.innerText, url);
-    }
-    function active(fresh = false) {
-        if (disposed || document.visibilityState === "hidden") return false;
-        flushMutations();
-        if (fresh || dirty || scannedUrl !== location.href) {
-            cached = scan();
-            scannedUrl = location.href;
-            dirty = false;
-        }
-        return cached;
-    }
-    function schedule() {
-        clearTimeout(timer);
-        timer = disposed || document.visibilityState === "hidden" ? null : setTimeout(check, 5000);
-    }
-    function check() {
-        clearTimeout(timer);
-        timer = null;
-        // Hidden pages stop polling; becoming visible starts a new check.
-        if (disposed || !alive() || document.visibilityState === "hidden") return;
-        if (!active()) {
-            activeSince = 0;
-            schedule();
-            return;
-        }
-        if (!activeSince) activeSince = Date.now();
-        if (Date.now() - activeSince >= 5 * 60_000) return;
-        if (checking) return;
-        checking = true;
-        chrome.runtime.sendMessage({ action: "observeDuoChallenge" }, () => {
-            void chrome.runtime.lastError;
-            checking = false;
-            schedule();
-        });
-    }
-    const listener = (message, _sender, respond) => {
-        if (message.action === "getDuoChallengeState") respond({ active: active(true) });
-    };
-    chrome.runtime.onMessage.addListener(listener);
-    const visibilityChanged = () => {
-        dirty = true;
-        check();
-    };
-    document.addEventListener("visibilitychange", visibilityChanged);
-    check();
-    return {
-        enabled: true,
-        mutated,
-        dispose() {
-            disposed = true;
-            clearTimeout(timer);
-            timer = null;
-            document.removeEventListener("visibilitychange", visibilityChanged);
-            chrome.runtime.onMessage.removeListener(listener);
-        },
-    };
-};
-
-},
-"duo_detection.js": (module, exports, require) => {
-module.exports = (function () {
-    function duoOrigin(value) {
-        try {
-            const url = new URL(value);
-            return url.protocol === "https:" && !url.port && url.hostname.toLowerCase().endsWith(".duosecurity.com");
-        } catch (_) {
-            return false;
-        }
-    }
-    function challenge(text, url) {
-        const words = String(text || "")
-            .slice(0, 32_000)
-            .replace(/\s+/g, " ");
-        if (/\bduo\s+push\b/i.test(words)) {
-            return /check for (?:a )?duo push|send (?:me )?a push|push (?:sent|notification)|check (?:your |the )?(?:phone|device)|open duo mobile|approve (?:the |this )?(?:request|login)|waiting for|verify (?:your |the )?identity/i.test(
-                words
-            );
-        }
-        return duoOrigin(url) && /push sent|check (?:your |the )?(?:phone|device)|open duo mobile/i.test(words);
-    }
-    return { duoOrigin, challenge };
-})();
 
 }
 };

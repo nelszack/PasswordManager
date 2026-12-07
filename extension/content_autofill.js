@@ -3,7 +3,7 @@ const { autocompleteTokens, inputDescriptors, isElementVisible } = require("./co
 const { setControlValue } = require("./content_value.js");
 const PasswordManagerContentFields = require("./content_fields.js");
 const { autofill: rules } = require("./shared_rules.js");
-module.exports.create = function create({ bridge }) {
+module.exports.create = function create() {
     const CARD_AUTOCOMPLETE_FIELDS = new Set(rules.cardRoles);
     // Name and address fields establish identity context for email/phone fields.
     const IDENTITY_CONTEXT_FIELDS = new Set(rules.identityContextRoles);
