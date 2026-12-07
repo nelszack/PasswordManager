@@ -357,3 +357,43 @@ test("typed autofill does not offer a card for a sign-in security code", () => {
     }
     assert.equal(typedAutofillKind(new FakeInput("text", { name: "Card security code" })), "payment-card");
 });
+
+test("inside a read phase, labels come from one per-tree index in document order", () => {
+    global.Node = { DOCUMENT_POSITION_FOLLOWING: 4 };
+    const order = [];
+    const label = (text, htmlFor = null) => {
+        const element = {
+            localName: "label", textContent: text, htmlFor: htmlFor || "", control: null, parentElement: null,
+            hasAttribute: name => name === "for" && htmlFor !== null,
+            compareDocumentPosition: other => (order.indexOf(other) > order.indexOf(element) ? 4 : 2),
+        };
+        order.push(element);
+        return element;
+    };
+    const wrapping = label("Wrapping");
+    const first = label("Email", "email");
+    const second = label("Also email", "email");
+    const unrelated = label("Elsewhere", "other");
+    const plain = label("No target");
+    let queries = 0;
+    const root = { querySelectorAll: () => { queries++; return order; } };
+    const input = new FakeInput("email", { id: "email" });
+    input.parentElement = wrapping;
+    input.getRootNode = () => root;
+    input.labels = [{ textContent: "native" }];
+    for (const element of [wrapping, first, second]) element.control = input;
+    unrelated.control = {};
+    const other = new FakeInput("text", { id: "missing" });
+    other.getRootNode = () => root;
+    other.parentElement = plain;
+    const descriptors = detection.withVisibilityCache(() => [
+        detection.inputDescriptors(input), detection.inputDescriptors(other),
+    ]);
+    assert.deepEqual(descriptors[0].slice(-3), ["Wrapping", "Email", "Also email"]);
+    assert.ok(!descriptors[1].includes("No target"), "a label whose control is another field");
+    assert.equal(queries, 1, "the tree's labels are listed once per read phase");
+    assert.equal(detection.inputDescriptors(input).at(-1), "native", "outside a read phase the browser list is used");
+    input.isConnected = false;
+    assert.equal(detection.withVisibilityCache(() => detection.inputDescriptors(input)).at(-1), "native", "detached fields use the browser list");
+    delete global.Node;
+});

@@ -14,7 +14,7 @@ module.exports = (function () {
             input.getAttribute("placeholder"),
             input.getAttribute("aria-label"),
             input.getAttribute("role"),
-            ...Array.from(input.labels || [], label => label.textContent),
+            ...Array.from(labelsOf(input), label => label.textContent),
         ]
             .filter(Boolean)
             .map(String);
@@ -25,15 +25,43 @@ module.exports = (function () {
     }
 
     let scanVisibility = null;
+    let scanLabelTargets = null;
     // Cache only within one synchronous read phase; page changes never reuse it.
     function withVisibilityCache(action) {
-        const previous = scanVisibility;
+        const previous = [scanVisibility, scanLabelTargets];
         scanVisibility = new WeakMap();
+        scanLabelTargets = new WeakMap();
         try {
             return action();
         } finally {
-            scanVisibility = previous;
+            [scanVisibility, scanLabelTargets] = previous;
         }
+    }
+    // HTMLInputElement.labels walks the whole tree scope for every field, which
+    // made discovery quadratic in page size. Inside a read phase, index each
+    // tree's labels that have a `for` attribute once. Each label's live
+    // `control` keeps the browser's association rules; results keep tree order.
+    function labelsOf(input) {
+        const root = input.isConnected ? input.getRootNode?.() : null;
+        if (!scanLabelTargets || !root?.querySelectorAll) return input.labels || [];
+        let byTarget = scanLabelTargets.get(root);
+        if (!byTarget) {
+            byTarget = new Map();
+            for (const label of root.querySelectorAll("label")) {
+                if (!label.hasAttribute("for")) continue;
+                const target = label.htmlFor;
+                if (!byTarget.has(target)) byTarget.set(target, []);
+                byTarget.get(target).push(label);
+            }
+            scanLabelTargets.set(root, byTarget);
+        }
+        const candidates = new Set(input.id ? byTarget.get(input.id) : []);
+        for (let node = input.parentElement; node; node = node.parentElement) {
+            if (node.localName === "label") candidates.add(node);
+        }
+        return [...candidates]
+            .filter(label => label.control === input)
+            .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
     }
     function isElementVisible(element) {
         if (!element || !element.isConnected) return false;
