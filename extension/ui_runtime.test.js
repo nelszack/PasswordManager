@@ -5,8 +5,10 @@ const { loadModule } = require("./test_harness.cjs");
 class FakeElement {
     constructor(id = "") {
         this.id = id;
-        this.style = {};
+        this.style = { setProperty(name, value) { this[name] = value; } };
         this.children = [];
+        this.parentNode = null;
+        this.attributes = new Map();
         this.textContent = "";
         this.innerText = "";
         this.value = "";
@@ -15,11 +17,43 @@ class FakeElement {
         this.listeners = new Map();
     }
     addEventListener(type, listener) { this.listeners.set(type, listener); }
-    dispatch(type, event = {}) { return this.listeners.get(type)?.({ preventDefault() {}, ...event }); }
-    appendChild(child) { this.children.push(child); return child; }
-    append(...children) { this.children.push(...children); }
-    replaceChildren(...children) { this.children = children; }
-    setAttribute() {}
+    // Events bubble to ancestors, as delegated listeners expect.
+    dispatch(type, event = {}) {
+        const dispatched = { preventDefault() {}, target: this, ...event };
+        let result;
+        for (let node = this; node; node = node.parentNode) {
+            const value = node.listeners.get(type)?.(dispatched);
+            if (node === this) result = value;
+        }
+        return result;
+    }
+    adopt(child) { child.remove?.(); child.parentNode = this; return child; }
+    appendChild(child) { this.children.push(this.adopt(child)); return child; }
+    append(...children) { for (const child of children) this.appendChild(child); }
+    insertBefore(child, before) {
+        if (!before) return this.appendChild(child);
+        this.adopt(child);
+        this.children.splice(this.children.indexOf(before), 0, child);
+        return child;
+    }
+    remove() {
+        if (!this.parentNode) return;
+        this.parentNode.children = this.parentNode.children.filter(child => child !== this);
+        this.parentNode = null;
+    }
+    get firstChild() { return this.children[0] ?? null; }
+    get nextSibling() {
+        const siblings = this.parentNode?.children || [];
+        return siblings[siblings.indexOf(this) + 1] ?? null;
+    }
+    replaceChildren(...children) {
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
+        this.append(...children);
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) { this.attributes.delete(name); }
     querySelector(selector) {
         for (const child of this.children) {
             if (child.tagName === selector.toUpperCase()) return child;
@@ -477,7 +511,7 @@ test("picker supports search, arrow keys, Enter, and Escape", async () => {
     assert.equal(env.elements.items.children[1].className, "active", "Home edits the search text");
     key("ArrowUp", env.elements.items.children[1]);
     assert.equal(env.elements.items.children[0].focused, true);
-    env.elements.items.children[1].dispatch("focus");
+    env.elements.items.children[1].dispatch("focusin");
     key("Enter");
     await settle();
     assert.equal(env.messages.at(-1).id, 3);
@@ -488,6 +522,64 @@ test("picker supports search, arrow keys, Enter, and Escape", async () => {
     key("Escape");
     await settle();
     assert.equal(env.messages.at(-1).cancel, true);
+});
+
+test("a long picker renders a window of keyed rows and keeps keyboard and screen-reader state", async () => {
+    const accounts = Array.from({ length: 1000 }, (_, i) => ({ id: i + 1, name: `Account ${i}`, username: i % 2 ? `user${i}` : "" }));
+    const env = await pickerEnvironment(accounts);
+    const { items, search } = env.elements;
+    const key = (name, target = search) =>
+        env.documentListeners.get("keydown")({ key: name, target, isTrusted: true, repeat: false, preventDefault() {} });
+    const ids = () => items.children.map(row => row.id);
+    assert.ok(items.children.length > 5 && items.children.length < 30, `rendered ${items.children.length} rows`);
+    assert.equal(items.style["--pm-list-height"], `${2 + 500 * 46 + 500 * 62 - 6 - 2}px`);
+    assert.equal(items.children[0].getAttribute("aria-setsize"), "1000");
+    assert.equal(items.children[3].getAttribute("aria-posinset"), "4");
+    assert.equal(items.children[0].disabled, true, "the selection guard covers rendered rows");
+    // Keyboard movement from search scrolls the list and keeps the highlighted row rendered.
+    items.clientHeight = 280;
+    items.scrollTop = 0;
+    key("End");
+    assert.equal(search.getAttribute("aria-activedescendant"), null, "End edits the search text");
+    key("ArrowUp");
+    assert.equal(search.getAttribute("aria-activedescendant"), "pm-option-999", "ArrowUp wraps to the end");
+    assert.ok(items.scrollTop > 50_000);
+    const last = items.children.at(-1);
+    assert.equal(last.id, "pm-option-999");
+    assert.equal(last.className, "active");
+    assert.equal(last.getAttribute("aria-posinset"), "1000");
+    assert.ok(!ids().includes("pm-option-0"), "rows far from the view are removed");
+    key("ArrowDown");
+    assert.equal(search.getAttribute("aria-activedescendant"), "pm-option-0");
+    assert.equal(items.scrollTop, 0);
+    assert.equal(last.className, "", "the previous highlight is cleared");
+    // In the list, Home/End move focus; the focused row stays rendered while scrolling away.
+    key("End", items.children[0]);
+    assert.equal(items.children.at(-1).focused, true);
+    const focused = items.children.at(-1);
+    items.scrollTop = 0;
+    items.dispatch("scroll");
+    assert.ok(items.children.includes(focused), "the highlighted row is pinned");
+    assert.ok(ids().includes("pm-option-0"));
+    // Focusing a row highlights it; searching keeps reusing keyed rows.
+    const row = items.children.find(candidate => candidate.id === "pm-option-2");
+    row.dispatch("focusin");
+    assert.equal(search.getAttribute("aria-activedescendant"), "pm-option-2");
+    search.value = "account 99";
+    search.dispatch("input");
+    assert.equal(items.children[0].id, "pm-option-99");
+    assert.equal(items.children[0].getAttribute("aria-setsize"), "11");
+    assert.equal(items.children[0].className, "active");
+    // Zoom measures rows again and repositions the rendered ones.
+    env.windowListeners.get("resize")();
+    assert.equal(items.children[0].style.top, "2px");
+    // After the guard, a click on any part of a row fills it.
+    await new Promise(resolve => setTimeout(resolve, 550));
+    env.advance();
+    assert.equal(items.children[1].disabled, false);
+    items.children[1].children[1].dispatch("click", { isTrusted: true });
+    await settle();
+    assert.equal(env.messages.at(-1).id, 991);
 });
 
 test("popup generator persists settings and copies the visible password", async () => {

@@ -14,6 +14,9 @@ const confirmation = document.getElementById("confirmCrossOrigin");
 let crossOrigin = false;
 let pickerKind = "login";
 let savedItems = [];
+// Search keys for savedItems, prepared once per listing.
+let prepared = [];
+// The ranked matches for the current search, as prepared entries.
 let visibleItems = [];
 let activeIndex = -1;
 // Selections are ignored briefly after items appear, so a double-click or held
@@ -22,6 +25,20 @@ const INPUT_GUARD_MS = 500;
 let readyAt = Infinity;
 const search = document.getElementById("search");
 const recovery = document.getElementById("recovery");
+
+// Long listings render only the rows near the visible part of the list (plus
+// the highlighted one), positioned over a list as tall as all of them. Rows are
+// keyed by their listing position and reused across searches and scrolling.
+const ROW_GAP = 6;
+const LIST_PADDING = 2;
+// The list's CSS max-height, used when layout is unavailable.
+const FALLBACK_VIEWPORT = 280;
+const FALLBACK_HEIGHTS = { plain: 40, detailed: 56 };
+const rows = new Map();
+const rowEntries = new WeakMap();
+const rowIndexes = new Map();
+let rowHeights = null;
+let offsets = new Float64Array(1);
 
 async function complete(id) {
     if (Date.now() < readyAt) return;
@@ -48,6 +65,8 @@ async function load(retry = false) {
     document.getElementById("crossOriginText").textContent =
         `Allow filling ${response.origin}, embedded in ${response.topOrigin}`;
     savedItems = response.items;
+    prepared = PasswordManagerPickerState.prepare(savedItems);
+    clearRows();
     // Zero matches is a normal state; the unlock card is only for errors (shown by showError).
     recovery.hidden = true;
     search.hidden = response.items.length < 2;
@@ -55,71 +74,191 @@ async function load(retry = false) {
     pickerKind = response.kind;
     renderItems();
     setTimeout(() => {
-        for (const button of items.children) button.disabled = false;
+        for (const button of rows.values()) button.disabled = false;
     }, INPUT_GUARD_MS);
     // Focus search only; never pre-focus an account, so no single key fills one.
     if (!search.hidden) search.focus();
 }
 
-function renderItems() {
+function detailed(item) {
+    return Boolean(item.username && item.username !== item.name);
+}
+
+function createRow(entry) {
+    const { item, key } = entry;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.id = `pm-option-${key}`;
+    button.setAttribute("role", "option");
+    const avatar = document.createElement("span");
+    avatar.className = "avatar";
+    avatar.setAttribute("aria-hidden", "true");
+    avatar.textContent = PasswordManagerPickerState.initial(item);
+    const text = document.createElement("span");
+    text.className = "text";
+    const name = document.createElement("span");
+    name.textContent = PasswordManagerPickerState.itemLabel(item);
+    text.appendChild(name);
+    if (detailed(item)) {
+        const username = document.createElement("small");
+        username.textContent = item.username;
+        text.appendChild(username);
+    }
+    button.appendChild(avatar);
+    button.appendChild(text);
+    button.disabled = Date.now() < readyAt;
+    rowEntries.set(button, entry);
+    return button;
+}
+
+function clearRows() {
+    rows.clear();
+    rowIndexes.clear();
     items.replaceChildren();
+}
+
+function mark(button, selected) {
+    button.className = selected ? "active" : "";
+    button.setAttribute("aria-selected", String(selected));
+    if (selected) button.setAttribute("aria-current", "true");
+    else button.removeAttribute?.("aria-current");
+}
+
+// Both row shapes are measured once (again after a zoom), so offsets match CSS.
+function measure() {
+    const probe = (item, fallback) => {
+        const button = createRow({ item, key: "probe" });
+        items.appendChild(button);
+        const height = button.offsetHeight;
+        button.remove?.();
+        return height > 0 ? height : fallback;
+    };
+    rowHeights = {
+        plain: probe({ name: "M" }, FALLBACK_HEIGHTS.plain),
+        detailed: probe({ name: "M", username: "m" }, FALLBACK_HEIGHTS.detailed),
+    };
+}
+
+function relayout() {
+    if (!rowHeights) measure();
+    offsets = PasswordManagerPickerState.layout(
+        visibleItems.length,
+        index => (detailed(visibleItems[index].item) ? rowHeights.detailed : rowHeights.plain),
+        ROW_GAP,
+        LIST_PADDING
+    );
+    // The sizer fills the content box; the list's own padding surrounds it.
+    const height = visibleItems.length ? offsets[visibleItems.length] - ROW_GAP - LIST_PADDING : 0;
+    items.style.setProperty?.("--pm-list-height", `${height}px`);
+}
+
+// Render the rows within a viewport above and below the visible part, plus the
+// highlighted row so aria-activedescendant and focus always have a target.
+// Rows that stay keep their element (and focus); rows are in display order.
+function renderWindow() {
+    const viewport = items.clientHeight || FALLBACK_VIEWPORT;
+    const top = items.scrollTop || 0;
+    const { start, end } = PasswordManagerPickerState.windowRange(
+        offsets,
+        visibleItems.length,
+        top - viewport,
+        top + 2 * viewport
+    );
+    const wanted = [];
+    if (activeIndex >= 0 && activeIndex < start) wanted.push(activeIndex);
+    for (let index = start; index < end; index++) wanted.push(index);
+    if (activeIndex >= end && activeIndex < visibleItems.length) wanted.push(activeIndex);
+    const keys = new Set(wanted.map(index => visibleItems[index].key));
+    for (const [key, button] of rows) {
+        if (keys.has(key)) continue;
+        button.remove();
+        rows.delete(key);
+        rowIndexes.delete(button);
+    }
+    const focused = document.activeElement;
+    let cursor = items.firstChild ?? null;
+    for (const index of wanted) {
+        const entry = visibleItems[index];
+        let button = rows.get(entry.key);
+        if (!button) {
+            button = createRow(entry);
+            rows.set(entry.key, button);
+        }
+        if (button === cursor) cursor = cursor.nextSibling ?? null;
+        else items.insertBefore(button, cursor);
+        if (rowIndexes.get(button) !== index) {
+            rowIndexes.set(button, index);
+            button.style.top = `${offsets[index]}px`;
+            button.setAttribute("aria-posinset", String(index + 1));
+            mark(button, index === activeIndex);
+        }
+        button.setAttribute("aria-setsize", String(visibleItems.length));
+    }
+    // Reordering after a search can move the focused row; keep its focus.
+    if (focused && rowIndexes.has(focused) && document.activeElement !== focused) focused.focus?.();
+}
+
+function renderItems() {
     const query = search.value.trim();
-    visibleItems = PasswordManagerPickerState.rank(savedItems, query);
+    visibleItems = PasswordManagerPickerState.rankPrepared(prepared, query);
     // Typing highlights the best match so Enter fills it.
     activeIndex = query && visibleItems.length ? 0 : -1;
     status.textContent =
         query && !visibleItems.length
             ? "No accounts match this search. Clear the search to show all accounts."
             : PasswordManagerPickerState.status(savedItems, pickerKind);
-    visibleItems.forEach((item, index) => {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.id = `pm-option-${index}`;
-        button.setAttribute("role", "option");
-        const avatar = document.createElement("span");
-        avatar.className = "avatar";
-        avatar.setAttribute("aria-hidden", "true");
-        avatar.textContent = PasswordManagerPickerState.initial(item);
-        const text = document.createElement("span");
-        text.className = "text";
-        const name = document.createElement("span");
-        name.textContent = PasswordManagerPickerState.itemLabel(item);
-        text.appendChild(name);
-        if (item.username && item.username !== item.name) {
-            const username = document.createElement("small");
-            username.textContent = item.username;
-            text.appendChild(username);
-        }
-        button.appendChild(avatar);
-        button.appendChild(text);
-        button.disabled = Date.now() < readyAt;
-        button.addEventListener("click", event => {
-            if (event.isTrusted) complete(item.id).catch(showError);
-        });
-        button.addEventListener("focus", () => highlight(index));
-        items.appendChild(button);
-    });
-    highlight(activeIndex);
+    relayout();
+    items.scrollTop = 0;
+    renderWindow();
+    for (const [button, index] of rowIndexes) mark(button, index === activeIndex);
+    describeActive();
 }
 
-function highlight(index) {
-    activeIndex = index;
-    Array.from(items.children).forEach((button, position) => {
-        button.className = position === index ? "active" : "";
-        button.setAttribute("aria-selected", String(position === index));
-        if (position === index) button.setAttribute("aria-current", "true");
-        else button.removeAttribute?.("aria-current");
-    });
-    // Screen readers announce the highlighted account while focus stays in search.
-    const active = items.children[index];
+function rowAt(index) {
+    return index >= 0 ? rows.get(visibleItems[index]?.key) : undefined;
+}
+
+// Screen readers announce the highlighted account while focus stays in search.
+function describeActive() {
+    const active = rowAt(activeIndex);
     if (active?.id) search.setAttribute("aria-activedescendant", active.id);
     else search.removeAttribute?.("aria-activedescendant");
 }
 
+// Scroll the list just enough to show a row, as scrollIntoView({block: "nearest"}).
+function reveal(index) {
+    const viewport = items.clientHeight;
+    if (!viewport || index < 0) return;
+    const top = offsets[index] - LIST_PADDING;
+    const bottom = offsets[index + 1] - ROW_GAP + LIST_PADDING;
+    if (top < items.scrollTop) items.scrollTop = top;
+    else if (bottom > items.scrollTop + viewport) items.scrollTop = bottom - viewport;
+}
+
+// Only the previously and newly highlighted rows change.
+function highlight(index) {
+    const previous = rowAt(activeIndex);
+    activeIndex = index;
+    reveal(index);
+    renderWindow();
+    if (previous) mark(previous, previous === rowAt(index));
+    const active = rowAt(index);
+    if (active) mark(active, true);
+    describeActive();
+}
+
+function rowOf(target) {
+    for (let node = target; node && node !== items; node = node.parentNode) if (rowEntries.has(node)) return node;
+    return null;
+}
+
 function showError(error) {
     savedItems = [];
+    prepared = [];
     visibleItems = [];
-    items.replaceChildren();
+    activeIndex = -1;
+    clearRows();
+    relayout();
     const message = error?.message || "Picker unavailable";
     const kind = PasswordManagerPickerState.failure(message);
     // Offer only the recovery that can help with this failure.
@@ -151,20 +290,36 @@ document.addEventListener("keydown", event => {
         if (event.target === search && ["Home", "End"].includes(event.key)) return;
         event.preventDefault();
         highlight(PasswordManagerPickerState.move(activeIndex, visibleItems.length, event.key));
-        const target = items.children[activeIndex];
         // From the list, focus follows the highlight; from search, typing stays possible.
-        if (event.target === search) target?.scrollIntoView?.({ block: "nearest" });
-        else target?.focus();
+        if (event.target !== search) rowAt(activeIndex)?.focus();
         return;
     }
     // Enter fills only an item the user highlighted by typing or with arrow keys.
     if (event.key === "Enter" && event.target === search && !event.repeat && visibleItems[activeIndex]) {
         event.preventDefault();
-        complete(visibleItems[activeIndex].id).catch(showError);
+        complete(visibleItems[activeIndex].item.id).catch(showError);
     }
 });
 
 search.addEventListener("input", renderItems);
+// One listener each for every row, present or future.
+items.addEventListener("click", event => {
+    const row = rowOf(event.target);
+    if (row && event.isTrusted) complete(rowEntries.get(row).item.id).catch(showError);
+});
+items.addEventListener("focusin", event => {
+    const row = rowOf(event.target);
+    if (row && rowIndexes.has(row) && rowIndexes.get(row) !== activeIndex) highlight(rowIndexes.get(row));
+});
+items.addEventListener("scroll", () => renderWindow());
+// Zoom changes row heights; measure them again.
+window.addEventListener?.("resize", () => {
+    rowHeights = null;
+    relayout();
+    // Every rendered row takes its new offset.
+    for (const button of rowIndexes.keys()) rowIndexes.set(button, -1);
+    renderWindow();
+});
 page.openDesktopButton(document.getElementById("openDesktop"), {
     onOpened: () => {
         status.textContent = "Unlock your vault in the desktop app; this window will continue.";
@@ -219,23 +374,57 @@ var PasswordManagerPickerState = (() => {
         if (/native|connect|host|not running|worker/i.test(message)) return "disconnected";
         return "other";
     }
+    // Lowercase search keys, computed once per listing instead of per keystroke.
+    // `key` is the item's position in the listing: stable across searches.
+    function prepare(items = []) {
+        return (Array.isArray(items) ? items : []).map((item, key) => ({
+            item,
+            key,
+            name: itemLabel(item).toLowerCase(),
+            username: String(item?.username || "").toLowerCase(),
+        }));
+    }
     // Filter by query, then rank: name prefix, name substring, username match.
-    function rank(items = [], query = "") {
+    // Three buckets filled in listing order keep the ranking stable without sorting.
+    function rankPrepared(entries = [], query = "") {
         const needle = query.trim().toLowerCase();
-        if (!needle) return items.slice();
-        const score = item => {
-            const name = itemLabel(item).toLowerCase();
-            const username = String(item.username || "").toLowerCase();
-            if (name.startsWith(needle)) return 0;
-            if (name.includes(needle)) return 1;
-            if (username.includes(needle)) return 2;
-            return -1;
+        if (!needle) return entries.slice();
+        const prefix = [];
+        const inName = [];
+        const inUsername = [];
+        for (const entry of entries) {
+            const at = entry.name.indexOf(needle);
+            if (at === 0) prefix.push(entry);
+            else if (at > 0) inName.push(entry);
+            else if (entry.username.includes(needle)) inUsername.push(entry);
+        }
+        return prefix.concat(inName, inUsername);
+    }
+    function rank(items = [], query = "") {
+        return rankPrepared(prepare(items), query).map(entry => entry.item);
+    }
+    // Virtual list geometry. offsets[i] is row i's top; offsets[count] is one
+    // gap past the last row's bottom, so the list is offsets[count] - gap + pad tall.
+    function layout(count, heightOf, gap, pad) {
+        const offsets = new Float64Array(count + 1);
+        offsets[0] = pad;
+        for (let index = 0; index < count; index++) offsets[index + 1] = offsets[index] + heightOf(index) + gap;
+        return offsets;
+    }
+    // The rows [start, end) that intersect the pixel band [from, to).
+    function windowRange(offsets, count, from, to) {
+        const firstAtOrAfter = (value, low) => {
+            let high = count;
+            while (low < high) {
+                const middle = (low + high) >> 1;
+                if (offsets[middle] < value) low = middle + 1;
+                else high = middle;
+            }
+            return low;
         };
-        return items
-            .map((item, index) => ({ item, index, score: score(item) }))
-            .filter(entry => entry.score >= 0)
-            .sort((a, b) => a.score - b.score || a.index - b.index)
-            .map(entry => entry.item);
+        // A row starting before `from` still shows while its bottom is below it.
+        const start = Math.max(0, firstAtOrAfter(from, 0) - 1);
+        return { start, end: Math.max(start, firstAtOrAfter(to, start)) };
     }
     // Arrow-key movement that wraps; -1 means nothing is highlighted.
     function move(index, count, key) {
@@ -247,7 +436,7 @@ var PasswordManagerPickerState = (() => {
         return index;
     }
     return {
-        failure, title, itemLabel, initial, status, rank, move };
+        failure, title, itemLabel, initial, status, prepare, rankPrepared, rank, move, layout, windowRange };
 })();
 
 module.exports = PasswordManagerPickerState;
