@@ -21,6 +21,7 @@ class Input extends Element {
     constructor(kind = "login") {
         super();
         this.kind = kind;
+        this.localName = "input";
         this.type = "text";
         this.classList = { contains: () => false };
     }
@@ -263,4 +264,31 @@ test("one observer dispatches page mutations, including text when requested, and
     assert.equal(env.dispatched.length, 2, "an empty queue dispatches nothing");
     env.notify([{ type: "childList", target: container, addedNodes: [extensionHost()], removedNodes: [] }]);
     assert.equal(env.dispatched.length, 2, "adding the extension's own controls is not a page change");
+});
+
+test("one hundred small shadow trees stay cached across repeated attribute changes", () => {
+    const hosts = Array.from({ length: 100 }, () => {
+        const host = new Element();
+        host.shadowRoot = new Element([new Input()]); host.shadowRoot.host = host;
+        return host;
+    });
+    const env = environment(hosts);
+    for (let i = 0; i < 3; i++) {
+        env.notify([{ type: "attributes", target: env.document, attributeName: "class" }]); env.flush();
+    }
+    assert.equal(env.document.scans, 1);
+    for (const host of hosts) assert.equal(host.shadowRoot.scans, 1);
+    assert.equal(env.controls.length, 400);
+});
+
+test("the snapshot element budget evicts old trees and does not retain an oversized tree", () => {
+    const first = new Element(Array.from({ length: 17000 }, () => new Element()));
+    const second = new Element(Array.from({ length: 17000 }, () => new Element()));
+    const env = environment([first, second]);
+    const change = root => { env.notify([{ type: "attributes", target: root, attributeName: "class" }]); env.flush(); };
+    change(first); change(second); change(first);
+    assert.equal(first.scans, 2, "the older 17k snapshot was evicted");
+    change(env.document); change(env.document);
+    assert.equal(env.document.scans, 3, "a 34k tree is queried without retaining it");
+    env.dispose();
 });

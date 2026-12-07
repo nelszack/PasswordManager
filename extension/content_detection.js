@@ -14,7 +14,7 @@ module.exports = (function () {
             input.getAttribute("placeholder"),
             input.getAttribute("aria-label"),
             input.getAttribute("role"),
-            ...Array.from(input.labels || [], label => label.textContent),
+            ...Array.from(labelsOf(input), label => label.textContent),
         ]
             .filter(Boolean)
             .map(String);
@@ -25,15 +25,57 @@ module.exports = (function () {
     }
 
     let scanVisibility = null;
+    let scanLabelTargets = null;
+    let scanFieldLabels = null;
     // Cache only within one synchronous read phase; page changes never reuse it.
     function withVisibilityCache(action) {
-        const previous = scanVisibility;
+        const previous = [scanVisibility, scanLabelTargets, scanFieldLabels];
         scanVisibility = new WeakMap();
+        scanLabelTargets = new WeakMap();
+        scanFieldLabels = new WeakMap();
         try {
             return action();
         } finally {
-            scanVisibility = previous;
+            [scanVisibility, scanLabelTargets, scanFieldLabels] = previous;
         }
+    }
+    // HTMLInputElement.labels walks the whole tree scope for each field whose
+    // cached list a structural change invalidated, so discovery of many fields
+    // was quadratic in page size. The browser's list stays cached across
+    // attribute churn, so a read phase uses it for a tree's first few fields
+    // and then indexes the tree's labels that have a `for` attribute once. Each
+    // label's live `control` keeps the browser's association rules; results
+    // keep tree order.
+    const NATIVE_LABEL_LOOKUPS = 4;
+    function labelsOf(input) {
+        if (!scanFieldLabels) return input.labels || [];
+        let labels = scanFieldLabels.get(input);
+        if (!labels) scanFieldLabels.set(input, (labels = Array.from(lookUpLabels(input))));
+        return labels;
+    }
+    function lookUpLabels(input) {
+        const root = input.isConnected ? input.getRootNode?.() : null;
+        if (!root?.querySelectorAll) return input.labels || [];
+        let byTarget = scanLabelTargets.get(root) || 0;
+        if (typeof byTarget === "number") {
+            scanLabelTargets.set(root, byTarget + 1);
+            if (byTarget < NATIVE_LABEL_LOOKUPS) return input.labels || [];
+            byTarget = new Map();
+            for (const label of root.querySelectorAll("label")) {
+                if (!label.hasAttribute("for")) continue;
+                const target = label.htmlFor;
+                if (!byTarget.has(target)) byTarget.set(target, []);
+                byTarget.get(target).push(label);
+            }
+            scanLabelTargets.set(root, byTarget);
+        }
+        const candidates = new Set(input.id ? byTarget.get(input.id) : []);
+        for (let node = input.parentElement; node; node = node.parentElement) {
+            if (node.localName === "label") candidates.add(node);
+        }
+        return [...candidates]
+            .filter(label => label.control === input)
+            .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
     }
     function isElementVisible(element) {
         if (!element || !element.isConnected) return false;
