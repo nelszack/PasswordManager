@@ -69,10 +69,16 @@ function checkPatchesApplied() {
 // Coverage mode instruments only workspace crates through cargo-llvm-cov's rustc
 // wrapper, so dependencies built by the earlier steps are reused unchanged.
 function coverageEnvironment() {
-    const result = spawnSync("cargo", ["llvm-cov", "show-env", "--sh"], { cwd: root, encoding: "utf8" });
+    // Keep instrumented artifacts in their own target directory, so ordinary
+    // tests and Clippy never reuse them and dependencies stay built between runs.
+    const coverageTarget = path.resolve(root, process.env.CARGO_TARGET_DIR || "target", "coverage");
+    const result = spawnSync("cargo", ["llvm-cov", "show-env", "--sh"], {
+        cwd: root, encoding: "utf8",
+        env: { ...process.env, CARGO_TARGET_DIR: coverageTarget }
+    });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`cargo llvm-cov show-env failed:\n${result.stderr}`);
-    const env = { ...process.env };
+    const env = { ...process.env, CARGO_TARGET_DIR: coverageTarget };
     for (const line of result.stdout.split("\n").filter(Boolean)) {
         // Values are single-quoted only when they contain shell metacharacters.
         const match = /^export ([A-Za-z_][A-Za-z0-9_]*)=(?:'([^']*)'|([^'"\\\s$`]*))$/.exec(line);
@@ -84,11 +90,22 @@ function coverageEnvironment() {
 
 async function main() {
     const mode = process.argv[2] || "all";
-    if (process.argv.length > 3 || !["all", "rust", "extension"].includes(mode)) {
-        throw new Error("Usage: node scripts/validate.cjs [all|rust|extension]");
+    if (process.argv.length > 3 || !["all", "rust", "rust-tests", "rust-checks", "extension"].includes(mode)) {
+        throw new Error("Usage: node scripts/validate.cjs [all|rust|rust-tests|rust-checks|extension]");
     }
 
-    if (mode !== "rust") {
+    if (mode === "all") {
+        const results = await Promise.allSettled(["rust", "extension"].map(lane => new Promise((resolve, reject) => {
+            const child = spawn(process.execPath, [__filename, lane], { cwd: root, stdio: "inherit" });
+            child.on("error", reject);
+            child.on("close", code => code === 0 ? resolve() : reject(new Error(`${lane} validation failed (${code})`)));
+        })));
+        const failures = results.filter(result => result.status === "rejected");
+        if (failures.length) throw new AggregateError(failures.map(result => result.reason),
+            failures.map(result => result.reason.message).join("; "));
+        return;
+    }
+    if (mode === "extension") {
         run(process.execPath, ["scripts/build_extension.cjs", "--check"]);
         run(process.execPath, ["scripts/package_extension.cjs", "--check"]);
         // Check every script, including extracted services and browser-test helpers.
@@ -99,31 +116,37 @@ async function main() {
     }
     if (mode !== "extension") {
         checkPatchesApplied();
-        run("cargo", ["fmt", "--all", "--", "--check"]);
-        run(process.platform === "win32" ? "python" : "python3", ["scripts/check_dependency_boundaries.py"]);
-        const artifacts = [];
-        // Exercise the small components independently of the application: their
-        // tests must not accidentally rely on features enabled by the full build.
-        run("cargo", ["test", "--locked", "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform",
-            "--features", "pm-platform/clipboard"]);
-        // These desktop packages share the same resolved dependency features. Build and
-        // run their harnesses together rather than resolving the graph for each one.
-        const desktopPackages = ["iced_tiny_skia", "iced_winit"];
-        if (process.platform === "linux") desktopPackages.push("accesskit_unix");
-        run("cargo", ["test", "--locked", ...desktopPackages.flatMap(name => ["-p", name]), "--lib"]);
-        if (process.platform === "linux") {
-            // Keep workspace protocol packages separate: combining them changes their
-            // dependency feature sets and stops testing the existing configurations.
-            run("cargo", ["test", "--locked", "-p", "atspi-common", "--lib"]);
-            run("cargo", ["test", "--locked", "-p", "zbus-lockstep", "--lib"]);
+        if (mode !== "rust-tests") {
+            run("cargo", ["fmt", "--all", "--", "--check"]);
+            run(process.platform === "win32" ? "python" : "python3", ["scripts/check_dependency_boundaries.py"]);
+            run("cargo", ["clippy", "--locked", "-p", "password_manager", "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform", "--all-targets", "--all-features", "--", "-D", "warnings"]);
+            run("cargo", ["check", "--locked", "--no-default-features", "--all-targets"]);
         }
+        if (mode === "rust-checks") return;
         // PM_RUST_COVERAGE_LCOV=PATH runs the same tests instrumented, writes an lcov
         // report to PATH, and enforces the line-coverage gate (CI's Linux leg).
         const coverageReport = process.env.PM_RUST_COVERAGE_LCOV;
         const coveredPackages = ["password_manager", "pm-contracts", "pm-client", "pm-platform"]
             .flatMap(name => ["-p", name]);
         const testEnv = coverageReport ? coverageEnvironment() : process.env;
+        // Drop earlier counters and workspace test binaries so the report covers only this run.
         if (coverageReport) run("cargo", ["llvm-cov", "clean", "--workspace"], true, null, testEnv);
+        const artifacts = [];
+        // Exercise the small components independently of the application: their
+        // tests must not accidentally rely on features enabled by the full build.
+        run("cargo", ["test", "--locked", "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform",
+            "--features", "pm-platform/clipboard"], true, null, testEnv);
+        // These desktop packages share the same resolved dependency features. Build and
+        // run their harnesses together rather than resolving the graph for each one.
+        const desktopPackages = ["iced_tiny_skia", "iced_winit"];
+        if (process.platform === "linux") desktopPackages.push("accesskit_unix");
+        run("cargo", ["test", "--locked", ...desktopPackages.flatMap(name => ["-p", name]), "--lib"], true, null, testEnv);
+        if (process.platform === "linux") {
+            // Keep workspace protocol packages separate: combining them changes their
+            // dependency feature sets and stops testing the existing configurations.
+            run("cargo", ["test", "--locked", "-p", "atspi-common", "--lib"], true, null, testEnv);
+            run("cargo", ["test", "--locked", "-p", "zbus-lockstep", "--lib"], true, null, testEnv);
+        }
         // Coverage measures the application and extracted libraries together,
         // excluding the vendored protocol crates' own tests.
         run("cargo", ["test", "--locked", "--all-features", ...(coverageReport ? coveredPackages : []),
@@ -138,11 +161,7 @@ async function main() {
         if (coverageReport) {
             run("cargo", ["llvm-cov", "report", ...coveredPackages, "--lcov", "--output-path", coverageReport,
                 "--fail-under-lines", "65"], true, null, testEnv);
-            // Instrumented workspace artifacts share fingerprints with normal ones;
-            // remove them so later uninstrumented builds cannot reuse them.
-            run("cargo", ["llvm-cov", "clean", "--workspace"], true, null, testEnv);
         }
-        run("cargo", ["clippy", "--locked", "-p", "password_manager", "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform", "--all-targets", "--all-features", "--", "-D", "warnings"]);
     }
 
 }

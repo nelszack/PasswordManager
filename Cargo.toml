@@ -10,7 +10,7 @@ path = "src/main.rs"
 [features]
 default = ["desktop"]
 fuzzing = []
-desktop = ["dep:iced", "dep:iced_winit", "dep:rfd"]
+desktop = ["dep:iced", "dep:iced_winit", "dep:iced_runtime", "dep:rfd"]
 
 [dependencies]
 pm-contracts = { path = "crates/pm-contracts", features = ["cli"] }
@@ -52,14 +52,13 @@ html-escape = "0.3"
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "x11", "wayland", "crisp", "advanced"], optional = true }
 iced_winit = { version = "0.14", default-features = false, features = ["a11y"], optional = true }
 rfd = { version = "0.17.2", optional = true }
+# Desktop flow tests drive Iced tasks without opening a window.
+iced_runtime = { version = "0.14", optional = true }
 
 [dev-dependencies]
 pm-platform = { path = "crates/pm-platform", features = ["fixtures"] }
 # Property tests run in-process and do not use bit-set strategies.
 proptest = { version = "1", default-features = false, features = ["std"] }
-# Runs the desktop app's tasks headlessly in the GUI flow tests (already a
-# dependency of iced; no new crates).
-iced_runtime = "0.14"
 
 # Line tables keep file/line backtraces and test-failure locations while skipping
 # full variable debug info, which dominated rebuild and link time for the
