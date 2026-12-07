@@ -656,6 +656,43 @@ fn focus_offset(top: f32, height: f32, viewport: Rectangle) -> f32 {
     }
 }
 
+/// Report the item row with focus as [`Message::MoveListFocus`], or else ask for
+/// ordinary focus traversal: unbuilt rows must be scrolled into view first.
+pub(super) fn tab_from_list(backwards: bool, ids: Vec<(widget::Id, usize)>) -> iced::Task<Message> {
+    use widget::operation::{Operation, Outcome};
+    struct Find {
+        backwards: bool,
+        row: Option<usize>,
+        ids: Vec<(widget::Id, usize)>,
+    }
+    impl Operation<Message> for Find {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+            visit(self);
+        }
+        fn focusable(&mut self, id: Option<&widget::Id>, _: Rectangle, state: &mut dyn Focusable) {
+            if state.is_focused() {
+                self.row = id.and_then(|id| {
+                    self.ids
+                        .iter()
+                        .find(|(candidate, _)| candidate == id)
+                        .map(|(_, item)| *item)
+                });
+            }
+        }
+        fn finish(&self) -> Outcome<Message> {
+            Outcome::Some(match self.row {
+                Some(id) => Message::MoveListFocus(id, self.backwards),
+                None => Message::FocusOutsideList(self.backwards),
+            })
+        }
+    }
+    widget::operate(Find {
+        backwards,
+        row: None,
+        ids,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

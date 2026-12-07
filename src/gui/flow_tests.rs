@@ -25,6 +25,11 @@ const MASTER: &str = "Synthetic-Flow-Vault-4821!";
 
 /// Run `body` in a child test process with its own home, config and data directories.
 fn sandboxed(name: &str, body: impl FnOnce()) {
+    sandboxed_test(&format!("gui::flow_tests::{name}"), body);
+}
+
+/// [`sandboxed`] for a test named by its full path below the binary's root.
+pub(super) fn sandboxed_test(path: &str, body: impl FnOnce()) {
     if std::env::var_os(SANDBOX_ENV).is_some() {
         body();
         return;
@@ -36,8 +41,9 @@ fn sandboxed(name: &str, body: impl FnOnce()) {
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
-            &format!("gui::flow_tests::{name}"),
+            path,
             "--exact",
+            "--include-ignored",
             "--nocapture",
             "--test-threads=1",
         ])
@@ -57,7 +63,7 @@ fn sandboxed(name: &str, body: impl FnOnce()) {
     );
     assert!(
         output.status.success() && report.contains("1 passed"),
-        "flow {name} failed:\n{report}"
+        "flow {path} failed:\n{report}"
     );
 }
 
@@ -73,15 +79,15 @@ impl widget::Operation for Texts {
     }
 }
 
-struct Flow {
-    app: App,
+pub(super) struct Flow {
+    pub(super) app: App,
     runtime: tokio::runtime::Runtime,
     tasks: SelectAll<iced::futures::stream::BoxStream<'static, iced_runtime::Action<Message>>>,
 }
 
 impl Flow {
     /// Start a real server in this (sandboxed) process and boot the app against it.
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         assert!(
             std::env::var_os(SANDBOX_ENV).is_some(),
             "flows must run sandboxed"
@@ -114,7 +120,7 @@ impl Flow {
         flow
     }
 
-    fn queue(&mut self, task: Task<Message>) {
+    pub(super) fn queue(&mut self, task: Task<Message>) {
         if let Some(stream) = iced_runtime::task::into_stream(task) {
             self.tasks.push(stream);
         }
@@ -127,9 +133,29 @@ impl Flow {
         self.settle();
     }
 
+    /// Run queued tasks, feeding their messages back into `update`, until `done`
+    /// holds; the remaining tasks stay queued for a later [`Self::settle`].
+    pub(super) fn settle_until(&mut self, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done(&self.app) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let next = self
+                .runtime
+                .block_on(async { tokio::time::timeout(remaining, self.tasks.next()).await });
+            match next {
+                Ok(Some(iced_runtime::Action::Output(message))) => {
+                    let task = self.app.update(message);
+                    self.queue(task);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => panic!("the awaited state never arrived: {}", self.app.notice),
+            }
+        }
+    }
+
     /// Run queued tasks until none remain, feeding their messages back into
     /// `update`. Window, widget and system actions have no window to act on.
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -272,7 +298,7 @@ impl Flow {
     }
 }
 
-fn create_vault(flow: &mut Flow) {
+pub(super) fn create_vault(flow: &mut Flow) {
     flow.expect_shows("Create your first vault");
     flow.click("Create your first vault");
     flow.type_master(MASTER);
@@ -283,6 +309,34 @@ fn create_vault(flow: &mut Flow) {
         "the new vault should be open: {}",
         flow.app.notice
     );
+}
+
+/// Import synthetic logins `ids` from a CSV file in one request (one durable commit).
+pub(super) fn import_logins(flow: &Flow, ids: std::ops::RangeInclusive<usize>) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("items.csv");
+    let mut csv = String::from("name,url,username,password,tags\n");
+    for id in ids {
+        csv += &format!(
+            "Account {id:05},https://site{id}.example.test,user{id}@example.test,\
+             Synthetic-{id}-Secret!,team{}\n",
+            id % 8
+        );
+    }
+    std::fs::write(&path, csv).unwrap();
+    let mut envelope = RequestEnvelope::new(ServerCommand::Import(
+        password_manager::types::ImportRequest {
+            path: path.to_string_lossy().into_owned(),
+            new: false,
+            key_pass: None,
+            preview: false,
+            conflicts: Default::default(),
+            password_history_limit: 0,
+            review: None,
+        },
+    ));
+    envelope.expected_session = flow.app.connection.session.clone();
+    backend::request(&flow.app.connection.client, envelope).expect("import");
 }
 
 fn add_login(flow: &mut Flow, name: &str, username: &str, password: &str) {
@@ -462,5 +516,34 @@ fn saved_settings_reach_the_config_file() {
             saved,
             "no file in the sandboxed config folder records the new length"
         );
+    });
+}
+
+#[test]
+fn a_large_vault_lists_its_first_page_then_the_rest() {
+    sandboxed("a_large_vault_lists_its_first_page_then_the_rest", || {
+        let mut flow = Flow::start();
+        create_vault(&mut flow);
+        import_logins(&flow, 1..=1450);
+        let task = flow.app.load_items();
+        flow.queue(task);
+        flow.settle_until(|app| !app.vault.items.is_empty());
+        assert_eq!(flow.app.vault.items.len(), presentation::ITEM_PAGE_SIZE);
+        assert!(
+            !flow.app.busy(),
+            "the rest loads without blocking the window"
+        );
+        flow.expect_shows("200 of 1450 items");
+        flow.settle();
+        assert!(flow.app.vault.loading.is_none());
+        let names = flow.item_names();
+        assert_eq!(names.len(), 1450);
+        assert!(
+            names.windows(2).all(|pair| pair[0] < pair[1]),
+            "pages keep name order"
+        );
+        assert_eq!(flow.app.available_tags().len(), 8);
+        flow.send(Message::Search("account 0145".into()));
+        assert_eq!(flow.app.matching_items().len(), 1);
     });
 }

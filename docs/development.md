@@ -813,6 +813,25 @@ any property, type, or non-null value that path does not model exactly sends the
 document to the full `Value` decoder, which stays the definition of import
 semantics and loss reporting. Differential tests compare both paths.
 
+The desktop list requests its first page (200 items with the global tag facets)
+and shows it at once, then reads the whole list in one background request that
+never marks the window busy. That reply replaces the first page only for the same
+service endpoint, session and load; any other list reply (refresh, save) ends the
+load, and a failed read reports that some items could not be loaded. Searches and
+filters apply to the loaded part until the whole list arrives. Paging the rest
+through 1000-item cursor pages measured twice as slow as one whole read.
+
+Item rows are built inside `lazy`, keyed on the item/match epochs, the open
+item, the selection, the enabled state, sort, page, width, and the visible row
+window. Only rows near the scroll offset (plus four rows of overscan) are built;
+fixed-height rows and spacers keep the scrollbar and offsets of a full page.
+Tab from a row moves focus to the next row of the page, scrolling it into view
+first (`move_list_focus`). Rows never contain revealed secrets. A narrow window
+showing an item or the editor does not build the list. Lengthening the search
+query refines the previous matches instead of rescanning every item. Revealed
+secrets and generated values hide at a single deadline wake rather than through
+one-second ticks; shown one-time codes keep their per-second countdown.
+
 The content observer keeps a cache of subtree membership across attribute
 changes, bounded by retained elements rather than root count so many small shadow
 trees do not evict each other. Structural mutations and explicit discovery
@@ -894,6 +913,20 @@ after a one-item edit (strength scores stay cached in both); `list_id_page` and
 `list_name_page` fetch a 50-item middle page with facets; `import_external`
 imports an unencrypted Bitwarden-style login export. Cold audits can make the larger benchmark sizes take substantially longer.
 These cases use workload version 3; earlier baselines cannot be compared.
+
+The desktop `gui_*` cases follow the Iced runtime loop with one retained
+renderer and widget cache, at 480 px (compact) and 1440 px wide, 800 px high:
+typing in the search field, typing an item name in the editor, wheel-scrolling
+the list, toggling selections, and an unchanged pushed status heartbeat. An
+input event reaches the previous frame's interface; when it (or a synthetic
+keystroke) produces messages, `update` includes dropping the previous widget
+tree, the app update and recomputing subscriptions, then `view` and `layout`
+(`UserInterface::build`) follow. `response` is input through layout, the CPU
+cost before drawing; `draw` and `rasterize` (a full software-rendered
+screenshot, without the window's damage tracking) are reported separately.
+`gui_first_list` runs a real server in a sandboxed child process and measures
+the list request made after unlocking until the first items are laid out;
+`gui_full_list` ends when every item is loaded. Key derivation is excluded.
 
 The browser suite has two parts. The `dom_*_shadow_N` and
 `controls_position_shadow_N` cases load production observer, detection and

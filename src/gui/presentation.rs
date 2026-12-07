@@ -104,6 +104,17 @@ struct ChoiceCache {
 #[derive(Default)]
 pub(super) struct VaultView {
     pub items: Vec<ItemSummary>,
+    /// Changes whenever `items` or the matching rows change (see [`next_epoch`]),
+    /// so the list rebuilds its rows only then.
+    pub items_epoch: u64,
+    pub matches_epoch: std::cell::Cell<u64>,
+    /// The item list's scroll offset and height, for rendering only visible rows.
+    pub scroll_y: f32,
+    pub viewport_height: f32,
+    /// The rest of the list, fetched in the background after its first page.
+    pub loading: Option<ListLoading>,
+    /// Tags across the whole vault, returned with the first page.
+    pub facets: Option<Vec<String>>,
     /// The vault revision the item list was read at.
     pub items_revision: Option<u64>,
     pub query: String,
@@ -134,7 +145,21 @@ pub(super) struct VaultView {
     matching: std::cell::RefCell<Option<MatchingItems>>,
     /// Distinct tags of the loaded items, sorted; rebuilt when the items change.
     tags: std::cell::RefCell<Option<Vec<String>>>,
-    search_text: std::cell::RefCell<std::collections::HashMap<usize, SearchText>>,
+    search_text: std::cell::RefCell<std::collections::HashMap<usize, SearchText, IdHash>>,
+}
+
+/// A process-wide counter, so an epoch never repeats, even across vault sessions.
+pub(super) fn next_epoch() -> u64 {
+    static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The whole list, requested after its first page is shown.
+pub(super) struct ListLoading {
+    /// Items in the vault when the first page was read.
+    pub total: usize,
+    /// Identifies this load; replies for another are ignored.
+    pub generation: u64,
 }
 
 impl Drop for VaultView {
@@ -411,7 +436,8 @@ impl App {
         &mut self,
         changes: &password_manager::vault::ItemChanges,
     ) -> bool {
-        if self.vault.items_revision != Some(changes.base_revision)
+        if self.vault.loading.is_some()
+            || self.vault.items_revision != Some(changes.base_revision)
             || changes.revision <= changes.base_revision
         {
             return false;
@@ -442,6 +468,7 @@ impl App {
         }
         merged.extend(retained);
         self.vault.items = merged;
+        self.vault.items_epoch = next_epoch();
         self.vault.matching.get_mut().take();
         self.vault.tags.get_mut().take();
         for id in replaced {
@@ -452,7 +479,12 @@ impl App {
         true
     }
 
+    pub(super) fn forget_tags(&mut self) {
+        self.vault.tags.get_mut().take();
+    }
+
     pub(super) fn replace_items(&mut self, items: Vec<ItemSummary>) {
+        self.vault.items_epoch = next_epoch();
         self.vault.matching.get_mut().take();
         self.vault.tags.get_mut().take();
         self.vault.search_text.get_mut().clear();
@@ -465,14 +497,20 @@ impl App {
     pub(super) fn available_tags(&self) -> std::cell::Ref<'_, Vec<String>> {
         if self.vault.tags.borrow().is_none() {
             let mut seen = std::collections::HashSet::new();
-            let mut tags: Vec<String> = self
-                .vault
-                .items
-                .iter()
-                .flat_map(|item| &item.tags)
-                .filter(|tag| seen.insert(tag.to_ascii_lowercase()))
-                .cloned()
-                .collect();
+            // While the rest of the list loads, the first page's facets name every tag.
+            let mut tags: Vec<String> = match &self.vault.facets {
+                Some(tags) => tags.iter().collect::<Vec<_>>(),
+                None => self
+                    .vault
+                    .items
+                    .iter()
+                    .flat_map(|item| &item.tags)
+                    .collect(),
+            }
+            .into_iter()
+            .filter(|tag| seen.insert(tag.to_ascii_lowercase()))
+            .cloned()
+            .collect();
             tags.sort_by_cached_key(|tag| tag.to_lowercase());
             *self.vault.tags.borrow_mut() = Some(tags);
         }
@@ -491,33 +529,47 @@ impl App {
             let query = zeroize::Zeroizing::new(self.vault.query.trim().to_lowercase());
             let finder = memchr::memmem::Finder::new(query.as_bytes());
             let mut search_text = self.vault.search_text.borrow_mut();
-            let indices = self
-                .vault
-                .items
-                .iter()
-                .enumerate()
-                .filter_map(|(index, item)| {
-                    (self.vault.kind.is_none_or(|kind| kind == item.kind)
-                        && (!self.vault.favorites_only || item.favorite)
-                        && self.vault.tag.as_ref().is_none_or(|tag| {
-                            item.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
-                        })
-                        && (query.is_empty() || {
-                            let text = search_text
-                                .entry(item.id)
-                                .or_insert_with(|| SearchText::new(item));
-                            if text.revision != item.revision {
-                                *text = SearchText::new(item);
-                            }
-                            text.values
-                                .iter()
-                                .any(|value| finder.find(value.as_bytes()).is_some())
-                        }))
-                    .then_some(index)
-                })
-                .collect();
+            // Typing more of the query only narrows the previous matches: every item
+            // containing the longer text contains its prefix too. Item changes clear
+            // the cache, so the previous matches index the current items.
+            let candidates: Box<dyn Iterator<Item = usize> + '_> = match cache.as_ref() {
+                Some(previous)
+                    if previous.kind == self.vault.kind
+                        && previous.tag == self.vault.tag
+                        && previous.favorites_only == self.vault.favorites_only
+                        && previous.source_len == self.vault.items.len()
+                        && query.starts_with(previous.normalized.as_str()) =>
+                {
+                    Box::new(previous.indices.iter().copied())
+                }
+                _ => Box::new(0..self.vault.items.len()),
+            };
+            let indices =
+                candidates
+                    .filter(|&index| {
+                        let item = &self.vault.items[index];
+                        self.vault.kind.is_none_or(|kind| kind == item.kind)
+                            && (!self.vault.favorites_only || item.favorite)
+                            && self.vault.tag.as_ref().is_none_or(|tag| {
+                                item.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+                            })
+                            && (query.is_empty() || {
+                                let text = search_text
+                                    .entry(item.id)
+                                    .or_insert_with(|| SearchText::new(item));
+                                if text.revision != item.revision {
+                                    *text = SearchText::new(item);
+                                }
+                                text.values
+                                    .iter()
+                                    .any(|value| finder.find(value.as_bytes()).is_some())
+                            })
+                    })
+                    .collect();
+            self.vault.matches_epoch.set(next_epoch());
             *cache = Some(MatchingItems {
                 query: zeroize::Zeroizing::new(self.vault.query.clone()),
+                normalized: query,
                 kind: self.vault.kind,
                 tag: self.vault.tag.clone(),
                 favorites_only: self.vault.favorites_only,
@@ -534,11 +586,33 @@ impl App {
 
 struct MatchingItems {
     query: zeroize::Zeroizing<String>,
+    /// `query`, trimmed and lowercased as it was matched.
+    normalized: zeroize::Zeroizing<String>,
     kind: Option<ItemKind>,
     tag: Option<String>,
     favorites_only: bool,
     source_len: usize,
     indices: Vec<usize>,
+}
+
+/// Item IDs are trusted local integers, so a multiplicative hash replaces SipHash
+/// for the per-item search cache, which every search probes once per item.
+type IdHash = std::hash::BuildHasherDefault<IdHasher>;
+
+#[derive(Default)]
+struct IdHasher(u64);
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    fn write_usize(&mut self, id: usize) {
+        self.0 = (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
 }
 
 struct SearchText {

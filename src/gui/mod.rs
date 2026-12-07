@@ -483,6 +483,11 @@ enum Message {
     ItemPage(usize),
     SortItems(bool),
     ScrollPane(String, f32),
+    ListViewport(f32, f32),
+    MoveListFocus(usize, bool),
+    /// More of the list after its first page: endpoint, session, load and reply.
+    ListRest(u64, String, u64, Arc<Result<Reply, Failure>>),
+    FocusOutsideList(bool),
     SettingsSection(presentation::SettingsSection),
     Appearance(password_manager::config::Appearance),
     InterfaceScale(u16),
@@ -729,6 +734,7 @@ impl App {
             #[cfg(target_os = "linux")]
             Subscription::run(tray::events),
             self.status_subscription(),
+            self.expiry_subscription(),
             iced::event::listen_with(|event, status, _| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     match key {
@@ -825,8 +831,7 @@ impl App {
     fn tick_interval(&self) -> Duration {
         let timed = self.busy()
             || self.connection.feed.deferred()
-            || self.vault.reveal_until.is_some()
-            || self.generation.value.deadline().is_some()
+            // A shown one-time code counts down its remaining seconds.
             || self.workspace.result_until.is_some()
             || self.workspace.watch.is_active()
             || self.workspace.duo.result.is_some();
@@ -834,6 +839,24 @@ impl App {
             Duration::from_secs(1)
         } else {
             self.status_interval()
+        }
+    }
+    /// Revealed secrets and generated values show no countdown: instead of
+    /// one-second ticks, wake once at the nearest deadline to hide them.
+    fn expiry_subscription(&self) -> Subscription<Message> {
+        let deadline = [self.vault.reveal_until, self.generation.value.deadline()]
+            .into_iter()
+            .flatten()
+            .min();
+        match deadline {
+            Some(deadline) => Subscription::run_with(deadline, |deadline| {
+                let deadline = *deadline;
+                iced::futures::stream::once(async move {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    Message::Tick(Instant::now())
+                })
+            }),
+            None => Subscription::none(),
         }
     }
     /// Pushed status needs only an occasional safety poll.
@@ -1127,6 +1150,9 @@ impl App {
             | Message::CloudVault(..)
             | Message::ConnectCloud) => return self.update_cloud(message),
             Message::Finished(serial, job, result) => return self.finish(serial, job, result),
+            Message::ListRest(endpoint, session, generation, result) => {
+                return self.complete_list_rest(endpoint, &session, generation, &result);
+            }
             Message::StatusEvent(endpoint, event) => return self.status_event(endpoint, event),
             Message::Tick(now) => return self.tick(now),
             Message::Lock if self.connection.running => {
@@ -1153,7 +1179,24 @@ impl App {
                 }
             }
             Message::RevealMaster(visible) => self.ui.master_visible = visible,
+            Message::ListViewport(y, height) => {
+                self.vault.scroll_y = y;
+                self.vault.viewport_height = height;
+            }
+            Message::MoveListFocus(id, backwards) => return self.move_list_focus(id, backwards),
+            // Only rows near the visible part of the list exist, so Tab from a row
+            // moves to the next row of the page itself (see `move_list_focus`).
+            Message::FocusNext(backwards) if self.tab == Tab::Vault => {
+                let rows = self
+                    .page_rows()
+                    .into_iter()
+                    .map(|id| (view::item_row_id(id), id));
+                return widgets::tab_from_list(backwards, rows.collect());
+            }
             Message::FocusNext(backwards) => {
+                return self.update(Message::FocusOutsideList(backwards));
+            }
+            Message::FocusOutsideList(backwards) => {
                 let focus = if backwards {
                     iced::widget::operation::focus_previous()
                 } else {
@@ -2077,6 +2120,9 @@ impl App {
         if matches!(job, Job::List | Job::SavedList | Job::RefreshItem(..))
             && matches!(response.payload, ResponsePayload::ItemPage(_))
         {
+            // A new list replaces the rest of an older one still loading.
+            self.vault.loading = None;
+            self.vault.facets = None;
             self.vault.items_revision = response.vault_revision;
             self.vault_revision = response.vault_revision.or(self.vault_revision);
         }
@@ -2263,3 +2309,6 @@ mod render_tests;
 
 #[cfg(test)]
 mod flow_tests;
+
+#[cfg(test)]
+mod benchmarks;
