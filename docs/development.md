@@ -768,9 +768,10 @@ changes, bounded by retained elements rather than root count so many small shado
 trees do not evict each other. Structural mutations and explicit discovery
 invalidate it; cached elements are still checked for newly attached open shadow
 roots, and one frame's pending subtrees share a single read phase. Inside a read
-phase, field labels come from one per-tree index of labels with `for` plus
-ancestors, filtered by each label's live `control` (`HTMLInputElement.labels`
-walks the whole tree for every field). Picker controls, the generator and the
+phase, each field's labels are looked up once; after a tree's first four fields,
+they come from one per-tree index of labels with `for` plus ancestors, filtered
+by each label's live `control` (`HTMLInputElement.labels` walks the whole tree
+for every field whose cached list a structural change invalidated). Picker controls, the generator and the
 extension-page bridge load only when a frame first shows a control or opens a
 prompt; credential capture listeners and Duo detection start immediately.
 Controls are positioned only while their field is near the viewport

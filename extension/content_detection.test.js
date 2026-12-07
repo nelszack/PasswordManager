@@ -386,12 +386,22 @@ test("inside a read phase, labels come from one per-tree index in document order
     const other = new FakeInput("text", { id: "missing" });
     other.getRootNode = () => root;
     other.parentElement = plain;
-    const descriptors = detection.withVisibilityCache(() => [
-        detection.inputDescriptors(input), detection.inputDescriptors(other),
-    ]);
+    const small = Array.from({ length: 4 }, () => {
+        const field = new FakeInput("text");
+        field.getRootNode = () => root;
+        field.labels = [{ textContent: "cached by the browser" }];
+        return field;
+    });
+    const descriptors = detection.withVisibilityCache(() => {
+        for (const field of small) detection.inputDescriptors(field);
+        assert.equal(queries, 0, "a tree's first fields use the browser's cached lists");
+        detection.inputDescriptors(small[0]);
+        assert.equal(queries, 0, "a field is looked up once per read phase");
+        return [detection.inputDescriptors(input), detection.inputDescriptors(other)];
+    });
     assert.deepEqual(descriptors[0].slice(-3), ["Wrapping", "Email", "Also email"]);
     assert.ok(!descriptors[1].includes("No target"), "a label whose control is another field");
-    assert.equal(queries, 1, "the tree's labels are listed once per read phase");
+    assert.equal(queries, 1, "many fields list the tree's labels once per read phase");
     assert.equal(detection.inputDescriptors(input).at(-1), "native", "outside a read phase the browser list is used");
     input.isConnected = false;
     assert.equal(detection.withVisibilityCache(() => detection.inputDescriptors(input)).at(-1), "native", "detached fields use the browser list");
