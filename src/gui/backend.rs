@@ -21,6 +21,12 @@ pub enum Reply {
         names: super::vault_names::Names,
     },
     Names(super::vault_names::Names),
+    /// An unlock, with the status and first list fetched right after it.
+    Bootstrap {
+        unlock: Box<Reply>,
+        status: Box<Reply>,
+        list: Option<Box<Reply>>,
+    },
     /// The list reloaded after saving a new item, with that item's description.
     Saved {
         reply: Box<Reply>,
@@ -167,6 +173,50 @@ pub fn open_created(
     Ok(Reply::Created {
         reply: Box::new(reply),
         names,
+    })
+}
+
+/// Unlock, then fetch the status and the list the app would request next,
+/// both at once over the persistent channel, so the vault appears after one
+/// round of the event loop. Without a successful unlock (or status), only the
+/// unlock's own reply is returned and the app asks as before.
+pub fn unlock(
+    client: &AuthenticatedClient,
+    envelope: RequestEnvelope,
+    mut list: RequestEnvelope,
+    bind_list: bool,
+) -> Result<Reply, Failure> {
+    let unlocked = request(client, envelope)?;
+    let session = match &unlocked {
+        Reply::Server { response, .. }
+            if response.code == password_manager::protocol::ResponseCode::Success as i32 =>
+        {
+            response.session_id.clone()
+        }
+        _ => None,
+    };
+    let Some(session) = session else {
+        return Ok(unlocked);
+    };
+    // Bound to the session this unlock opened, like the app's own list request.
+    if bind_list {
+        list.expected_session = Some(session);
+    }
+    let (status, list) = std::thread::scope(|scope| {
+        let listing = scope.spawn(|| request(client, list));
+        let status = request(
+            client,
+            RequestEnvelope::new(password_manager::types::ServerCommand::Status),
+        );
+        (status, listing.join().ok().and_then(Result::ok))
+    });
+    Ok(match status {
+        Ok(status) => Reply::Bootstrap {
+            unlock: Box::new(unlocked),
+            status: Box::new(status),
+            list: list.map(Box::new),
+        },
+        Err(_) => unlocked,
     })
 }
 
