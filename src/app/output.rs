@@ -249,6 +249,7 @@ impl Output {
         }
     }
     pub fn exit_error(&self, error: &str, code: i32) -> ! {
+        password_manager::server::notify_startup_failure(error);
         self.print_error_code(error, code);
         std::process::exit(code);
     }

@@ -47,7 +47,17 @@ mod ssh_agent;
 pub use ssh_agent::socket_path as ssh_agent_socket;
 mod approvals;
 mod passkey_approvals;
+mod startup;
 mod unlock_throttle;
+
+/// Report why a server started by [`start`] exits before it is ready,
+/// including configuration and runtime failures before the listener exists.
+/// Does nothing in processes not started that way.
+pub fn notify_startup_failure(error: &str) {
+    startup::notify(startup::Startup::Failed {
+        error: error.chars().take(2048).collect(),
+    });
+}
 
 pub use crate::protocol::{DEFAULT_PORT, server_addr};
 pub use crate::vault::VaultCredentials as ServerInfo;
@@ -204,23 +214,35 @@ impl From<StartError> for String {
 }
 
 pub fn start(port: u16) -> Result<String, StartError> {
-    if is_running(port) {
-        return Ok("Server is already running.".to_string());
+    // A running server holds the directory lock, so a free lock proves none
+    // is running without a loopback probe (Windows retries a refused connect
+    // for about two seconds). The child acquires and holds the authoritative
+    // lock itself, closing the race between this check and spawn.
+    let lock = match acquire_server_lock(&data_dir()) {
+        Ok(lock) => lock,
+        Err(_) if is_running(port) => return Ok("Server is already running.".to_string()),
+        Err(error) => return Err(error.into()),
+    };
+    // Binding answers at once whether another program listens on the port.
+    match std::net::TcpListener::bind(server_addr(port)) {
+        Ok(listener) => drop(listener),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            return Err(StartError::PortInUse(server_addr(port)));
+        }
+        Err(error) => {
+            return Err(format!("could not bind {}: {error}", server_addr(port)).into());
+        }
     }
-    if std::net::TcpStream::connect_timeout(&server_addr(port), Duration::from_millis(250)).is_ok()
-    {
-        return Err(StartError::PortInUse(server_addr(port)));
-    }
-    // Provide an actionable startup error. The child acquires and holds the
-    // authoritative lock itself, closing the race between this check and spawn.
-    drop(acquire_server_lock(&data_dir())?);
+    drop(lock);
     let executable = std::env::current_exe()
         .map_err(|error| format!("could not locate the pm executable: {error}"))?;
     let mut command = Command::new(executable);
     command
         .args(["--port", &port.to_string(), "run"])
+        .env(startup::NOTIFY_ENV, "1")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        // Carries exactly one startup record; the server then detaches it.
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(unix)]
     {
@@ -238,34 +260,45 @@ pub fn start(port: u16) -> Result<String, StartError> {
         Err(error) => return Err(format!("failed to start background process: {error}").into()),
     };
     let pid = child.id();
-    for _ in 0..20 {
-        if is_running(port) {
-            break;
+    let pipe = child.stdout.take().expect("piped server stdout");
+    // The record arrives once the authenticated listener is bound, or the
+    // pipe closes if the child exits first, so no polling interval applies.
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = send.send(startup::read(pipe));
+    });
+    let ready = match receive.recv_timeout(STARTUP_TIMEOUT) {
+        Ok(Ok(startup::Startup::Ready { pid: ready })) if ready == pid => Ok(()),
+        Ok(Ok(startup::Startup::Ready { .. })) => {
+            Err("server startup signal belongs to a different process".to_string())
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return Err(format!("server exited during startup with {status}").into());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("could not verify server startup: {error}").into());
-            }
-        }
+        Ok(Ok(startup::Startup::Failed { error })) => Err(error),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(format!(
+            "server did not become ready within {} seconds",
+            STARTUP_TIMEOUT.as_secs()
+        )),
     }
-    if !is_running(port) {
+    // The record is unauthenticated; one authenticated status exchange
+    // confirms that this server answers with the current token.
+    .and_then(|()| {
+        is_running(port)
+            .then_some(())
+            .ok_or_else(|| "server started but did not authenticate".to_string())
+    });
+    if let Err(error) = ready {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("server did not become ready within two seconds"
-            .to_string()
-            .into());
+        return Err(error.into());
     }
     std::thread::spawn(move || {
         let _ = child.wait();
     });
     Ok(format!("Server started (PID {pid})"))
 }
+
+/// Startup normally takes milliseconds; this only bounds a wedged child.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn server(
     port: u16,
@@ -325,6 +358,11 @@ pub async fn server(
     let connection_slots = Arc::new(Semaphore::new(MAX_CLIENT_CONNECTIONS));
     let status_subscribers = Arc::new(Semaphore::new(MAX_STATUS_SUBSCRIBERS));
     let unlock_throttle = Arc::default();
+
+    // Clients can now connect and authenticate.
+    startup::notify(startup::Startup::Ready {
+        pid: std::process::id(),
+    });
 
     loop {
         tokio::select! {
