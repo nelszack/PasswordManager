@@ -1,4 +1,10 @@
-use password_manager::{cli::CliCommands, client, config, server::is_running};
+use password_manager::{
+    cli::CliCommands,
+    client, config,
+    protocol::{ProtocolResponse, RequestEnvelope},
+    server::is_running,
+    types::ServerCommand,
+};
 
 pub(crate) mod output;
 use output::Output;
@@ -42,49 +48,92 @@ pub async fn run(
     )
     .await
     {
-        if !server_running() {
-            // Creating or opening a vault needs the server, so start it
-            // instead of making the user run `pm start` first.
-            if matches!(
-                command,
-                CliCommands::New { .. } | CliCommands::Unlock { .. }
-            ) {
-                if let Err(error) = password_manager::server::start(port) {
-                    let hint = if matches!(
-                        error,
-                        password_manager::server::StartError::PortInUse(_)
-                    ) {
-                        format!(
-                            " Another program uses port {port}. Choose a free one with `pm config \
-                             --server-port PORT`, or use `--port PORT` for this command."
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let error = error.to_string();
-                    let error = error.trim_end_matches('.');
-                    console.exit_error(&format!("Could not start the server: {error}.{hint}"), 1);
-                }
-                // `pm new` reports the created vault itself; unlocking says the server started.
-                if matches!(command, CliCommands::Unlock { .. }) {
-                    console.print_note("Started the background server.");
-                }
-            } else {
-                let none_yet = password_manager::vault::list_vaults()
-                    .map(|vaults| vaults.is_empty())
-                    .unwrap_or(false);
-                console.exit_error(
-                    if none_yet {
-                        "No vault yet. Create one with `pm new --name NAME` (it starts the \
-                         background server for you)."
-                    } else {
-                        "Server is not running, so no vault is open. Run `pm unlock` to start \
-                         it and open your vault."
-                    },
-                    1,
-                );
-            }
-        }
         remote::run(command, &conf, &client, &console).await;
+    }
+}
+
+/// Send without a separate status probe: a probe is a full authenticated
+/// round trip before every command. Only a failed connection, where nothing
+/// was sent, means the server is stopped. Creating or opening a vault then
+/// starts it and sends the same request once more; a request that may have
+/// reached the server is never retried.
+pub(super) fn request(
+    client: &client::AuthenticatedClient,
+    envelope: &RequestEnvelope,
+    console: &Output,
+) -> Result<ProtocolResponse, client::RequestFailure> {
+    match client.request_envelope_ref_tracked(envelope) {
+        // Nothing was sent. An unauthenticated listener is reported by
+        // `start` (another program on the port) rather than as a stopped server.
+        Err(failure)
+            if !failure.sent
+                && failure.kind != client::RequestFailureKind::Other
+                && matches!(
+                    envelope.command,
+                    ServerCommand::New(_)
+                        | ServerCommand::Unlock(_)
+                ) =>
+        {
+            start_server(client.port, console);
+            // `pm new` reports the created vault itself; unlocking says the server started.
+            if matches!(envelope.command, ServerCommand::Unlock(_)) {
+                console.print_note("Started the background server.");
+            }
+            client.request_envelope_ref_tracked(envelope)
+        }
+        result => result.map_err(explain_stopped),
+    }
+}
+
+/// [`request`] for commands that never start the server.
+pub(super) fn send(
+    client: &client::AuthenticatedClient,
+    envelope: &RequestEnvelope,
+) -> Result<ProtocolResponse, client::RequestFailure> {
+    client
+        .request_envelope_ref_tracked(envelope)
+        .map_err(explain_stopped)
+}
+
+/// [`send`] with the failure described, like `AuthenticatedClient::request_response`.
+pub(super) fn send_command(
+    client: &client::AuthenticatedClient,
+    command: ServerCommand,
+) -> Result<ProtocolResponse, String> {
+    let envelope = zeroize::Zeroizing::new(RequestEnvelope::new(command));
+    send(client, &envelope).map_err(|failure| failure.describe(envelope.operation_id.as_deref()))
+}
+
+fn explain_stopped(failure: client::RequestFailure) -> client::RequestFailure {
+    if !failure.not_connected() {
+        return failure;
+    }
+    let none_yet = password_manager::vault::list_vaults().is_ok_and(|vaults| vaults.is_empty());
+    client::RequestFailure {
+        message: if none_yet {
+            "No vault yet. Create one with `pm new --name NAME` (it starts the background server \
+             for you)."
+        } else {
+            "Server is not running, so no vault is open. Run `pm unlock` to start it and open \
+             your vault."
+        }
+        .into(),
+        ..failure
+    }
+}
+
+fn start_server(port: u16, console: &Output) {
+    if let Err(error) = password_manager::server::start(port) {
+        let hint = if matches!(error, password_manager::server::StartError::PortInUse(_)) {
+            format!(
+                " Another program uses port {port}. Choose a free one with `pm config \
+                 --server-port PORT`, or use `--port PORT` for this command."
+            )
+        } else {
+            String::new()
+        };
+        let error = error.to_string();
+        let error = error.trim_end_matches('.');
+        console.exit_error(&format!("Could not start the server: {error}.{hint}"), 1);
     }
 }

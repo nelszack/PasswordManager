@@ -4,7 +4,9 @@ pub mod presentation;
 mod shutdown;
 mod transport;
 pub use presentation::Style;
-pub use transport::{AuthenticatedClient, RequestFailure, StatusEvents, StatusEventsShutdown};
+pub use transport::{
+    AuthenticatedClient, RequestFailure, RequestFailureKind, StatusEvents, StatusEventsShutdown,
+};
 pub fn render_response(style: Style, payload: &crate::protocol::ResponsePayload) -> String {
     presentation::render(style, payload)
 }

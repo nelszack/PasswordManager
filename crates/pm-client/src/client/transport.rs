@@ -20,9 +20,25 @@ use zeroize::{Zeroize, Zeroizing};
 pub struct RequestFailure {
     pub message: String,
     pub sent: bool,
+    pub kind: RequestFailureKind,
+}
+
+/// Where a request failed. Only [`Self::Connect`] proves the server never saw
+/// the request; an authentication failure may mean a different program owns
+/// the port, so callers must not treat it as a stopped server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestFailureKind {
+    Connect(io::ErrorKind),
+    Authentication,
+    Other,
 }
 
 impl RequestFailure {
+    /// No connection was established, so nothing was sent and the server is
+    /// stopped or unreachable. Safe to start the server and send again.
+    pub fn not_connected(&self) -> bool {
+        !self.sent && matches!(self.kind, RequestFailureKind::Connect(_))
+    }
     /// The operation whose outcome is unknown: a mutation that reached the
     /// server and lost its reply may have committed and must not be retried.
     pub fn uncertain_operation<'a>(&self, operation_id: Option<&'a str>) -> Option<&'a str> {
@@ -101,16 +117,30 @@ impl AuthenticatedClient {
         &self,
         envelope: RequestEnvelope,
     ) -> Result<ProtocolResponse, RequestFailure> {
-        let envelope = Zeroizing::new(envelope);
+        self.request_envelope_ref_tracked(&Zeroizing::new(envelope))
+    }
+
+    /// Borrow the command so callers can retry after a definite connect
+    /// failure without cloning its secrets. Never retry a sent mutation.
+    pub fn request_envelope_ref_tracked(
+        &self,
+        envelope: &RequestEnvelope,
+    ) -> Result<ProtocolResponse, RequestFailure> {
         let mut sent = false;
-        self.exchange_response(&envelope, &mut sent)
-            .map_err(|message| RequestFailure { message, sent })
+        let mut kind = RequestFailureKind::Other;
+        self.exchange_response(envelope, &mut sent, &mut kind)
+            .map_err(|message| RequestFailure {
+                message,
+                sent,
+                kind,
+            })
     }
 
     fn exchange_response(
         &self,
         envelope: &RequestEnvelope,
         sent: &mut bool,
+        kind: &mut RequestFailureKind,
     ) -> Result<ProtocolResponse, String> {
         envelope.validate()?;
         let command = &envelope.command;
@@ -135,7 +165,7 @@ impl AuthenticatedClient {
         } else {
             self.io_timeout
         };
-        let (mut connection, keys) = self.open_secure(read_timeout)?;
+        let (mut connection, keys) = self.open_secure(read_timeout, kind)?;
         #[cfg(target_os = "windows")]
         let shutdown_wait = if matches!(command, ServerCommand::Kill) {
             super::shutdown::ShutdownWait::capture(&self.token_path)?
@@ -213,16 +243,24 @@ impl AuthenticatedClient {
 }
 impl AuthenticatedClient {
     /// Connect and authenticate the server, returning the connection's keys.
-    fn open_secure(&self, read_timeout: Duration) -> Result<(TcpStream, TransportKeys), String> {
+    fn open_secure(
+        &self,
+        read_timeout: Duration,
+        kind: &mut RequestFailureKind,
+    ) -> Result<(TcpStream, TransportKeys), String> {
         let address = server_addr(self.port);
-        let mut connection = TcpStream::connect_timeout(&address, self.connect_timeout)
-            .map_err(|e| format!("could not connect to the password manager server: {e}"))?;
+        let mut connection =
+            TcpStream::connect_timeout(&address, self.connect_timeout).map_err(|e| {
+                *kind = RequestFailureKind::Connect(e.kind());
+                format!("could not connect to the password manager server: {e}")
+            })?;
         connection
             .set_read_timeout(Some(read_timeout))
             .map_err(|e| format!("could not configure server connection: {e}"))?;
         connection
             .set_write_timeout(Some(self.io_timeout))
             .map_err(|e| format!("could not configure server connection: {e}"))?;
+        *kind = RequestFailureKind::Authentication;
         let token = server_token(&self.token_path)?;
         connection
             .write_all(SECURE_PREFACE)
@@ -234,6 +272,7 @@ impl AuthenticatedClient {
             .map_err(|e| format!("could not authenticate the password manager server: {e}"))?;
         let keys = verify_server_hello(&token, &hello)
             .ok_or_else(|| "password manager server authentication failed".to_string())?;
+        *kind = RequestFailureKind::Other;
         Ok((connection, keys))
     }
 
@@ -241,7 +280,8 @@ impl AuthenticatedClient {
     /// which surfaces as an error from the first [`StatusEvents::recv`].
     pub fn status_events(&self) -> Result<StatusEvents, String> {
         let envelope = RequestEnvelope::new(ServerCommand::StatusEvents);
-        let (mut connection, keys) = self.open_secure(STATUS_EVENT_TIMEOUT)?;
+        let (mut connection, keys) =
+            self.open_secure(STATUS_EVENT_TIMEOUT, &mut RequestFailureKind::Other)?;
         let mut data = crate::secret::SecretBuffer::default();
         rmp_serde::encode::write_named(&mut data, &envelope)
             .map_err(|e| format!("could not encode command: {e}"))?;
@@ -501,6 +541,7 @@ mod tests {
         let failure = |sent| RequestFailure {
             message: "reply lost.".into(),
             sent,
+            kind: RequestFailureKind::Other,
         };
         assert_eq!(failure(true).uncertain_operation(Some("op")), Some("op"));
         assert_eq!(failure(true).uncertain_operation(None), None);

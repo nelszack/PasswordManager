@@ -718,8 +718,7 @@ fn trashed_id(name: &str, console: &Output) -> usize {
     let Some(client) = client else {
         console.exit_error("could not read the trash", 1)
     };
-    let response = client
-        .request_response(ServerCommand::Trash)
+    let response = super::send_command(&client, ServerCommand::Trash)
         .unwrap_or_else(|error| console.exit_error(&error, 1));
     let password_manager::protocol::ResponsePayload::Trash(page) = response.payload else {
         console.exit_error(&response.error_message(), 1)

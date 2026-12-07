@@ -142,7 +142,11 @@ fn run(invoked_as_native_host: bool) {
         Err(error) => output.exit_error(&error, 1),
     };
     let port = cli.port.unwrap_or(conf.server.port);
-    let client = client::AuthenticatedClient::new(port);
+    let mut client = client::AuthenticatedClient::new(port);
+    // Commands no longer probe first, so a stopped server surfaces as a failed
+    // connect. Windows retries refused loopback connects for about two
+    // seconds; keep the former probe's bound on that wait.
+    client.connect_timeout = client::AuthenticatedClient::probe(port).connect_timeout;
     let command = cli.command.expect("GUI dispatch handles a missing command");
     // Only the server needs worker threads; a one-request CLI process would
     // otherwise start (and tear down) a thread per core.

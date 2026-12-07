@@ -323,7 +323,9 @@ pub(super) async fn run(
             Ok(message) => console.print_success(&message),
             Err(error) => console.exit_error(&error.to_string(), 1),
         },
-        CliCommands::Run if !server_running() => {
+        // The server's directory lock refuses a second instance, so probe only
+        // when startup fails instead of before every start.
+        CliCommands::Run => {
             if let Err(error) = server(
                 port,
                 conf.recovery.password_history_limit,
@@ -332,10 +334,13 @@ pub(super) async fn run(
             )
             .await
             {
-                console.exit_error(&error, 1);
+                if server_running() {
+                    console.print_success("Server is already running.");
+                } else {
+                    console.exit_error(&error, 1);
+                }
             }
         }
-        CliCommands::Run => console.print_success("Server is already running."),
         command => return Some(command),
     };
     None
