@@ -763,9 +763,21 @@ on invalidation or lock and never enter the encrypted document. Portable imports
 use a lightweight format probe and direct typed decoding, avoiding a generic JSON
 tree for normal portable exports while retaining duplicate-field validation.
 
-The content observer keeps a bounded cache of subtree membership across attribute
-changes. Structural mutations and explicit discovery invalidate it; cached elements
-are still checked for newly attached open shadow roots.
+The content observer keeps a cache of subtree membership across attribute
+changes, bounded by retained elements rather than root count so many small shadow
+trees do not evict each other. Structural mutations and explicit discovery
+invalidate it; cached elements are still checked for newly attached open shadow
+roots, and one frame's pending subtrees share a single read phase. Inside a read
+phase, field labels come from one per-tree index of labels with `for` plus
+ancestors, filtered by each label's live `control` (`HTMLInputElement.labels`
+walks the whole tree for every field). Picker controls, the generator and the
+extension-page bridge load only when a frame first shows a control or opens a
+prompt; credential capture listeners and Duo detection start immediately.
+Controls are positioned only while their field is near the viewport
+(IntersectionObserver). After page mutations, a field's site-icon hit test
+(`elementsFromPoint`) repeats only when the field moved or resized, an ancestor
+changed, or something changed within three levels of it (not past its form);
+window resizes and unknown layout changes still repeat it for every field.
 
 Android opens the local vault list first and queues the startup sync behind the
 first drawn page; a sync that changes the vault revision reloads the list through
@@ -825,19 +837,32 @@ outside timings. The batch API applies related typed edits with one durable comm
 `browser_matching_warm` exercises saved-site matching, `audit_cold` includes
 uncached strength evaluation, and `export_json_streamed` writes private temporary
 exports. Cold audits can make the larger benchmark sizes take substantially longer.
-These cases use workload version 2; version 1 baselines cannot be compared.
+These cases use workload version 3; earlier baselines cannot be compared.
 
-The browser discovery cases run production observer and field-detection code
-with button rendering replaced by classification counters. `controls_position`
-uses real production picker buttons and measures the animation-frame geometry
-reads and position writes after layout changes. Its primary timing is processing
-CPU time inside the observer's animation-frame callback; `wall_median_ns` also
-includes frame scheduling. Initial discovery is timed synchronously; browser fixture creation and observer
-disposal are outside timings. Subtree
-query counts and control counts help identify skipped work or lost detection.
-The largest fixture deliberately exceeds the observer snapshot cache capacity;
-attribute-only updates can therefore expose cache churn rather than always giving
-cache hits. These workloads do not measure the entire browser extension or native desktop UI.
+The browser suite has two parts. The `dom_*_shadow_N` and
+`controls_position_shadow_N` cases load production observer, detection and
+control modules through the production packer (a benchmark-only build exposes
+its module loader; shipped bundles do not) and replace button rendering with
+classification counters. N open shadow roots (1, 9, 100) cover the former
+eight-root snapshot cap. `controls_position` uses real production picker buttons
+and times the animation-frame geometry reads and position writes.
+
+The `extension_<phase>_<kind>` cases load the real unpacked extension in
+Chromium (production manifest, bundle, isolated world, `all_frames` injection)
+into script-free fixture pages: `no_form`, `login`, `checkout` (card, identity and
+new-password fields, one form per 200 elements), `shadow` (20 declarative shadow
+login forms) and `iframes` (20 same-origin frames). Phases are the page `load`
+(to 500 ms after the load event) and, per round of ten, `attributes` (class and
+style churn), `structural` (subtree replacement) and `text` (character data).
+The primary timing is CPU sampled at 100 µs whose JavaScript stack contains an
+extension frame, so native work the extension triggers (label lookup, forced
+style and layout, hit testing, DOM writes) counts, while top-level script
+compilation (no JavaScript frame yet) does not. CDP `ScriptDuration` was not
+used because it omits content-script injection. `renderer_task_median_ns` adds
+all renderer main-thread time, including the page's own parsing, style, layout
+and paint, so moving work between tasks cannot hide its cost; compare both.
+Load records also report injected script bytes. These workloads do not measure
+the background service worker, native host or desktop UI.
 
 `scripts/benchmark_extension_ui.cjs` measures the extension's own UI in
 headless Chromium against the mock native host (`extension/e2e/native_host_mock.cjs`,
