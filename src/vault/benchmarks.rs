@@ -139,6 +139,115 @@ fn performance_benchmarks() {
             },
             |cold| cold.audit_snapshot(&AuditOptions::default()),
         );
+        let name_filter = SearchFilter {
+            name: Some("account 000099".into()),
+            ..Default::default()
+        };
+        config.measure(
+            "core",
+            "search_cold_name",
+            size,
+            || vault.clone(),
+            |cold| {
+                cold.management_list(black_box(name_filter.clone()))
+                    .unwrap()
+            },
+        );
+        let session_key = || VaultCredentials::Session {
+            encryption_key: [42; 32],
+            salt: [7; 16],
+            kdf: 1,
+            memory_kib: 8192,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let rename = || {
+            TypedUpdate::from(EntryUpdate {
+                target: Target::Id(1),
+                update: EntryChanges {
+                    name: Some("Changed synthetic account".into()),
+                    ..Default::default()
+                },
+                password: None,
+            })
+        };
+        config.measure(
+            "core",
+            "edit_first_name_search",
+            size,
+            || {
+                let cold = vault.clone();
+                cold.management_list(name_filter.clone()).unwrap();
+                (cold, session_key())
+            },
+            |(edited, key)| {
+                edited
+                    .update_typed_entry_with_limit(rename(), key, 10)
+                    .unwrap();
+                edited
+                    .management_list(black_box(name_filter.clone()))
+                    .unwrap()
+            },
+        );
+        let audit_options = AuditOptions::default();
+        vault.audit_snapshot(&audit_options);
+        config.measure(
+            "core",
+            "audit_warm",
+            size,
+            || (),
+            |_| {
+                vault
+                    .audit_snapshot(black_box(&audit_options))
+                    .findings(None, None)
+            },
+        );
+        config.measure(
+            "core",
+            "audit_one_change",
+            size,
+            || {
+                let cold = vault.clone();
+                cold.audit_snapshot(&audit_options);
+                (cold, session_key())
+            },
+            |(edited, key)| {
+                edited
+                    .update_typed_entry_with_limit(rename(), key, 10)
+                    .unwrap();
+                edited
+                    .audit_snapshot(black_box(&audit_options))
+                    .findings(None, None)
+            },
+        );
+        for sort in [SortField::Id, SortField::Name] {
+            let page_filter = SearchFilter {
+                list: ListOptions {
+                    sort,
+                    offset: size / 2,
+                    limit: Some(50),
+                    include_facets: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            vault.management_list(page_filter.clone()).unwrap();
+            config.measure(
+                "core",
+                if sort == SortField::Id {
+                    "list_id_page"
+                } else {
+                    "list_name_page"
+                },
+                size,
+                || (),
+                |_| {
+                    vault
+                        .management_list(black_box(page_filter.clone()))
+                        .unwrap()
+                },
+            );
+        }
         let durable = || {
             let dir = tempfile::tempdir().unwrap();
             let mut value = vault.clone();
@@ -242,6 +351,26 @@ fn performance_benchmarks() {
             size,
             || (),
             |_| import::import_json(black_box(&json), "synthetic.json").unwrap(),
+        );
+        let external = Zeroizing::new(
+            serde_json::to_string(&json!({
+                "encrypted": false,
+                "items": (1..=size).map(|id| json!({
+                    "type": 1, "name": format!("Synthetic account {id}"),
+                    "creationDate": "2026-01-01T00:00:00Z", "revisionDate": "2026-01-01T00:00:00Z",
+                    "login": { "username": format!("person-{id}@example.invalid"),
+                        "password": format!("  exact synthetic-password-{id} \n"),
+                        "uris": [{ "uri": "https://example.invalid" }] }
+                })).collect::<Vec<_>>()
+            }))
+            .unwrap(),
+        );
+        config.measure(
+            "core",
+            "import_external",
+            size,
+            || (),
+            |_| import::import_json(black_box(&external), "synthetic.json").unwrap(),
         );
     }
 }
