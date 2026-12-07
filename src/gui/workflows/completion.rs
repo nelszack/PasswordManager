@@ -34,6 +34,25 @@ impl App {
             return self.complete_otp_watch(action, payload, context);
         }
         let context = context.as_ref();
+        // The storage form shows its status in place; the result pane stays as it was.
+        if let ResponsePayload::Storage(status) = payload {
+            if self.connection.session == session_id {
+                self.workspace.storage = Some(status);
+            }
+            return Task::none();
+        }
+        if matches!(
+            action,
+            workflows::Action::MigrateStorage
+                | workflows::Action::CompactStorage
+                | workflows::Action::DiscardStorageRecovery
+        ) {
+            if let ResponsePayload::Message(message) = &payload {
+                self.notice = message.clone().into();
+            }
+            self.workspace.storage = None;
+            return self.workflow(workflows::Event::Run(workflows::Action::StorageStatus));
+        }
         if matches!(action, workflows::Action::Respond(..)) {
             self.notice = if let ResponsePayload::Message(message) = &payload {
                 message.clone().into()
