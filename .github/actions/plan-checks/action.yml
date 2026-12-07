@@ -29,6 +29,12 @@ outputs:
   npm_audit:
     description: Selection result for npm_audit
     value: ${{ steps.plan.outputs.npm_audit }}
+  mobile_contract:
+    description: Selection result for the headless Android command contract check
+    value: ${{ steps.plan.outputs.mobile_contract }}
+  cache_warm:
+    description: Main must populate caches for changed Rust build inputs
+    value: ${{ steps.plan.outputs.cache_warm }}
   reused:
     description: Selection result for reused
     value: ${{ steps.plan.outputs.reused }}

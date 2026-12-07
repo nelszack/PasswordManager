@@ -207,9 +207,13 @@ including deletions and both sides of renames:
 - GUI/assets changes run Rust tests, coverage, and platform checks; the Android
   workflow ignores `src/gui/` and `src/desktop.rs`, which only the desktop
   binary compiles.
-- Shared Rust, integration-test, and vendor changes also run browser, cloud,
-  and fuzz integration checks.
-- Extension changes run extension validation and browser integration. Generated
+- Shared Rust and vendor changes also run browser, cloud, and fuzz integration
+  checks. Integration tests and the planner's explicit list of audited Rust test
+  modules select Rust only; new source paths keep the conservative fallback.
+- Kotlin-only changes run the existing Android operation-name contract test in
+  an independent headless job. Android builds keep their separate path filters.
+- Extension changes run extension validation and browser integration. Dedicated
+  unit-test files and their test harness select extension validation only. Generated
   command-contract changes also run Rust consistency checks.
 - Go server changes run cloud validation and the two-device integration test.
 - Dependency manifests/lockfiles run the affected suites and dependency audits.
@@ -250,13 +254,30 @@ are allowed to finish so later pushes cannot cancel validation of direct pushes.
 
 Weekly full runs bypass selection and reuse to catch selection gaps and refresh
 shared caches on `main`. Manual workflow dispatch also runs all suites. PRs
-restore these shared Rust caches without saving PR-specific copies.
+restore these shared Rust caches and may save isolated merge-ref caches for later
+updates of the same PR. Main builds also warm the Rust tests, configuration, Intel,
+CLI, and fuzz caches after toolchain/manifests/profiles or CI changes, even when an
+identical-tree PR proof is reusable. Every Rust cache restore reports its exact
+hit or miss/partial restore in the job summary.
 
 The dev/test profiles optimize Argon2, Blake2, and zxcvbn while leaving application
 debug information intact. This adds a one-time dependency compilation cost but
 avoids repeatedly running cryptographic and strength-estimation loops without
 optimization. Production KDF parameters and release optimization are unchanged.
-Browser tests use two file-level workers with separate profiles and vaults;
+Platform tests, Clippy/CLI configuration checks, and the Intel macOS target check
+run in parallel after planning. `node scripts/validate.cjs rust-tests` and
+`rust-checks` select those Rust lanes; `rust` runs both. Full `npm run validate`
+runs extension validation concurrently with Rust and reports either lane's failure.
+Coverage builds persist under `target/coverage` (or `$CARGO_TARGET_DIR/coverage`);
+only profiling counters are reset between runs, preserving compiled artifacts.
+`iced_runtime` is enabled by `desktop`, so headless test builds omit it while GUI
+flow tests still run in the desktop lane.
+
+Mock browser tests start after planning; real-stack and passkey tests wait for
+the CLI artifact. Their raw coverage is merged before the existing coverage gate.
+Chromium downloads are cached against the Playwright lockfile version. Browser
+tests use four workers in CI and two locally, with separate profiles and vaults.
+Extended flows share fixtures only within independent serial domain groups;
 use `npm run test:e2e -- --workers=1` to diagnose an ordering/resource issue.
 
 The desktop build also enables the local AccessKit bridge in
@@ -331,7 +352,7 @@ or unlocking automatically.
 
 CI validates the default desktop build on Linux, Windows, and macOS, checks a
 CLI-only build on each platform, and checks the Intel macOS target from the
-Apple Silicon job. Relevant pull requests and pushes to `main` select these suites;
+independent Apple Silicon job. Relevant pull requests and pushes to `main` select these suites;
 feature-branch pushes alone do not trigger them. Native visual
 and file-dialog smoke tests still need a desktop session on each OS.
 
@@ -468,6 +489,13 @@ failures afterward. The latter retain committed memory and keys and report
 uncertain durability, so callers should inspect state before retrying a mutation.
 
 ## Android development
+
+Gradle's task-output cache is enabled, and CI runs app assembly, unit tests, lint,
+and instrumentation APK assembly in one invocation (`--instrumentation`). The
+revocation-policy generator caches only its declared companion AAR input and
+resource output; the policy content is unchanged. The configuration cache stays
+off because release configuration would store signing passwords in it. PR build
+caches stay isolated by GitHub's merge ref, and main warms shared outputs.
 
 Use [the Android build guide](../android/README.md#build) for JDK/Gradle/SDK/NDK
 versions and signing setup. Build JNI libraries and the APK together; Gradle

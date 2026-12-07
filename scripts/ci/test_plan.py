@@ -29,8 +29,9 @@ class SelectionTests(unittest.TestCase):
             "sync-server/main.go": {"cloud", "rust"},
             "sync-server/main_test.go": {"cloud"},
             "extension/shared_rules.js": {"extension", "browser", "rust"},
-            "android/app/src/main/java/dev/nelszack/passwordmanager/MainActivity.kt": {"rust"},
+            "android/app/src/main/java/dev/nelszack/passwordmanager/MainActivity.kt": {"mobile_contract"},
             "android/app/build.gradle.kts": set(),
+            "android/app/src/test/resources/login_field_rules.json": {"rust"},
             "android/README.md": set(),
             "package-lock.json": {"extension", "browser", "npm_audit"},
             "fuzz/Cargo.toml": {"fuzz", "rust_audit"},
@@ -43,13 +44,34 @@ class SelectionTests(unittest.TestCase):
             "scripts/firefox_manifest.cjs": {"extension", "browser"},
             "scripts/gui_screenshots.py": {"rust"},
             "scripts/android_instrumentation.sh": set(),
-            "tests/transcripts/items.txt": {"rust", "browser", "cloud", "fuzz"},
+            "tests/transcripts/items.txt": {"rust"},
+            "src/encryption_tests.rs": {"rust"},
+            "src/vault/mobile_sync_tests.rs": {"rust"},
+            "src/not_yet_audited_tests.rs": {"rust", "browser", "cloud", "fuzz"},
+            "extension/background.test.js": {"extension"},
+            "extension/test_harness.cjs": {"extension"},
+            "extension/e2e/real_stack.spec.cjs": {"extension", "browser"},
             "new-build-input.toml": set(plan.SUITES),
         }
         for path, expected in cases.items():
             with self.subTest(path=path):
                 self.assertEqual(plan.select([path]), expected)
         self.assertEqual(plan.select(["src/gui/view.rs", "sync-server/main_test.go"]), {"rust", "cloud"})
+
+    def test_test_only_changes_do_not_hide_production_changes(self):
+        self.assertEqual(plan.select(["tests/cli.rs", "src/vault.rs"]),
+                         {"rust", "browser", "cloud", "fuzz"})
+        self.assertEqual(plan.select(["extension/content.test.js", "extension/content.js"]),
+                         {"extension", "browser"})
+        self.assertEqual(plan.select(["src/server_tests.rs", "unknown-input"]), set(plan.SUITES))
+
+    def test_cache_inputs(self):
+        for path in ("Cargo.toml", "Cargo.lock", "crates/pm-client/Cargo.toml",
+                     "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/ci.yml"):
+            with self.subTest(path=path):
+                self.assertTrue(plan.cache_inputs_changed([path]))
+        self.assertTrue(plan.cache_inputs_changed(None))
+        self.assertFalse(plan.cache_inputs_changed(["src/vault.rs", "tests/foo.rs"]))
 
     def test_real_git_ranges_include_renames_deletions_and_entire_pr(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -241,8 +263,45 @@ class ReuseTests(unittest.TestCase):
                 if event_name != "push":
                     reuse.assert_not_called()
 
+    def test_main_cache_warming_survives_identical_tree_reuse(self):
+        for workflow, suite in (("ci", "rust"), ("fuzz", "fuzz")):
+            with self.subTest(workflow=workflow), tempfile.TemporaryDirectory() as directory:
+                event = Path(directory) / "event.json"
+                event.write_text("{}")
+                output = Path(directory) / "output"
+                env = {"GITHUB_EVENT_NAME": "push", "GITHUB_EVENT_PATH": str(event),
+                       "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": "merged",
+                       "GITHUB_REPOSITORY": self.repo, "GITHUB_RUN_ID": "99",
+                       "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(Path(directory) / "summary")}
+                with patch.dict(os.environ, env), patch("sys.argv", ["plan.py", "--workflow", workflow]), \
+                        patch.object(plan, "git", return_value=b"tree\n"), \
+                        patch.object(plan, "changed_paths", return_value=["Cargo.toml"]), \
+                        patch.object(plan, "reusable_run", return_value="https://example.invalid/proof"):
+                    plan.main()
+                values = dict(line.split("=") for line in output.read_text().splitlines())
+                self.assertEqual(values["reused"], "true")
+                self.assertEqual(values["cache_warm"], "true")
+                self.assertEqual({name for name in plan.SUITES if values[name] == "true"}, {suite})
+
 
 class ResultTests(unittest.TestCase):
+    def test_every_split_lane_is_required_in_ci_proof(self):
+        selected = {suite: "true" for suite in plan.SUITES}
+        jobs = {name: {"result": "success"} for name in plan.WORKFLOW_JOBS["ci"]}
+        jobs["plan"] = {"result": "success", "outputs": selected}
+        plan.check_results(jobs, "ci", "pull_request")
+        for name in plan.WORKFLOW_JOBS["ci"]:
+            with self.subTest(job=name):
+                missing = copy.deepcopy(jobs)
+                del missing[name]
+                with self.assertRaises(ValueError):
+                    plan.check_results(missing, "ci", "pull_request")
+                for result in ("skipped", "cancelled", "failure"):
+                    failed = copy.deepcopy(jobs)
+                    failed[name]["result"] = result
+                    with self.assertRaises(ValueError):
+                        plan.check_results(failed, "ci", "pull_request")
+
     def test_required_jobs_cannot_be_skipped_failed_cancelled_or_missing(self):
         jobs = {"plan": {"result": "success", "outputs": {"fuzz": "true"}},
                 "fuzz": {"result": "success"}}
