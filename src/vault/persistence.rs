@@ -2,6 +2,9 @@ use super::*;
 
 mod log;
 pub use log::LogStore;
+/// Storage fault injection for hosts' tests (mobile).
+#[cfg(test)]
+pub(super) use log::{spill_frames, with_storage_fault};
 
 /// New saves always use schema 3. Schema 2 remains readable for existing
 /// vaults, encrypted backups, and synced snapshots.
@@ -555,8 +558,10 @@ pub(super) fn lookup_vault(
     lookup_vault_with(&data_dir(), key_pass, selected, true)
 }
 
-/// Single-file lookup for hosts that transfer the vault file as one document
-/// (mobile). A migrated vault fails closed with a clear error.
+/// Single-file lookup for hosts that only understand portable single-file
+/// vaults. A migrated vault fails closed with a clear error. (The mobile host
+/// opens its app-private vaults with `open_vault_contents` instead.)
+#[cfg(test)]
 pub(super) fn lookup_vault_in(
     directory: &Path,
     key_pass: &mut VaultCredentials,
@@ -651,7 +656,31 @@ fn open_vault_file(
     keyfile_master: Option<&[u8; 32]>,
     transactional: bool,
 ) -> Result<Option<(String, Vault)>, VaultError> {
-    let path = directory.join(&filename);
+    let contents = read_vault_contents(directory, &filename)?;
+    let mut candidate = keyfile_master
+        .and_then(|master| crate::encryption::keyfile_session(&contents, master))
+        .unwrap_or_else(|| key_pass.clone());
+    let vault = open_vault_contents(
+        directory,
+        &filename,
+        &contents,
+        &mut candidate,
+        transactional,
+    )?;
+    *key_pass = candidate;
+    Ok(Some((filename, vault)))
+}
+
+/// Read a vault's file (a manifest for transaction storage) once: a regular
+/// file, never a symlink, at most `MAX_VAULT_BYTES`. Hosts that inspect the
+/// header before unlocking (mobile key files and biometrics) pass these same
+/// bytes to [`open_vault_contents`] instead of reading the file again.
+pub(super) fn read_vault_contents(
+    directory: &Path,
+    filename: &str,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    validate_vault_filename(filename)?;
+    let path = directory.join(filename);
     let metadata = fs::symlink_metadata(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             VaultError::NotFound(format!("vault {filename:?} does not exist"))
@@ -664,27 +693,36 @@ fn open_vault_file(
             "vault must be a regular file".into(),
         ));
     }
-    let contents = crate::file::read_bounded_file(&path, MAX_VAULT_BYTES)
-        .map_err(|e| VaultError::Persistence(format!("could not read vault {filename:?}: {e}")))?;
-    let mut candidate = keyfile_master
-        .and_then(|master| crate::encryption::keyfile_session(&contents, master))
-        .unwrap_or_else(|| key_pass.clone());
-    if transactional && crate::encryption::is_storage_manifest(&contents) {
-        let (data, store) = log::open(directory, &filename, &contents, &mut candidate)?;
+    crate::file::read_bounded_file(&path, MAX_VAULT_BYTES)
+        .map_err(|e| VaultError::Persistence(format!("could not read vault {filename:?}: {e}")))
+}
+
+/// Open `filename` in `directory` from `contents`, its bytes as returned by
+/// [`read_vault_contents`]. The header is validated before any key
+/// derivation. On success `candidate` holds the session credentials; on
+/// failure the caller discards it. Without `transactional`, a migrated vault
+/// fails closed.
+pub(super) fn open_vault_contents(
+    directory: &Path,
+    filename: &str,
+    contents: &[u8],
+    candidate: &mut VaultCredentials,
+    transactional: bool,
+) -> Result<Vault, VaultError> {
+    let path = directory.join(filename);
+    if transactional && crate::encryption::is_storage_manifest(contents) {
+        let (data, store) = log::open(directory, filename, contents, candidate)?;
         crate::cloud::verify_identity(&path, data.vault_id).map_err(VaultError::Validation)?;
-        *key_pass = candidate;
-        let mut vault = Vault::file(data, directory.to_owned(), filename.clone());
+        let mut vault = Vault::file(data, directory.to_owned(), filename.to_owned());
         vault.store = VaultStore::Log(Box::new(store));
-        return Ok(Some((filename, vault)));
+        return Ok(vault);
     }
-    crate::encryption::validate_vault_header(&contents)
+    crate::encryption::validate_vault_header(contents)
         .map_err(|e| VaultError::Validation(e.into()))?;
-    let plaintext = decrypt_file(&mut candidate, &contents).ok_or(VaultError::WrongKey)?;
+    let plaintext = decrypt_file(candidate, contents).ok_or(VaultError::WrongKey)?;
     let data = decode_document(&plaintext)?;
     crate::cloud::verify_identity(&path, data.vault_id).map_err(VaultError::Validation)?;
-    *key_pass = candidate;
-    let vault = Vault::file(data, directory.to_owned(), filename.clone());
-    Ok(Some((filename, vault)))
+    Ok(Vault::file(data, directory.to_owned(), filename.to_owned()))
 }
 
 #[cfg(test)]
@@ -1044,6 +1082,15 @@ pub(crate) fn delete_vault(
     };
     remove_deleted_vault_files(&path, key_to_remove)?;
     storage
+}
+
+/// After a migrated vault's manifest was removed (the vault is deleted),
+/// remove its storage directory and snapshot cache.
+pub(super) fn remove_transaction_storage(
+    directory: &Path,
+    filename: &str,
+) -> Result<(), VaultError> {
+    log::remove(directory, filename)
 }
 
 /// The vault at `path` is gone: clean up its sync checkpoint and key file even

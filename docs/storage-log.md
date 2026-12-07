@@ -18,7 +18,8 @@ atomic writer, and no client migrates automatically yet (see *Follow-up*).
 | Cloud sync (`Vault::sync_path`, unchanged engine and wire format) | Works through a materialized snapshot (below). |
 | Encrypted backup / export | Work from the unlocked state; output is portable single-file data. |
 | Backup restore, cloud download, vault creation | Always create single-file vaults. |
-| Mobile core (`lookup_vault_in`, biometric header check) | Fails closed: "this vault was migrated to transaction storage, which this client does not support…". |
+| Android host (app-private `filesDir/vaults`) | Opens and saves through the log with a password, key file or biometrics; no migration UI yet (see *Android*). |
+| Android file picker (`import_vault`), portable-only hosts (`lookup_vault_in`) | Refuse a manifest with a clear message; picked documents stay single-file. |
 | Older binaries | Reject encrypted file version 2 before any decode. |
 | Vault deletion (`delete_vault`) | Removes the manifest (the vault), then its storage directory and snapshot. |
 
@@ -185,12 +186,44 @@ stability and forgery; backup/restore; deletion; exact size-limit parity; and
 the unchanged cloud engine syncing a migrated vault. Benchmarks:
 `storage_benchmarks` (docs/development.md).
 
+## Android
+
+The Android app keeps vaults in its app-private directory (`filesDir/vaults`),
+which only its own process reads or writes, entirely through the Rust core:
+Kotlin never touches vault files, Auto Backup and device transfer exclude every
+domain (`data_extraction_rules.xml`, `allowBackup="false"`), and exported
+snapshots go through `sync_path`, so they are portable single files. The layout
+needs nothing Android lacks: atomic `rename`, file and directory `fsync`,
+`flock` for the writer lock (several app processes or sessions are serialized
+and stale ones refused), and 0700 directories. A process kill is a crash at an
+arbitrary boundary, which the commit protocol already covers. So the mobile host
+opens and saves migrated app-private vaults (`open_vault_contents` with
+transaction storage enabled):
+
+- Unlock reads the manifest once; the key-file binding, the biometric
+  staleness check and the open all use those bytes.
+- Biometric material binds the 38-byte prefix of the file biometric unlock
+  reads: for a migrated vault the manifest's (format 2), which stays the same
+  across commits and compaction until a rekey. Material enrolled before a
+  migration is therefore stale, and the user re-enrolls after a password unlock.
+- Deleting removes the manifest, then the storage directory and snapshot.
+  Rekey recovery copies are portable snapshots under the old credentials.
+- A picked document is one file. A manifest picked for import is refused
+  ("…cannot be imported on its own…"); backups and cloud downloads always
+  restore as new single-file vaults.
+
+Nothing on Android migrates yet: a migration switch needs field evidence of
+save latency and battery on real devices. Tests: `src/vault/mobile_storage_tests.rs`
+(every unlock route, snapshot export and import refusal, tampering and
+truncation, stale sessions, a storage fault at every boundary of embedded,
+spilled and compacting saves, rekey and deletion).
+
 ## Follow-up
 
 - Migration trigger in CLI (`pm storage migrate`), desktop settings and an
   eventual default-on policy, after Windows/Android field evidence.
-- Android: opt in through the mobile host (file-picker and biometric header
-  handling must learn the manifest) or keep single-file vaults.
+- Android: a migration switch in settings once device measurements justify it
+  (the host already opens and saves migrated app-private vaults).
 - Attachments as immutable encrypted blobs referenced by `(id, size, digest)`
   with lazy decryption, so edits to an item with attachments do not rewrite
   them, plus garbage collection; this version stores them inline in records.

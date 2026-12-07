@@ -8,7 +8,7 @@ const MAX_TRANSFER_BYTES: usize = MAX_MOBILE_TRANSFER_BYTES;
 const BACKUP_HEADER_BYTES: usize = 9;
 /// Recovery copies saved by a credential change; the sync engine treats this
 /// prefix as a copy that never syncs implicitly.
-const REKEY_RECOVERY_PREFIX: &str = "rekey-recovery-";
+pub(super) const REKEY_RECOVERY_PREFIX: &str = "rekey-recovery-";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -351,13 +351,14 @@ impl MobileState {
     fn rekey_recovery_paths(&self) -> Result<Vec<PathBuf>, String> {
         let vault = self.vault()?;
         let prefix = format!("{REKEY_RECOVERY_PREFIX}{}-", hex::encode(vault.vault_id()));
-        let open = vault.sync_path()?;
+        // The open vault's own file (not its cloud snapshot, which differs
+        // for transaction storage).
+        let open = vault.metadata.filename.as_str();
         Ok(self
             .vault_names()?
             .into_iter()
-            .filter(|name| name.starts_with(&prefix))
+            .filter(|name| name.starts_with(&prefix) && name != open)
             .map(|name| self.directory.join(name))
-            .filter(|path| path.file_name() != open.file_name())
             .collect())
     }
 
@@ -385,10 +386,24 @@ impl MobileState {
         if !self.primary_unlock() || !confirmed {
             return Err("Original credential and confirmation required".into());
         }
-        let path = self.vault()?.sync_path()?;
+        let vault = self.vault()?;
+        let (name, migrated) = (
+            vault.metadata.filename.clone(),
+            vault.uses_transaction_storage(),
+        );
+        // Removing the vault's file (a manifest for transaction storage)
+        // deletes the vault; its storage directory and snapshot go next.
+        let path = self.path(&name)?;
         fs::remove_file(&path).map_err(|_| "Could not remove vault")?;
         self.lock();
+        let storage = if migrated {
+            persistence::remove_transaction_storage(&self.directory, &name)
+                .map_err(|_| "Vault deleted, but its storage files could not all be removed")
+        } else {
+            Ok(())
+        };
         crate::cloud::remove_binding(&path)?;
+        storage?;
         Ok(json!({ "deleted": true }))
     }
 }

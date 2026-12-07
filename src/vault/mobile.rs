@@ -41,6 +41,11 @@ const MAX_REQUEST_BYTES: usize = 180 * 1024 * 1024;
 /// 38-byte format/KDF/salt prefix, so a re-keyed vault invalidates it.
 const KEY_BYTES: usize = 32;
 const HEADER_PREFIX_BYTES: usize = 38;
+/// A system file picker hands over one document; transaction storage is a
+/// manifest plus a directory, so its manifest alone is refused.
+const MANIFEST_IMPORT: &str = "This file is the manifest of a vault that uses transaction \
+storage and cannot be imported on its own. On the desktop, export an encrypted vault snapshot \
+or an encrypted backup and import that file instead";
 
 /// File content sent with a request: raw bytes from [`MobileVault::call_binary`],
 /// or the base64url `data` field of a JSON request, decoded before routing.
@@ -1222,21 +1227,30 @@ impl MobileState {
         Ok(self.directory.join(name))
     }
 
+    /// A vault's file in app-private storage (the manifest of a migrated
+    /// vault): a regular file, never a symlink, read once per unlock.
     fn read_vault_file(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, String> {
-        crate::file::read_bounded_file(&self.path(name)?, MAX_VAULT_BYTES)
-            .map_err(|_| "Could not read vault".into())
+        persistence::read_vault_contents(&self.directory, name).map_err(|error| match error {
+            VaultError::NotFound(_) => "Vault not found".into(),
+            VaultError::InvalidInput(message) => message,
+            _ => "Could not read vault".into(),
+        })
     }
 
-    fn unlock(
+    /// Opens `name` from `contents`, the bytes `read_vault_file` returned.
+    /// App-private vaults may use transaction storage (docs/storage-log.md):
+    /// only this process's Rust core ever reads or writes that directory.
+    fn unlock_contents(
         &mut self,
         name: &str,
+        contents: &[u8],
         mut key: VaultCredentials,
         primary: bool,
     ) -> Result<(), String> {
         self.lock();
-        let (_, vault) = persistence::lookup_vault_in(&self.directory, &mut key, Some(name))
-            .map_err(|e| e.to_string())?
-            .ok_or("Vault not found")?;
+        let vault =
+            persistence::open_vault_contents(&self.directory, name, contents, &mut key, true)
+                .map_err(|e| e.to_string())?;
         self.adopt(vault, key, primary).map_err(|e| e.to_string())
     }
 
@@ -1340,10 +1354,12 @@ impl MobileState {
                 key_file,
             } => {
                 self.lock();
+                // One read: the key file binds to this header and the same
+                // bytes are decrypted.
+                let encrypted = self.read_vault_file(&vault)?;
                 let key = match key_file {
                     Some(encoded) => {
                         let data = Zeroizing::new(passkey::decode(&encoded)?);
-                        let encrypted = self.read_vault_file(&vault)?;
                         crate::encryption::credentials_from_keyfile_bytes(&encrypted, &data)?
                     }
                     None => {
@@ -1351,7 +1367,7 @@ impl MobileState {
                             .into()
                     }
                 };
-                self.unlock(&vault, key, true)?;
+                self.unlock_contents(&vault, &encrypted, key, true)?;
                 Ok(json!({}))
             }
             Request::BiometricUnlock { vault, material } => {
@@ -1369,6 +1385,11 @@ impl MobileState {
             }
             Request::NewKeyFile => Ok(tools::new_key_file()),
             Request::ImportVault { data } => {
+                // A picked document is one portable file. A transaction-storage
+                // manifest is meaningless without its storage directory.
+                if crate::encryption::is_storage_manifest(&data) {
+                    return Err(MANIFEST_IMPORT.into());
+                }
                 crate::encryption::validate_vault_header(&data)?;
                 if data.len() > MAX_MOBILE_TRANSFER_BYTES {
                     return Err("Vault exceeds the 16 MiB mobile transfer limit".into());
@@ -1675,11 +1696,14 @@ impl MobileState {
             .collect())
     }
 
+    /// Reads the vault once: the header check, the staleness check and the
+    /// decryption all use the same bytes, so no other file can be swapped in
+    /// between them. No key derivation runs.
     fn biometric_unlock(&mut self, name: &str, material: &str) -> Result<(), String> {
         self.lock();
         let data = Zeroizing::new(passkey::decode(material)?);
         let encrypted = self.read_vault_file(name)?;
-        crate::encryption::validate_vault_header(&encrypted)?;
+        crate::encryption::validate_stored_vault_header(&encrypted)?;
         if data.len() != KEY_BYTES + HEADER_PREFIX_BYTES
             || data[KEY_BYTES..] != encrypted[..HEADER_PREFIX_BYTES]
         {
@@ -1689,7 +1713,13 @@ impl MobileState {
             &encrypted,
             data[..KEY_BYTES].try_into().map_err(|_| "Invalid key")?,
         )?;
-        self.unlock(name, key, false)
+        // Benchmarks: the reference route read the file a second time to open it.
+        let encrypted = if reference_path() {
+            self.read_vault_file(name)?
+        } else {
+            encrypted
+        };
+        self.unlock_contents(name, &encrypted, key, false)
     }
 
     fn biometric_material(&self) -> Result<Value, String> {
@@ -1699,8 +1729,9 @@ impl MobileState {
             );
         }
         let vault = self.vault()?;
-        let encrypted = crate::file::read_bounded_file(&vault.sync_path()?, MAX_VAULT_BYTES)
-            .map_err(|_| "Could not read vault")?;
+        // The file biometric unlock reads: for transaction storage the
+        // manifest, whose header (format 2) differs from a portable snapshot's.
+        let encrypted = self.read_vault_file(&vault.metadata.filename)?;
         let Some(VaultCredentials::Session { encryption_key, .. }) = self.session.credentials()
         else {
             return Err(LOCKED.into());
@@ -1748,18 +1779,33 @@ impl MobileState {
         // The same sources, in the same order, as `otp_logins`, `hostname_logins`
         // and `logins`; only the first `limit + 1` are kept.
         if hostname_only || otp_only {
-            // TODO(perf): switch to bounded browser match iterator.
-            for (item, saved_origin) in vault
-                .mobile_browser_choices(origin, hostname_only, otp_only)
-                .into_iter()
-                .take(limit + 1)
-            {
-                items.push(LoginChip {
-                    id: item.id,
-                    name: item.name,
-                    username: item.username,
-                    origin: Some(saved_origin),
-                });
+            // Lazy: only the first `limit + 1` matches are formatted, and no
+            // summaries (URLs, tags) are built for chips.
+            if reference_path() {
+                for (item, saved_origin) in vault
+                    .mobile_browser_choices(origin, hostname_only, otp_only)
+                    .into_iter()
+                    .take(limit + 1)
+                {
+                    items.push(LoginChip {
+                        id: item.id,
+                        name: item.name,
+                        username: item.username,
+                        origin: Some(saved_origin),
+                    });
+                }
+            } else {
+                for (item, saved_origin) in vault
+                    .mobile_browser_matches_iter(origin, hostname_only, otp_only)
+                    .take(limit + 1)
+                {
+                    items.push(LoginChip {
+                        id: item.entry.id,
+                        name: item.entry.name.clone(),
+                        username: item.entry.username.clone(),
+                        origin: Some(saved_origin),
+                    });
+                }
             }
         } else {
             for id in self.login_ids(origin) {
@@ -1803,9 +1849,8 @@ impl MobileState {
         let vault = self.vault()?;
         let entries: Vec<(usize, Option<String>)> = if hostname_only {
             vault
-                .mobile_browser_choices(origin, true, false)
-                .into_iter()
-                .map(|(item, origin)| (item.id, Some(origin)))
+                .mobile_browser_matches_iter(origin, true, false)
+                .map(|(item, origin)| (item.entry.id, Some(origin)))
                 .collect()
         } else {
             self.login_ids(origin)
@@ -2323,6 +2368,10 @@ mod sync_tests;
 #[cfg(test)]
 #[path = "mobile_latency_tests.rs"]
 mod latency_tests;
+
+#[cfg(test)]
+#[path = "mobile_storage_tests.rs"]
+mod storage_tests;
 
 #[cfg(test)]
 mod tests {
