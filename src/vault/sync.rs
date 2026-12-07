@@ -14,14 +14,14 @@ pub(crate) struct PreparedCloud {
 }
 
 impl Vault {
+    /// The encrypted portable snapshot that cloud sync compares, uploads, and
+    /// replaces. A single-file vault is its own snapshot; transaction storage
+    /// materializes one for the committed state (docs/storage-log.md), so its
+    /// cloud binding and wire format are unchanged.
     pub(crate) fn sync_path(&self) -> Result<std::path::PathBuf, String> {
-        match &self.store {
-            VaultStore::File {
-                directory,
-                filename,
-            } => Ok(directory.join(filename)),
-            _ => Err("Only saved vaults can synchronize".into()),
-        }
+        self.store
+            .snapshot_path(&self.data)
+            .map_err(|error| error.to_string())
     }
     pub(crate) fn apply_cloud(
         &mut self,
@@ -73,14 +73,8 @@ impl Vault {
         key: VaultCredentials,
         bytes: &[u8],
     ) -> Result<(), VaultError> {
-        let VaultStore::File {
-            directory,
-            filename,
-        } = &self.store
-        else {
-            return Err(VaultError::Persistence("Vault has no file".into()));
-        };
-        let result = persistence::persist_ciphertext(directory, filename, bytes);
+        let mut candidate = key;
+        let result = self.store.replace(&self.data, &data, bytes, &mut candidate);
         if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
             // A snapshot replacement invalidates every prior Duo review, even
             // when the prepared merge retained an otherwise unchanged item.
@@ -91,7 +85,7 @@ impl Vault {
             }
             self.data = data;
             self.metadata.duo_session.zeroize();
-            *credentials = key;
+            *credentials = candidate;
         }
         result
     }
@@ -478,5 +472,71 @@ mod engine_tests {
             binding(&path).unwrap().unwrap().version,
             Some(format!("{:032x}", 2))
         );
+    }
+
+    /// The unchanged engine syncs a migrated vault through its materialized
+    /// snapshot: upload, download/apply, then a local edit uploads again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn migrated_vault_syncs_through_the_unchanged_engine() {
+        let vault = Vault::from_entries(
+            vec![VaultEntry {
+                id: 1,
+                name: "Original".into(),
+                ..Default::default()
+            }],
+            None,
+        );
+        let (directory, mut vault, credentials) =
+            crate::vault::test::persist_fixture(vault, "engine.enc");
+        vault.migrate_storage(&credentials).unwrap();
+        let remote = Arc::new(Mutex::new(Remote::default()));
+        let host = Host {
+            url: serve(remote.clone()),
+            vault: Mutex::new((vault, credentials.clone())),
+        };
+        engine::sync(&host, None, Bind::Enable).await.unwrap();
+        assert_eq!(requests(&remote), ["PUT if-none-match *"]);
+        assert!(directory.path().join("engine.sync.json").is_file());
+        assert_eq!(
+            engine::sync(&host, None, Bind::Existing).await.unwrap(),
+            "Vault is up to date"
+        );
+        requests(&remote);
+
+        let mut newer = host.vault.lock().unwrap().0.data.clone();
+        newer.revision += 1;
+        newer.items.get_mut(&ItemId(1)).unwrap().entry.name = "Cloud edit".into();
+        publish(&remote, encrypt(&newer, &credentials));
+        engine::sync(&host, None, Bind::Existing).await.unwrap();
+        assert_eq!(host.vault.lock().unwrap().0.data, newer);
+        let (_, reopened) = persistence::lookup_vault_with(
+            directory.path(),
+            &mut credentials.clone(),
+            Some("engine.enc"),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(reopened.uses_transaction_storage());
+        assert_eq!(reopened.data, newer);
+        assert_eq!(
+            engine::sync(&host, None, Bind::Existing).await.unwrap(),
+            "Vault is up to date",
+            "the applied cloud bytes are the cached snapshot"
+        );
+        requests(&remote);
+
+        {
+            let mut guard = host.vault.lock().unwrap();
+            let (vault, credentials) = &mut *guard;
+            assert!(vault.delete_entry(Target::Id(1), credentials).unwrap());
+        }
+        engine::sync(&host, None, Bind::Existing).await.unwrap();
+        assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
+        let uploaded = remote.lock().unwrap().bytes.clone();
+        let mut key = credentials.clone();
+        let data =
+            persistence::decode_document(&decrypt_file(&mut key, &uploaded).unwrap()).unwrap();
+        assert_eq!(data, host.vault.lock().unwrap().0.data);
     }
 }

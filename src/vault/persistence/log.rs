@@ -1,0 +1,1295 @@
+//! Transaction storage for migrated vaults; see docs/storage-log.md.
+//!
+//! The original `<name>.enc` becomes a small authenticated manifest (encrypted
+//! file version 2) naming a checkpoint and the committed prefix of an
+//! append-only transaction log in `<name>.enc.storage/`, and carrying the
+//! newest frames itself until they spill to the log. Every checkpoint and
+//! log frame is an independent AEAD object bound to the vault identity, key
+//! epoch, generation, absolute sequence, and the previous frame's digest. Only
+//! the atomic replacement of the manifest commits; bytes past the committed
+//! position are ignored and truncated before the next append.
+use super::*;
+use crate::encryption::{
+    decrypt_storage_manifest, encrypt_storage_manifest, ensure_session, is_storage_manifest,
+    open_storage, open_storage_in_place, same_session, seal_storage, storage_key,
+};
+use std::{
+    fs::OpenOptions,
+    io::{Seek, SeekFrom},
+    path::PathBuf,
+    sync::Mutex,
+};
+
+/// Layout format; bumped for any incompatible change to files or framing.
+const FORMAT: u16 = 1;
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+/// Frames ride inside the manifest until they exceed this, so a typical
+/// commit costs one fsync; larger tails spill to the log file in one append.
+const MAX_TAIL_BYTES: usize = 16 * 1024;
+/// Compaction bounds the replay work at unlock: at most this many frames, and
+/// a log no larger than a quarter of the checkpoint (or this floor).
+const COMPACT_RECORDS: u64 = 256;
+const MIN_COMPACT_BYTES: u64 = 256 * 1024;
+/// Nonce and tag of a sealed storage object.
+const SEAL_OVERHEAD: u64 = 40;
+const CHECKPOINT_KEY: &str = "password-manager 2026-12 storage checkpoint v1";
+const TRANSACTION_KEY: &str = "password-manager 2026-12 storage transaction v1";
+const SNAPSHOT_KEY: &str = "password-manager 2026-12 storage snapshot cache v1";
+const KIND_CHECKPOINT: u8 = 1;
+const KIND_TRANSACTION: u8 = 2;
+const KIND_SNAPSHOT: u8 = 3;
+const CHANGED: &str = "vault storage changed outside this session (another writer, or a \
+                       restored older copy); reopen the vault before saving";
+
+/// The authenticated commit point. Everything else on disk is trusted only
+/// through the identities and digests named here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    format: u16,
+    /// Document schema of every record.
+    schema: u16,
+    vault_id: [u8; 16],
+    /// Random per key: a rekey starts a new epoch and rewrites everything.
+    epoch: [u8; 16],
+    /// Random per checkpoint: names the checkpoint and log files.
+    generation: [u8; 16],
+    checkpoint_bytes: u64,
+    checkpoint_digest: [u8; 32],
+    base_sequence: u64,
+    base_revision: u64,
+    /// Committed log state: last sequence, byte length, and chain digest.
+    sequence: u64,
+    position: u64,
+    digest: [u8; 32],
+    revision: u64,
+    next_item_id: u64,
+    /// Size accounting of the equivalent portable snapshot, so the portable
+    /// size limit is enforced without serializing the whole vault.
+    item_count: u64,
+    item_bytes: u64,
+    /// Committed frames after `position`, carried in the manifest itself
+    /// (same `len ‖ sealed` encoding and chain as the log file).
+    #[serde(with = "tail_bytes")]
+    tail: Vec<u8>,
+}
+
+/// Raw MessagePack bytes for the frame tail (an integer array would double it).
+mod tail_bytes {
+    use serde::{Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(value)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+        impl de::Visitor<'_> for Bytes {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("frame bytes")
+            }
+            fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(value.to_vec())
+            }
+            fn visit_byte_buf<E: de::Error>(self, value: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(value)
+            }
+        }
+        deserializer.deserialize_byte_buf(Bytes)
+    }
+}
+
+/// The identity of one committed state. Equal identities imply equal content,
+/// because the digest chains every committed frame back to the checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Commit {
+    epoch: [u8; 16],
+    generation: [u8; 16],
+    sequence: u64,
+    digest: [u8; 32],
+}
+
+impl Manifest {
+    fn commit(&self) -> Commit {
+        Commit {
+            epoch: self.epoch,
+            generation: self.generation,
+            sequence: self.sequence,
+            digest: self.digest,
+        }
+    }
+    fn validate(&self) -> Result<(), VaultError> {
+        let frames = self.sequence.checked_sub(self.base_sequence);
+        let valid = self.format == FORMAT
+            && self.schema == DOCUMENT_VERSION
+            && self.vault_id != [0; 16]
+            && self.epoch != [0; 16]
+            && self.generation != [0; 16]
+            && self.checkpoint_bytes <= MAX_VAULT_BYTES
+            // Every frame advances the vault revision by exactly one.
+            && frames.is_some_and(|frames| {
+                frames <= COMPACT_RECORDS
+                    && self.revision.checked_sub(self.base_revision) == Some(frames)
+            })
+            && self.revision <= MAX_ITEM_ID
+            && self.position <= MAX_VAULT_BYTES.saturating_mul(2)
+            && self.tail.len() <= MAX_TAIL_BYTES
+            && (1..=MAX_ITEM_ID + 1).contains(&self.next_item_id)
+            && self.item_count < self.next_item_id
+            && self.portable_len() <= MAX_VAULT_BYTES;
+        if valid {
+            Ok(())
+        } else {
+            Err(invalid(
+                "unsupported or invalid transaction storage manifest",
+            ))
+        }
+    }
+    /// Exact length of the portable schema-3 document for this state.
+    fn portable_len(&self) -> u64 {
+        portable_len(
+            self.vault_id,
+            self.next_item_id,
+            self.revision,
+            self.item_count,
+            self.item_bytes,
+        )
+    }
+}
+
+/// Canonical fixed-width associated data for every storage object.
+fn aad(manifest: &Manifest, kind: u8, sequence: u64, previous: &[u8; 32]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(101);
+    aad.extend_from_slice(b"PMSTORE\0");
+    aad.extend_from_slice(&FORMAT.to_be_bytes());
+    aad.extend_from_slice(&DOCUMENT_VERSION.to_be_bytes());
+    aad.push(kind);
+    aad.extend_from_slice(&manifest.vault_id);
+    aad.extend_from_slice(&manifest.epoch);
+    aad.extend_from_slice(&manifest.generation);
+    aad.extend_from_slice(&sequence.to_be_bytes());
+    aad.extend_from_slice(previous);
+    aad
+}
+
+#[derive(Serialize)]
+struct RecordRef<'a> {
+    document: VaultDocumentRef<'a>,
+    removed: &'a [ItemId],
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    document: VaultDocument,
+    removed: Vec<ItemId>,
+}
+
+fn encode_record(
+    vault_id: [u8; 16],
+    next_item_id: u64,
+    revision: u64,
+    items: DocumentItems<'_>,
+    removed: &[ItemId],
+) -> Result<SecretBuffer, VaultError> {
+    let record = RecordRef {
+        document: VaultDocumentRef {
+            schema_version: DOCUMENT_VERSION,
+            vault_id,
+            next_item_id,
+            revision,
+            items,
+        },
+        removed,
+    };
+    let mut bytes = SecretBuffer::default();
+    rmp_serde::encode::write_named(&mut bytes, &record)
+        .map_err(|e| VaultError::Persistence(format!("could not encode storage record: {e}")))?;
+    Ok(bytes)
+}
+
+fn decode_record(plain: &[u8], vault_id: [u8; 16]) -> Result<(VaultData, Vec<ItemId>), VaultError> {
+    let record: Record = rmp_serde::from_slice(plain)
+        .map_err(|e| invalid(format!("authenticated storage record is invalid: {e}")))?;
+    let data = document_data(record.document)?;
+    if data.vault_id != vault_id {
+        return Err(invalid("storage record belongs to another vault"));
+    }
+    Ok((data, record.removed))
+}
+
+/// Counts serialized bytes without storing them.
+struct Count(u64);
+impl Write for Count {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+/// Serialized length of one item in the portable document.
+fn item_len(id: ItemId, item: &Item) -> Result<u64, VaultError> {
+    let mut count = Count(0);
+    rmp_serde::encode::write_named(&mut count, &ItemDocumentRef::from((id, item)))
+        .map_err(|e| VaultError::Persistence(format!("could not size vault item: {e}")))?;
+    Ok(count.0)
+}
+fn array_header(len: u64) -> u64 {
+    match len {
+        0..16 => 1,
+        16..=0xffff => 3,
+        _ => 5,
+    }
+}
+/// The portable document is a fixed named header, then the item array.
+fn portable_len(
+    vault_id: [u8; 16],
+    next_item_id: u64,
+    revision: u64,
+    count: u64,
+    bytes: u64,
+) -> u64 {
+    #[derive(Serialize)]
+    struct Header {
+        schema_version: u16,
+        vault_id: [u8; 16],
+        next_item_id: u64,
+        revision: u64,
+        items: [u8; 0],
+    }
+    let mut header = Count(0);
+    rmp_serde::encode::write_named(
+        &mut header,
+        &Header {
+            schema_version: DOCUMENT_VERSION,
+            vault_id,
+            next_item_id,
+            revision,
+            items: [],
+        },
+    )
+    .expect("fixed header serializes");
+    (header.0 - 1)
+        .saturating_add(array_header(count))
+        .saturating_add(bytes)
+}
+fn sizes<'a>(
+    mut items: impl Iterator<Item = (ItemId, &'a Item)>,
+) -> Result<(u64, u64), VaultError> {
+    items.try_fold((0u64, 0u64), |(count, bytes), (id, item)| {
+        Ok((count + 1, bytes + item_len(id, item)?))
+    })
+}
+
+fn invalid(message: impl Into<String>) -> VaultError {
+    VaultError::Validation(message.into())
+}
+fn io(context: &str) -> impl Fn(std::io::Error) -> VaultError + '_ {
+    move |error| VaultError::Persistence(format!("transaction storage: {context}: {error}"))
+}
+/// A checkpoint's identity: its length, nonce and tag. Hashing the whole
+/// (possibly large) object adds nothing: the AEAD tag, checked before use,
+/// authenticates every byte under a session-only key, and the writer never
+/// reuses a nonce, so no other authentic checkpoint shares this identity.
+fn checkpoint_identity(sealed: &[u8]) -> [u8; 32] {
+    let len = (sealed.len() as u64).to_be_bytes();
+    let (nonce, tail) = (
+        &sealed[..sealed.len().min(24)],
+        &sealed[sealed.len().saturating_sub(16)..],
+    );
+    digest(&[b"PMSTORE checkpoint identity\0", &len, nonce, tail])
+}
+
+fn digest(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fail the n-th storage write/fsync/rename boundary (counted from zero).
+    static FAULT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LOCK_WAIT: std::cell::Cell<u32> = const { std::cell::Cell::new(200) };
+    static TAIL_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_TAIL_BYTES) };
+}
+/// Tests that exercise the log file itself send every frame there.
+#[cfg(test)]
+fn spill_frames(limit: usize) {
+    TAIL_LIMIT.set(limit);
+}
+/// One injectable physical boundary: a fault behaves like a full disk or I/O error.
+fn step() -> Result<(), VaultError> {
+    #[cfg(test)]
+    {
+        let at = STEPS.get();
+        STEPS.set(at + 1);
+        if FAULT.get() == Some(at) {
+            return Err(VaultError::Persistence(
+                "transaction storage: injected I/O failure (no space left on device)".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+/// Run `operation` with a storage fault at boundary `at`, returning its result
+/// and how many boundaries it reached.
+#[cfg(test)]
+fn with_storage_fault<T>(at: Option<usize>, operation: impl FnOnce() -> T) -> (T, usize) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FAULT.set(None);
+        }
+    }
+    let _reset = Reset;
+    FAULT.set(at);
+    STEPS.set(0);
+    let result = operation();
+    (result, STEPS.get())
+}
+#[cfg(test)]
+fn with_lock_attempts<T>(attempts: u32, operation: impl FnOnce() -> T) -> T {
+    let previous = LOCK_WAIT.replace(attempts);
+    let result = operation();
+    LOCK_WAIT.set(previous);
+    result
+}
+
+/// Paths of one layout. `<name>.snapshot` sits beside the manifest so cloud
+/// bindings (`<name>.sync.json`) keep their location after migration.
+struct Paths {
+    manifest: PathBuf,
+    root: PathBuf,
+    snapshot: PathBuf,
+}
+impl Paths {
+    fn new(directory: &Path, filename: &str) -> Self {
+        let stem = Path::new(filename)
+            .file_stem()
+            .map_or_else(|| filename.to_owned(), |s| s.to_string_lossy().into_owned());
+        Self {
+            manifest: directory.join(filename),
+            root: directory.join(format!("{filename}.storage")),
+            snapshot: directory.join(format!("{stem}.snapshot")),
+        }
+    }
+    fn checkpoint(&self, manifest: &Manifest) -> PathBuf {
+        self.root
+            .join(format!("{}.checkpoint", hex::encode(manifest.generation)))
+    }
+    fn log(&self, manifest: &Manifest) -> PathBuf {
+        self.root
+            .join(format!("{}.log", hex::encode(manifest.generation)))
+    }
+    fn recovery(&self) -> PathBuf {
+        self.root.join("legacy-recovery.enc")
+    }
+    fn snapshot_cache(&self) -> PathBuf {
+        self.root.join("snapshot-cache")
+    }
+    fn check_root(&self) -> Result<(), VaultError> {
+        let metadata = fs::symlink_metadata(&self.root).map_err(io("open storage directory"))?;
+        if metadata.file_type().is_dir() {
+            Ok(())
+        } else {
+            Err(invalid("transaction storage must be a real directory"))
+        }
+    }
+}
+
+/// The layout's writer lock. The lock file is never replaced or removed while
+/// the layout exists, so every process contends on the same file.
+fn lock(paths: &Paths) -> Result<fs::File, VaultError> {
+    let path = paths.root.join("lock");
+    if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_file()) {
+        return Err(invalid("transaction storage lock must be a regular file"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).map_err(io("open storage lock"))?;
+    #[cfg(test)]
+    let attempts = LOCK_WAIT.get();
+    #[cfg(not(test))]
+    let attempts = 200;
+    for attempt in 0..=attempts {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if attempt < attempts => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::WouldBlock) => break,
+            Err(fs::TryLockError::Error(error)) => return Err(io("lock storage")(error)),
+        }
+    }
+    Err(VaultError::Conflict(
+        "another process is saving this vault; try again".into(),
+    ))
+}
+
+/// Install `bytes` privately and atomically: temporary file, fsync, rename.
+fn install(path: &Path, bytes: &[u8], replace: bool) -> Result<(), VaultError> {
+    let parent = path.parent().expect("storage paths have a parent");
+    step()?;
+    let mut file = NamedTempFile::new_in(parent).map_err(io("create temporary file"))?;
+    set_private_perms(file.path()).map_err(io("protect temporary file"))?;
+    step()?;
+    file.write_all(bytes).map_err(io("write"))?;
+    step()?;
+    file.as_file().sync_all().map_err(io("sync"))?;
+    step()?;
+    if replace {
+        file.persist(path).map_err(|e| io("install")(e.error))?;
+    } else {
+        file.persist_noclobber(path)
+            .map_err(|e| io("install")(e.error))?;
+    }
+    Ok(())
+}
+fn sync_directory(path: &Path) -> Result<(), VaultError> {
+    step()?;
+    // `sync_parent` syncs the directory containing its argument.
+    sync_parent(&path.join("entry")).map_err(io("sync directory"))
+}
+
+/// The commit point: replace the manifest atomically, then sync its directory.
+/// Once replaced, every error reports a committed state.
+fn commit_manifest(
+    paths: &Paths,
+    manifest: &Manifest,
+    credentials: &VaultCredentials,
+) -> Result<(), VaultError> {
+    let mut plain = SecretBuffer::default();
+    rmp_serde::encode::write_named(&mut plain, manifest)
+        .map_err(|e| VaultError::Persistence(format!("could not encode manifest: {e}")))?;
+    let bytes = encrypt_storage_manifest(&mut credentials.clone(), &plain)?;
+    let parent = paths.manifest.parent().expect("vault paths have a parent");
+    step()?;
+    let mut file = NamedTempFile::new_in(parent).map_err(io("create manifest"))?;
+    set_private_perms(file.path()).map_err(io("protect manifest"))?;
+    step()?;
+    file.write_all(&bytes).map_err(io("write manifest"))?;
+    step()?;
+    file.as_file().sync_all().map_err(io("sync manifest"))?;
+    step()?;
+    before_vault_replace()?;
+    file.persist(&paths.manifest)
+        .map_err(|e| io("commit manifest")(e.error))?;
+    step()
+        .and_then(|()| sync_vault_parent(&paths.manifest).map_err(io("sync vault directory")))
+        .map_err(|error| {
+            VaultError::Durability(format!(
+                "vault change committed, but durability could not be confirmed: {error}; the new \
+                 state is active; do not blindly retry this operation"
+            ))
+        })
+}
+
+fn read_manifest(
+    paths: &Paths,
+    credentials: &mut VaultCredentials,
+) -> Result<Manifest, VaultError> {
+    let bytes = crate::file::read_bounded_file(&paths.manifest, MAX_MANIFEST_BYTES)
+        .map_err(io("read manifest"))?;
+    parse_manifest(&bytes, credentials)
+}
+fn parse_manifest(
+    bytes: &[u8],
+    credentials: &mut VaultCredentials,
+) -> Result<Manifest, VaultError> {
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES || !is_storage_manifest(bytes) {
+        return Err(VaultError::Conflict(CHANGED.into()));
+    }
+    let plain = decrypt_storage_manifest(credentials, bytes).ok_or(VaultError::WrongKey)?;
+    let manifest: Manifest = rmp_serde::from_slice(&plain)
+        .map_err(|e| invalid(format!("authenticated storage manifest is invalid: {e}")))?;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+/// Rebuild the committed state: the checkpoint, then every committed frame.
+fn load(
+    paths: &Paths,
+    manifest: &Manifest,
+    credentials: &VaultCredentials,
+) -> Result<VaultData, VaultError> {
+    let mut checkpoint =
+        crate::file::read_bounded_file(&paths.checkpoint(manifest), MAX_VAULT_BYTES)
+            .map_err(io("read checkpoint"))?;
+    if checkpoint.len() as u64 != manifest.checkpoint_bytes
+        || checkpoint_identity(&checkpoint) != manifest.checkpoint_digest
+    {
+        return Err(invalid(
+            "transaction storage checkpoint is missing or modified",
+        ));
+    }
+    let key = storage_key(
+        credentials,
+        CHECKPOINT_KEY,
+        &manifest.vault_id,
+        &manifest.epoch,
+    )?;
+    let aad_bytes = aad(manifest, KIND_CHECKPOINT, manifest.base_sequence, &[0; 32]);
+    // Decrypted in place: `checkpoint` is wiped when dropped.
+    let plain = open_storage_in_place(&key, &aad_bytes, &mut checkpoint)
+        .ok_or_else(|| invalid("transaction storage checkpoint failed authentication"))?;
+    let (mut data, removed) = decode_record(plain, manifest.vault_id)?;
+    drop(checkpoint);
+    if !removed.is_empty() || data.revision != manifest.base_revision {
+        return Err(invalid(
+            "transaction storage checkpoint does not match its manifest",
+        ));
+    }
+    // Only the committed prefix is read; later bytes are uncommitted. An
+    // empty committed log (every frame is in the manifest) is not opened.
+    let mut committed = Vec::new();
+    if manifest.position > 0 {
+        let mut file = fs::File::open(paths.log(manifest)).map_err(io("open log"))?;
+        let metadata = file.metadata().map_err(io("inspect log"))?;
+        if !metadata.is_file() {
+            return Err(invalid("transaction log must be a regular file"));
+        }
+        if metadata.len() < manifest.position {
+            return Err(invalid("committed transaction log is truncated"));
+        }
+        committed
+            .try_reserve_exact(manifest.position as usize)
+            .map_err(|_| invalid("transaction log is too large"))?;
+        (&mut file)
+            .take(manifest.position)
+            .read_to_end(&mut committed)
+            .map_err(io("read log"))?;
+        if committed.len() as u64 != manifest.position {
+            return Err(invalid("committed transaction log is truncated"));
+        }
+    }
+    let key = storage_key(
+        credentials,
+        TRANSACTION_KEY,
+        &manifest.vault_id,
+        &manifest.epoch,
+    )?;
+    let mut previous = manifest.checkpoint_digest;
+    let mut sequence = manifest.base_sequence;
+    for mut rest in [&committed[..], &manifest.tail[..]] {
+        while !rest.is_empty() {
+            let (length, tail) = rest
+                .split_first_chunk::<8>()
+                .ok_or_else(|| invalid("committed transaction frame is torn"))?;
+            let len = u64::from_be_bytes(*length);
+            if len < SEAL_OVERHEAD || len > tail.len() as u64 {
+                return Err(invalid("committed transaction frame has an invalid length"));
+            }
+            let (frame, tail) = tail.split_at(len as usize);
+            sequence += 1;
+            let plain = open_storage(
+                &key,
+                &aad(manifest, KIND_TRANSACTION, sequence, &previous),
+                frame,
+            )
+            .ok_or_else(|| {
+                invalid(
+                    "transaction frame failed authentication (modified, reordered, or replayed)",
+                )
+            })?;
+            let (mut delta, removed) = decode_record(&plain, manifest.vault_id)?;
+            drop(plain);
+            if Some(delta.revision) != next_revision(data.revision)
+                || delta.next_item_id < data.next_item_id
+            {
+                return Err(invalid(
+                    "transaction frame does not follow the previous revision",
+                ));
+            }
+            let mut seen = HashSet::new();
+            for id in &removed {
+                if !seen.insert(*id)
+                    || delta.items.contains_key(id)
+                    || data.items.remove(id).is_none()
+                {
+                    return Err(invalid("transaction frame has an invalid deletion"));
+                }
+            }
+            if delta.items.iter().any(|(id, item)| {
+                data.items
+                    .get(id)
+                    .is_some_and(|old| item.revision < old.revision)
+            }) {
+                return Err(invalid("transaction frame regresses an item revision"));
+            }
+            data.items.append(&mut delta.items);
+            data.revision = delta.revision;
+            data.next_item_id = delta.next_item_id;
+            previous = digest(&[&length[..], frame]);
+            rest = tail;
+        }
+    }
+    let highest = data.items.keys().next_back().map_or(0, |id| id.0);
+    if sequence != manifest.sequence
+        || previous != manifest.digest
+        || data.revision != manifest.revision
+        || data.next_item_id != manifest.next_item_id
+        || highest >= data.next_item_id
+        || data.items.len() as u64 != manifest.item_count
+        || data
+            .items
+            .values()
+            .map(Item::attachment_bytes)
+            .sum::<usize>()
+            > attachments::MAX_VAULT_ATTACHMENT_BYTES
+    {
+        return Err(invalid("transaction log does not match its commit point"));
+    }
+    Ok(data)
+}
+
+/// Cached session state: the credentials this unlocked vault already holds
+/// and the commit it last observed. Wiped with the vault; never persisted.
+struct State {
+    credentials: VaultCredentials,
+    commit: Commit,
+}
+
+/// A vault saved in transaction storage. Owned by its `Vault`, so cached
+/// credentials share the unlocked session's lifetime (lock, rekey, panic).
+pub struct LogStore {
+    directory: PathBuf,
+    filename: String,
+    state: Mutex<State>,
+}
+impl Clone for LogStore {
+    fn clone(&self) -> Self {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self {
+            directory: self.directory.clone(),
+            filename: self.filename.clone(),
+            state: Mutex::new(State {
+                credentials: state.credentials.clone(),
+                commit: state.commit,
+            }),
+        }
+    }
+}
+impl PartialEq for LogStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.directory == other.directory && self.filename == other.filename
+    }
+}
+impl std::fmt::Debug for LogStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogStore")
+            .field("filename", &self.filename)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a commit writes.
+#[derive(Clone, Copy)]
+pub(super) enum Change<'a> {
+    /// A transaction: staged complete items replace `selected` ones.
+    Overlay(&'a VaultData, &'a HashSet<ItemId>),
+    /// A complete replacement (cloud apply, full save). With bytes, they are
+    /// the portable snapshot of exactly this state and become the sync cache.
+    Replace(&'a VaultData, Option<&'a [u8]>),
+    /// Rewrite the current state as a fresh checkpoint.
+    Compact,
+}
+
+impl LogStore {
+    fn new(
+        directory: &Path,
+        filename: &str,
+        credentials: VaultCredentials,
+        commit: Commit,
+    ) -> Self {
+        Self {
+            directory: directory.to_owned(),
+            filename: filename.to_owned(),
+            state: Mutex::new(State {
+                credentials,
+                commit,
+            }),
+        }
+    }
+    fn paths(&self) -> Paths {
+        Paths::new(&self.directory, &self.filename)
+    }
+    fn state(&self) -> Result<std::sync::MutexGuard<'_, State>, VaultError> {
+        self.state.lock().map_err(|_| VaultError::Locked)
+    }
+    pub(super) fn path(&self) -> PathBuf {
+        self.directory.join(&self.filename)
+    }
+    pub(super) fn wipe(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.credentials = VaultCredentials::Locked;
+        }
+    }
+
+    /// Authenticate the manifest under the lock and require that it is still
+    /// the commit this session last observed.
+    fn current(
+        &self,
+        paths: &Paths,
+        state: &State,
+        live: &VaultData,
+    ) -> Result<Manifest, VaultError> {
+        let mut key = state.credentials.clone();
+        let manifest = match read_manifest(paths, &mut key) {
+            Err(VaultError::WrongKey) => return Err(VaultError::Conflict(CHANGED.into())),
+            other => other?,
+        };
+        if manifest.commit() != state.commit
+            || manifest.revision != live.revision
+            || manifest.vault_id != live.vault_id
+        {
+            return Err(VaultError::Conflict(CHANGED.into()));
+        }
+        Ok(manifest)
+    }
+
+    /// Durably commit `change`. Credentials (a rekey supplies new ones) are
+    /// adopted only once the manifest replacement is visible.
+    pub(super) fn commit(
+        &self,
+        live: &VaultData,
+        change: Change<'_>,
+        credentials: &mut VaultCredentials,
+        max_bytes: u64,
+    ) -> Result<(), VaultError> {
+        run_blocking_io(|| self.commit_locked(live, change, credentials, max_bytes))
+    }
+    fn commit_locked(
+        &self,
+        live: &VaultData,
+        change: Change<'_>,
+        credentials: &mut VaultCredentials,
+        max_bytes: u64,
+    ) -> Result<(), VaultError> {
+        let paths = self.paths();
+        paths.check_root()?;
+        let _lock = lock(&paths)?;
+        let mut state = self.state()?;
+        let old = self.current(&paths, &state, live)?;
+        let mut candidate = credentials.clone();
+        ensure_session(&mut candidate)?;
+        let same_key = same_session(&candidate, &state.credentials);
+
+        let mut next = old.clone();
+        let mut removed = Vec::new();
+        let full = match change {
+            Change::Overlay(staged, selected) => {
+                if Some(staged.revision) != next_revision(old.revision) {
+                    return Err(invalid(
+                        "a transaction must advance the vault revision once",
+                    ));
+                }
+                // Effective set: live minus selected, plus staged (staged wins).
+                let replaced: Vec<_> = selected
+                    .iter()
+                    .chain(staged.items.keys())
+                    .filter(|id| live.items.contains_key(id))
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let (old_count, old_bytes) =
+                    sizes(replaced.iter().map(|id| (*id, &live.items[id])))?;
+                let (new_count, new_bytes) = sizes(staged.items.iter().map(|(id, i)| (*id, i)))?;
+                let adjust = |total: u64, old: u64, new: u64| {
+                    total
+                        .checked_sub(old)
+                        .and_then(|rest| rest.checked_add(new))
+                        .ok_or_else(|| invalid("transaction storage size accounting is invalid"))
+                };
+                next.item_count = adjust(old.item_count, old_count, new_count)?;
+                next.item_bytes = adjust(old.item_bytes, old_bytes, new_bytes)?;
+                removed = replaced
+                    .into_iter()
+                    .filter(|id| !staged.items.contains_key(id))
+                    .collect();
+                next.revision = staged.revision;
+                next.next_item_id = staged.next_item_id;
+                false
+            }
+            Change::Replace(data, _) => {
+                if data.vault_id != old.vault_id || data.revision < old.revision {
+                    return Err(invalid(
+                        "a replacement cannot move the vault revision backward",
+                    ));
+                }
+                (next.item_count, next.item_bytes) =
+                    sizes(data.items.iter().map(|(id, i)| (*id, i)))?;
+                next.revision = data.revision;
+                next.next_item_id = data.next_item_id;
+                true
+            }
+            Change::Compact => true,
+        };
+        validate_encrypted_size(next.portable_len() as usize, 0, max_bytes, "vault")?;
+        let compact = full
+            || !same_key
+            || old.sequence - old.base_sequence >= COMPACT_RECORDS
+            || old.position + old.tail.len() as u64
+                >= MIN_COMPACT_BYTES.max(old.checkpoint_bytes / 4);
+        let snapshot = match change {
+            Change::Replace(_, snapshot) => snapshot,
+            _ => None,
+        };
+        // A sync that read the previous snapshot must see a change before
+        // this commit becomes visible (cloud `unchanged_since`).
+        invalidate_snapshot(&paths)?;
+        if compact {
+            next.generation = rand::random();
+            if !same_key {
+                next.epoch = rand::random();
+            }
+            next.base_sequence = old.sequence;
+            next.base_revision = next.revision;
+            next.position = 0;
+            next.tail.clear();
+            let items = match change {
+                Change::Overlay(staged, selected) => DocumentItems {
+                    live,
+                    overlay: Some((staged, selected)),
+                },
+                Change::Replace(data, _) => DocumentItems {
+                    live: data,
+                    overlay: None,
+                },
+                Change::Compact => DocumentItems {
+                    live,
+                    overlay: None,
+                },
+            };
+            write_checkpoint(&paths, &mut next, items, &candidate)?;
+        } else {
+            let Change::Overlay(staged, _) = change else {
+                unreachable!("only transactions append");
+            };
+            let plain = encode_record(
+                staged.vault_id,
+                staged.next_item_id,
+                staged.revision,
+                DocumentItems {
+                    live: staged,
+                    overlay: None,
+                },
+                &removed,
+            )?;
+            next.sequence = old.sequence + 1;
+            let key = storage_key(&candidate, TRANSACTION_KEY, &old.vault_id, &old.epoch)?;
+            let mut frame = vec![0; 8];
+            frame.extend(seal_storage(
+                &key,
+                &aad(&old, KIND_TRANSACTION, next.sequence, &old.digest),
+                &plain,
+            )?);
+            drop(plain);
+            let sealed_len = frame.len() as u64 - 8;
+            frame[..8].copy_from_slice(&sealed_len.to_be_bytes());
+            next.digest = digest(&[&frame[..]]);
+            #[cfg(test)]
+            let limit = TAIL_LIMIT.get();
+            #[cfg(not(test))]
+            let limit = MAX_TAIL_BYTES;
+            next.tail.extend_from_slice(&frame);
+            if next.tail.len() > limit {
+                // Spill the whole tail with one append; the manifest then
+                // names the log length and carries no frames.
+                append(&paths.log(&old), old.position, &next.tail)?;
+                next.position = old.position + next.tail.len() as u64;
+                next.tail.clear();
+            }
+        }
+        if let Some(bytes) = snapshot {
+            install_snapshot_cache(&paths, &next, &candidate, bytes)?;
+        }
+        let result = commit_manifest(&paths, &next, &candidate);
+        if result.as_ref().map_or_else(VaultError::committed, |_| true) {
+            state.credentials = candidate.clone();
+            state.commit = next.commit();
+            *credentials = candidate;
+        }
+        if result.is_ok() && next.generation != old.generation {
+            collect(&paths, &next);
+        }
+        result
+    }
+
+    /// The portable schema-3 snapshot of the committed state for cloud sync,
+    /// regenerated only when the committed state changed since it was written.
+    pub(super) fn snapshot_path(&self, data: &VaultData) -> Result<PathBuf, VaultError> {
+        run_blocking_io(|| {
+            let paths = self.paths();
+            paths.check_root()?;
+            let _lock = lock(&paths)?;
+            let state = self.state()?;
+            if !state.credentials.cached() {
+                return Err(VaultError::Locked);
+            }
+            let manifest = self.current(&paths, &state, data)?;
+            if cached_snapshot(&paths, &manifest, &state.credentials)? {
+                return Ok(paths.snapshot);
+            }
+            let mut plain = encode_document(data, None)?;
+            validate_encrypted_size(plain.len(), 0, MAX_VAULT_BYTES, "cloud snapshot")?;
+            let bytes = try_encrypt_file_in_place(
+                &mut state.credentials.clone(),
+                std::mem::take(&mut *plain),
+            )?;
+            install_snapshot_cache(&paths, &manifest, &state.credentials, &bytes)?;
+            Ok(paths.snapshot)
+        })
+    }
+
+    /// Bytes on disk, to size a writability probe.
+    pub(super) fn footprint(&self) -> u64 {
+        let paths = self.paths();
+        fs::read_dir(&paths.root).map_or(0, |entries| {
+            entries
+                .flatten()
+                .filter_map(|e| e.metadata().ok())
+                .filter(fs::Metadata::is_file)
+                .map(|m| m.len())
+                .sum()
+        })
+    }
+
+    /// Remove the pre-migration recovery copy. Returns whether one existed.
+    pub(super) fn discard_recovery(&self) -> Result<bool, VaultError> {
+        let paths = self.paths();
+        let _lock = lock(&paths)?;
+        match fs::remove_file(paths.recovery()) {
+            Ok(()) => {
+                sync_directory(&paths.root)?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io("remove recovery copy")(e)),
+        }
+    }
+}
+
+fn write_checkpoint(
+    paths: &Paths,
+    manifest: &mut Manifest,
+    items: DocumentItems<'_>,
+    credentials: &VaultCredentials,
+) -> Result<(), VaultError> {
+    let plain = encode_record(
+        manifest.vault_id,
+        manifest.next_item_id,
+        manifest.revision,
+        items,
+        &[],
+    )?;
+    let key = storage_key(
+        credentials,
+        CHECKPOINT_KEY,
+        &manifest.vault_id,
+        &manifest.epoch,
+    )?;
+    let sealed = seal_storage(
+        &key,
+        &aad(manifest, KIND_CHECKPOINT, manifest.base_sequence, &[0; 32]),
+        &plain,
+    )?;
+    drop(plain);
+    manifest.checkpoint_bytes = sealed.len() as u64;
+    manifest.checkpoint_digest = checkpoint_identity(&sealed);
+    manifest.digest = manifest.checkpoint_digest;
+    install(&paths.checkpoint(manifest), &sealed, false)?;
+    install(&paths.log(manifest), &[], false)?;
+    sync_directory(&paths.root)
+}
+
+/// Discard any uncommitted tail, append one frame, and fsync the log.
+fn append(path: &Path, position: u64, frame: &[u8]) -> Result<(), VaultError> {
+    if !fs::symlink_metadata(path)
+        .map_err(io("inspect log"))?
+        .file_type()
+        .is_file()
+    {
+        return Err(invalid("transaction log must be a regular file"));
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(io("open log"))?;
+    if file.metadata().map_err(io("inspect log"))?.len() < position {
+        return Err(invalid("committed transaction log is truncated"));
+    }
+    step()?;
+    file.set_len(position)
+        .map_err(io("truncate uncommitted log tail"))?;
+    file.seek(SeekFrom::Start(position))
+        .map_err(io("seek log"))?;
+    step()?;
+    file.write_all(frame).map_err(io("append log"))?;
+    step()?;
+    file.sync_all().map_err(io("sync log"))
+}
+
+/// Make the cached snapshot differ from every earlier one (empty) unless it
+/// already is. It is a cache; correctness never depends on its contents.
+fn invalidate_snapshot(paths: &Paths) -> Result<(), VaultError> {
+    match fs::symlink_metadata(&paths.snapshot) {
+        Ok(m) if !m.file_type().is_file() => Err(invalid("vault snapshot must be a regular file")),
+        Ok(m) if m.len() == 0 => Ok(()),
+        Ok(_) => {
+            step()?;
+            OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&paths.snapshot)
+                .map(drop)
+                .map_err(io("invalidate snapshot"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io("inspect snapshot")(e)),
+    }
+}
+
+/// Install `bytes` as the snapshot of the commit `manifest` names. The cache
+/// record is AEAD-bound to that commit, so it validates for no other state.
+fn install_snapshot_cache(
+    paths: &Paths,
+    manifest: &Manifest,
+    credentials: &VaultCredentials,
+    bytes: &[u8],
+) -> Result<(), VaultError> {
+    install(&paths.snapshot, bytes, true)?;
+    let key = storage_key(
+        credentials,
+        SNAPSHOT_KEY,
+        &manifest.vault_id,
+        &manifest.epoch,
+    )?;
+    let record = seal_storage(
+        &key,
+        &aad(manifest, KIND_SNAPSHOT, manifest.sequence, &manifest.digest),
+        &digest(&[bytes]),
+    )?;
+    install(&paths.snapshot_cache(), &record, true)
+}
+fn cached_snapshot(
+    paths: &Paths,
+    manifest: &Manifest,
+    credentials: &VaultCredentials,
+) -> Result<bool, VaultError> {
+    let Ok(record) = crate::file::read_bounded_file(&paths.snapshot_cache(), 1024) else {
+        return Ok(false);
+    };
+    let key = storage_key(
+        credentials,
+        SNAPSHOT_KEY,
+        &manifest.vault_id,
+        &manifest.epoch,
+    )?;
+    let Some(expected) = open_storage(
+        &key,
+        &aad(manifest, KIND_SNAPSHOT, manifest.sequence, &manifest.digest),
+        &record,
+    ) else {
+        return Ok(false);
+    };
+    Ok(
+        crate::file::read_bounded_file(&paths.snapshot, MAX_VAULT_BYTES)
+            .is_ok_and(|bytes| digest(&[&bytes[..]])[..] == expected[..]),
+    )
+}
+
+/// Best-effort removal of superseded generations and interrupted temporary
+/// files, after the new manifest is durable. Interruption only retains
+/// encrypted files; the next compaction retries.
+fn collect(paths: &Paths, manifest: &Manifest) {
+    let keep = [paths.checkpoint(manifest), paths.log(manifest)];
+    let Ok(entries) = fs::read_dir(&paths.root) else {
+        return;
+    };
+    let mut removed = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let stale =
+            name.ends_with(".checkpoint") || name.ends_with(".log") || name.starts_with(".tmp");
+        if stale && !keep.contains(&path) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            removed |= step().is_ok() && fs::remove_file(&path).is_ok();
+        }
+    }
+    if removed {
+        let _ = sync_directory(&paths.root);
+    }
+}
+
+/// Open a migrated vault. `credentials` become cached session credentials.
+/// Open from the manifest bytes the caller already read. No lock and no
+/// write: the manifest is replaced atomically, checkpoints are immutable and
+/// the committed log prefix is append-only. If a concurrent compaction removed
+/// this generation meanwhile, retry once under the writer lock.
+pub(super) fn open(
+    directory: &Path,
+    filename: &str,
+    manifest_bytes: &[u8],
+    credentials: &mut VaultCredentials,
+) -> Result<(VaultData, LogStore), VaultError> {
+    run_blocking_io(|| {
+        let paths = Paths::new(directory, filename);
+        paths.check_root()?;
+        let mut candidate = credentials.clone();
+        let manifest = parse_manifest(manifest_bytes, &mut candidate)?;
+        let (manifest, data) = match load(&paths, &manifest, &candidate) {
+            Ok(data) => (manifest, data),
+            Err(_) => {
+                let _lock = lock(&paths)?;
+                let manifest = read_manifest(&paths, &mut candidate)?;
+                let data = load(&paths, &manifest, &candidate)?;
+                (manifest, data)
+            }
+        };
+        *credentials = candidate;
+        let store = LogStore::new(directory, filename, credentials.clone(), manifest.commit());
+        Ok((data, store))
+    })
+}
+
+/// Migrate a saved single-file vault whose decrypted contents equal `live`.
+/// Returns the new store whenever the manifest replacement became visible,
+/// including with a durability error.
+pub(super) fn migrate(
+    directory: &Path,
+    filename: &str,
+    live: &VaultData,
+    credentials: &VaultCredentials,
+) -> (Option<LogStore>, Result<(), VaultError>) {
+    let mut store = None;
+    let result =
+        run_blocking_io(|| migrate_locked(directory, filename, live, credentials, &mut store));
+    (store, result)
+}
+fn migrate_locked(
+    directory: &Path,
+    filename: &str,
+    live: &VaultData,
+    credentials: &VaultCredentials,
+    store: &mut Option<LogStore>,
+) -> Result<(), VaultError> {
+    if !credentials.cached() {
+        return Err(VaultError::Locked);
+    }
+    let paths = Paths::new(directory, filename);
+    match fs::symlink_metadata(&paths.root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            step()?;
+            fs::create_dir(&paths.root).map_err(io("create storage directory"))?;
+            crate::file::set_private_dir_perms(&paths.root)
+                .map_err(io("protect storage directory"))?;
+            sync_directory(directory)?;
+        }
+        Err(e) => return Err(io("inspect storage directory")(e)),
+        Ok(_) => paths.check_root()?,
+    }
+    let _lock = lock(&paths)?;
+    let original = crate::file::read_bounded_file(&paths.manifest, MAX_VAULT_BYTES)
+        .map_err(io("read vault"))?;
+    if is_storage_manifest(&original) {
+        return Err(VaultError::Conflict(
+            "vault already uses transaction storage; reopen it".into(),
+        ));
+    }
+    let mut key = credentials.clone();
+    let plain = decrypt_file(&mut key, &original).ok_or(VaultError::WrongKey)?;
+    let stored = decode_document(&plain)?;
+    drop(plain);
+    if !same_session(&key, credentials)
+        || stored.vault_id != live.vault_id
+        || stored.revision != live.revision
+        || !conflicts::equivalent(&stored, live)
+    {
+        return Err(VaultError::Conflict(
+            "vault file changed since it was opened; reopen before migrating".into(),
+        ));
+    }
+    install(&paths.recovery(), &original, true)?;
+    let (item_count, item_bytes) = sizes(live.items.iter().map(|(id, i)| (*id, i)))?;
+    let mut manifest = Manifest {
+        format: FORMAT,
+        schema: DOCUMENT_VERSION,
+        vault_id: live.vault_id,
+        epoch: rand::random(),
+        generation: rand::random(),
+        checkpoint_bytes: 0,
+        checkpoint_digest: [0; 32],
+        base_sequence: 0,
+        base_revision: live.revision,
+        sequence: 0,
+        position: 0,
+        digest: [0; 32],
+        revision: live.revision,
+        next_item_id: live.next_item_id,
+        item_count,
+        item_bytes,
+        tail: Vec::new(),
+    };
+    write_checkpoint(
+        &paths,
+        &mut manifest,
+        DocumentItems {
+            live,
+            overlay: None,
+        },
+        credentials,
+    )?;
+    // The single-file vault is exactly this state: keep its bytes as the sync
+    // snapshot so an existing cloud binding stays current.
+    install_snapshot_cache(&paths, &manifest, credentials, &original)?;
+    let result = commit_manifest(&paths, &manifest, credentials);
+    if result.as_ref().map_or_else(VaultError::committed, |_| true) {
+        *store = Some(LogStore::new(
+            directory,
+            filename,
+            credentials.clone(),
+            manifest.commit(),
+        ));
+    }
+    if result.is_ok() {
+        collect(&paths, &manifest);
+    }
+    result
+}
+
+/// Remove a deleted vault's storage directory and snapshot cache.
+pub(super) fn remove(directory: &Path, filename: &str) -> Result<(), VaultError> {
+    let paths = Paths::new(directory, filename);
+    match fs::remove_file(&paths.snapshot) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(io("remove snapshot")(e));
+        }
+        _ => {}
+    }
+    match fs::symlink_metadata(&paths.root) {
+        Ok(m) if m.file_type().is_dir() => {
+            fs::remove_dir_all(&paths.root).map_err(io("remove storage directory"))?;
+            sync_directory(directory)
+        }
+        Ok(_) => Err(invalid("transaction storage must be a real directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io("inspect storage directory")(e)),
+    }
+}
+
+#[cfg(test)]
+#[path = "log_tests.rs"]
+mod tests;
+

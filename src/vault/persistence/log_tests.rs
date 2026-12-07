@@ -1,0 +1,745 @@
+//! Transaction storage: replay, crash/fault boundaries, tampering, migration,
+//! rekey, cloud materialization, and every in-repo consumer's behavior.
+use super::*;
+use crate::vault::test::{key, persist_fixture};
+use proptest::prelude::*;
+
+const NEW_PASSWORD: &str = "Cedar-Lantern-Quartz-9274!";
+
+fn fixture(count: usize) -> Vault {
+    let mut vault = Vault::from_entries(
+        (1..=count)
+            .map(|id| VaultEntry {
+                id,
+                name: format!("Synthetic {id}"),
+                username: Some(format!("person-{id}@example.invalid")),
+                password: format!("synthetic-secret-{id}").into(),
+                notes: Some("synthetic note".into()),
+                ..Default::default()
+            })
+            .collect(),
+        None,
+    );
+    vault.set_test_totp(
+        1,
+        "otpauth://totp/Test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+    );
+    let item = vault.item_mut(1).unwrap();
+    item.history.push(PasswordRevision {
+        password: "older-secret".into(),
+        changed: Timestamp::now(),
+    });
+    item.attachments.push(Attachment {
+        name: "synthetic.bin".into(),
+        added: Timestamp::now(),
+        data: vec![7; 300].into(),
+    });
+    if count > 1 {
+        vault.set_test_trashed(2, "2026-01-01T00:00:00Z");
+    }
+    vault
+}
+fn legacy(count: usize) -> (tempfile::TempDir, Vault, VaultCredentials) {
+    persist_fixture(fixture(count), "vault.enc")
+}
+fn migrated(count: usize) -> (tempfile::TempDir, Vault, VaultCredentials) {
+    let (directory, mut vault, credentials) = legacy(count);
+    vault.migrate_storage(&credentials).unwrap();
+    assert!(vault.uses_transaction_storage());
+    (directory, vault, credentials)
+}
+fn open_with(directory: &Path, mut credentials: VaultCredentials) -> Result<Vault, VaultError> {
+    lookup_vault_with(directory, &mut credentials, Some("vault.enc"), true)
+        .map(|found| found.expect("selected vault").1)
+}
+fn reopen(directory: &Path) -> Result<Vault, VaultError> {
+    open_with(directory, key(42))
+}
+fn rename(vault: &mut Vault, credentials: &mut VaultCredentials, id: usize, name: &str) {
+    assert!(
+        vault
+            .update_typed_entry_with_limit(
+                TypedUpdate::from(EntryUpdate {
+                    target: Target::Id(id),
+                    update: EntryChanges {
+                        name: Some(name.into()),
+                        ..Default::default()
+                    },
+                    password: None,
+                }),
+                credentials,
+                10,
+            )
+            .unwrap()
+    );
+}
+fn add(vault: &mut Vault, credentials: &mut VaultCredentials, name: &str) {
+    vault
+        .add_typed_entry(
+            TypedEntry {
+                entry: PasswordEntry {
+                    name: name.into(),
+                    username: None,
+                    password: "added-secret".into(),
+                    url: Some("https://added.example.invalid".into()),
+                    notes: None,
+                    copy: false,
+                },
+                kind: ItemKind::Login,
+                additional_urls: vec![],
+                custom_fields: vec![],
+                tags: vec![],
+                favorite: false,
+            },
+            credentials,
+        )
+        .unwrap();
+}
+fn paths(directory: &Path) -> Paths {
+    Paths::new(directory, "vault.enc")
+}
+fn manifest(directory: &Path) -> Manifest {
+    read_manifest(&paths(directory), &mut key(42)).unwrap()
+}
+fn generation_files(directory: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(paths(directory).root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".checkpoint") || n.ends_with(".log"))
+        .collect();
+    names.sort();
+    names
+}
+fn portable(vault: &Vault) -> u64 {
+    encode_document(&vault.data, None).unwrap().len() as u64
+}
+
+#[test]
+fn migration_round_trips_and_single_file_readers_refuse_the_layout() {
+    let (directory, mut vault, credentials) = legacy(20);
+    let original = fs::read(directory.path().join("vault.enc")).unwrap();
+    vault.migrate_storage(&credentials).unwrap();
+    let manifest_bytes = fs::read(directory.path().join("vault.enc")).unwrap();
+    assert!(manifest_bytes.len() < 1024, "the manifest stays small");
+    // Older binaries and single-file hosts reject the manifest outright.
+    assert!(decrypt_file(&mut key(42), &manifest_bytes).is_none());
+    let header = crate::encryption::validate_vault_header(&manifest_bytes).unwrap_err();
+    assert!(header.contains("transaction storage"), "{header}");
+    let mobile = lookup_vault_in(directory.path(), &mut key(42), Some("vault.enc")).unwrap_err();
+    assert!(
+        mobile.to_string().contains("transaction storage"),
+        "{mobile}"
+    );
+    assert!(reopen(directory.path()).is_ok_and(|reopened| reopened.data == vault.data));
+    assert!(matches!(
+        open_with(directory.path(), key(43)),
+        Err(VaultError::WrongKey)
+    ));
+    // The recovery copy is the untouched single-file vault until discarded.
+    assert_eq!(
+        fs::read(paths(directory.path()).recovery()).unwrap(),
+        original
+    );
+    // The original bytes are the cloud snapshot, so a binding stays current.
+    let snapshot = vault.sync_path().unwrap();
+    assert_eq!(snapshot, directory.path().join("vault.snapshot"));
+    assert_eq!(fs::read(&snapshot).unwrap(), original);
+    assert_eq!(manifest(directory.path()).portable_len(), portable(&vault));
+    vault.migrate_storage(&credentials).unwrap();
+    assert!(vault.discard_storage_recovery().unwrap());
+    assert!(!vault.discard_storage_recovery().unwrap());
+    assert_eq!(
+        crate::file::list_vault_files(directory.path()).unwrap(),
+        ["vault.enc"]
+    );
+}
+
+#[test]
+fn every_mutation_appends_one_frame_and_replays_exactly() {
+    let (directory, mut vault, mut credentials) = migrated(20);
+    let checkpoint = generation_files(directory.path());
+    let mut committed = 0;
+    type Step = Box<dyn Fn(&mut Vault, &mut VaultCredentials)>;
+    let mut steps: Vec<Step> = vec![
+        Box::new(|v, c| rename(v, c, 3, "Renamed")),
+        Box::new(|v, c| add(v, c, "Added")),
+        Box::new(|v, c| assert!(v.delete_entry(Target::Id(4), c).unwrap())),
+        Box::new(|v, c| {
+            let rename = |id| {
+                TypedUpdate::from(EntryUpdate {
+                    target: Target::Id(id),
+                    update: EntryChanges {
+                        name: Some(format!("Batch {id}")),
+                        ..Default::default()
+                    },
+                    password: Some("batch-secret".into()),
+                })
+            };
+            assert!(v.update_many(vec![rename(5), rename(6)], c, 10).unwrap());
+        }),
+        Box::new(|v, c| assert!(v.purge_trash(None, c).unwrap())),
+        Box::new(|v, c| {
+            v.add_attachment(
+                &Target::Id(7),
+                "big.bin",
+                Zeroizing::new(vec![9; 70_000]),
+                c,
+            )
+            .unwrap()
+        }),
+        Box::new(|v, c| {
+            v.remove_attachment(&Target::Id(1), "synthetic.bin", c)
+                .unwrap()
+        }),
+    ];
+    for (sequence, step) in steps.iter_mut().enumerate() {
+        step(&mut vault, &mut credentials);
+        let manifest = manifest(directory.path());
+        assert_eq!(manifest.sequence, sequence as u64 + 1);
+        let length = manifest.position + manifest.tail.len() as u64;
+        assert!(length > committed);
+        committed = length;
+        assert_eq!(manifest.portable_len(), portable(&vault));
+        assert_eq!(generation_files(directory.path()), checkpoint, "no rewrite");
+        assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+    }
+    // The 70 kB attachment frame spilled the tail to the log file; later
+    // frames ride in the manifest again, and replay spans both.
+    let manifest = manifest(directory.path());
+    assert!(manifest.position > 0 && !manifest.tail.is_empty());
+}
+
+#[test]
+fn compaction_bounds_the_log_and_removes_superseded_generations() {
+    let (directory, mut vault, mut credentials) = migrated(3);
+    let first = generation_files(directory.path());
+    for round in 0..=COMPACT_RECORDS {
+        rename(&mut vault, &mut credentials, 3, &format!("Round {round}"));
+    }
+    let current = manifest(directory.path());
+    // A compacting commit writes no frame: it becomes the new base.
+    assert_eq!(current.sequence, COMPACT_RECORDS);
+    assert_eq!(current.base_sequence, COMPACT_RECORDS);
+    assert_eq!(current.revision, vault.data.revision);
+    assert_eq!(
+        (current.position, current.tail.len()),
+        (0, 0),
+        "the compacting commit is the checkpoint"
+    );
+    let second = generation_files(directory.path());
+    assert_eq!(second.len(), 2);
+    assert!(first.iter().all(|name| !second.contains(name)));
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+    rename(&mut vault, &mut credentials, 1, "After compaction");
+    vault.compact_storage(&mut credentials).unwrap();
+    let compacted = manifest(directory.path());
+    assert_eq!(
+        (compacted.position, compacted.revision),
+        (0, vault.data.revision)
+    );
+    assert!(
+        generation_files(directory.path())
+            .iter()
+            .all(|n| !second.contains(n))
+    );
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+}
+
+#[test]
+fn rekey_rewrites_every_generation_under_a_new_epoch() {
+    let (directory, mut vault, mut credentials) = migrated(4);
+    rename(&mut vault, &mut credentials, 3, "Before rekey");
+    let before = (
+        manifest(directory.path()),
+        generation_files(directory.path()),
+    );
+    vault
+        .rekey(
+            &mut credentials,
+            PasswordType::Password(NEW_PASSWORD.into()),
+        )
+        .unwrap();
+    let new_key = || VaultCredentials::from(PasswordType::Password(NEW_PASSWORD.into()));
+    assert!(
+        reopen(directory.path()).is_err(),
+        "the old key no longer opens it"
+    );
+    let reopened = open_with(directory.path(), new_key()).unwrap();
+    assert_eq!(reopened.data, vault.data);
+    let after = read_manifest(&paths(directory.path()), &mut new_key()).unwrap();
+    assert_ne!(after.epoch, before.0.epoch);
+    assert!(
+        generation_files(directory.path())
+            .iter()
+            .all(|n| !before.1.contains(n))
+    );
+    // Mutations continue under the new key; the recovery copy keeps the old one.
+    rename(&mut vault, &mut credentials, 3, "After rekey");
+    assert_eq!(
+        open_with(directory.path(), new_key()).unwrap().data,
+        vault.data
+    );
+    let recovery = fs::read(paths(directory.path()).recovery()).unwrap();
+    assert!(decrypt_file(&mut key(42), &recovery).is_some());
+}
+
+#[test]
+fn tampered_truncated_reordered_and_foreign_files_fail_closed() {
+    spill_frames(0);
+    let (directory, mut vault, mut credentials) = migrated(6);
+    for id in 3..6 {
+        rename(&mut vault, &mut credentials, id, &format!("Edited {id}"));
+    }
+    let (other, mut other_vault, mut other_credentials) = migrated(6);
+    rename(&mut other_vault, &mut other_credentials, 3, "Other vault");
+    let layout = paths(directory.path());
+    let current = manifest(directory.path());
+    let log = layout.log(&current);
+    let checkpoint = layout.checkpoint(&current);
+    let original_log = fs::read(&log).unwrap();
+    let first = 8 + u64::from_be_bytes(original_log[..8].try_into().unwrap()) as usize;
+    let second =
+        first + 8 + u64::from_be_bytes(original_log[first..first + 8].try_into().unwrap()) as usize;
+    let mut swapped = original_log[first..second].to_vec();
+    swapped.extend_from_slice(&original_log[..first]);
+    swapped.extend_from_slice(&original_log[second..]);
+    let flip = |bytes: &[u8], at: usize| {
+        let mut bytes = bytes.to_vec();
+        bytes[at] ^= 1;
+        bytes
+    };
+    let other_paths = paths(other.path());
+    let other_manifest = manifest(other.path());
+    let cases: Vec<(&PathBuf, Vec<u8>)> = vec![
+        (
+            &layout.manifest,
+            flip(&fs::read(&layout.manifest).unwrap(), 60),
+        ),
+        (&layout.manifest, fs::read(&other_paths.manifest).unwrap()),
+        (&checkpoint, flip(&fs::read(&checkpoint).unwrap(), 100)),
+        (
+            &checkpoint,
+            fs::read(other_paths.checkpoint(&other_manifest)).unwrap(),
+        ),
+        (&log, flip(&original_log, 3)),
+        (&log, flip(&original_log, first + 40)),
+        (&log, original_log[..original_log.len() - 1].to_vec()),
+        (&log, swapped),
+        (&log, Vec::new()),
+    ];
+    for (index, (path, bytes)) in cases.into_iter().enumerate() {
+        let saved = fs::read(path).unwrap();
+        fs::write(path, bytes).unwrap();
+        assert!(reopen(directory.path()).is_err(), "case {index} opened");
+        fs::write(path, saved).unwrap();
+        assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+    }
+    fs::remove_file(&checkpoint).unwrap();
+    assert!(reopen(directory.path()).is_err());
+}
+
+#[test]
+fn uncommitted_tail_bytes_are_ignored_then_truncated_before_the_next_append() {
+    spill_frames(0);
+    let (directory, mut vault, mut credentials) = migrated(4);
+    rename(&mut vault, &mut credentials, 3, "Committed");
+    let log = paths(directory.path()).log(&manifest(directory.path()));
+    let mut file = OpenOptions::new().append(true).open(&log).unwrap();
+    file.write_all(&[0xff; 77]).unwrap();
+    drop(file);
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+    rename(&mut vault, &mut credentials, 3, "After torn tail");
+    assert_eq!(
+        fs::metadata(&log).unwrap().len(),
+        manifest(directory.path()).position
+    );
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+}
+
+#[test]
+fn stale_sessions_replayed_manifests_and_concurrent_writers_are_refused() {
+    let (directory, mut vault, mut credentials) = migrated(4);
+    let mut other = reopen(directory.path()).unwrap();
+    let mut other_credentials = key(42);
+    rename(&mut vault, &mut credentials, 3, "First writer");
+    let before = other.data.clone();
+    let error = other
+        .delete_entry(Target::Id(3), &mut other_credentials)
+        .unwrap_err();
+    assert!(matches!(error, VaultError::Conflict(_)), "{error}");
+    assert_eq!(other.data, before);
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+
+    // A replayed older manifest is detected within the session...
+    let older = fs::read(directory.path().join("vault.enc")).unwrap();
+    let older_revision = vault.data.revision;
+    rename(&mut vault, &mut credentials, 3, "Second write");
+    fs::write(directory.path().join("vault.enc"), &older).unwrap();
+    let error = vault
+        .delete_entry(Target::Id(4), &mut credentials)
+        .unwrap_err();
+    assert!(matches!(error, VaultError::Conflict(_)), "{error}");
+    // ...but after a restart it is indistinguishable from a real older state
+    // (documented: no self-contained format detects whole-state rollback).
+    assert_eq!(
+        reopen(directory.path()).unwrap().data.revision,
+        older_revision
+    );
+
+    // A concurrent writer holding the layout lock blocks commits.
+    let (directory, mut vault, mut credentials) = migrated(4);
+    let held = fs::File::open(paths(directory.path()).root.join("lock")).unwrap();
+    held.lock().unwrap();
+    let error =
+        with_lock_attempts(0, || vault.delete_entry(Target::Id(3), &mut credentials)).unwrap_err();
+    assert!(matches!(error, VaultError::Conflict(_)), "{error}");
+    held.unlock().unwrap();
+    assert!(vault.delete_entry(Target::Id(3), &mut credentials).unwrap());
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+}
+
+#[test]
+fn a_single_file_session_cannot_overwrite_a_migrated_vault() {
+    let (directory, mut vault, credentials) = legacy(4);
+    let mut stale = lookup_vault_in(directory.path(), &mut key(42), Some("vault.enc"))
+        .unwrap()
+        .unwrap()
+        .1;
+    vault.migrate_storage(&credentials).unwrap();
+    let manifest = fs::read(directory.path().join("vault.enc")).unwrap();
+    let error = stale.delete_entry(Target::Id(3), &mut key(42)).unwrap_err();
+    assert!(error.to_string().contains("transaction storage"), "{error}");
+    assert_eq!(
+        fs::read(directory.path().join("vault.enc")).unwrap(),
+        manifest
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Scenario {
+    /// A transaction whose frame stays in the manifest.
+    Embed,
+    /// A transaction whose frame spills to the log file.
+    Append,
+    Compact,
+    Rekey,
+    Migrate,
+    Cloud,
+}
+
+/// Inject a failure at every storage boundary of each operation. The disk
+/// always opens as exactly the old or the new state, memory matches what was
+/// reported, and the same session can keep working afterwards.
+#[test]
+fn every_storage_fault_boundary_leaves_one_complete_old_or_new_state() {
+    for scenario in [
+        Scenario::Embed,
+        Scenario::Append,
+        Scenario::Compact,
+        Scenario::Rekey,
+        Scenario::Migrate,
+        Scenario::Cloud,
+    ] {
+        let mut boundaries = None;
+        let mut at = 0;
+        spill_frames(match scenario {
+            Scenario::Append => 0,
+            _ => MAX_TAIL_BYTES,
+        });
+        while boundaries.is_none_or(|count| at <= count) {
+            let (directory, mut vault, mut credentials) = match scenario {
+                Scenario::Migrate => legacy(5),
+                _ => migrated(5),
+            };
+            let old = vault.data.clone();
+            let mut remote = old.clone();
+            remote.revision += 3;
+            remote.items.get_mut(&ItemId(3)).unwrap().entry.name = "Cloud".into();
+            let remote_bytes = try_encrypt_file_in_place(
+                &mut key(42),
+                encode_document(&remote, None).unwrap().to_vec(),
+            )
+            .unwrap();
+            let fault = boundaries.map(|_| at);
+            let (result, reached) = with_storage_fault(fault, || match scenario {
+                Scenario::Embed | Scenario::Append => vault
+                    .delete_entry(Target::Id(3), &mut credentials)
+                    .map(drop),
+                Scenario::Compact => vault.compact_storage(&mut credentials),
+                Scenario::Rekey => vault.rekey(
+                    &mut credentials,
+                    PasswordType::Password(NEW_PASSWORD.into()),
+                ),
+                Scenario::Migrate => vault.migrate_storage(&credentials),
+                Scenario::Cloud => vault.apply_prepared_cloud(
+                    &mut credentials,
+                    sync::PreparedCloud {
+                        data: remote.clone(),
+                        bytes: remote_bytes.clone(),
+                        credentials: key(42),
+                    },
+                ),
+            });
+            let committed = result.as_ref().map_or_else(VaultError::committed, |_| true);
+            let label = format!("{scenario:?} fault {fault:?}: {result:?}");
+            if fault.is_none() {
+                result.unwrap();
+                boundaries = Some(reached);
+                continue;
+            }
+            at += 1;
+            let disk = match scenario {
+                Scenario::Rekey if committed => open_with(
+                    directory.path(),
+                    PasswordType::Password(NEW_PASSWORD.into()).into(),
+                ),
+                _ => reopen(directory.path()),
+            }
+            .unwrap_or_else(|error| panic!("{label}: reopen failed: {error}"));
+            assert_eq!(disk.data, vault.data, "{label}");
+            if !committed {
+                assert_eq!(vault.data, old, "{label}");
+            }
+            if let Scenario::Migrate = scenario {
+                assert_eq!(vault.uses_transaction_storage(), committed, "{label}");
+                assert_eq!(disk.uses_transaction_storage(), committed, "{label}");
+            }
+            // The session recovers without reopening.
+            rename(&mut vault, &mut credentials, 4, "Recovered");
+            let disk = match scenario {
+                Scenario::Rekey if committed => open_with(
+                    directory.path(),
+                    PasswordType::Password(NEW_PASSWORD.into()).into(),
+                ),
+                _ => reopen(directory.path()),
+            }
+            .unwrap();
+            assert_eq!(disk.data, vault.data, "{label}: after recovery");
+        }
+        let minimum = match scenario {
+            Scenario::Embed => 4,
+            _ => 8,
+        };
+        assert!(
+            boundaries.unwrap() >= minimum,
+            "{scenario:?} has injectable boundaries"
+        );
+    }
+}
+
+#[test]
+fn cloud_snapshots_are_portable_stable_and_invalidated_before_commits() {
+    let (directory, mut vault, mut credentials) = migrated(6);
+    rename(&mut vault, &mut credentials, 3, "Local");
+    let snapshot = paths(directory.path()).snapshot;
+    assert_eq!(
+        fs::metadata(&snapshot).unwrap().len(),
+        0,
+        "invalidated by the commit"
+    );
+    let first = fs::read(vault.sync_path().unwrap()).unwrap();
+    let decoded = decode_document(&decrypt_file(&mut key(42), &first).unwrap()).unwrap();
+    assert_eq!(
+        decoded, vault.data,
+        "materialization equals the portable format"
+    );
+    assert_eq!(
+        fs::read(vault.sync_path().unwrap()).unwrap(),
+        first,
+        "stable bytes"
+    );
+    // The cache survives a restart: no spurious re-encryption for sync.
+    let reopened = reopen(directory.path()).unwrap();
+    assert_eq!(fs::read(reopened.sync_path().unwrap()).unwrap(), first);
+    // A forged cache record is not trusted.
+    fs::write(paths(directory.path()).snapshot_cache(), [0; 72]).unwrap();
+    let regenerated = fs::read(vault.sync_path().unwrap()).unwrap();
+    assert_ne!(regenerated, first);
+    assert_eq!(
+        decode_document(&decrypt_file(&mut key(42), &regenerated).unwrap()).unwrap(),
+        vault.data
+    );
+
+    // Applying a newer cloud snapshot commits it and keeps its exact bytes.
+    let mut remote = vault.data.clone();
+    remote.revision += 2;
+    remote.items.get_mut(&ItemId(4)).unwrap().entry.name = "Cloud".into();
+    let bytes = try_encrypt_file_in_place(
+        &mut key(42),
+        encode_document(&remote, None).unwrap().to_vec(),
+    )
+    .unwrap();
+    vault.apply_cloud(&mut credentials, &bytes).unwrap();
+    assert_eq!(vault.data, remote);
+    assert_eq!(fs::read(vault.sync_path().unwrap()).unwrap(), bytes);
+    assert_eq!(reopen(directory.path()).unwrap().data, remote);
+    let mut older = remote.clone();
+    older.revision -= 1;
+    let rollback = try_encrypt_file_in_place(
+        &mut key(42),
+        encode_document(&older, None).unwrap().to_vec(),
+    )
+    .unwrap();
+    assert!(vault.apply_cloud(&mut credentials, &rollback).is_err());
+    assert_eq!(reopen(directory.path()).unwrap().data, remote);
+    // Locking wipes the cached credentials: nothing can be materialized.
+    vault.zeroize();
+    assert!(vault.sync_path().is_err());
+}
+
+#[test]
+fn encrypted_backups_of_migrated_vaults_restore_as_portable_files() {
+    crate::file::init_test_data_dir();
+    let (directory, mut vault, mut credentials) = migrated(5);
+    vault
+        .add_attachment(
+            &Target::Id(3),
+            "later.bin",
+            Zeroizing::new(vec![3; 2048]),
+            &mut credentials,
+        )
+        .unwrap();
+    let backup = directory.path().join("vault.backup");
+    let error = vault
+        .encrypted_backup(
+            directory.path().join("vault.enc").display().to_string(),
+            &mut PasswordType::Password(NEW_PASSWORD.into()),
+            true,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("active vault"), "{error}");
+    vault
+        .encrypted_backup(
+            backup.display().to_string(),
+            &mut PasswordType::Password(NEW_PASSWORD.into()),
+            false,
+        )
+        .unwrap();
+    let filename = crate::vault::restore_encrypted_backup(
+        backup.to_str().unwrap(),
+        &mut PasswordType::Password(NEW_PASSWORD.into()),
+    )
+    .unwrap();
+    let mut restored_key = VaultCredentials::from(PasswordType::Password(NEW_PASSWORD.into()));
+    let (_, restored) = lookup_vault_in(&data_dir(), &mut restored_key, Some(&filename))
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.data.items, vault.data.items);
+    assert!(!restored.uses_transaction_storage());
+    fs::remove_file(data_dir().join(filename)).unwrap();
+}
+
+#[test]
+fn deleting_a_migrated_vault_removes_its_whole_layout() {
+    crate::file::init_test_data_dir();
+    let mut created = None;
+    let mut credentials = VaultCredentials::from(PasswordType::Password(NEW_PASSWORD.into()));
+    let filename = create_vault(&mut created, &mut credentials, false).unwrap();
+    let mut vault = created.unwrap();
+    add(&mut vault, &mut credentials, "Doomed");
+    vault.migrate_storage(&credentials).unwrap();
+    add(&mut vault, &mut credentials, "Doomed too");
+    vault.sync_path().unwrap();
+    let paths = Paths::new(&data_dir(), &filename);
+    assert!(paths.root.is_dir() && paths.snapshot.is_file());
+    drop(vault);
+    delete_vault(
+        PasswordType::Password(NEW_PASSWORD.into()),
+        false,
+        Some(&filename),
+    )
+    .unwrap();
+    assert!(!paths.manifest.exists() && !paths.root.exists() && !paths.snapshot.exists());
+}
+
+#[test]
+fn the_portable_size_limit_applies_exactly_as_for_single_file_vaults() {
+    let (directory, mut vault, mut credentials) = migrated(18);
+    for id in [3, 5] {
+        vault
+            .add_attachment(
+                &Target::Id(id),
+                "large.bin",
+                Zeroizing::new(vec![1; 70_000]),
+                &mut credentials,
+            )
+            .unwrap();
+        assert_eq!(manifest(directory.path()).portable_len(), portable(&vault));
+    }
+    let size = portable(&vault) + crate::encryption::ENCRYPTED_FILE_OVERHEAD as u64;
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            super::super::TEST_MAX_VAULT_BYTES.set(self.0);
+        }
+    }
+    let _restore = Restore(super::super::TEST_MAX_VAULT_BYTES.replace(size));
+    let before = vault.data.clone();
+    let error = vault
+        .update_typed_entry_with_limit(
+            TypedUpdate::from(EntryUpdate {
+                target: Target::Id(6),
+                update: EntryChanges {
+                    notes: Some("grows past the limit".into()),
+                    ..Default::default()
+                },
+                password: None,
+            }),
+            &mut credentials,
+            10,
+        )
+        .unwrap_err();
+    assert!(matches!(error, VaultError::Validation(_)), "{error}");
+    assert_eq!(vault.data, before);
+    assert_eq!(reopen(directory.path()).unwrap().data, before);
+    // Shrinking stays allowed at the limit.
+    assert!(vault.purge_trash(Some(2), &mut credentials).unwrap());
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+    /// Log replay equals the in-memory model through arbitrary sequences of
+    /// inserts, edits, trash, purges, batches, compactions, and reopens.
+    #[test]
+    fn replay_matches_the_in_memory_model(
+        ops in proptest::collection::vec((0u8..7, 1usize..40), 1..48),
+        limit in prop_oneof![Just(0), Just(2048), Just(MAX_TAIL_BYTES)],
+    ) {
+        spill_frames(limit);
+        let (directory, mut vault, mut credentials) = migrated(3);
+        for (index, (op, pick)) in ops.into_iter().enumerate() {
+            let ids: Vec<usize> = vault.data.items.keys().map(|id| id.0 as usize).collect();
+            if ids.is_empty() {
+                add(&mut vault, &mut credentials, &format!("Refill {index}"));
+                continue;
+            }
+            let id = ids[pick % ids.len()];
+            let active = vault.item(id).is_some_and(Item::active);
+            match op {
+                0 => add(&mut vault, &mut credentials, &format!("Model {index}")),
+                1 if active => rename(&mut vault, &mut credentials, id, &format!("Edit {index}")),
+                2 if active => { vault.delete_entry(Target::Id(id), &mut credentials).unwrap(); }
+                3 => { vault.purge_trash(None, &mut credentials).unwrap(); }
+                4 => {
+                    let targets: Vec<_> = ids.iter().filter(|id| vault.item(**id).is_some_and(Item::active)).take(3).copied().collect();
+                    if !targets.is_empty() {
+                        let base = vault.data.revision;
+                        vault.bulk_edit(targets, base, crate::types::BulkAction::Trash, &mut credentials).unwrap();
+                    }
+                }
+                5 => vault.compact_storage(&mut credentials).unwrap(),
+                _ => {
+                    let reopened = reopen(directory.path()).unwrap();
+                    prop_assert_eq!(&reopened.data, &vault.data);
+                    vault = reopened;
+                    credentials = key(42);
+                }
+            }
+        }
+        prop_assert_eq!(&reopen(directory.path()).unwrap().data, &vault.data);
+        prop_assert_eq!(manifest(directory.path()).portable_len(), portable(&vault));
+        let snapshot = fs::read(vault.sync_path().unwrap()).unwrap();
+        prop_assert_eq!(&decode_document(&decrypt_file(&mut key(42), &snapshot).unwrap()).unwrap(), &vault.data);
+    }
+}

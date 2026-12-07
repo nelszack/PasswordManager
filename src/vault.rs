@@ -56,13 +56,13 @@ pub(crate) mod item_rules;
 mod conflicts;
 mod persistence;
 mod sync;
-pub use persistence::VaultStore;
 pub(crate) use persistence::unlock_selected_vault;
 #[cfg(test)]
 pub(crate) use persistence::with_write_fault;
 #[cfg(test)]
 use persistence::write_vault;
 use persistence::write_vault_with_key;
+pub use persistence::{LogStore, VaultStore};
 pub(crate) use persistence::{create_vault, delete_vault};
 pub use persistence::{list_vaults, validate_vault_filename};
 mod transaction;
@@ -772,6 +772,7 @@ fn password_is_stale_at(changed: &str, days: u64, now: jiff::Timestamp) -> bool 
 
 impl Zeroize for Vault {
     fn zeroize(&mut self) {
+        self.store.wipe();
         self.data.wipe_items();
         self.metadata.zeroize();
         self.data.next_item_id = 1;
