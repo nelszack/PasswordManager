@@ -1,6 +1,350 @@
 use super::*;
 use serde_json::Value;
 
+// Typed fast path for plain login exports (generic arrays and unencrypted
+// Bitwarden JSON). It decodes straight into secret-owning strings instead of
+// a `Value` tree. Its accepted subset is deliberately narrow: every property
+// it does not model exactly, any non-null value where the reference decoder
+// would report a loss, and any type mismatch makes it decline (`Ok(None)`),
+// so `external_json` remains the single definition of the semantics.
+// `deny_unknown_fields` is essential: the fast path must never discard extras.
+
+/// Accepts only `null`, so a present-but-empty property cannot hide data.
+#[derive(Default)]
+struct Null;
+impl<'de> Deserialize<'de> for Null {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Option::<serde::de::IgnoredAny>::deserialize(deserializer)? {
+            None => Ok(Null),
+            Some(_) => Err(serde::de::Error::custom("value needs the full decoder")),
+        }
+    }
+}
+/// Accepts only `null` or `[]`.
+#[derive(Default)]
+struct Empty;
+impl<'de> Deserialize<'de> for Empty {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Option::<Vec<serde::de::IgnoredAny>>::deserialize(deserializer)? {
+            Some(values) if !values.is_empty() => {
+                Err(serde::de::Error::custom("value needs the full decoder"))
+            }
+            _ => Ok(Empty),
+        }
+    }
+}
+/// Distinguishes an explicit `null` (`Some(None)`) from an absent property.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SimpleLogin {
+    username: Option<SecretString>,
+    password: Option<SecretString>,
+    totp: Option<SecretString>,
+    uris: Option<Vec<SimpleUri>>,
+    #[serde(rename = "passwordRevisionDate")]
+    password_revision_date: Option<SecretString>,
+    #[serde(default, rename = "fido2Credentials")]
+    _fido2_credentials: Empty,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimpleUri {
+    uri: Option<SecretString>,
+    #[serde(default, rename = "match")]
+    _policy: Null,
+}
+/// A Bitwarden numeric type or a generic kind name; which one is valid
+/// depends on the export shape and is checked after decoding.
+enum SimpleKind {
+    Number(u64),
+    Name(ItemKind),
+}
+impl<'de> Deserialize<'de> for SimpleKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KindVisitor;
+        impl serde::de::Visitor<'_> for KindVisitor {
+            type Value = SimpleKind;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an item type")
+            }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(SimpleKind::Number(value))
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                ItemKind::deserialize(serde::de::value::StrDeserializer::<E>::new(value))
+                    .map(SimpleKind::Name)
+            }
+        }
+        deserializer.deserialize_any(KindVisitor)
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimpleItem {
+    #[serde(default, rename = "type", deserialize_with = "present")]
+    item_type: Option<Option<SimpleKind>>,
+    #[serde(default, deserialize_with = "present")]
+    kind: Option<Option<SimpleKind>>,
+    // Known to the reference decoder and never used.
+    #[serde(default, rename = "id")]
+    _id: Option<serde::de::IgnoredAny>,
+    name: Option<SecretString>,
+    title: Option<SecretString>,
+    username: Option<SecretString>,
+    password: Option<SecretString>,
+    url: Option<SecretString>,
+    website: Option<SecretString>,
+    notes: Option<SecretString>,
+    note: Option<SecretString>,
+    created: Option<SecretString>,
+    modified: Option<SecretString>,
+    #[serde(rename = "creationDate")]
+    creation_date: Option<SecretString>,
+    #[serde(rename = "revisionDate")]
+    revision_date: Option<SecretString>,
+    login: Option<SimpleLogin>,
+    additional_urls: Option<Vec<SecretString>>,
+    totp: Option<SecretString>,
+    password_changed: Option<SecretString>,
+    tags: Option<Vec<SecretString>>,
+    favorite: Option<bool>,
+    reprompt: Option<u64>,
+    // Properties whose non-null values carry data or report a loss.
+    #[serde(default, rename = "folderId")]
+    _folder: Null,
+    #[serde(default, rename = "organizationId")]
+    _organization: Null,
+    #[serde(default, rename = "collectionIds")]
+    _collections: Empty,
+    #[serde(default)]
+    _attachments: Empty,
+    #[serde(default, rename = "passwordHistory")]
+    _history: Null,
+    #[serde(default, rename = "password_history")]
+    _history_records: Null,
+    #[serde(default)]
+    _fields: Null,
+    #[serde(default, rename = "custom_fields")]
+    _custom_fields: Null,
+    #[serde(default)]
+    _card: Null,
+    #[serde(default)]
+    _identity: Null,
+    #[serde(default, rename = "sshKey")]
+    _ssh_key: Null,
+    #[serde(default, rename = "secureNote")]
+    _secure_note: Null,
+}
+struct SimpleRoot {
+    bitwarden: bool,
+    encrypted: bool,
+    items: Vec<SimpleItem>,
+}
+impl<'de> Deserialize<'de> for SimpleRoot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RootVisitor;
+        impl<'de> serde::de::Visitor<'de> for RootVisitor {
+            type Value = SimpleRoot;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("external login JSON")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(SimpleRoot {
+                    bitwarden: false,
+                    encrypted: false,
+                    items,
+                })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = None;
+                let mut encrypted = None;
+                let mut protected = None;
+                let mut folders = None;
+                while let Some(key) = map.next_key::<SecretString>()? {
+                    match key.expose() {
+                        "items" if items.is_none() => items = Some(map.next_value()?),
+                        "encrypted" if encrypted.is_none() => {
+                            encrypted = Some(map.next_value::<Option<bool>>()?)
+                        }
+                        "passwordProtected" if protected.is_none() => {
+                            protected = Some(map.next_value::<Option<bool>>()?)
+                        }
+                        // Only consulted through an item's folderId, which
+                        // this path requires to be null.
+                        "folders" if folders.is_none() => {
+                            folders = Some(map.next_value::<serde::de::IgnoredAny>()?)
+                        }
+                        _ => {
+                            return Err(serde::de::Error::custom(
+                                "rich or duplicate export property",
+                            ));
+                        }
+                    }
+                }
+                Ok(SimpleRoot {
+                    bitwarden: true,
+                    encrypted: encrypted.flatten() == Some(true)
+                        || protected.flatten() == Some(true),
+                    items: items.ok_or_else(|| serde::de::Error::missing_field("items"))?,
+                })
+            }
+        }
+        deserializer.deserialize_any(RootVisitor)
+    }
+}
+fn simple_text(first: Option<SecretString>, second: Option<SecretString>) -> Option<String> {
+    first
+        .or(second)
+        .map(|text| text.expose().trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+/// The typed decoder for plain login exports, or `Ok(None)` when the input
+/// needs `external_json`. Results match `external_json` on what it accepts.
+pub(super) fn simple_json(
+    contents: &str,
+    path: &str,
+) -> Result<Option<(Vec<ImportedItem>, ImportLosses)>, String> {
+    let Ok(root) = serde_json::from_str::<SimpleRoot>(contents) else {
+        return Ok(None);
+    };
+    if root.encrypted {
+        return Err(
+            "encrypted Bitwarden exports are unsupported; export unencrypted JSON first".into(),
+        );
+    }
+    if root.items.len() > MAX_IMPORT_ITEMS {
+        return Err(format!(
+            "import contains more than the {MAX_IMPORT_ITEMS} item limit"
+        ));
+    }
+    let mut items = Vec::with_capacity(root.items.len());
+    let mut losses = ImportLosses::default();
+    for (position, value) in root.items.into_iter().enumerate() {
+        let index = position + 1;
+        let typed = value.item_type.is_some() || value.kind.is_some();
+        if root.bitwarden {
+            // Bitwarden reads only the numeric `type`; 1 is a login.
+            match value.item_type {
+                Some(Some(SimpleKind::Number(1))) => {}
+                None | Some(None) => {
+                    losses.unsupported += 1;
+                    losses.warn(index, "unsupported item type; item was not imported");
+                    continue;
+                }
+                Some(Some(_)) => return Ok(None),
+            }
+        } else {
+            match value.item_type.or(value.kind) {
+                None | Some(Some(SimpleKind::Name(ItemKind::Login))) => {}
+                Some(_) => return Ok(None),
+            }
+        }
+        let login = value.login.unwrap_or_default();
+        let mut urls = Vec::new();
+        if let Some(url) = simple_text(value.url, value.website) {
+            urls.push(url);
+        }
+        for uri in login.uris.into_iter().flatten() {
+            if let Some(url) = simple_text(uri.uri, None) {
+                urls.push(url);
+            }
+        }
+        urls.extend(
+            value
+                .additional_urls
+                .into_iter()
+                .flatten()
+                .map(SecretString::expose_owned),
+        );
+        let mut seen = HashSet::new();
+        urls.retain(|url| seen.insert(url.clone()));
+        let name = simple_text(value.name, value.title)
+            .or_else(|| urls.first().cloned())
+            .ok_or_else(|| format!("source item {index} in {path:?} has no name or URL"))?;
+        let password = login
+            .password
+            .or(value.password)
+            .or_else(|| root.bitwarden.then(SecretString::default))
+            .ok_or_else(|| format!("source item {index} in {path:?} has no password"))?;
+        let mut item = ImportedItem::login(VaultEntry {
+            id: 0,
+            name,
+            password,
+            username: login
+                .username
+                .or(value.username)
+                .map(SecretString::expose_owned),
+            url: urls.first().cloned(),
+            notes: value.notes.or(value.note),
+            created: imported_timestamp(
+                simple_text(value.created, value.creation_date),
+                index,
+                "creation timestamp",
+                &mut losses,
+            ),
+            modified: imported_timestamp(
+                simple_text(value.modified, value.revision_date),
+                index,
+                "modification timestamp",
+                &mut losses,
+            ),
+        });
+        item.kind = ItemKind::Login;
+        item.additional_urls = urls.into_iter().skip(1).collect();
+        item.password_changed = value
+            .password_changed
+            .or(login.password_revision_date)
+            .map(|value| {
+                imported_timestamp(
+                    Some(value.expose_owned()),
+                    index,
+                    "password change timestamp",
+                    &mut losses,
+                )
+            });
+        totp(
+            &mut item,
+            login.totp.or(value.totp).map(SecretString::expose_owned),
+            index,
+            &mut losses,
+        );
+        item.favorite = value.favorite == Some(true);
+        for tag in value.tags.into_iter().flatten() {
+            item.add_tag(tag.expose());
+        }
+        if value.reprompt.is_some_and(|reprompt| reprompt != 0) {
+            losses.warn(index, "per-item master-password reprompt policy omitted");
+        }
+        item.portable = root.bitwarden
+            || typed
+            || !item.additional_urls.is_empty()
+            || !item.custom_fields.is_empty()
+            || item.password_changed.is_some()
+            || item.totp.is_some();
+        losses.source_positions.push(index);
+        items.push(item);
+    }
+    if items.is_empty() && losses.unsupported == 0 {
+        return Err(format!("no supported entries were found in {path:?}"));
+    }
+    Ok(Some((items, losses)))
+}
+
 fn raw(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
 }
@@ -939,5 +1283,167 @@ mod tests {
         )
         .unwrap();
         assert_eq!(items[0].entry.password, "line one\nline two");
+    }
+}
+
+#[cfg(test)]
+mod typed_fast_path_tests {
+    use super::*;
+
+    fn text(value: &impl AsRef<str>) -> String {
+        value.as_ref().to_owned()
+    }
+    /// Import time replaces missing or invalid timestamps; compare it as one value.
+    fn time(value: &Timestamp) -> String {
+        let value = value.to_string();
+        match crate::clock::parse(&value) {
+            Some(at) if crate::clock::now().duration_since(at).as_secs().abs() < 600 => "NOW".into(),
+            _ => value,
+        }
+    }
+    fn project(result: Result<(Vec<ImportedItem>, ImportLosses), String>) -> Value {
+        let (items, losses) = match result {
+            Ok(imported) => imported,
+            Err(error) => return json!({ "error": error }),
+        };
+        let items: Vec<_> = items
+            .iter()
+            .map(|item| {
+                json!({
+                    "portable": item.portable,
+                    "name": item.entry.name,
+                    "username": item.entry.username,
+                    "password": text(&item.entry.password),
+                    "url": item.entry.url,
+                    "notes": item.entry.notes.as_ref().map(text),
+                    "created": time(&item.entry.created),
+                    "modified": time(&item.entry.modified),
+                    "kind": item.kind.to_string(),
+                    "additional_urls": item.additional_urls,
+                    "fields": item.custom_fields.iter()
+                        .map(|field| (field.name.clone(), text(&field.value), field.secret))
+                        .collect::<Vec<_>>(),
+                    "password_changed": item.password_changed.as_ref().map(time),
+                    "history": item.password_history.len(),
+                    "totp": item.totp.as_ref().map(text),
+                    "tags": item.tags,
+                    "favorite": item.favorite,
+                })
+            })
+            .collect();
+        json!({
+            "items": items,
+            "unsupported": losses.unsupported,
+            "count": losses.count,
+            "messages": losses.messages,
+            "positions": losses.source_positions,
+        })
+    }
+
+    const ITEMS: &[&str] = &[
+        r#"{"name": "Plain", "username": "alice", "password": "  exact pass \n", "url": " https://example.com "}"#,
+        r#"{"title": "Titled", "password": "é\u0000x", "website": "https://w.example", "note": "n"}"#,
+        r#"{"name": "   ", "title": "Ignored", "password": "p", "url": "https://fallback.example"}"#,
+        r#"{"name": null, "title": "Null name", "password": "p"}"#,
+        r#"{"password": "p"}"#,
+        r#"{"name": "No password"}"#,
+        r#"{"name": "Typed null", "type": null, "password": "p"}"#,
+        r#"{"name": "Kind null", "kind": null, "password": "p"}"#,
+        r#"{"name": "Type one", "type": 1, "password": "p"}"#,
+        r#"{"name": "Type two", "type": 2, "password": "p"}"#,
+        r#"{"name": "Type login", "type": "login", "password": "p"}"#,
+        r#"{"name": "Kind login", "kind": "login", "password": "p"}"#,
+        r#"{"name": "Type card", "type": "payment-card", "password": "p"}"#,
+        r#"{"name": "Both", "type": "login", "kind": "login", "password": "p"}"#,
+        r#"{"name": "Negative", "type": -1, "password": "p"}"#,
+        r#"{"id": "abc", "type": 1, "name": "Bitwarden", "notes": null, "favorite": false, "reprompt": 0,
+            "folderId": null, "organizationId": null, "collectionIds": null, "passwordHistory": null,
+            "creationDate": "2024-01-01T00:00:00.000Z", "revisionDate": "2024-02-01T00:00:00.000Z",
+            "login": {"fido2Credentials": [], "uris": [{"match": null, "uri": "https://bw.example"}],
+                "username": "bw", "password": "bw-pass", "totp": null, "passwordRevisionDate": null}}"#,
+        r#"{"type": 1, "name": "Reprompt", "reprompt": 1, "login": {"password": "p"}}"#,
+        r#"{"type": 1, "name": "Reprompt text", "reprompt": "1", "login": {"password": "p"}}"#,
+        r#"{"type": 1, "name": "Folder", "folderId": "f", "login": {"password": "p"}}"#,
+        r#"{"type": 1, "name": "Org", "organizationId": "o", "login": {"password": "p"}}"#,
+        r#"{"type": 1, "name": "Collections", "collectionIds": ["c"], "login": {"password": "p"}}"#,
+        r#"{"type": 1, "name": "Empty collections", "collectionIds": [], "attachments": [], "login": {"password": "p"}}"#,
+        r#"{"type": 1, "name": "History", "passwordHistory": [], "login": {"password": "p"}}"#,
+        r#"{"type": 1, "name": "Fields", "fields": [{"name": "f", "value": "v"}], "login": {"password": "p"}}"#,
+        r#"{"type": 1, "name": "Fido", "login": {"password": "p", "fido2Credentials": [{}]}}"#,
+        r#"{"type": 1, "name": "Match", "login": {"password": "p", "uris": [{"uri": "https://m.example", "match": 1}]}}"#,
+        r#"{"type": 1, "name": "Uri extra", "login": {"password": "p", "uris": [{"uri": "https://m.example", "x": 1}]}}"#,
+        r#"{"type": 1, "name": "Null uri", "login": {"password": "p", "uris": [null]}}"#,
+        r#"{"type": 1, "name": "Login null", "login": null, "password": "top"}"#,
+        r#"{"name": "Login string", "login": "bob", "password": "top"}"#,
+        r#"{"name": "Login empty", "login": {}, "password": "top", "username": "top-user"}"#,
+        r#"{"name": "Login override", "login": {"password": "inner", "username": "in"}, "password": "outer", "username": "out"}"#,
+        r#"{"name": "Totp", "password": "p", "totp": "JBSWY3DPEHPK3PXP"}"#,
+        r#"{"name": "Bad totp", "password": "p", "totp": "steam://not-supported"}"#,
+        r#"{"name": "Blank totp", "password": "p", "totp": "   "}"#,
+        r#"{"name": "Times", "password": "p", "created": "yesterday", "modified": "2024-06-01 12:00:00 +00:00",
+            "password_changed": "nope"}"#,
+        r#"{"name": "Changed", "password": "p", "password_changed": "2023-01-01T00:00:00Z"}"#,
+        r#"{"name": "Tags", "password": "p", "tags": ["a", "A", " b ", ""], "favorite": true}"#,
+        r#"{"name": "Tag number", "password": "p", "tags": [1]}"#,
+        r#"{"name": "Favorite text", "password": "p", "favorite": "yes"}"#,
+        r#"{"name": "Urls", "password": "p", "url": "https://u.example", "additional_urls": ["https://u.example", " https://v.example "]}"#,
+        r#"{"name": "Null url entry", "password": "p", "additional_urls": ["x", null]}"#,
+        r#"{"name": "Duplicate", "name": "Second", "password": "p"}"#,
+        r#"{"name": "Unknown null", "password": "p", "extra": null}"#,
+        r#"{"name": "Unknown", "password": "p", "extra": 1}"#,
+        r#"{"name": "Card null", "password": "p", "card": null, "secureNote": null}"#,
+        r#""just a string""#,
+    ];
+
+    fn documents() -> Vec<String> {
+        let mut documents = vec![
+            "[]".into(),
+            r#"{"items": []}"#.into(),
+            r#"{"encrypted": true, "items": []}"#.into(),
+            r#"{"passwordProtected": true, "items": [{"type": 1}]}"#.into(),
+            r#"{"encrypted": "no", "items": []}"#.into(),
+            r#"{"folders": [{"id": "f", "name": "Work"}], "items": [{"type": 1, "name": "F", "folderId": "f", "login": {"password": "p"}}]}"#.into(),
+            r#"{"items": [], "items": []}"#.into(),
+            r#"{"format": "other", "items": []}"#.into(),
+            "{}".into(),
+            "7".into(),
+        ];
+        for item in ITEMS {
+            documents.push(format!("[{item}]"));
+            documents.push(format!(r#"{{"encrypted": false, "folders": [], "items": [{item}]}}"#));
+        }
+        documents.push(format!("[{}]", ITEMS[..5].join(",")));
+        documents.push(format!(r#"{{"items": [{}, {}]}}"#, ITEMS[15], ITEMS[16]));
+        documents
+    }
+
+    #[test]
+    fn typed_external_import_matches_the_value_decoder() {
+        let mut accepted = 0;
+        for document in documents() {
+            let reference = || {
+                serde_json::from_str::<Value>(&document)
+                    .map_err(|e| format!("invalid JSON in \"t.json\": {e}"))
+                    .and_then(|root| external_json(root, "t.json"))
+            };
+            match simple_json(&document, "t.json") {
+                Ok(None) => {}
+                Ok(Some(fast)) => {
+                    accepted += 1;
+                    assert_eq!(project(Ok(fast)), project(reference()), "{document}");
+                }
+                Err(error) => assert_eq!(json!({ "error": error }), project(reference()), "{document}"),
+            }
+            assert_eq!(
+                project(import_json_with_losses(&document, "t.json")),
+                project(reference()),
+                "{document}"
+            );
+        }
+        // The common shapes, including a real Bitwarden login, use the fast path.
+        assert!(accepted >= 25, "{accepted}");
+        assert!(simple_json(&format!(r#"{{"encrypted": false, "folders": [], "items": [{}]}}"#, ITEMS[15]), "t")
+            .unwrap()
+            .is_some());
     }
 }
