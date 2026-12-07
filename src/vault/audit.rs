@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(test)]
 pub(super) fn password_hash(password: &str) -> String {
     hex::encode_upper(Sha1::digest(password.as_bytes()))
 }

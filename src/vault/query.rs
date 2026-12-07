@@ -198,6 +198,7 @@ pub(super) struct ItemSearch {
 }
 impl ItemSearch {
     /// The full normalized metadata, if computed (the name alone may be).
+    #[cfg(test)]
     pub fn get(&self) -> Option<&SearchMetadata> {
         self.metadata.get()
     }
@@ -475,7 +476,7 @@ impl Vault {
                 block_items.push(item);
             }
             live += 1;
-            let block = search.blocks.entry(number).or_insert_with(SearchBlock::default);
+            let block = search.blocks.entry(number).or_default();
             if !block.ids.iter().copied().eq(block_items.iter().map(|item| item.entry.id)) {
                 *block = SearchBlock {
                     ids: block_items.iter().map(|item| item.entry.id).collect(),
