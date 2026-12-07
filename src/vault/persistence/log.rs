@@ -1293,3 +1293,6 @@ pub(super) fn remove(directory: &Path, filename: &str) -> Result<(), VaultError>
 #[path = "log_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "log_benchmarks.rs"]
+mod benchmarks;

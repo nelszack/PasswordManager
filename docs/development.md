@@ -950,6 +950,17 @@ cargo test --locked --release --no-default-features --lib \
   simd_search_benchmarks -- --ignored --nocapture --test-threads=1
 ```
 
+`storage_benchmarks` (`src/vault/persistence/log_benchmarks.rs`, suite
+`storage`) runs the single-file writer (`legacy_*`) and transaction storage
+(`log_*`) on the core fixture in one run: durable single and two-item
+mutations, the same mutation in an attachment-heavy vault (20 × 1 MiB), and
+post-KDF unlock (cached session key, so no Argon2) for both. Transaction-only
+cases measure unlock with a maximal 255-frame log, explicit compaction, a full
+257-commit cycle including its compaction (divide by 257 for the amortized
+cost), and snapshot materialization for sync. Fixture files and migration are
+created outside timings. Run it like the command above with
+`storage_benchmarks` as the filter.
+
 Compare results only from the same machine and toolchain.
 
 `mobile_latency_benchmarks` (in `src/vault/mobile_latency_tests.rs`) compares each
