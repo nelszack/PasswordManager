@@ -124,9 +124,10 @@ Unlinking removes old secrets from the active layout but is not secure erasure
 on SSDs, copy-on-write filesystems, snapshots or backups. Password history and
 trash kept by the application remain current data. `legacy-recovery.enc` holds
 the pre-migration secrets under the old credentials until
-`Vault::discard_storage_recovery`. Rekey starts a fresh random epoch, so every
-object is rewritten under new subkeys, and old generations are removed after
-the commit; independently kept recovery copies and backups keep their original
+`Vault::discard_storage_recovery` or the next rekey. Rekey starts a fresh random
+epoch, so every object is rewritten under new subkeys; after the commit, old
+generations and the recovery copy are removed so the old credentials no longer
+open anything in the layout. Independently kept backups keep their original
 credentials.
 
 ## Cloud and session lifetime

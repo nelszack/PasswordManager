@@ -923,6 +923,11 @@ impl LogStore {
         if result.is_ok() && next.generation != old.generation {
             collect(&paths, &next);
         }
+        // A rekey revokes the old credentials, as replacing a single-file vault
+        // does; the pre-migration copy must not keep the old ones working.
+        if result.is_ok() && !same_key {
+            let _ = remove_recovery(&paths);
+        }
         result
     }
 
@@ -969,14 +974,20 @@ impl LogStore {
     pub(super) fn discard_recovery(&self) -> Result<bool, VaultError> {
         let paths = self.paths();
         let _lock = lock(&paths)?;
-        match fs::remove_file(paths.recovery()) {
-            Ok(()) => {
-                sync_directory(&paths.root)?;
-                Ok(true)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(io("remove recovery copy")(e)),
+        remove_recovery(&paths)
+    }
+}
+
+/// Remove the pre-migration recovery copy (writer lock held). Returns whether
+/// one existed.
+fn remove_recovery(paths: &Paths) -> Result<bool, VaultError> {
+    match fs::remove_file(paths.recovery()) {
+        Ok(()) => {
+            sync_directory(&paths.root)?;
+            Ok(true)
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io("remove recovery copy")(e)),
     }
 }
 

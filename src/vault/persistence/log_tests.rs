@@ -273,14 +273,15 @@ fn rekey_rewrites_every_generation_under_a_new_epoch() {
             .iter()
             .all(|n| !before.1.contains(n))
     );
-    // Mutations continue under the new key; the recovery copy keeps the old one.
+    // The rekey revoked the old credentials: no recovery copy keeps them.
+    assert!(!paths(directory.path()).recovery().exists());
+    assert!(!vault.discard_storage_recovery().unwrap());
+    // Mutations continue under the new key.
     rename(&mut vault, &mut credentials, 3, "After rekey");
     assert_eq!(
         open_with(directory.path(), new_key()).unwrap().data,
         vault.data
     );
-    let recovery = fs::read(paths(directory.path()).recovery()).unwrap();
-    assert!(decrypt_file(&mut key(42), &recovery).is_some());
 }
 
 #[test]
