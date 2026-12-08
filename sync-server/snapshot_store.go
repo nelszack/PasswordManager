@@ -81,9 +81,9 @@ func (s *server) recordHead(dir, target string) (snapshot, error) {
 // is already synced; syncing the directory commits both the snapshot name and
 // the symlink replacement. A failure after rename has the same uncertain/visible
 // semantics as atomicWrite. Never prune anything after such a failure.
-func publishHead(dir, version string) error {
+func publishHead(dir, target string) error {
 	pending := filepath.Join(dir, ".pending-"+randomID())
-	if err := os.Symlink(version+".vault", pending); err != nil {
+	if err := os.Symlink(target, pending); err != nil {
 		return err
 	}
 	defer os.Remove(pending)
@@ -105,13 +105,16 @@ func publishHead(dir, version string) error {
 // head() accepts a legacy head naming a not-yet-converted record, so an
 // interrupted rollback is still served by this binary, and rerunning it
 // finishes the job. Older binaries refuse such a vault (size mismatch) and
-// never misread it.
+// never misread it. A vault whose head is a delta record cannot be converted
+// offline (only clients can decrypt it): rollback refuses deltas for it, so
+// the next updated client publishes a full snapshot, and reports it.
 func (s *server) rollbackStorage() error {
 	vaults := filepath.Join(s.root, "vaults")
 	entries, err := os.ReadDir(vaults)
 	if err != nil {
 		return err
 	}
+	var pending []string
 	for _, e := range entries {
 		if !e.IsDir() || !validID(e.Name(), 16) {
 			continue
@@ -124,13 +127,32 @@ func (s *server) rollbackStorage() error {
 		if err != nil {
 			return fmt.Errorf("vault %s: %w", e.Name(), err)
 		}
+		if h.delta {
+			// Only a client can turn a delta chain into a snapshot. Refusing
+			// deltas makes the next updated client publish one.
+			markLegacyReader(dir)
+			pending = append(pending, e.Name())
+			continue
+		}
+		// Deltas are reachable only from a delta head.
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, file := range files {
+			if strings.HasSuffix(file.Name(), ".delta") {
+				if err := removeSnapshot(filepath.Join(dir, file.Name())); err != nil {
+					return err
+				}
+			}
+		}
 		if _, err := os.Readlink(filepath.Join(dir, "head.json")); err == nil {
 			b, _ := json.Marshal(h)
 			if err := atomicWrite(filepath.Join(dir, "head.json"), b); err != nil {
 				return err
 			}
 		}
-		files, err := os.ReadDir(dir)
+		files, err = os.ReadDir(dir)
 		if err != nil {
 			return err
 		}
@@ -153,6 +175,11 @@ func (s *server) rollbackStorage() error {
 				return err
 			}
 		}
+	}
+	if len(pending) > 0 {
+		return fmt.Errorf("vaults %s end in delta records that older servers cannot serve; "+
+			"run this server until an updated client syncs each of them (it now publishes a full "+
+			"snapshot), then rerun --rollback-storage", strings.Join(pending, ", "))
 	}
 	return nil
 }
