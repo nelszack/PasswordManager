@@ -288,15 +288,36 @@ pub enum ServerCommand {
     StatusEvents,
     /// How the unlocked vault is stored on disk (docs/storage-log.md).
     Storage(StorageCommand),
+    /// Keep this connection open as a persistent channel bound to the current
+    /// unlock session (see `protocol::channel`). Carries no secrets.
+    OpenChannel,
 }
 
 impl ServerCommand {
+    /// Commands that start, end or replace the unlock session, stop the server,
+    /// or take over their connection. They always use a connection of their
+    /// own: a persistent channel is bound to one session and refuses them.
+    pub fn needs_own_connection(&self) -> bool {
+        matches!(
+            self,
+            Self::Kill
+                | Self::Lock(_)
+                | Self::Unlock(_)
+                | Self::New(_)
+                | Self::CreateAndOpen { .. }
+                | Self::Delete(Target::Vault { .. })
+                | Self::Import(ImportRequest { new: true, .. })
+                | Self::StatusEvents
+                | Self::OpenChannel
+        )
+    }
     /// Includes externally visible effects such as HOTP consumption and copies.
     pub fn is_mutation(&self) -> bool {
         !matches!(
             self,
             Self::Status
                 | Self::StatusEvents
+                | Self::OpenChannel
                 | Self::SshDecision { .. }
                 | Self::PasskeyVerification { .. }
                 | Self::PasskeyDecision { .. }
@@ -346,6 +367,7 @@ impl ServerCommand {
                 | Self::SshDecision { .. }
                 | Self::PasskeyVerification { .. }
                 | Self::Status
+                | Self::OpenChannel
                 | Self::Cloud(_)
                 | Self::OperationStatus(_)
                 | Self::BrowserDuoItems(_)

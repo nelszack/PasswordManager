@@ -68,7 +68,7 @@ export interface NativeResults {
 }
 export type NativeAction = keyof NativeRequests;
 export interface NativePolicy { readonly mutates: boolean; readonly lane: "control" | "work" | "duo" | "approval"; readonly timeoutMs: number; readonly allowedSenders: readonly SenderRole[]; readonly requiredFields: readonly string[]; readonly optionalFields: readonly string[]; readonly resultShape: string; }
-export const protocolVersion: 10;
+export const protocolVersion: 11;
 export const operations: Readonly<Record<NativeAction, NativePolicy>>;
 export interface ItemProfile { title: string; owner: string; secret: string; }
 export const itemProfiles: Readonly<Record<ItemKind, ItemProfile>>;
