@@ -24,8 +24,7 @@ pub struct Config {
 pub struct StorageConfig {
     /// The format of vaults this desktop creates (`pm new`, the desktop app).
     /// Existing vaults never change format without `pm storage migrate`.
-    /// Transaction storage is opt-in: older releases and the Android app
-    /// cannot open it.
+    /// Transaction storage is opt-in: older releases cannot open it.
     pub new_vaults: crate::types::StorageFormat,
 }
 

@@ -1709,7 +1709,7 @@ fn storage_changes_reverify_the_vault_credentials_and_explain_the_change() {
     app.workspace.credentials.password = "synthetic master".into();
     let migrate = app.workspace.prepare(Action::MigrateStorage, &app).unwrap();
     let explained = migrate.confirmation.as_deref().unwrap();
-    assert!(explained.contains("Android") && explained.contains("Older releases"));
+    assert!(explained.contains("cloud sync") && explained.contains("Older releases"));
     assert!(Action::MigrateStorage.dangerous(false));
     // A re-entered password is never confirmed twice, unlike a new one.
     assert!(matches!(

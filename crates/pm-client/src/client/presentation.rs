@@ -177,7 +177,7 @@ pub fn storage_status(status: &crate::vault::StorageStatus) -> String {
     match status.format {
         StorageFormat::SingleFile => text.push_str(
             "Every save rewrites the whole vault. `pm storage migrate` switches this vault to \
-             transaction storage; older releases and the Android app cannot open it afterwards.\n",
+             transaction storage; older releases cannot open it afterwards.\n",
         ),
         StorageFormat::Transaction => {
             text.push_str(&format!(

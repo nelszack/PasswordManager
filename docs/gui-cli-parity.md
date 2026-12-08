@@ -31,7 +31,7 @@ Android sources. It does not mean device acceptance; see the [mobile acceptance 
 | Encrypted backups | `backup` create/restore | Tools → Import, export & backups | Tools → Files & backups |
 | Import and export | `import` (preview, conflict policy, `--new`), `export` (JSON/CSV) | Tools → Import, export & backups | Tools → Files & backups (preview, conflict policy, JSON/CSV) |
 | Change credentials, delete vault | `rekey`, `vaults delete` | Tools → Vault security | Tools → Vault credentials |
-| Vault storage format | `storage` status/migrate/compact/discard-recovery, `config --new-vault-storage` | Tools → Vault security → Storage format; Settings → Security (format for new vaults) | Not supported: Android refuses vaults migrated to transaction storage ([storage format](storage-log.md)) |
+| Vault storage format | `storage` status/migrate/compact/discard-recovery, `config --new-vault-storage` | Tools → Vault security → Storage format; Settings → Security (format for new vaults) | Not supported: no migration switch yet; app-private vaults already open in either format, and desktop vaults arrive as portable backups or cloud sync ([storage format](storage-log.md)) |
 | Cloud sync | `sync` connect/vaults/pull [--copy]/enable/disable/status/check/conflicts/resolve/now | Settings → Sync | Settings → Cloud sync settings / download vault and Review sync conflicts; Tools → Sync controls |
 | Automatic background sync | `config --sync-automatic` | Settings → Sync checkbox | Sync-enabled vaults sync on open and after each change (no background service) |
 | Preferences | `config` | Settings | Settings → Mobile settings (separate device-local values) |

@@ -13,10 +13,10 @@ $ pm new --name Main --key {root}/main.key
 ...
 $ pm storage status
 ? 0
-Storage: Single file (every app)
+Storage: Single file (every release)
 Vault file: [..].enc
 Size on disk: [..]
-Every save rewrites the whole vault. `pm storage migrate` switches this vault to transaction storage; older releases and the Android app cannot open it afterwards.
+Every save rewrites the whole vault. `pm storage migrate` switches this vault to transaction storage; older releases cannot open it afterwards.
 $ pm storage compact
 ? 2
 ! Error: Compaction failed: Only transaction storage can be compacted; this vault is a single file.
@@ -41,7 +41,7 @@ $ pm --password-stdin add --name Example --username bob --no-copy
 ...
 $ pm storage status
 ? 0
-Storage: Transaction storage (desktop only)
+Storage: Transaction storage (faster saves)
 Vault file: [..].enc
 Size on disk: [..]
 Saves since the last compaction: 2
@@ -72,7 +72,7 @@ $ pm rekey --key {root}/rekeyed.key
 Vault re-encrypted with the new key.
 $ pm storage status
 ? 0
-Storage: Transaction storage (desktop only)
+Storage: Transaction storage (faster saves)
 Vault file: [..].enc
 Size on disk: [..]
 Saves since the last compaction: 0
@@ -117,7 +117,7 @@ $ pm new --name Fresh --key {root}/fresh.key
 ...
 $ pm storage status
 ? 0
-Storage: Transaction storage (desktop only)
+Storage: Transaction storage (faster saves)
 Vault file: [..].enc
 Size on disk: [..]
 Saves since the last compaction: 0

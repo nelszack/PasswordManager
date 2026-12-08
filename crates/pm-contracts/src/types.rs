@@ -453,7 +453,7 @@ pub enum StorageFormat {
     #[default]
     SingleFile,
     /// Authenticated transaction storage: small encrypted records per save.
-    /// Older releases and the Android app cannot open it.
+    /// Older releases cannot open it; other devices receive portable copies.
     Transaction,
 }
 impl StorageFormat {
@@ -469,8 +469,8 @@ impl StorageFormat {
 impl std::fmt::Display for StorageFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::SingleFile => "Single file (every app)",
-            Self::Transaction => "Transaction storage (desktop only)",
+            Self::SingleFile => "Single file (every release)",
+            Self::Transaction => "Transaction storage (faster saves)",
         })
     }
 }

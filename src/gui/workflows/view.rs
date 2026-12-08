@@ -1007,9 +1007,9 @@ fn storage_form<'a>(
             text(
                 "Single-file vaults rewrite the whole encrypted file on every save. Transaction \
                  storage saves each change as a small encrypted record, which is faster for \
-                 large vaults. Older releases of this app and the Android app cannot open a \
-                 vault that uses transaction storage. Backups, exports and cloud sync keep \
-                 working and still produce portable copies.",
+                 large vaults. Older releases of this app cannot open a vault that uses \
+                 transaction storage. Backups, exports and cloud sync keep working and still \
+                 produce portable copies, which is how other devices and the Android app get it.",
             )
             .size(14),
         );

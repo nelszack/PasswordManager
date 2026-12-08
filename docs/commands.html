@@ -100,7 +100,7 @@ Supplying no options displays the effective configuration. Boolean settings acce
         <dt><code>--ssh-agent &lt;SSH_AGENT&gt;</code></dt><dd>Serve Ed25519 SSH keys from the unlocked vault through a local SSH agent (restart the server to apply)</dd>
         <dt><code>--sync-automatic &lt;SYNC_AUTOMATIC&gt;</code></dt><dd>Let the running server synchronize sync-enabled vaults in the background (`pm sync now` still works when this is false)</dd>
         <dt><code>--default-vault &lt;DEFAULT_VAULT&gt;</code></dt><dd>Vault opened by default when unlocking: its .enc file from `pm vaults`</dd>
-        <dt><code>--new-vault-storage &lt;NEW_VAULT_STORAGE&gt;</code></dt><dd>Storage format of vaults created from now on. Transaction storage saves faster but older releases and the Android app cannot open it; existing vaults keep their format (see `pm storage migrate`)</dd>
+        <dt><code>--new-vault-storage &lt;NEW_VAULT_STORAGE&gt;</code></dt><dd>Storage format of vaults created from now on. Transaction storage saves faster but older releases of this app cannot open it; existing vaults keep their format (see `pm storage migrate`)</dd>
       </dl>
     </section>
     <section class="command" id="pm-unlock">
@@ -139,9 +139,9 @@ Single-file vaults rewrite the whole encrypted file on every save. Transaction s
     </section>
     <section class="command" id="pm-storage-migrate">
       <h2><code>pm storage migrate</code></h2>
-      <p>Switch the unlocked vault to transaction storage (faster saves, desktop only).
+      <p>Switch the unlocked vault to transaction storage (faster saves).
 
-Each later save writes one small encrypted record instead of rewriting the whole vault. The vault keeps its master password or key file and its file name; backups, exports and cloud sync still produce portable copies. Older releases of this app and the Android app cannot open a migrated vault, and there is no command to switch back (restore an encrypted backup to get a single-file vault). An encrypted copy of the vault as it was before migration is kept until `pm storage discard-recovery`. Asks you to type `yes` and to re-enter the vault&#39;s master password (or uses --key).</p>
+Each later save writes one small encrypted record instead of rewriting the whole vault. The vault keeps its master password or key file and its file name; backups, exports and cloud sync still produce portable copies, which is how the Android app receives it. Older releases of this app cannot open a migrated vault, and there is no command to switch back (restore an encrypted backup to get a single-file vault). An encrypted copy of the vault as it was before migration is kept until `pm storage discard-recovery`. Asks you to type `yes` and to re-enter the vault&#39;s master password (or uses --key).</p>
       <pre><code>Usage: pm storage migrate [OPTIONS]</code></pre>
       <dl class="flags">
         <dt><code>--key &lt;KEY&gt;</code></dt><dd>The unlocked vault&#39;s key file; otherwise prompts for its master password</dd>

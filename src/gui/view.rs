@@ -3060,8 +3060,8 @@ fn security_settings<'a>(app: &'a App, form: Column<'a, Message>) -> Column<'a, 
     )
     .push(
         text(
-            "Transaction storage saves large vaults faster, but older releases and the Android \
-             app cannot open it. Existing vaults keep their format; switch one under Vault \
+            "Transaction storage saves large vaults faster, but older releases of this app \
+             cannot open it. Existing vaults keep their format; switch one under Vault \
              credentials & security tools.",
         )
         .size(14),

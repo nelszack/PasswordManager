@@ -35,7 +35,7 @@ cli_values!(crate::types::ConflictPolicy,
 );
 cli_values!(crate::types::StorageFormat,
     crate::types::StorageFormat::SingleFile => ("single-file", "One encrypted file that every app opens"),
-    crate::types::StorageFormat::Transaction => ("transaction", "Faster saves; desktop only, not older releases or Android"),
+    crate::types::StorageFormat::Transaction => ("transaction", "Faster saves; older releases cannot open it"),
 );
 cli_values!(crate::types::ExportFormat,
     crate::types::ExportFormat::Json => ("json", "This application's portable JSON, with every detail"),

@@ -881,8 +881,9 @@ fn storage_command(
             confirm_irreversible(
                 yes,
                 "Switch the unlocked vault to transaction storage? Saves become small encrypted \
-                 records instead of rewriting the whole vault. Older releases of this app and the \
-                 Android app cannot open it afterwards, and it cannot be switched back (restore an \
+                 records instead of rewriting the whole vault. Older releases of this app cannot \
+                 open it afterwards (other devices get it through backups, exports or cloud sync), \
+                 and it cannot be switched back (restore an \
                  encrypted backup for a single-file copy). An encrypted copy of the current vault \
                  is kept until `pm storage discard-recovery`.",
                 "Migration canceled; nothing was changed.",

@@ -941,7 +941,7 @@ pub struct ConfigArgs {
     #[arg(long)]
     pub default_vault: Option<String>,
     /// Storage format of vaults created from now on. Transaction storage saves
-    /// faster but older releases and the Android app cannot open it; existing
+    /// faster but older releases of this app cannot open it; existing
     /// vaults keep their format (see `pm storage migrate`).
     #[arg(long, value_enum)]
     pub new_vault_storage: Option<crate::types::StorageFormat>,
@@ -1420,13 +1420,13 @@ pub enum StorageCommands {
     /// Show the unlocked vault's storage format, size on disk, saves since the
     /// last compaction, and whether a pre-migration recovery copy is kept.
     Status,
-    /// Switch the unlocked vault to transaction storage (faster saves, desktop only).
+    /// Switch the unlocked vault to transaction storage (faster saves).
     ///
     /// Each later save writes one small encrypted record instead of rewriting
     /// the whole vault. The vault keeps its master password or key file and its
     /// file name; backups, exports and cloud sync still produce portable
-    /// copies. Older releases of this app and the Android app cannot open a
-    /// migrated vault, and there is no command to switch back (restore an
+    /// copies, which is how the Android app receives it. Older releases of this
+    /// app cannot open a migrated vault, and there is no command to switch back (restore an
     /// encrypted backup to get a single-file vault). An encrypted copy of the
     /// vault as it was before migration is kept until `pm storage
     /// discard-recovery`. Asks you to type `yes` and to re-enter the vault's
