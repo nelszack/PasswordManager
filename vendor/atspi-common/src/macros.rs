@@ -442,13 +442,15 @@ macro_rules! zbus_message_qtspi_test_case {
       // conversion from a QSPI-style body.
       let ev = <$type>::default();
       let qt: crate::events::EventBodyQtOwned = ev.body().into();
+      // Qt sends the body's fields as the signal arguments, `siiv(so)`. Since zbus 6.6,
+      // a tuple `(qt,)` makes a body of one structure, `((siiv(so)))`, which is not that.
       let msg = zbus::Message::signal(
         ev.path(),
         ev.interface(),
         ev.member(),
       )
         .sender(":0.0")
-        .build(&(qt,))
+        .build(&qt)
         .unwrap();
           <$type>::try_from(&msg).expect("Should be able to use an EventBodyQtOwned for any type whose BusProperties::Body = EventBodyOwned");
     }
@@ -469,7 +471,7 @@ macro_rules! zbus_message_qtspi_test_case {
         ev.member(),
       )
         .sender(":0.0")
-        .build(&(qt,))
+        .build(&qt)
         .unwrap();
         assert_matches!(Event::try_from(&msg), Ok(_));
      }

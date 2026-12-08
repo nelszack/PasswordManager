@@ -6,4 +6,4 @@ Protocol roles, fields, signatures, and custom serialization are unchanged. Wire
 
 This patch removes the abandoned standalone `zvariant`/`zbus_names` implementation dependencies; it does not suppress advisories. These path sources are maintained locally and are not covered by registry advisory matching. Review upstream changes when upgrading. The DBus codec/transport and XML parser remain registry dependencies covered by `cargo audit --deny warnings`.
 
-The GetTextSelections XML check validates the return signature: the protocol declares selections as an out parameter. Unit tests retain the upstream event, state, object-reference, serialization, and XML checks.
+The GetTextSelections XML check validates the return signature: the protocol declares selections as an out parameter. Unit tests retain the upstream event, state, object-reference, serialization, and XML checks. The Qt-style event tests build their messages from the body's fields, as Qt sends them, rather than from a one-element tuple: zbus 6.6 and later tell a body of one structure from a body of its fields.
