@@ -90,7 +90,7 @@ function coverageEnvironment() {
 
 // The application: the `pm` package and the crates it is built from. The root
 // package is the only default workspace member, so name these explicitly.
-const cliPackages = ["password_manager", "pm-core", "pm-service"].flatMap(name => ["-p", name]);
+const cliPackages = ["password_manager", "pm-core", "pm-service", "pm-cli"].flatMap(name => ["-p", name]);
 const appPackages = [...cliPackages, "-p", "pm-desktop"];
 
 async function main() {

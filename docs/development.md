@@ -10,7 +10,8 @@
 
 ## Architecture
 
-- `src/main.rs` and `src/app/` - CLI initialization, explicit output settings, local commands, and conversion to server requests
+- `src/main.rs` - CLI initialization and dispatch to the desktop app or `crates/pm-cli`
+- `crates/pm-cli/src/` - CLI output settings, local commands, and conversion to server requests
 - `crates/pm-desktop/src/gui/` - Iced desktop client, asynchronous server adapter, editor state, and native widgets
 - `crates/pm-desktop/src/gui/connection.rs`, `editor.rs`, `generator.rs`, and `cloud.rs` - Desktop component state and event handlers; shared request sequencing stays in `App`
 - `crates/pm-desktop/src/gui/workflows/forms.rs` - Tool form inputs, separate from results, confirmation, and watch lifetimes
@@ -113,13 +114,15 @@ The Rust workspace separates reusable contracts and client infrastructure:
 - `pm-desktop` is the Iced app (`gui::run`). It reaches the vault only through
   `AuthenticatedClient` and the shared types; flow tests start a real service
   in-process.
-- `password_manager` (the root package) is the `pm` executable, with
-  `pm-desktop` behind the default `desktop` feature. Its library re-exports
-  `pm-service` under the historical `password_manager::` paths for the
-  integration tests, examples, and fuzz targets, and compiles the CLI dispatch
-  (`src/app/`). `src/main.rs` stays a thin entry point, so a desktop edit only
-  relinks `pm`, and the CLI and `pm-desktop` build in parallel after a core or
-  service change.
+- `pm-cli` is the CLI command dispatch (output, prompts, local commands, and
+  conversion to server requests). It depends on `pm-service` and never on the
+  desktop app, so a desktop edit doesn't rebuild it, and after a core or
+  service change it builds in parallel with `pm-desktop`.
+- `password_manager` (the root package) is the `pm` executable: a thin
+  `src/main.rs` over `pm-cli`, with `pm-desktop` behind the default `desktop`
+  feature. Its library only re-exports `pm-service` under the historical
+  `password_manager::` paths for the integration tests, examples, and fuzz
+  targets.
 - `pm-mobile` builds the JNI shared library on `pm-core` alone, so the
   service, CLI, and desktop crates never reach Android. Android owns a separate in-process `MobileVault`; it does
   not use `AuthenticatedClient` or run the desktop daemon on the phone.
@@ -227,14 +230,17 @@ the server or the GUI, and a server or CLI edit does not recompile the vault:
 ```bash
 cargo test --locked -p pm-core --lib vault::test::normalized_search
 cargo test --locked -p pm-service --lib server::approvals
+cargo test --locked -p pm-cli --lib
 cargo test --locked -p pm-desktop --lib gui::presentation::tests
 node --test extension/background_native.test.js
 ```
 
 The application's crates are `pm-core` (vault, crypto, sync, configuration),
-`pm-service` (local server, native host, CLI definitions), `pm-desktop` (Iced
-app), and the root package (the `pm` executable and its CLI dispatch). The root
-package is the only default workspace member, so `cargo test` alone runs just
+`pm-service` (local server, native host, CLI definitions), `pm-cli` (CLI
+dispatch), `pm-desktop` (Iced app), and the root package (the `pm` executable).
+The CLI and the GUI do not depend on each other, so a GUI edit rebuilds only
+`pm-desktop` and relinks `pm`. The root package is the only default workspace
+member, so `cargo test` alone runs just
 the executable's tests and the integration tests; `npm run validate -- rust`
 runs all of them. `python3 scripts/measure_build_times.py` times these loops
 (one-file edits per crate, clean builds) on the current machine.
@@ -425,8 +431,8 @@ Run Rust and extension unit checks from the repository root:
 
 ```bash
 cargo fmt --all -- --check
-cargo test --locked --all-features -p password_manager -p pm-core -p pm-service -p pm-desktop
-cargo clippy --locked --all-targets --all-features -p password_manager -p pm-core -p pm-service -p pm-desktop -- -D warnings
+cargo test --locked --all-features -p password_manager -p pm-core -p pm-service -p pm-cli -p pm-desktop
+cargo clippy --locked --all-targets --all-features -p password_manager -p pm-core -p pm-service -p pm-cli -p pm-desktop -- -D warnings
 npm ci
 npm run test:extension
 npm run test:extension:coverage
@@ -496,7 +502,7 @@ Linux:
 
 ```bash
 cargo install cargo-llvm-cov --locked
-cargo llvm-cov --locked --all-features -p password_manager -p pm-core -p pm-service -p pm-desktop -p pm-contracts -p pm-client -p pm-platform --fail-under-lines 65
+cargo llvm-cov --locked --all-features -p password_manager -p pm-core -p pm-service -p pm-cli -p pm-desktop -p pm-contracts -p pm-client -p pm-platform --fail-under-lines 65
 PM_RUST_COVERAGE_LCOV=rust-lcov.info npm run validate -- rust
 ```
 

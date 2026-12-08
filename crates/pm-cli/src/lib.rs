@@ -1,4 +1,9 @@
-use password_manager::{
+//! CLI command dispatch for the `pm` executable. It lives outside the root
+//! package so it depends on the service alone: a desktop edit relinks `pm`
+//! without rebuilding the CLI, and after a core or service change the CLI and
+//! the desktop crate build in parallel. Only `run` and the `Output` printer are
+//! public, for `src/main.rs`.
+use pm_service::{
     cli::CliCommands,
     client, config,
     protocol::{ProtocolResponse, RequestEnvelope},
@@ -6,6 +11,7 @@ use password_manager::{
     types::ServerCommand,
 };
 
+#[doc(hidden)]
 pub mod output;
 use output::Output;
 pub(crate) mod duo;
@@ -16,6 +22,7 @@ mod sync;
 mod totp;
 mod vaults;
 
+#[doc(hidden)]
 pub async fn run(
     command: CliCommands,
     conf: config::Config,
@@ -57,7 +64,7 @@ pub async fn run(
 /// was sent, means the server is stopped. Creating or opening a vault then
 /// starts it and sends the same request once more; a request that may have
 /// reached the server is never retried.
-pub(super) fn request(
+pub(crate) fn request(
     client: &client::AuthenticatedClient,
     envelope: &RequestEnvelope,
     console: &Output,
@@ -87,7 +94,7 @@ pub(super) fn request(
 }
 
 /// [`request`] for commands that never start the server.
-pub(super) fn send(
+pub(crate) fn send(
     client: &client::AuthenticatedClient,
     envelope: &RequestEnvelope,
 ) -> Result<ProtocolResponse, client::RequestFailure> {
@@ -97,7 +104,7 @@ pub(super) fn send(
 }
 
 /// [`send`] with the failure described, like `AuthenticatedClient::request_response`.
-pub(super) fn send_command(
+pub(crate) fn send_command(
     client: &client::AuthenticatedClient,
     command: ServerCommand,
 ) -> Result<ProtocolResponse, String> {
@@ -109,7 +116,7 @@ fn explain_stopped(failure: client::RequestFailure) -> client::RequestFailure {
     if !failure.not_connected() {
         return failure;
     }
-    let none_yet = password_manager::vault::list_vaults().is_ok_and(|vaults| vaults.is_empty());
+    let none_yet = pm_service::vault::list_vaults().is_ok_and(|vaults| vaults.is_empty());
     client::RequestFailure {
         message: if none_yet {
             "No vault yet. Create one with `pm new --name NAME` (it starts the background server \
@@ -124,8 +131,8 @@ fn explain_stopped(failure: client::RequestFailure) -> client::RequestFailure {
 }
 
 fn start_server(port: u16, console: &Output) {
-    if let Err(error) = password_manager::server::start(port) {
-        let hint = if matches!(error, password_manager::server::StartError::PortInUse(_)) {
+    if let Err(error) = pm_service::server::start(port) {
+        let hint = if matches!(error, pm_service::server::StartError::PortInUse(_)) {
             format!(
                 " Another program uses port {port}. Choose a free one with `pm config \
                  --server-port PORT`, or use `--port PORT` for this command."

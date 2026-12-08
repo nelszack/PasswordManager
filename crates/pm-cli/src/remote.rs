@@ -1,5 +1,5 @@
 use super::output::Output;
-use password_manager::{
+use pm_service::{
     cli::{AttachmentCommands, BackupCommands, CliCommands, DeleteArgs, EntryArgs, TotpCommands},
     client, config,
     encryption::{PromptFailure, try_prompt_for_confirmed_password},
@@ -27,13 +27,12 @@ pub(super) fn confirmed_password(console: &Output, label: &str, require_minimum:
 }
 
 fn hidden(console: &Output, prompt: &str, what: &str) -> String {
-    password_manager::prompt::hidden(prompt, what)
-        .unwrap_or_else(|error| console.exit_error(&error, 1))
+    pm_service::prompt::hidden(prompt, what).unwrap_or_else(|error| console.exit_error(&error, 1))
 }
 
 /// The mid-sentence name of an item type's main secret, for prompts.
 fn secret_label(kind: types::ItemKind) -> String {
-    password_manager::item_profile::profile(kind).secret_phrase()
+    pm_service::item_profile::profile(kind).secret_phrase()
 }
 
 pub(super) fn target_type(target: EntryArgs) -> Target {
@@ -71,10 +70,8 @@ fn custom_fields(
         if name.is_empty() {
             return Err("custom field names cannot be empty".to_string());
         }
-        let value = password_manager::prompt::hidden(
-            &format!("{name}: "),
-            &format!("custom field {name:?}"),
-        )?;
+        let value =
+            pm_service::prompt::hidden(&format!("{name}: "), &format!("custom field {name:?}"))?;
         parsed.retain(|existing| !existing.name.eq_ignore_ascii_case(name));
         parsed.push(CustomField {
             name: name.to_string(),
@@ -103,7 +100,7 @@ fn resolved_file(path: String, console: &Output) -> String {
     if path.is_empty() {
         console.exit_error("file path cannot be empty", 2);
     }
-    password_manager::file::absolute_unicode_path(&path)
+    pm_service::file::absolute_unicode_path(&path)
         .map_err(|error| format!("could not resolve file path: {error}"))
         .unwrap_or_else(|error| console.exit_error(&error, 2))
 }
@@ -217,7 +214,7 @@ fn suggest_names(client: &client::AuthenticatedClient, name: &str, console: &Out
     })) else {
         return;
     };
-    let password_manager::protocol::ResponsePayload::ItemPage(page) = response.payload else {
+    let pm_service::protocol::ResponsePayload::ItemPage(page) = response.payload else {
         return;
     };
     let mut names: Vec<_> = page.items.iter().map(|item| item.name.clone()).collect();
@@ -237,20 +234,17 @@ fn suggest_names(client: &client::AuthenticatedClient, name: &str, console: &Out
             "Did you mean: {}? Or search with `pm search {}`.",
             names
                 .iter()
-                .map(|n| format!(
-                    "\"{}\"",
-                    password_manager::client::terminal_metadata(n).as_str()
-                ))
+                .map(|n| format!("\"{}\"", pm_service::client::terminal_metadata(n).as_str()))
                 .collect::<Vec<_>>()
                 .join(", "),
-            password_manager::client::terminal_metadata(name).as_str()
+            pm_service::client::terminal_metadata(name).as_str()
         ));
     }
 }
 
 /// What an empty list means for a search or filtered view, with a way forward.
 fn empty_list_hint(command: &CliCommands) -> Option<String> {
-    let filtered = |list: &password_manager::cli::ListArgs| {
+    let filtered = |list: &pm_service::cli::ListArgs| {
         list.kind.is_some()
             || list.totp
             || list.no_totp
@@ -263,7 +257,7 @@ fn empty_list_hint(command: &CliCommands) -> Option<String> {
         CliCommands::Search(args) => Some(match &args.query {
             Some(query) => format!(
                 "No items match {:?}. Try a shorter search, or list everything with `pm view`.",
-                password_manager::client::terminal_metadata(query).as_str()
+                pm_service::client::terminal_metadata(query).as_str()
             ),
             None => "No items match these filters. List everything with `pm view`.".into(),
         }),
@@ -283,7 +277,7 @@ pub(super) fn resolve_vault(
         vault::list_vaults().unwrap_or_else(|error| console.exit_error(&error.to_string(), 1));
     match selected {
         Some(wanted) => Some(
-            password_manager::vault_names::Names::load()
+            pm_service::vault_names::Names::load()
                 .resolve(&wanted, &vaults)
                 .unwrap_or_else(|error| console.exit_error(&error, 2)),
         ),
@@ -304,7 +298,7 @@ fn require_single_vault(selected: &Option<String>, key_file: bool, console: &Out
         );
     }
     if vaults.len() > 1 {
-        let names = password_manager::vault_names::Names::load();
+        let names = pm_service::vault_names::Names::load();
         let listed = vaults
             .iter()
             .enumerate()
@@ -349,15 +343,15 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
         CliCommands::SshAgent {
             command: Some(command),
         } => match command {
-            password_manager::cli::SshAgentCommands::Approve { id } => {
+            pm_service::cli::SshAgentCommands::Approve { id } => {
                 ServerCommand::SshDecision { id, allow: true }
             }
-            password_manager::cli::SshAgentCommands::Deny { id } => {
+            pm_service::cli::SshAgentCommands::Deny { id } => {
                 ServerCommand::SshDecision { id, allow: false }
             }
         },
         CliCommands::Passkey { command } => {
-            use password_manager::cli::PasskeyCommands;
+            use pm_service::cli::PasskeyCommands;
             let read = |prompt: &str| hidden(console, prompt, "PIN or password");
             match command {
                 PasskeyCommands::Approve { id } => ServerCommand::PasskeyDecision {
@@ -448,7 +442,7 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
         },
         CliCommands::Vaults {
             command:
-                Some(password_manager::cli::VaultsCommand::Delete {
+                Some(pm_service::cli::VaultsCommand::Delete {
                     vault,
                     key,
                     keep_key,
@@ -670,7 +664,7 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
             yes,
         } => {
             // The same file-name rule as the desktop picker and the vault itself.
-            if let Err(error) = password_manager::types::ExportFormat::of_path(&path, format) {
+            if let Err(error) = pm_service::types::ExportFormat::of_path(&path, format) {
                 console.exit_error(&error, 2);
             }
             let path = resolved_file(path, console);
@@ -721,7 +715,7 @@ fn trashed_id(name: &str, console: &Output) -> usize {
     };
     let response = super::send_command(&client, ServerCommand::Trash)
         .unwrap_or_else(|error| console.exit_error(&error, 1));
-    let password_manager::protocol::ResponsePayload::Trash(page) = response.payload else {
+    let pm_service::protocol::ResponsePayload::Trash(page) = response.payload else {
         console.exit_error(&response.error_message(), 1)
     };
     let exact: Vec<_> = page.trash.iter().filter(|item| item.name == name).collect();
@@ -766,7 +760,7 @@ fn warn_if_duplicate(name: &str, console: &Output) {
     })) else {
         return;
     };
-    if let password_manager::protocol::ResponsePayload::ItemPage(page) = response.payload
+    if let pm_service::protocol::ResponsePayload::ItemPage(page) = response.payload
         && let Some(existing) = page
             .items
             .iter()
@@ -785,7 +779,7 @@ fn warn_if_weak(kind: types::ItemKind, name: &str, password: &str, console: &Out
     if kind != types::ItemKind::Login || password.is_empty() {
         return;
     }
-    let (score, rating) = password_manager::password::strength_rating(password);
+    let (score, rating) = pm_service::password::strength_rating(password);
     if score <= 1 {
         console.print_warning(&format!(
             "this password is weak ({rating}, {score}/4). Replace it with `pm update {:?} --generate`.",
@@ -800,7 +794,7 @@ fn confirm_export(yes: bool, path: &str, console: &Output) {
     if yes {
         return;
     }
-    if !console.can_prompt() || password_manager::prompt::from_stdin() {
+    if !console.can_prompt() || pm_service::prompt::from_stdin() {
         console.exit_error(
             "A plaintext export contains every password. Rerun with --yes to confirm.",
             2,
@@ -808,7 +802,7 @@ fn confirm_export(yes: bool, path: &str, console: &Output) {
     }
     eprint!(
         "This writes every password in plain text to {}. Type export to continue: ",
-        password_manager::client::terminal_metadata(path).as_str()
+        pm_service::client::terminal_metadata(path).as_str()
     );
     let _ = io::stderr().flush();
     let mut answer = String::new();
@@ -834,7 +828,7 @@ fn delete_vault(
             let vaults = vault::list_vaults().unwrap_or_default();
             format!(
                 "the vault \"{}\"",
-                password_manager::vault_names::Names::load().label(id, &vaults)
+                pm_service::vault_names::Names::load().label(id, &vaults)
             )
         },
     );
@@ -861,11 +855,8 @@ fn delete_vault(
 /// `pm storage`. Migration and discarding the recovery copy cannot be undone:
 /// both explain the change, ask for `yes`, and re-verify the vault's own
 /// master password or key file (checked by the service, never stored).
-fn storage_command(
-    command: password_manager::cli::StorageCommands,
-    console: &Output,
-) -> ServerCommand {
-    use password_manager::{cli::StorageCommands, types::StorageCommand};
+fn storage_command(command: pm_service::cli::StorageCommands, console: &Output) -> ServerCommand {
+    use pm_service::{cli::StorageCommands, types::StorageCommand};
     let key = |key: Option<String>| match key {
         Some(path) => resolved_key(path, console),
         None => PasswordType::Password(hidden(
@@ -909,7 +900,7 @@ fn confirm_irreversible(yes: bool, prompt: &str, canceled: &str, console: &Outpu
     if yes {
         return;
     }
-    if !console.can_prompt() || password_manager::prompt::from_stdin() {
+    if !console.can_prompt() || pm_service::prompt::from_stdin() {
         console.exit_error(
             "This change cannot be undone and requires confirmation. Rerun with --yes to confirm.",
             2,
@@ -928,7 +919,7 @@ fn confirm_permanent(yes: bool, prompt: &str, console: &Output) {
     if yes {
         return;
     }
-    if !console.can_prompt() || password_manager::prompt::from_stdin() {
+    if !console.can_prompt() || pm_service::prompt::from_stdin() {
         console.exit_error(
             "Permanent deletion requires confirmation. Rerun with --yes to confirm.",
             2,
@@ -946,7 +937,7 @@ fn confirm_permanent(yes: bool, prompt: &str, console: &Output) {
 mod tests {
     use super::*;
     use clap::Parser;
-    use password_manager::cli::Cli;
+    use pm_service::cli::Cli;
 
     #[test]
     fn generated_update_becomes_a_domain_secret_before_transport() {

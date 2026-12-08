@@ -34,7 +34,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_PACKAGES = [
     "password_manager", "pm-contracts", "pm-platform", "pm-client", "pm-mobile",
-    "pm-core", "pm-service", "pm-desktop",
+    "pm-core", "pm-service", "pm-cli", "pm-desktop",
 ]
 
 BUILD_GUI = ["cargo", "build", "--locked", "--bin", "pm"]
@@ -76,7 +76,7 @@ AREAS = {
         "builds": {"gui": BUILD_GUI},
     },
     "cli": {
-        "files": ["src/app/output.rs"],
+        "files": ["crates/pm-cli/src/output.rs", "src/app/output.rs"],
         "function": "fn cli_error(message: &str) -> String {",
         "test": {},
         "builds": {"gui": BUILD_GUI, "cli": BUILD_CLI},

@@ -49,6 +49,10 @@ def select(paths):
             # Only the desktop app compiles these; the CLI used by the browser,
             # cloud, and fuzz jobs is built without it.
             selected.add("rust")
+        elif path.startswith("crates/pm-cli/") and path != "crates/pm-cli/Cargo.toml":
+            # CLI dispatch: the browser and cloud jobs drive the pm binary; no
+            # fuzz target reaches it.
+            selected.update(("rust", "browser", "cloud"))
         elif path.startswith("crates/"):
             selected.update(("rust", "browser", "cloud", "fuzz"))
             if path.endswith("/Cargo.toml"):

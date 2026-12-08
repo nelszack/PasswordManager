@@ -1,6 +1,6 @@
 use super::output::Output;
 use super::session::SessionClient;
-use password_manager::{
+use pm_service::{
     client::AuthenticatedClient,
     protocol::AuthenticatorResponse,
     types::{ServerCommand, Target, TotpCommand},
@@ -17,7 +17,7 @@ fn fetch(
         target: target.clone(),
         copy_timeout,
     }))?;
-    let password_manager::protocol::ResponsePayload::Authenticator(code) = response else {
+    let pm_service::protocol::ResponsePayload::Authenticator(code) = response else {
         return Err("invalid TOTP watch response".into());
     };
     if !code.valid() || code.mode != "totp" || code.expires_in == Some(0) {
@@ -59,7 +59,7 @@ pub(super) async fn watch(
         }
         // Align each tick with the wall clock instead of accumulating request
         // latency in a relative one-second sleep. Generation uses the same clock.
-        let nanos = password_manager::clock::now().subsec_nanosecond().max(0);
+        let nanos = pm_service::clock::now().subsec_nanosecond().max(0);
         let delay = Duration::from_secs(1) - Duration::from_nanos(nanos as u64);
         tokio::select! {
             result = &mut stop => {

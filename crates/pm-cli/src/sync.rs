@@ -1,5 +1,5 @@
 use super::output::Output;
-use password_manager::{
+use pm_service::{
     cli::SyncCommands,
     client::AuthenticatedClient,
     cloud::{self, Action},
@@ -29,7 +29,7 @@ pub(super) async fn run(
                     cloud::read_token_file(&path).unwrap_or_else(|e| console.exit_error(&e, 1))
                 }
                 None => zeroize::Zeroizing::new(
-                    password_manager::prompt::hidden("Device token: ", "device token")
+                    pm_service::prompt::hidden("Device token: ", "device token")
                         .unwrap_or_else(|e| console.exit_error(&e, 1)),
                 ),
             };

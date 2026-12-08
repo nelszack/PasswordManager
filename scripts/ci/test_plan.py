@@ -23,6 +23,8 @@ class SelectionTests(unittest.TestCase):
             "crates/pm-desktop/src/gui/view.rs": {"rust"},
             "crates/pm-desktop/Cargo.toml": {"rust", "browser", "cloud", "fuzz", "rust_audit"},
             "crates/pm-service/src/desktop.rs": {"rust", "browser", "cloud", "fuzz"},
+            "crates/pm-cli/src/remote.rs": {"rust", "browser", "cloud"},
+            "crates/pm-cli/Cargo.toml": {"rust", "browser", "cloud", "fuzz", "rust_audit"},
             "assets/icon.png": {"rust"},
             "src/protocol.rs": {"rust", "browser", "cloud", "fuzz"},
             "vendor/iced_core/src/lib.rs": {"rust", "browser", "cloud", "fuzz"},

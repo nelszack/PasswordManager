@@ -6,9 +6,11 @@ on:
     paths:
       - 'android/**'
       # pm-mobile links only pm-core and the small pm-* crates. The service,
-      # desktop app, and CLI (src/, pm-service, pm-desktop) cannot reach the APK.
+      # desktop app, and CLI (src/, pm-service, pm-cli, pm-desktop) cannot reach
+      # the APK.
       - 'crates/**'
       - '!crates/pm-service/**'
+      - '!crates/pm-cli/**'
       - '!crates/pm-desktop/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -22,6 +24,7 @@ on:
       - 'android/**'
       - 'crates/**'
       - '!crates/pm-service/**'
+      - '!crates/pm-cli/**'
       - '!crates/pm-desktop/**'
       - 'Cargo.toml'
       - 'Cargo.lock'

@@ -2982,17 +2982,14 @@ dependencies = [
  "clap_complete",
  "csv",
  "jiff",
+ "pm-cli",
  "pm-desktop",
  "pm-service",
  "rmp-serde",
- "rpassword",
- "rustix 1.1.6",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "toml 1.1.6+spec-1.1.0",
- "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -3120,6 +3117,25 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "pm-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "clap_complete",
+ "pm-service",
+ "rmp-serde",
+ "rpassword",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 1.1.6+spec-1.1.0",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
 
 [[package]]
 name = "pm-client"

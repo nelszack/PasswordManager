@@ -1,7 +1,7 @@
 use super::output::Output;
 use clap::CommandFactory;
 use clap_complete::generate;
-use password_manager::{
+use pm_service::{
     cli::{Cli, CliCommands, NativeHostCommands},
     client,
     config::{self, try_update},
@@ -66,19 +66,20 @@ pub(super) async fn run(
             name,
         } => super::vaults::list_or_rename(conf, rename.as_deref(), name.as_deref(), console),
         CliCommands::GenerateCommandContract { check } => {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("extension");
+            // The repository root, two levels above this crate.
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension");
             for (name, expected) in [
                 (
                     "command_contract.js",
-                    password_manager::protocol::native_contract::browser_contract(),
+                    pm_service::protocol::native_contract::browser_contract(),
                 ),
                 (
                     "command_contract.d.ts",
-                    password_manager::protocol::native_contract::browser_declarations(),
+                    pm_service::protocol::native_contract::browser_declarations(),
                 ),
                 (
                     "shared_rules.js",
-                    password_manager::protocol::native_contract::browser_shared_rules(),
+                    pm_service::protocol::native_contract::browser_shared_rules(),
                 ),
             ] {
                 let path = root.join(name);
@@ -141,7 +142,7 @@ pub(super) async fn run(
                     Some(
                         symbols
                             .as_deref()
-                            .unwrap_or(password_manager::password::DEFAULT_SYMBOLS),
+                            .unwrap_or(pm_service::password::DEFAULT_SYMBOLS),
                     )
                 };
                 generate_password_with_options(
@@ -161,7 +162,7 @@ pub(super) async fn run(
                     let json = console.is_json();
                     // zxcvbn is the slowest part of the command; score only when shown.
                     let assessment =
-                        (json || show_stats).then(|| password_manager::password::assess(&password));
+                        (json || show_stats).then(|| pm_service::password::assess(&password));
                     let (output, warning) = generated_password_output(
                         &password,
                         assessment
@@ -198,10 +199,10 @@ pub(super) async fn run(
         }
         CliCommands::Passcheck { password } => {
             let password = zeroize::Zeroizing::new(password.unwrap_or_else(|| {
-                password_manager::prompt::hidden("Password to check: ", "password")
+                pm_service::prompt::hidden("Password to check: ", "password")
                     .unwrap_or_else(|error| console.exit_error(&error, 1))
             }));
-            let assessment = password_manager::password::assess(&password);
+            let assessment = pm_service::password::assess(&password);
             console.print_data(
                 serde_json::json!({"score": assessment.score, "rating": assessment.rating}),
                 &assessment.report,
@@ -254,7 +255,7 @@ pub(super) async fn run(
         },
         CliCommands::Config(command) => {
             let requested_port = if command.reset {
-                Some(password_manager::server::DEFAULT_PORT)
+                Some(pm_service::server::DEFAULT_PORT)
             } else {
                 command.server_port
             };
@@ -292,7 +293,7 @@ pub(super) async fn run(
             }
         }
         CliCommands::SshAgent { command: None } => {
-            let path = password_manager::server::ssh_agent_socket();
+            let path = pm_service::server::ssh_agent_socket();
             // PowerShell on Windows; POSIX shells elsewhere.
             #[cfg(windows)]
             let mut text = format!(

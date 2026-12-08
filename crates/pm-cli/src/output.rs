@@ -1,4 +1,4 @@
-use password_manager::{
+use pm_service::{
     client::{AuthenticatedClient, Style, render_response, terminal_output},
     protocol::{RequestEnvelope, ResponsePayload},
     types::ServerCommand,
@@ -72,7 +72,7 @@ fn plain_punctuation(style: Style, text: &str) -> String {
 
 /// Clipboard library errors in plain language.
 fn copy_problem(notice: &str) -> String {
-    let reason = password_manager::clipboard::describe_error(notice);
+    let reason = pm_service::clipboard::describe_error(notice);
     if reason == notice {
         notice.to_owned()
     } else {
@@ -82,7 +82,7 @@ fn copy_problem(notice: &str) -> String {
 
 /// Add the CLI's next step to shared server messages.
 fn cli_error(message: &str) -> String {
-    if message == password_manager::protocol::VAULT_LOCKED {
+    if message == pm_service::protocol::VAULT_LOCKED {
         "The vault is locked. Run `pm unlock`, then try again.".into()
     } else {
         let mut chars = message.chars();
@@ -249,7 +249,7 @@ impl Output {
         }
     }
     pub fn exit_error(&self, error: &str, code: i32) -> ! {
-        password_manager::server::notify_startup_failure(error);
+        pm_service::server::notify_startup_failure(error);
         self.print_error_code(error, code);
         std::process::exit(code);
     }
@@ -307,7 +307,7 @@ impl Output {
                 if let Some(notice) = &notice {
                     value["notice"] = serde_json::Value::String(notice.clone());
                 }
-                let document = password_manager::protocol::SecretJson::from(value);
+                let document = pm_service::protocol::SecretJson::from(value);
                 let encoded = zeroize::Zeroizing::new(
                     serde_json::to_string(&document).expect("response serializes"),
                 );
@@ -345,7 +345,7 @@ impl Output {
                     ));
                 }
             } else if let ResponsePayload::ItemPage(page) = &response.payload {
-                self.print_success(&password_manager::client::presentation::item_page(
+                self.print_success(&pm_service::client::presentation::item_page(
                     self.style, page, empty_hint,
                 ));
             } else if let ResponsePayload::Message(message) = &response.payload {

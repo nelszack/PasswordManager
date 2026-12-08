@@ -1,7 +1,7 @@
 use super::output::Output;
 use super::remote::target_type;
 use super::session::SessionClient;
-use password_manager::{
+use pm_service::{
     cli::DuoCommands,
     client::AuthenticatedClient,
     protocol::ResponsePayload,
@@ -13,7 +13,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(crate) use password_manager::duo_notify as notify;
+pub(crate) use pm_service::duo_notify as notify;
 
 fn fetch(client: &mut SessionClient<'_>, target: &Target) -> Result<Vec<DuoPushRequest>, String> {
     let response = client.request(ServerCommand::Duo(DuoCommand::Requests {
@@ -33,7 +33,7 @@ fn review(r: &DuoPushRequest) -> String {
         r.username,
         r.location,
         r.summary,
-        password_manager::client::presentation::unix_timestamp(r.expires_at),
+        pm_service::client::presentation::unix_timestamp(r.expires_at),
         r.unsupported
             .as_ref()
             .map(|s| format!("Approval unavailable: {s}\n"))
@@ -112,7 +112,7 @@ fn execute(
             loop {
                 let requests = fetch(&mut client, &target)?;
                 let fresh: Vec<_> = announced
-                    .fresh(&requests, password_manager::clock::unix_seconds())
+                    .fresh(&requests, pm_service::clock::unix_seconds())
                     .into_iter()
                     .cloned()
                     .collect();

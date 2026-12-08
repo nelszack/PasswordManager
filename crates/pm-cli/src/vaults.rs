@@ -1,6 +1,6 @@
 //! `pm vaults` and `pm new`: vault identity by device-local name.
 use super::output::Output;
-use password_manager::{
+use pm_service::{
     client::{AuthenticatedClient, terminal_metadata},
     config::Config,
     file::resolve_new_key_path,
@@ -97,7 +97,7 @@ pub(super) fn create(
                 console.exit_error(&format!("invalid key path: {error}"), 2)
             })),
             None => {
-                if !password_manager::prompt::from_stdin() {
+                if !pm_service::prompt::from_stdin() {
                     console.print_note(
                         "There is no password reset. Choose a master password you will remember, \
                      or store it somewhere safe.",
@@ -122,8 +122,7 @@ pub(super) fn create(
             timeout: conf.unlock.timeout,
         }
     };
-    let envelope =
-        zeroize::Zeroizing::new(password_manager::protocol::RequestEnvelope::new(command));
+    let envelope = zeroize::Zeroizing::new(pm_service::protocol::RequestEnvelope::new(command));
     let (created, open_error) = match super::request(client, &envelope, console) {
         Ok(response) if response.code == ResponseCode::Success as i32 => match response.payload {
             ResponsePayload::Vault(reference) => (Some(reference.vault_file), None),

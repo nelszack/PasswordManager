@@ -2,23 +2,25 @@
 
 Standalone clients stay free of service, desktop, and clipboard backends; the
 vault core (also linked into the Android library) stays free of the service,
-CLI parsing, and the desktop renderer; the service stays free of the renderer.
+CLI parsing, and the desktop renderer; the service and the CLI dispatch stay
+free of the renderer, so a desktop edit never rebuilds them.
 """
 import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DESKTOP = {"iced", "iced_winit", "iced_runtime", "rfd", "pm-desktop"}
-APPLICATION = {"password_manager", "pm-service", "pm-core"}
+APPLICATION = {"password_manager", "pm-service", "pm-core", "pm-cli"}
 CLIENT_FORBIDDEN = DESKTOP | APPLICATION | {
     "arboard", "argon2", "aws-lc-rs", "reqwest", "tokio", "zbus", "zxcvbn",
 }
 BOUNDARIES = {
     "pm-contracts": CLIENT_FORBIDDEN,
     "pm-client": CLIENT_FORBIDDEN,
-    "pm-core": DESKTOP | {"password_manager", "pm-service", "clap", "clap_complete", "zbus"},
-    "pm-service": DESKTOP | {"password_manager"},
-    "pm-mobile": DESKTOP | {"password_manager", "pm-service", "clap", "clap_complete", "zbus"},
+    "pm-core": DESKTOP | {"password_manager", "pm-service", "pm-cli", "clap", "clap_complete", "zbus"},
+    "pm-service": DESKTOP | {"password_manager", "pm-cli"},
+    "pm-cli": DESKTOP | {"password_manager"},
+    "pm-mobile": DESKTOP | {"password_manager", "pm-service", "pm-cli", "clap", "clap_complete", "zbus"},
 }
 
 

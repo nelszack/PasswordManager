@@ -1,5 +1,4 @@
 use clap::CommandFactory;
-use password_manager::app::{self, output::Output};
 use password_manager::{
     cli::{Cli, CliCommands, DuoCommands, cli_parse},
     client, clipboard,
@@ -8,6 +7,7 @@ use password_manager::{
     file::{config_dir, data_dir},
     native_messaging,
 };
+use pm_cli::output::Output;
 #[cfg(feature = "desktop")]
 use pm_desktop::gui;
 use std::fs;
@@ -162,5 +162,5 @@ fn run(invoked_as_native_host: bool) {
         .enable_all()
         .build()
         .unwrap_or_else(|error| output.exit_error(&format!("could not start runtime: {error}"), 1))
-        .block_on(app::run(command, conf, config_file, client, output));
+        .block_on(pm_cli::run(command, conf, config_file, client, output));
 }

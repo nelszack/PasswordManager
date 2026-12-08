@@ -1,4 +1,4 @@
-use password_manager::{
+use pm_service::{
     client::AuthenticatedClient,
     protocol::{RequestEnvelope, ResponsePayload},
     types::ServerCommand,
@@ -51,7 +51,7 @@ impl<'a> SessionClient<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use password_manager::{
+    use pm_service::{
         protocol::{
             ResponseCode, RpcResponse, SECURE_PREFACE, SECURE_RECORD_HEADER_LEN, decrypt_record,
             encode_rpc_response, encrypt_record, server_hello,
