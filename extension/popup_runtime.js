@@ -1155,7 +1155,7 @@ module.exports = freeze({"autofill":{"cardGuesses":[{"any":[["cvc"],["cvv"],["cc
 // Generated from Rust native-operation policy; do not edit by hand.
 module.exports = (function () {
     "use strict";
-    const protocolVersion = 10;
+    const protocolVersion = 11;
     const operations = Object.freeze({
   "copyGenerated": {
     "mutates": false,

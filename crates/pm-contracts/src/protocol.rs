@@ -1,3 +1,4 @@
+pub mod channel;
 pub mod native_contract;
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
@@ -145,7 +146,7 @@ pub fn decrypt_record_stream(
     Ok(plaintext)
 }
 
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 /// Failure text for commands that need an unlocked vault. Clients may append
 /// their own next step (the CLI names `pm unlock`).
 pub const VAULT_LOCKED: &str = "The vault is locked. Unlock it, then try again.";

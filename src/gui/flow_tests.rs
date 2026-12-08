@@ -103,7 +103,7 @@ impl Flow {
                 .block_on(password_manager::server::server(port, 10, 0, false))
                 .expect("test server failed");
         });
-        let client = AuthenticatedClient::new(port);
+        let client = AuthenticatedClient::new(port).persistent();
         let ready = Instant::now() + Duration::from_secs(10);
         while backend::attach(&client).is_err() {
             assert!(Instant::now() < ready, "test server did not start");
@@ -131,6 +131,20 @@ impl Flow {
         let task = self.app.update(message);
         self.queue(task);
         self.settle();
+    }
+
+    /// The next message a queued task produces, without delivering it.
+    pub(super) fn next_message(&mut self) -> Message {
+        loop {
+            let next = self.runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(60), self.tasks.next()).await
+            });
+            match next {
+                Ok(Some(iced_runtime::Action::Output(message))) => return message,
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => panic!("no message arrived: {}", self.app.notice),
+            }
+        }
     }
 
     /// Run queued tasks, feeding their messages back into `update`, until `done`
@@ -313,6 +327,19 @@ pub(super) fn create_vault(flow: &mut Flow) {
 
 /// Import synthetic logins `ids` from a CSV file in one request (one durable commit).
 pub(super) fn import_logins(flow: &Flow, ids: std::ops::RangeInclusive<usize>) {
+    import_logins_as(
+        &flow.app.connection.client,
+        flow.app.connection.session.clone(),
+        ids,
+    );
+}
+
+/// [`import_logins`] into the vault unlocked as `session`.
+pub(super) fn import_logins_as(
+    client: &AuthenticatedClient,
+    session: Option<String>,
+    ids: std::ops::RangeInclusive<usize>,
+) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("items.csv");
     let mut csv = String::from("name,url,username,password,tags\n");
@@ -335,8 +362,8 @@ pub(super) fn import_logins(flow: &Flow, ids: std::ops::RangeInclusive<usize>) {
             review: None,
         },
     ));
-    envelope.expected_session = flow.app.connection.session.clone();
-    backend::request(&flow.app.connection.client, envelope).expect("import");
+    envelope.expected_session = session;
+    backend::request(client, envelope).expect("import");
 }
 
 fn add_login(flow: &mut Flow, name: &str, username: &str, password: &str) {

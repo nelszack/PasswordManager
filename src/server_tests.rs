@@ -27,6 +27,9 @@ fn test_connection_state() -> ConnectionState {
         trash_retention_days: 0,
         status_subscribers: Arc::new(Semaphore::new(MAX_STATUS_SUBSCRIBERS)),
         budgets: Arc::default(),
+        channels: Arc::new(Semaphore::new(crate::protocol::channel::MAX_CHANNELS)),
+        shutdown: Arc::new(tokio::sync::watch::Sender::new(false)),
+        channel_idle: Duration::from_secs(crate::protocol::channel::CHANNEL_IDLE_SECONDS),
         unlock_throttle: Arc::default(),
         ssh_approvals: Arc::default(),
         passkey_approvals: Arc::default(),
@@ -2181,4 +2184,342 @@ async fn storage_commands_reverify_the_person_and_report_the_format() {
     .await;
     assert_eq!(unlocked.code, ResponseCode::Success as i32);
     assert_eq!(status().await.format, StorageFormat::Transaction);
+}
+
+/// A hand-driven persistent channel, to send records a correct client never would.
+struct RawChannel {
+    stream: TcpStream,
+    keys: crate::protocol::TransportKeys,
+    received: u64,
+}
+
+impl RawChannel {
+    async fn open(port: u16, token: &str) -> (Self, crate::protocol::channel::ChannelFrame) {
+        let mut stream = TcpStream::connect(server_addr(port)).await.unwrap();
+        stream.write_all(SECURE_PREFACE).await.unwrap();
+        let mut hello = [0; SECURE_HELLO_LEN];
+        stream.read_exact(&mut hello).await.unwrap();
+        let keys = verify_server_hello(token, &hello).unwrap();
+        let open =
+            rmp_serde::to_vec_named(&RequestEnvelope::new(ServerCommand::OpenChannel)).unwrap();
+        stream
+            .write_all(&encrypt_record(&keys.request, &open).unwrap())
+            .await
+            .unwrap();
+        let mut channel = Self {
+            stream,
+            keys,
+            received: 0,
+        };
+        let opened = channel.recv().await;
+        (channel, opened)
+    }
+
+    fn record(&self, sequence: u64, request: &RequestEnvelope) -> Vec<u8> {
+        use crate::protocol::channel::{Direction, channel_record_key};
+        let key = channel_record_key(&self.keys.request, Direction::Request, sequence);
+        encrypt_record(&key, &rmp_serde::to_vec_named(request).unwrap()).unwrap()
+    }
+
+    async fn send(&mut self, record: &[u8]) {
+        self.stream.write_all(record).await.unwrap();
+    }
+
+    async fn recv(&mut self) -> crate::protocol::channel::ChannelFrame {
+        use crate::protocol::channel::{Direction, channel_record_key, decode_channel_frame};
+        let mut header = [0; SECURE_RECORD_HEADER_LEN];
+        tokio::time::timeout(Duration::from_secs(10), self.stream.read_exact(&mut header))
+            .await
+            .expect("a channel record")
+            .unwrap();
+        let length = u32::from_be_bytes(header[24..].try_into().unwrap()) as usize;
+        let mut body = vec![0; length];
+        self.stream.read_exact(&mut body).await.unwrap();
+        let key = channel_record_key(&self.keys.response, Direction::Response, self.received);
+        self.received += 1;
+        decode_channel_frame(&decrypt_record(&key, &header[..24], &body).unwrap()).unwrap()
+    }
+
+    async fn closed(&mut self) -> crate::protocol::channel::ChannelClosed {
+        match self.recv().await {
+            crate::protocol::channel::ChannelFrame::Closed(closed) => closed,
+            other => panic!("expected the channel to close, got {other:?}"),
+        }
+    }
+
+    async fn response(&mut self) -> RpcResponse {
+        match self.recv().await {
+            crate::protocol::channel::ChannelFrame::Response(response) => *response,
+            other => panic!("expected a response, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_records_are_bound_to_their_position_so_replays_and_reordering_close_it() {
+    use crate::protocol::channel::ChannelFrame;
+    let state = test_connection_state();
+    let worker = test_worker(session(sample_vault()), &state);
+    let (client, _root, _accepted) = serve_authenticated_clients(&state, worker).await;
+
+    let (mut channel, opened) = RawChannel::open(client.port, &state.token).await;
+    assert!(matches!(opened, ChannelFrame::Opened(_)));
+    let status = RequestEnvelope::new(ServerCommand::Status);
+    let first = channel.record(0, &status);
+    channel.send(&first).await;
+    let reply = channel.response().await;
+    assert_eq!(
+        reply.request_id.as_deref(),
+        Some(status.request_id.as_str())
+    );
+    // The identical record again: a replay at position 1 does not authenticate.
+    channel.send(&first).await;
+    let closed = channel.closed().await;
+    assert_eq!(closed.accepted, 1);
+    assert!(
+        closed.reason.contains("unauthenticated"),
+        "{}",
+        closed.reason
+    );
+
+    // Reordered: record 1 sent first.
+    let (mut channel, _) = RawChannel::open(client.port, &state.token).await;
+    let second = channel.record(1, &RequestEnvelope::new(ServerCommand::Status));
+    channel.send(&second).await;
+    let closed = channel.closed().await;
+    assert_eq!(closed.accepted, 0, "nothing was executed");
+
+    // A record encrypted with the connection key itself (the opening record's
+    // key) is not a channel record either.
+    let (mut channel, _) = RawChannel::open(client.port, &state.token).await;
+    let plain_key = encrypt_record(
+        &channel.keys.request,
+        &rmp_serde::to_vec_named(&RequestEnvelope::new(ServerCommand::Status)).unwrap(),
+    )
+    .unwrap();
+    channel.send(&plain_key).await;
+    assert_eq!(channel.closed().await.accepted, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channels_refuse_session_commands_and_bound_requests_in_flight() {
+    let state = test_connection_state();
+    let worker = test_worker(session(sample_vault()), &state);
+    let (client, _root, _accepted) = serve_authenticated_clients(&state, worker.clone()).await;
+    let (mut channel, _) = RawChannel::open(client.port, &state.token).await;
+
+    let lock = RequestEnvelope::new(ServerCommand::Lock(true));
+    channel.send(&channel.record(0, &lock)).await;
+    let refused = channel.response().await;
+    assert_eq!(refused.code, ResponseCode::Failure as i32);
+    assert!(response_text(&refused).contains("its own connection"));
+    assert!(worker.session_id().is_some(), "the lock never ran");
+
+    // Hold the vault owner so requests stay in flight.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let worker = worker.clone();
+        tokio::spawn(async move { worker.with_session(move |_| held.recv()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut records = Vec::new();
+    for sequence in 1..=crate::protocol::channel::MAX_CHANNEL_IN_FLIGHT as u64 + 1 {
+        let request = RequestEnvelope::new(ServerCommand::List(SearchFilter::default()));
+        records.push(request.request_id.clone());
+        channel.send(&channel.record(sequence, &request)).await;
+    }
+    let busy = channel.response().await;
+    assert_eq!(
+        busy.request_id.as_ref(),
+        records.last(),
+        "the extra request is refused first"
+    );
+    assert!(response_text(&busy).contains("busy"));
+    release.send(()).unwrap();
+    holder.await.unwrap().unwrap().unwrap();
+    for _ in 0..crate::protocol::channel::MAX_CHANNEL_IN_FLIGHT {
+        assert_eq!(channel.response().await.code, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_closes_open_channels_and_drops_replies_still_in_flight() {
+    let state = test_connection_state();
+    let worker = test_worker(session(sample_vault()), &state);
+    let (client, _root, _accepted) = serve_authenticated_clients(&state, worker.clone()).await;
+    let (mut channel, _) = RawChannel::open(client.port, &state.token).await;
+    let list = RequestEnvelope::new(ServerCommand::List(SearchFilter::default()));
+    channel.send(&channel.record(0, &list)).await;
+    assert_eq!(channel.response().await.code, 0);
+
+    // A request queued behind the lock: accepted, but its reply never arrives.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let worker = worker.clone();
+        tokio::spawn(async move { worker.with_session(move |_| held.recv()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let queued = RequestEnvelope::new(ServerCommand::GetSecret(Target::Id(1)));
+    channel.send(&channel.record(1, &queued)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let locking = {
+        let worker = worker.clone();
+        tokio::spawn(async move { worker.lock().await })
+    };
+    release.send(()).unwrap();
+    holder.await.unwrap().unwrap().unwrap();
+    locking.await.unwrap();
+    let closed = channel.closed().await;
+    assert_eq!(closed.accepted, 2, "both requests were accepted");
+    assert!(closed.reason.contains("locked"), "{}", closed.reason);
+
+    // A channel opened while locked closes when any vault is unlocked.
+    let (mut locked, _) = RawChannel::open(client.port, &state.token).await;
+    worker
+        .with_session(|live| *live = session(sample_vault()))
+        .await
+        .unwrap();
+    assert_eq!(locked.closed().await.accepted, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_channels_close_and_the_channel_limit_falls_back_to_one_shot() {
+    let mut state = test_connection_state();
+    state.channel_idle = Duration::from_millis(200);
+    let worker = test_worker(VaultSession::Locked, &state);
+    let (client, _root, _accepted) = serve_authenticated_clients(&state, worker).await;
+    let (mut idle, _) = RawChannel::open(client.port, &state.token).await;
+    let closed = idle.closed().await;
+    assert_eq!(closed.accepted, 0);
+    assert!(closed.reason.contains("idle"));
+
+    drop(idle);
+    let state = test_connection_state();
+    let (client, _root, _accepted) =
+        serve_authenticated_clients(&state, test_worker(VaultSession::Locked, &state)).await;
+    let mut held = Vec::new();
+    for _ in 0..crate::protocol::channel::MAX_CHANNELS {
+        let (channel, opened) = RawChannel::open(client.port, &state.token).await;
+        assert!(matches!(
+            opened,
+            crate::protocol::channel::ChannelFrame::Opened(_)
+        ));
+        held.push(channel);
+    }
+    let (_, refused) = RawChannel::open(client.port, &state.token).await;
+    assert!(matches!(
+        refused,
+        crate::protocol::channel::ChannelFrame::Closed(ref closed)
+            if closed.accepted == 0 && closed.reason.contains("Too many")
+    ));
+    // A persistent client is refused a channel and sends one-shot requests.
+    let persistent = client.persistent();
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..3 {
+            let reply = persistent.request_response(ServerCommand::Status).unwrap();
+            assert_eq!(reply.code, 0);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_clients_share_one_channel_and_reconnect_after_a_lock() {
+    let state = test_connection_state();
+    let worker = test_worker(session(sample_vault()), &state);
+    let (client, _root, mut accepted) = serve_authenticated_clients(&state, worker.clone()).await;
+    let client = client.persistent();
+    let threads = client.clone();
+    let session_id = worker.session_id();
+    tokio::task::spawn_blocking(move || {
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..10 {
+                        let reply = threads
+                            .request_response(ServerCommand::List(SearchFilter::default()))
+                            .unwrap();
+                        assert_eq!(reply.code, 0);
+                        assert_eq!(reply.session_id, session_id);
+                    }
+                });
+            }
+        });
+    })
+    .await
+    .unwrap();
+    let channel = accepted.recv().await.unwrap();
+    assert!(
+        accepted.try_recv().is_err(),
+        "40 requests used one connection"
+    );
+
+    // Lock on its own connection: the channel closes, and the next request
+    // opens a new one bound to the locked state.
+    let locker = client.clone();
+    tokio::task::spawn_blocking(move || locker.request(ServerCommand::Lock(true)).unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), channel)
+        .await
+        .expect("a lock closes the channel")
+        .unwrap();
+    let after = client.clone();
+    let reply = tokio::task::spawn_blocking(move || {
+        after.request_response(ServerCommand::List(SearchFilter::default()))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply.code, ResponseCode::Failure as i32);
+    assert!(response_text(&reply).contains("locked"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_clients_reconnect_to_a_restarted_server_with_its_new_token() {
+    let state = test_connection_state();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = tempfile::tempdir().unwrap();
+    let mut client = crate::client::AuthenticatedClient::new(port).persistent();
+    client.token_path = root.path().join("token");
+    std::fs::write(&client.token_path, state.token.as_str()).unwrap();
+
+    let serve = |listener: TcpListener, state: ConnectionState| {
+        let worker = test_worker(VaultSession::Locked, &state);
+        tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.spawn(handle_connection(stream, state.clone(), worker.clone()));
+            }
+        })
+    };
+    let first = serve(listener, state.clone());
+    let asking = client.clone();
+    let ask = move || {
+        asking
+            .request_response(ServerCommand::Status)
+            .map(|r| r.code)
+    };
+    let ask_again = ask.clone();
+    assert_eq!(tokio::task::spawn_blocking(ask).await.unwrap().unwrap(), 0);
+
+    // The server process ends: its listener and every connection close.
+    first.abort();
+    let _ = first.await;
+    let mut restarted = test_connection_state();
+    restarted.token = Zeroizing::new("cd".repeat(32));
+    std::fs::write(&client.token_path, restarted.token.as_str()).unwrap();
+    let listener = TcpListener::bind(server_addr(port)).await.unwrap();
+    let _second = serve(listener, restarted);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        tokio::task::spawn_blocking(ask_again)
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "the next request reconnects and authenticates the new server"
+    );
 }

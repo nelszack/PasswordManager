@@ -131,7 +131,11 @@ fn run(invoked_as_native_host: bool) {
                 Some(CliCommands::Gui { open, .. }) => *open,
                 _ => None,
             };
-            if let Err(error) = gui::run(conf, client::AuthenticatedClient::new(port), open) {
+            if let Err(error) = gui::run(
+                conf,
+                client::AuthenticatedClient::new(port).persistent(),
+                open,
+            ) {
                 output.exit_error(&error, 1);
             }
             return;

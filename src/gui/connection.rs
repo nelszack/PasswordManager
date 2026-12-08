@@ -21,6 +21,16 @@ pub(super) struct State {
     pub(super) endpoint: u64,
     /// The status last applied, so repeated heartbeats are skipped.
     pub(super) status_record: Option<StatusRecord>,
+    /// Replies fetched together with an unlock. They exist only while that
+    /// unlock's reply is applied, and stand in for the status and list
+    /// requests the app would send next.
+    pub(super) prefetched: Prefetched,
+}
+
+#[derive(Default)]
+pub(super) struct Prefetched {
+    pub(super) status: Option<Reply>,
+    pub(super) list: Option<Reply>,
 }
 
 /// How server status reaches the window.
@@ -339,7 +349,7 @@ impl App {
                 };
                 self.connection.master.zeroize();
                 self.connection.key_path.zeroize();
-                return self.request(
+                let envelope = self.envelope(
                     Job::Unlock,
                     ServerCommand::Unlock(UnlockInfo {
                         key,
@@ -348,6 +358,12 @@ impl App {
                     }),
                     None,
                 );
+                let list = RequestEnvelope::new(super::items::first_page_command());
+                let bind = Job::List.session_scoped();
+                let client = self.connection.client.clone();
+                return self.launch(Job::Unlock, move || {
+                    backend::unlock(&client, envelope, list, bind)
+                });
             }
             Message::Create if self.writes_allowed() => {
                 if let Err(error) = vault_names::validate_name(&self.ui.vault_name) {

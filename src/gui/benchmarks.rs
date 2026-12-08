@@ -280,3 +280,99 @@ fn list_loading_performance_benchmarks() {
         },
     );
 }
+
+/// Unlocking a key-file vault until its first items are laid out, against a real
+/// in-process server in a sandboxed child. The window rebuilds and lays out its
+/// view after every message, as the Iced loop does. A key file keeps Argon2 key
+/// derivation out of the time. `gui_unlock_first_list` is the whole span and
+/// `gui_unlock_first_reply` the wait for the first reply to reach the app.
+#[test]
+#[ignore = "opt-in GUI unlock measurements; run npm run bench"]
+fn unlock_loading_performance_benchmarks() {
+    use super::flow_tests::{Flow, import_logins_as, sandboxed_test};
+    use renderer::Renderer as _;
+    sandboxed_test(
+        "gui::benchmarks::unlock_loading_performance_benchmarks",
+        || {
+            super::render_tests::load_icon_font();
+            let config = crate::benchmarks::Config::read();
+            let samples = samples();
+            let mut sizes = config.sizes.clone();
+            sizes.sort_unstable();
+            let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .expect("sandboxed home");
+            let key = std::path::Path::new(&home)
+                .join("bench.key")
+                .to_string_lossy()
+                .into_owned();
+            let mut flow = Flow::start();
+            let client = flow.app.connection.client.clone();
+            let created = client
+                .request_response(ServerCommand::New(PasswordType::Key(key.clone())))
+                .expect("create vault");
+            let ResponsePayload::Vault(reference) = created.payload else {
+                panic!("no vault created: {}", created.error_message());
+            };
+            let file = reference.vault_file;
+            let size = Size::new(1440.0, HEIGHT as f32);
+            let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+            let mut lay_out = |app: &App| {
+                renderer.reset(Rectangle::with_size(size));
+                drop(black_box(UserInterface::build(
+                    app.view(),
+                    size,
+                    Cache::new(),
+                    &mut renderer,
+                )));
+            };
+            let mut stored = 0;
+            for count in sizes {
+                client.request(ServerCommand::Lock(true)).expect("lock");
+                let unlocked = client
+                    .request_response(ServerCommand::Unlock(UnlockInfo {
+                        key: PasswordType::Key(key.clone()),
+                        timeout: 0,
+                        vault_file: Some(file.clone()),
+                    }))
+                    .expect("unlock");
+                assert_eq!(unlocked.code, 0, "{}", unlocked.error_message());
+                import_logins_as(&client, unlocked.session_id, stored + 1..=count);
+                stored = count;
+                let (mut first, mut reply) = (Vec::new(), Vec::new());
+                for sample in 0..samples + 2 {
+                    client.request(ServerCommand::Lock(true)).expect("lock");
+                    let task = flow.app.status();
+                    flow.queue(task);
+                    flow.settle();
+                    assert!(flow.app.connection.session.is_none());
+                    flow.app.replace_items(Vec::new());
+                    flow.app.ui.width = size.width;
+                    flow.app.ui.height = size.height;
+                    flow.app.connection.key_path = key.clone().into();
+                    flow.app.connection.vault = Some(file.clone());
+                    let start = Instant::now();
+                    let task = flow.app.update(Message::Unlock);
+                    flow.queue(task);
+                    lay_out(&flow.app);
+                    let mut replied = None;
+                    while flow.app.vault.items.is_empty() {
+                        let message = flow.next_message();
+                        replied.get_or_insert_with(Instant::now);
+                        let task = flow.app.update(message);
+                        flow.queue(task);
+                        lay_out(&flow.app);
+                    }
+                    let shown = Instant::now();
+                    flow.settle();
+                    assert_eq!(flow.app.vault.items.len(), count, "{}", flow.app.notice);
+                    if sample >= 2 {
+                        first.push((shown - start).as_nanos() as f64);
+                        reply.push((replied.unwrap_or(shown) - start).as_nanos() as f64);
+                    }
+                }
+                report("gui_unlock_first_list", count, &first);
+                report("gui_unlock_first_reply", count, &reply);
+            }
+        },
+    );
+}

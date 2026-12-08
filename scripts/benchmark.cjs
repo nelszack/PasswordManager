@@ -86,7 +86,7 @@ try {
         const measured = fs.readFileSync(report, "utf8").trim().split("\n").map(line => JSON.parse(line));
         const expectedNames = {
             core: ["serialize_full", "serialize_one_item_overlay", "search_cold", "search_warm", "search_notes", "import_portable", "browser_matching_warm", "audit_cold", "mutation_durable", "batch_mutation_durable", "export_json_streamed", "search_cold_name", "edit_first_name_search", "audit_warm", "audit_one_change", "list_id_page", "list_name_page", "import_external"],
-            desktop: ["directory_forced_scan", "directory_cached", "gui_first_list", "gui_full_list",
+            desktop: ["directory_forced_scan", "directory_cached", "gui_first_list", "gui_full_list", "gui_unlock_first_list", "gui_unlock_first_reply",
                 ...["search", "editor", "scroll", "selection", "heartbeat"].flatMap(event => [480, 1440].flatMap(width =>
                     ["input", "update", "view", "layout", "draw", "rasterize", "response"].map(phase => `gui_${event}_${width}_${phase}`)))],
             browser: browserCaseNames()

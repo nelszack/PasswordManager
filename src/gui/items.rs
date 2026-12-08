@@ -730,14 +730,17 @@ impl App {
     }
 
     pub(super) fn load_items_for(&mut self, job: Job) -> Task<Message> {
-        let mut command = list_command();
         if job == Job::List
-            && let ServerCommand::List(filter) = &mut command
+            && let Some(reply) = self.connection.prefetched.list.take()
         {
-            // Show the first page at once; the whole list follows in the background.
-            filter.list.limit = Some(presentation::ITEM_PAGE_SIZE);
-            filter.list.include_facets = true;
+            let serial = self.begin(RequestState::busy(job, self.progress_label(job)));
+            return self.finish(serial, job, Arc::new(Ok(reply)));
         }
+        let command = if job == Job::List {
+            first_page_command()
+        } else {
+            list_command()
+        };
         self.request(job, command, None)
     }
 
@@ -949,7 +952,18 @@ impl App {
     }
 }
 
-fn list_command() -> ServerCommand {
+/// The first page of the list, with the facets for the whole vault: shown at
+/// once while the whole list follows in the background.
+pub(super) fn first_page_command() -> ServerCommand {
+    let mut command = list_command();
+    if let ServerCommand::List(filter) = &mut command {
+        filter.list.limit = Some(presentation::ITEM_PAGE_SIZE);
+        filter.list.include_facets = true;
+    }
+    command
+}
+
+pub(super) fn list_command() -> ServerCommand {
     ServerCommand::List(SearchFilter {
         list: ListOptions {
             sort: SortField::Name,

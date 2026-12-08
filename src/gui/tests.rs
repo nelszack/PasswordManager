@@ -13,6 +13,7 @@ pub(super) fn app() -> App {
             io_timeout: Duration::from_millis(1),
             max_response: 1024,
             breach_timeout: Duration::from_millis(1),
+            persistent: Default::default(),
         },
     )
 }

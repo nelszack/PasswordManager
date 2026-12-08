@@ -48,7 +48,7 @@ async function unusedPort() {
     await new Promise(resolve => listener.close(resolve));
     return value;
 }
-async function nativeSamples() {
+async function nativeSamples(action) {
     const host = spawn(binary, ["--port", String(port), "native-host", "run"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
     let buffered = Buffer.alloc(0), pending;
     const fail = error => { if (pending) { pending.reject(error); pending = null; } };
@@ -72,7 +72,7 @@ async function nativeSamples() {
         const times = [];
         // Native request IDs start at 1; the first exchange is an untimed warmup.
         for (let id = 1; id <= samples + 1; id++) {
-            const body = Buffer.from(JSON.stringify({ id, action: "status" }));
+            const body = Buffer.from(JSON.stringify({ id, action }));
             const header = Buffer.alloc(4);
             if (os.endianness() === "LE") header.writeUInt32LE(body.length); else header.writeUInt32BE(body.length);
             const started = now();
@@ -83,7 +83,7 @@ async function nativeSamples() {
             });
             if (id > 1) times.push(Number(now() - started));
         }
-        record("native_status_warm", times);
+        record(action === "status" ? "native_status_warm" : `native_${action}_warm`, times);
     } finally { host.stdin.end(); host.kill(); }
 }
 (async () => {
@@ -120,7 +120,9 @@ async function nativeSamples() {
             for (let i = 0; i < samples; i++) { const started = now(); pm(argv); times.push(Number(now() - started)); }
             record(`cli_${name}_process`, times);
         }
-        await nativeSamples();
+        // One host process per action, like one extension lane.
+        await nativeSamples("status");
+        await nativeSamples("getAutofillItems");
         const raw = JSON.parse(run(driver, [String(port), String(samples * 40), path.join(env.PM_DATA_DIR, file), password]));
         records.push(...raw);
         const summary = { schema_version: 1, workload_version: 1, profile, samples, machine: { platform: process.platform, release: os.release(), cpu: os.cpus()[0]?.model }, revision: binDir ? `prebuilt:${path.resolve(binDir)}` : execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(), kdf: "Production parameters read from the synthetic vault header; pure Argon2id timed separately. CLI timings include process creation and output collection.", records };

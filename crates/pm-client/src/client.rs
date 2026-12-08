@@ -1,8 +1,10 @@
+mod channel;
 #[doc(hidden)]
 pub mod presentation;
 #[cfg(target_os = "windows")]
 mod shutdown;
 mod transport;
+pub use channel::Persistent;
 pub use presentation::Style;
 pub use transport::{
     AuthenticatedClient, RequestFailure, RequestFailureKind, StatusEvents, StatusEventsShutdown,

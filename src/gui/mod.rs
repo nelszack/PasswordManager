@@ -677,6 +677,7 @@ impl App {
                 feed: connection::StatusFeed::Polling,
                 endpoint: 0,
                 status_record: None,
+                prefetched: connection::Prefetched::default(),
             },
             generation: generator::State {
                 length: conf.genpass.length.to_string(),
@@ -1052,6 +1053,10 @@ impl App {
 
     fn status(&mut self) -> Task<Message> {
         self.connection.last_status = Instant::now();
+        if let Some(reply) = self.connection.prefetched.status.take() {
+            let serial = self.begin(RequestState::Polling);
+            return self.finish(serial, Job::Status, Arc::new(Ok(reply)));
+        }
         self.request(Job::Status, ServerCommand::Status, None)
     }
 
@@ -1884,6 +1889,21 @@ impl App {
     fn complete(&mut self, job: Job, reply: Reply) -> Task<Message> {
         if job != Job::Status {
             self.ui.notice_error = false;
+        }
+        if let Reply::Bootstrap {
+            unlock,
+            status,
+            list,
+        } = reply
+        {
+            // Applied exactly as the separate replies would be, in order.
+            self.connection.prefetched = connection::Prefetched {
+                status: Some(*status),
+                list: list.map(|list| *list),
+            };
+            let task = self.complete(job, *unlock);
+            self.connection.prefetched = connection::Prefetched::default();
+            return task;
         }
         let (reply, saved) = match reply {
             Reply::Created { reply, names } => {

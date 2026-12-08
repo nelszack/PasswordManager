@@ -65,6 +65,9 @@ pub struct AuthenticatedClient {
     pub io_timeout: Duration,
     pub max_response: usize,
     pub breach_timeout: Duration,
+    /// Shared by clones: send requests over one persistent channel instead
+    /// of a connection each. Disabled by default (one-shot CLI commands).
+    pub persistent: super::Persistent,
 }
 impl AuthenticatedClient {
     pub fn new(port: u16) -> Self {
@@ -76,7 +79,15 @@ impl AuthenticatedClient {
             // A reply can carry at most one whole vault-sized document.
             max_response: pm_contracts::vault::MAX_VAULT_BYTES as usize,
             breach_timeout: Duration::from_secs(5 * 60),
+            persistent: Default::default(),
         }
+    }
+    /// Send requests over one shared persistent channel (long-lived clients:
+    /// the desktop app and the native host). Commands that change the unlock
+    /// session still use a connection of their own.
+    pub fn persistent(mut self) -> Self {
+        self.persistent = super::Persistent::enabled();
+        self
     }
     pub fn probe(port: u16) -> Self {
         Self {
@@ -86,6 +97,7 @@ impl AuthenticatedClient {
             io_timeout: Duration::from_millis(500),
             max_response: 1024 * 1024,
             breach_timeout: Duration::from_millis(500),
+            persistent: Default::default(),
         }
     }
     pub fn request(&self, command: ServerCommand) -> Result<String, String> {
@@ -126,6 +138,12 @@ impl AuthenticatedClient {
         &self,
         envelope: &RequestEnvelope,
     ) -> Result<ProtocolResponse, RequestFailure> {
+        if let Some(slot) = self.persistent.slot()
+            && !envelope.command.needs_own_connection()
+            && let Some(result) = self.channel_exchange(slot, envelope)
+        {
+            return result;
+        }
         let mut sent = false;
         let mut kind = RequestFailureKind::Other;
         self.exchange_response(envelope, &mut sent, &mut kind)
@@ -136,15 +154,49 @@ impl AuthenticatedClient {
             })
     }
 
-    fn exchange_response(
+    /// Send on the shared channel. `None`: use a one-shot connection, which
+    /// is safe because nothing was sent on the channel.
+    fn channel_exchange(
         &self,
+        slot: &std::sync::Mutex<super::channel::Slot>,
         envelope: &RequestEnvelope,
-        sent: &mut bool,
-        kind: &mut RequestFailureKind,
-    ) -> Result<ProtocolResponse, String> {
-        envelope.validate()?;
-        let command = &envelope.command;
-        let read_timeout = if matches!(
+    ) -> Option<Result<ProtocolResponse, RequestFailure>> {
+        let failure = |message: String, sent, kind| RequestFailure {
+            message,
+            sent,
+            kind,
+        };
+        if let Err(message) = envelope.validate() {
+            return Some(Err(failure(message, false, RequestFailureKind::Other)));
+        }
+        let wait = self.reply_timeout(&envelope.command);
+        // A request the server provably never ran (it closed the channel
+        // first, for example on a lock) goes once more on a new channel.
+        for _ in 0..2 {
+            let mut kind = RequestFailureKind::Other;
+            let channel = slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .channel(self, &mut kind);
+            let channel = match channel {
+                Ok(Some(channel)) => channel,
+                Ok(None) => return None,
+                // Nothing was sent, exactly as for a one-shot connection.
+                Err(message) => return Some(Err(failure(message, false, kind))),
+            };
+            match channel.exchange(envelope, wait)? {
+                super::channel::Exchange::Reply(response) => return Some(Ok(*response)),
+                super::channel::Exchange::NotSent => continue,
+                super::channel::Exchange::Failed(message) => {
+                    return Some(Err(failure(message, true, RequestFailureKind::Other)));
+                }
+            }
+        }
+        None
+    }
+
+    fn reply_timeout(&self, command: &ServerCommand) -> Duration {
+        if matches!(
             command,
             ServerCommand::Audit(AuditOptions {
                 check_breaches: true,
@@ -164,7 +216,18 @@ impl AuthenticatedClient {
             Duration::from_secs(60)
         } else {
             self.io_timeout
-        };
+        }
+    }
+
+    fn exchange_response(
+        &self,
+        envelope: &RequestEnvelope,
+        sent: &mut bool,
+        kind: &mut RequestFailureKind,
+    ) -> Result<ProtocolResponse, String> {
+        envelope.validate()?;
+        let command = &envelope.command;
+        let read_timeout = self.reply_timeout(command);
         let (mut connection, keys) = self.open_secure(read_timeout, kind)?;
         #[cfg(target_os = "windows")]
         let shutdown_wait = if matches!(command, ServerCommand::Kill) {
@@ -243,7 +306,7 @@ impl AuthenticatedClient {
 }
 impl AuthenticatedClient {
     /// Connect and authenticate the server, returning the connection's keys.
-    fn open_secure(
+    pub(super) fn open_secure(
         &self,
         read_timeout: Duration,
         kind: &mut RequestFailureKind,
@@ -573,5 +636,168 @@ mod tests {
         fs::write(&path, "synthetic-secret").unwrap();
         let error = server_token(&path).unwrap_err();
         assert!(!error.contains("synthetic-secret"));
+    }
+
+    /// The server half of a persistent channel, driven by a test script.
+    struct FakeChannel {
+        stream: TcpStream,
+        keys: crate::protocol::TransportKeys,
+        sent: u64,
+        received: u64,
+    }
+
+    impl FakeChannel {
+        /// Authenticate and read the client's first request (`OpenChannel`).
+        fn accept(listener: &TcpListener, token: &str) -> (Self, RequestEnvelope) {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut preface = [0; 4];
+            stream.read_exact(&mut preface).unwrap();
+            let (hello, keys) = server_hello(token).unwrap();
+            stream.write_all(&hello).unwrap();
+            let first = read_plain(&mut stream, &keys.request);
+            (
+                Self {
+                    stream,
+                    keys,
+                    sent: 0,
+                    received: 0,
+                },
+                first,
+            )
+        }
+        fn send(&mut self, frame: &crate::protocol::channel::ChannelFrame) {
+            use crate::protocol::channel::{Direction, channel_record_key, encode_channel_frame};
+            let key = channel_record_key(&self.keys.response, Direction::Response, self.sent);
+            self.sent += 1;
+            let record = encrypt_record(&key, &encode_channel_frame(frame).unwrap()).unwrap();
+            self.stream.write_all(&record).unwrap();
+        }
+        fn open(&mut self) {
+            self.send(&crate::protocol::channel::ChannelFrame::Opened(
+                crate::protocol::channel::ChannelOpened {
+                    max_in_flight: 8,
+                    idle_timeout_seconds: 60,
+                },
+            ));
+        }
+        fn request(&mut self) -> RequestEnvelope {
+            use crate::protocol::channel::{Direction, channel_record_key};
+            let key = channel_record_key(&self.keys.request, Direction::Request, self.received);
+            self.received += 1;
+            read_plain(&mut self.stream, &key)
+        }
+        fn close(&mut self, accepted: u64) {
+            self.send(&crate::protocol::channel::ChannelFrame::Closed(
+                crate::protocol::channel::ChannelClosed {
+                    accepted,
+                    reason: "The vault was locked".into(),
+                },
+            ));
+            let _ = self.stream.shutdown(std::net::Shutdown::Write);
+            let _ = self.stream.read_to_end(&mut Vec::new());
+        }
+    }
+
+    fn read_plain(stream: &mut TcpStream, key: &[u8; 32]) -> RequestEnvelope {
+        let mut header = [0; SECURE_RECORD_HEADER_LEN];
+        stream.read_exact(&mut header).unwrap();
+        let len = u32::from_be_bytes(header[24..].try_into().unwrap()) as usize;
+        let mut bytes = vec![0; len];
+        stream.read_exact(&mut bytes).unwrap();
+        let plaintext = Zeroizing::new(decrypt_record(key, &header[..24], &bytes).unwrap());
+        rmp_serde::from_slice(&plaintext).unwrap()
+    }
+
+    fn persistent_client() -> (AuthenticatedClient, TcpListener, String, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let token = "ab".repeat(32);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client =
+            AuthenticatedClient::new(listener.local_addr().unwrap().port()).persistent();
+        client.token_path = root.path().join("token");
+        fs::write(&client.token_path, &token).unwrap();
+        (client, listener, token, root)
+    }
+
+    #[test]
+    fn requests_the_server_never_accepted_are_sent_again_on_a_new_channel() {
+        let (client, listener, token, _root) = persistent_client();
+        let server = thread::spawn(move || {
+            let (mut first, open) = FakeChannel::accept(&listener, &token);
+            assert!(matches!(open.command, ServerCommand::OpenChannel));
+            first.open();
+            let refused = first.request();
+            first.close(0);
+            let (mut second, _) = FakeChannel::accept(&listener, &token);
+            second.open();
+            let resent = second.request();
+            assert_eq!(resent.request_id, refused.request_id);
+            assert_eq!(resent.operation_id, refused.operation_id);
+            let mut response = RpcResponse::message(ResponseCode::Success, "done");
+            response.request_id = Some(resent.request_id);
+            second.send(&crate::protocol::channel::ChannelFrame::Response(Box::new(
+                response,
+            )));
+            second
+        });
+        let envelope = RequestEnvelope::new(ServerCommand::Lock(false));
+        // Session commands never use the channel; use a mutation that does.
+        assert!(envelope.command.needs_own_connection());
+        let envelope = RequestEnvelope::new(ServerCommand::Trash);
+        assert_eq!(
+            client.request_envelope_tracked(envelope).ok().unwrap().code,
+            0
+        );
+        drop(server.join().unwrap());
+    }
+
+    #[test]
+    fn accepted_requests_without_a_reply_are_uncertain_and_never_resent() {
+        let (client, listener, token, _root) = persistent_client();
+        let server = thread::spawn(move || {
+            let (mut channel, _) = FakeChannel::accept(&listener, &token);
+            channel.open();
+            channel.request();
+            channel.close(1);
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err(), "the mutation was not resent");
+        });
+        let envelope = RequestEnvelope::new(ServerCommand::Duo(DuoCommand::Remove {
+            target: Target::Id(9),
+        }));
+        let operation = envelope.operation_id.clone();
+        let failure = client.request_envelope_tracked(envelope).err().unwrap();
+        assert!(failure.sent);
+        assert_eq!(
+            failure.uncertain_operation(operation.as_deref()),
+            operation.as_deref()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn older_servers_without_channels_get_one_shot_requests() {
+        let (client, listener, token, _root) = persistent_client();
+        let server = thread::spawn(move || {
+            // Cannot decode OpenChannel: closes the connection.
+            let (old, _) = FakeChannel::accept(&listener, &token);
+            drop(old);
+            let (mut one_shot, request) = FakeChannel::accept(&listener, &token);
+            let mut response = RpcResponse::message(ResponseCode::Success, "ok");
+            response.request_id = Some(request.request_id);
+            let encoded = encode_rpc_response(&response).unwrap();
+            one_shot
+                .stream
+                .write_all(&encrypt_record(&one_shot.keys.response, &encoded).unwrap())
+                .unwrap();
+        });
+        assert_eq!(
+            client.request_response(ServerCommand::Status).unwrap().code,
+            0
+        );
+        server.join().unwrap();
     }
 }
