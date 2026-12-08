@@ -280,6 +280,29 @@ fn document_data(document: VaultDocument) -> Result<VaultData, VaultError> {
     }
     Ok(data)
 }
+/// Cloud delta records (src/vault/sync_delta.rs) reuse the transaction
+/// record encoding: complete changed items plus explicit deletions.
+pub(super) fn encode_sync_record(
+    data: &VaultData,
+    removed: &[ItemId],
+) -> Result<SecretBuffer, VaultError> {
+    log::encode_record(
+        data.vault_id,
+        data.next_item_id,
+        data.revision,
+        DocumentItems {
+            live: data,
+            overlay: None,
+        },
+        removed,
+    )
+}
+pub(super) fn decode_sync_record(
+    plain: &[u8],
+    vault_id: [u8; 16],
+) -> Result<(VaultData, Vec<ItemId>), VaultError> {
+    log::decode_record(plain, vault_id)
+}
 impl VaultStore {
     pub(super) fn commit_overlay(
         &self,

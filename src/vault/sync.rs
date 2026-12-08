@@ -13,6 +13,25 @@ pub(crate) struct PreparedCloud {
     pub(super) credentials: VaultCredentials,
 }
 
+/// Server versions are random, so only the authenticated revision orders
+/// snapshots. Every legitimate change (edit, merge, rekey) advances it; an
+/// older or sibling snapshot is a restored or rolled-back server copy. An
+/// equal revision is accepted only when its contents are equivalent (for
+/// example, a re-encryption of the same state).
+pub(super) fn check_fresh(local: &VaultData, data: &VaultData) -> Result<(), String> {
+    if data.revision < local.revision
+        || (data.revision == local.revision && !conflicts::equivalent(local, data))
+    {
+        return Err(format!(
+            "{ROLLBACK_PREFIX} (cloud revision {}, local revision {}); the server may have \
+             been restored or rolled back. Local vault preserved; review conflicts to choose \
+             which values to keep.",
+            data.revision, local.revision
+        ));
+    }
+    Ok(())
+}
+
 impl Vault {
     /// The encrypted portable snapshot that cloud sync compares, uploads, and
     /// replaces. A single-file vault is its own snapshot; transaction storage
@@ -36,21 +55,7 @@ impl Vault {
         if data.vault_id != self.vault_id() {
             return Err("Cloud update has the wrong encrypted vault identity".into());
         }
-        // Server versions are random, so only the authenticated revision orders
-        // snapshots. Every legitimate change (edit, merge, rekey) advances it;
-        // an older or sibling snapshot is a restored or rolled-back server copy.
-        // An equal revision is accepted only when its contents are equivalent
-        // (for example, a re-encryption of the same state).
-        if data.revision < self.data.revision
-            || (data.revision == self.data.revision && !conflicts::equivalent(&self.data, &data))
-        {
-            return Err(format!(
-                "{ROLLBACK_PREFIX} (cloud revision {}, local revision {}); the server may have \
-                 been restored or rolled back. Local vault preserved; review conflicts to choose \
-                 which values to keep.",
-                data.revision, self.data.revision
-            ));
-        }
+        check_fresh(&self.data, &data)?;
         self.persist_cloud_data(credentials, data, key, bytes)
             .map_err(|error| error.to_string())
     }
@@ -66,7 +71,7 @@ impl Vault {
             &prepared.bytes,
         )
     }
-    fn persist_cloud_data(
+    pub(super) fn persist_cloud_data(
         &mut self,
         credentials: &mut VaultCredentials,
         mut data: VaultData,
@@ -237,7 +242,7 @@ mod tests {
 
 /// The shared engine against a scripted peer that honors conditional requests.
 #[cfg(test)]
-mod engine_tests {
+pub(super) mod engine_tests {
     use super::*;
     use crate::cloud::{
         CloudClient, binding,
@@ -249,16 +254,38 @@ mod engine_tests {
         sync::{Arc, Mutex},
     };
 
+    /// A scripted sync server. `chain` enables the delta protocol
+    /// (docs/sync-deltas.md); without it the server behaves like one that
+    /// predates deltas. Version numbers count every committed record.
     #[derive(Default)]
-    struct Remote {
-        bytes: Vec<u8>,
-        version: u64,
-        log: Vec<String>,
+    pub(in crate::vault) struct Remote {
+        /// The anchor snapshot of the current chain.
+        pub(in crate::vault) bytes: Vec<u8>,
+        pub(in crate::vault) version: u64,
+        pub(in crate::vault) anchor: u64,
+        pub(in crate::vault) deltas: Vec<(u64, Vec<u8>)>,
+        pub(in crate::vault) chain: bool,
+        /// Ask clients for a full snapshot (an older client reads the vault).
+        pub(in crate::vault) wanted: bool,
+        pub(in crate::vault) log: Vec<String>,
+        /// Request and response body bytes.
+        pub(in crate::vault) up: usize,
+        pub(in crate::vault) down: usize,
     }
-    fn tag(version: u64) -> String {
+    pub(in crate::vault) fn tag(version: u64) -> String {
         format!("\"{version:032x}\"")
     }
-    fn serve(remote: Arc<Mutex<Remote>>) -> String {
+    fn chain_body(records: &[(u8, u64, &[u8])]) -> Vec<u8> {
+        let mut body = b"PMC1".to_vec();
+        for (kind, version, bytes) in records {
+            body.push(*kind);
+            body.extend(hex::decode(format!("{version:032x}")).unwrap());
+            body.extend((bytes.len() as u64).to_be_bytes());
+            body.extend_from_slice(bytes);
+        }
+        body
+    }
+    pub(in crate::vault) fn serve(remote: Arc<Mutex<Remote>>) -> String {
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", socket.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -278,17 +305,65 @@ mod engine_tests {
                 let length = header("content-length").map_or(0, |v| v.parse().unwrap());
                 let mut body = vec![0; length];
                 stream.read_exact(&mut body).unwrap();
-                let method = head.split_whitespace().next().unwrap().to_uppercase();
+                let mut words = head.split_whitespace();
+                let method = words.next().unwrap().to_uppercase();
+                let delta = words.next().unwrap().ends_with("/delta");
                 let mut remote = remote.lock().unwrap();
+                remote.up += body.len();
                 let current = tag(remote.version);
                 let condition = header("if-match")
                     .map(|v| format!(" if-match {v}"))
                     .or_else(|| header("if-none-match").map(|v| format!(" if-none-match {v}")))
                     .unwrap_or_default();
-                remote.log.push(format!("{method}{condition}"));
+                let kind = if delta { " delta" } else { "" };
+                remote.log.push(format!("{method}{kind}{condition}"));
+                let chain = remote.chain && header("pm-sync-accept").as_deref() == Some("chain-v1");
+                let mut extra = String::new();
+                if remote.chain {
+                    extra.push_str("PM-Sync-Features: chain-v1\r\n");
+                }
+                if remote.wanted && method == "GET" {
+                    extra.push_str("PM-Sync-Snapshot: wanted\r\n");
+                }
                 let (code, response) = match method.as_str() {
+                    "PUT" if delta && !remote.chain => (404, vec![]),
+                    "PUT" if delta => {
+                        if remote.version == 0 || header("if-match") != Some(current) {
+                            (412, vec![])
+                        } else {
+                            remote.version += 1;
+                            let version = remote.version;
+                            remote.deltas.push((version, body));
+                            (
+                                200,
+                                format!("{{\"version\":\"{version:032x}\"}}").into_bytes(),
+                            )
+                        }
+                    }
                     "HEAD" | "GET" if remote.version == 0 => (404, vec![]),
                     "GET" if header("if-none-match") == Some(current.clone()) => (304, vec![]),
+                    "GET" if chain => {
+                        let since = header("if-none-match");
+                        let start = if since == Some(tag(remote.anchor)) {
+                            Some(0)
+                        } else {
+                            remote
+                                .deltas
+                                .iter()
+                                .position(|(v, _)| since == Some(tag(*v)))
+                                .map(|i| i + 1)
+                        };
+                        let mut records: Vec<(u8, u64, &[u8])> = Vec::new();
+                        if start.is_none() {
+                            records.push((1, remote.anchor, &remote.bytes));
+                        }
+                        for (version, bytes) in &remote.deltas[start.unwrap_or(0)..] {
+                            records.push((2, *version, bytes));
+                        }
+                        extra.push_str("PM-Sync-Format: chain-v1\r\n");
+                        (200, chain_body(&records))
+                    }
+                    "GET" if !remote.deltas.is_empty() => (503, vec![]),
                     "HEAD" | "GET" => (200, remote.bytes.clone()),
                     "PUT" => {
                         let allowed = if remote.version == 0 {
@@ -299,6 +374,8 @@ mod engine_tests {
                         if allowed {
                             remote.bytes = body;
                             remote.version += 1;
+                            remote.anchor = remote.version;
+                            remote.deltas.clear();
                             let ack = format!("{{\"version\":\"{:032x}\"}}", remote.version);
                             (200, ack.into_bytes())
                         } else {
@@ -307,9 +384,12 @@ mod engine_tests {
                     }
                     _ => (405, vec![]),
                 };
+                if method != "HEAD" {
+                    remote.down += response.len();
+                }
                 let reply = format!(
                     "HTTP/1.1 {code} Reply\r\nConnection: close\r\nContent-Length: {}\r\nETag: \
-                     {}\r\n\r\n",
+                     {}\r\n{extra}\r\n",
                     response.len(),
                     tag(remote.version)
                 );
@@ -322,9 +402,9 @@ mod engine_tests {
         url
     }
 
-    struct Host {
-        url: String,
-        vault: Mutex<(Vault, VaultCredentials)>,
+    pub(in crate::vault) struct Host {
+        pub(in crate::vault) url: String,
+        pub(in crate::vault) vault: Mutex<(Vault, VaultCredentials)>,
     }
     impl crate::operations::VaultHost for Host {
         fn with_session<T: Send + 'static>(
@@ -359,13 +439,13 @@ mod engine_tests {
         fn snapshot(&self) -> impl std::future::Future<Output = Result<Snapshot, String>> + Send {
             let guard = self.vault.lock().unwrap();
             let snapshot = guard.0.sync_path().and_then(|path| {
-                Ok(Snapshot {
-                    bytes: fs::read(&path).map_err(|e| e.to_string())?,
-                    state: binding(&path)?,
-                    id: hex::encode(guard.0.vault_id()),
-                    session: "session".into(),
+                let state = binding(&path)?;
+                Snapshot::read(
                     path,
-                })
+                    hex::encode(guard.0.vault_id()),
+                    "session".into(),
+                    state,
+                )
             });
             async move { snapshot }
         }
@@ -374,7 +454,7 @@ mod engine_tests {
         }
     }
 
-    fn encrypt(data: &VaultData, credentials: &VaultCredentials) -> Vec<u8> {
+    pub(in crate::vault) fn encrypt(data: &VaultData, credentials: &VaultCredentials) -> Vec<u8> {
         let plaintext = persistence::encode_document(data, None).unwrap();
         try_encrypt_file_in_place(&mut credentials.clone(), plaintext.to_vec()).unwrap()
     }
@@ -383,9 +463,11 @@ mod engine_tests {
         let mut remote = remote.lock().unwrap();
         remote.bytes = bytes;
         remote.version += 1;
+        remote.anchor = remote.version;
+        remote.deltas.clear();
         format!("{:032x}", remote.version)
     }
-    fn requests(remote: &Mutex<Remote>) -> Vec<String> {
+    pub(in crate::vault) fn requests(remote: &Mutex<Remote>) -> Vec<String> {
         std::mem::take(&mut remote.lock().unwrap().log)
     }
 
@@ -532,6 +614,8 @@ mod engine_tests {
             assert!(vault.delete_entry(Target::Id(1), credentials).unwrap());
         }
         engine::sync(&host, None, Bind::Existing).await.unwrap();
+        // A one-item vault is smaller than any worthwhile delta, so the
+        // upload is a full snapshot (docs/sync-deltas.md).
         assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
         let uploaded = remote.lock().unwrap().bytes.clone();
         let mut key = credentials.clone();
