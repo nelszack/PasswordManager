@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const prompt = require("./credential_prompt_state.js");
 
 // A reviewLoginSave answer as the service sends it; the add-or-update rule is
-// the vault's (src/vault/browser.rs), so tests state its decision directly.
+// the vault's (crates/pm-core/src/vault/browser.rs), so tests state its decision directly.
 function summary(item) {
     return { revision: 1, kind: "login", urls: [], has_totp: false, has_duo: false, username: null, ...item };
 }

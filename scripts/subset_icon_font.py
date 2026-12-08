@@ -1,8 +1,8 @@
-"""Regenerate assets/material-icons.ttf and src/gui/icon_chars.rs.
+"""Regenerate assets/material-icons.ttf and crates/pm-desktop/src/gui/icon_chars.rs.
 
 Usage (needs fontTools: pip install fonttools):
     python3 scripts/subset_icon_font.py MaterialIcons-Regular.ttf \
-        MaterialIcons-Regular.codepoints assets/material-icons.ttf src/gui/icon_chars.rs
+        MaterialIcons-Regular.codepoints assets/material-icons.ttf crates/pm-desktop/src/gui/icon_chars.rs
 
 Both inputs come from https://github.com/google/material-design-icons (font/).
 Add a name to `names` below to include another icon.

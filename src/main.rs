@@ -3,14 +3,14 @@ use password_manager::{
     cli::{Cli, CliCommands, DuoCommands, cli_parse},
     client, clipboard,
     config::try_read_config,
+    desktop,
     file::{config_dir, data_dir},
     native_messaging,
 };
+#[cfg(feature = "desktop")]
+use pm_desktop::gui;
 use std::fs;
 mod app;
-mod desktop;
-#[cfg(feature = "desktop")]
-mod gui;
 use app::output::Output;
 
 fn main() {
@@ -165,6 +165,3 @@ fn run(invoked_as_native_host: bool) {
         .unwrap_or_else(|error| output.exit_error(&format!("could not start runtime: {error}"), 1))
         .block_on(app::run(command, conf, config_file, client, output));
 }
-
-#[cfg(all(test, feature = "desktop"))]
-mod benchmarks;

@@ -28,12 +28,12 @@ test("the pinned Chrome key yields the native host's default extension ID", () =
         .digest("hex")
         .slice(0, 32);
     const id = [...digest].map(c => String.fromCharCode(97 + parseInt(c, 16))).join("");
-    const rust = fs.readFileSync(path.join(__dirname, "../src/native_messaging.rs"), "utf8");
+    const rust = fs.readFileSync(path.join(__dirname, "../crates/pm-service/src/native_messaging.rs"), "utf8");
     assert.ok(rust.includes(`CHROME_EXTENSION_ID: &str = "${id}"`), id);
     assert.equal(firefoxManifest(chrome).key, undefined, "Firefox ignores Chrome keys");
 });
 
 test("the Firefox add-on ID matches the native host's default", () => {
-    const rust = fs.readFileSync(path.join(__dirname, "../src/native_messaging.rs"), "utf8");
+    const rust = fs.readFileSync(path.join(__dirname, "../crates/pm-service/src/native_messaging.rs"), "utf8");
     assert.ok(rust.includes(`FIREFOX_EXTENSION_ID: &str = "${FIREFOX_EXTENSION_ID}"`));
 });

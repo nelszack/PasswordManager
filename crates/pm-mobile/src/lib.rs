@@ -6,7 +6,7 @@ mod android {
         errors::ThrowRuntimeExAndDefault,
         objects::{JByteArray, JClass, JObject, JString},
     };
-    use password_manager::mobile::{Cancellation, MobileVault};
+    use pm_core::mobile::{Cancellation, MobileVault};
     use std::{
         path::PathBuf,
         sync::{Mutex, OnceLock},
@@ -45,7 +45,7 @@ mod android {
 
     /// Adds the error code and current session (see `mobile::envelope`).
     fn envelope(result: Result<serde_json::Value, String>) -> serde_json::Value {
-        password_manager::mobile::envelope(VAULT.get(), result)
+        pm_core::mobile::envelope(VAULT.get(), result)
     }
 
     /// Like `call`, with file content as raw bytes in both directions:
@@ -78,7 +78,7 @@ mod android {
                     };
                 let mut envelope = envelope(result);
                 let text = Zeroizing::new(envelope.to_string());
-                password_manager::mobile::wipe_response(&mut envelope);
+                pm_core::mobile::wipe_response(&mut envelope);
                 let content = content.unwrap_or_default();
                 let reply = JByteArray::new(env, 4 + text.len() + content.len())?;
                 let header = (text.len() as u32).to_be_bytes();

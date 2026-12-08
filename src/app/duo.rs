@@ -13,7 +13,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(crate) mod notify;
+pub(crate) use password_manager::duo_notify as notify;
 
 fn fetch(client: &mut SessionClient<'_>, target: &Target) -> Result<Vec<DuoPushRequest>, String> {
     let response = client.request(ServerCommand::Duo(DuoCommand::Requests {

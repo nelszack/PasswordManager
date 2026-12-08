@@ -260,11 +260,11 @@ impl Zeroize for RequestEnvelope {
 /// the frontends deliberately differ on `CommittedDurabilityUnknown`
 /// (settled, committed, needs review):
 /// - the desktop app keeps it in its operation journal and blocks until the
-///   user acknowledges it, exactly like `Unknown` (src/gui/backend.rs,
-///   src/gui/mod.rs);
+///   user acknowledges it, exactly like `Unknown` (crates/pm-desktop/src/gui/backend.rs,
+///   crates/pm-desktop/src/gui/mod.rs);
 /// - the native host returns it as a success and the extension forgets it
 ///   after showing the durability warning; only an unsettled `Unknown` waits
-///   for acknowledgement (src/native_messaging.rs,
+///   for acknowledgement (crates/pm-service/src/native_messaging.rs,
 ///   extension/operation_outcome.js `awaitsAcknowledgement`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
