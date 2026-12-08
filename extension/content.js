@@ -457,6 +457,7 @@ module.exports.create = function create({
     kit?.bridge.dispose();
     duo?.dispose();
     credentials.dispose();
+    detection.stopWatchingLabels();
     chrome.runtime.onMessage.removeListener(shortcutListener);
     chrome.runtime.onMessage.removeListener(popupFillListener);
   }
