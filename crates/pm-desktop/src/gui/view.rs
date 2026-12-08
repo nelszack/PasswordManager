@@ -1447,9 +1447,17 @@ pub(super) const ROW_HEIGHT: f32 = 64.0;
 pub(super) const ROW_PITCH: f32 = ROW_HEIGHT + 6.0;
 /// Rows built beyond the visible ones, so short scrolls and keyboard moves land
 /// on rows that already exist.
-const OVERSCAN: usize = 4;
+const OVERSCAN: usize = 2;
+/// The built rows move in steps of this many rows. Between steps the window,
+/// and so the lazy list's key, stays the same: a wheel notch scrolls about two
+/// and a half rows, so most scroll events reuse the rows already built. A
+/// larger step builds more off-screen rows whenever the list is rebuilt.
+const ROW_BLOCK: usize = 6;
 
-/// The rows of a page of `count` that are visible in the list, with overscan.
+/// The rows of a page of `count` near the visible part of the list: every
+/// visible row plus at least [`OVERSCAN`] rows on each side, snapped to
+/// [`ROW_BLOCK`] so the window changes only when the first visible row crosses
+/// into another block.
 pub(super) fn row_window(app: &App, count: usize) -> std::ops::Range<usize> {
     let height = if app.vault.viewport_height > 0.0 {
         app.vault.viewport_height
@@ -1459,8 +1467,10 @@ pub(super) fn row_window(app: &App, count: usize) -> std::ops::Range<usize> {
     // The list clamps its offset when the page shrinks; notice it before it reports.
     let bottom = (count as f32 * ROW_PITCH - height).max(0.0);
     let first = (app.vault.scroll_y.clamp(0.0, bottom) / ROW_PITCH) as usize;
-    let start = first.saturating_sub(OVERSCAN).min(count);
-    let end = (first + (height / ROW_PITCH).ceil() as usize + OVERSCAN).clamp(start, count);
+    let block = first / ROW_BLOCK * ROW_BLOCK;
+    let visible = (height / ROW_PITCH).ceil() as usize;
+    let start = block.saturating_sub(OVERSCAN).min(count);
+    let end = (block + ROW_BLOCK + visible + OVERSCAN).clamp(start, count);
     start..end
 }
 

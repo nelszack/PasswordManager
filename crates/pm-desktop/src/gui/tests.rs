@@ -3317,6 +3317,19 @@ fn only_rows_near_the_visible_part_of_the_list_are_built() {
     let rows = view::row_window(&app, 200);
     assert!(rows.end == 200 && rows.start <= 190, "{rows:?}");
     assert_eq!(view::row_window(&app, 5), 0..5);
+    // Scrolling row by row keeps the visible rows and some overscan built,
+    // while the window (the lazy list's key) changes only every few rows.
+    let mut windows = std::collections::BTreeSet::new();
+    for first in 0..190 {
+        app.vault.scroll_y = first as f32 * view::ROW_PITCH + 1.0;
+        let rows = view::row_window(&app, 200);
+        assert!(
+            rows.start + 2 <= first.max(2) && rows.end >= (first + 13).min(200),
+            "{first}: {rows:?}"
+        );
+        windows.insert((rows.start, rows.end));
+    }
+    assert!(windows.len() <= 190 / 5, "{} windows", windows.len());
 }
 
 #[test]
