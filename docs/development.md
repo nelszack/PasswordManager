@@ -33,10 +33,11 @@
 - `src/cloud.rs` - Encrypted cloud transport, device credentials, and local sync checkpoints
 - `src/server/cloud.rs` - Automatic sync and change notifications outside the vault owner queue
 - `src/vault/sync.rs` - Authenticated application of downloaded snapshots on the vault owner
+- `src/vault/sync_delta.rs` - Encrypted, hash-chained delta records and the sealed local sync base ([docs/sync-deltas.md](sync-deltas.md))
 - `src/cloud/engine.rs` - The one sync engine every client runs (desktop service and Android): opt-in binding, conditional upload/download, and conflict review
 - `src/vault/conflicts.rs` - Field-level comparison and merging of a local and cloud vault for conflict resolution
 - `src/vault/item_rules.rs` - Item rules shared by create, edit, import and restore: shape limits, the reserved passkey field, and duplicate identity (name, username, primary website)
-- `sync-server/` - Independent Go snapshot server, device enrollment, quotas, and Linux service unit
+- `sync-server/` - Independent Go snapshot server, device enrollment, quotas, and Linux service unit; `delta_store.go` stores opaque delta chains
 - `src/http.rs` - The one outbound HTTP policy (no redirects, bounded connects, product user agent) and size-bounded body reader used by cloud sync, Duo, and breach checks
 - `crates/pm-contracts/src/generator.rs` and `autofill.rs` - Password generator limits/defaults and login, one-time-code, card/identity field rules shared by the CLI, desktop, Android, and (through the generated `extension/shared_rules.js`) the browser extension
 - `src/clipboard.rs` - Clipboard operations
@@ -1141,6 +1142,32 @@ Compare it only between branches on the same machine and filesystem:
 ```bash
 cd sync-server
 go test -run '^$' -bench BenchmarkUploadV2 -benchmem -count=5 -timeout 60m
+```
+
+`BenchmarkSyncDelta` compares one sync's server cost with full snapshots (every
+sync before delta chains) and with delta records: commits of a full snapshot
+of an encrypted 1,000- or 10,000-item vault against one-item and 100-item
+deltas, the matching downloads, and a no-change check (`304`):
+
+```bash
+cd sync-server
+go test -run '^$' -bench BenchmarkSyncDelta -benchmem -count=5
+```
+
+The end-to-end `sync` suite (`sync_benchmarks`, `src/vault/sync_benchmarks.rs`)
+runs two devices against a real `pm-sync` (`PM_SYNC_BIN`) on loopback behind a
+byte-counting proxy, with the core fixture: a no-change sync, and a one-item and
+a 100-item change timed from the sender's sync until the receiver has applied
+it. It reports wire bytes up and down per operation (`*_bytes_up`,
+`*_bytes_down`) next to the timings. It uses only engine APIs that predate
+delta sync, so for a baseline copy the file into an older checkout (with its
+`mod sync_benchmarks;` line in `src/vault/sync.rs`) and build that checkout's
+server:
+
+```bash
+(cd sync-server && go build -o /tmp/pm-sync .)
+PM_SYNC_BIN=/tmp/pm-sync PM_BENCH_SIZES=1000,10000 PM_BENCH_OUTPUT=test-results/sync.jsonl \
+cargo test --locked --release --lib sync_benchmarks -- --ignored --nocapture --test-threads=1
 ```
 
 Snapshot commits use the v2 record layout (see `sync-server/snapshot_store.go`

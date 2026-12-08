@@ -152,3 +152,106 @@ func (r *benchmarkGate) Read(p []byte) (int, error) {
 	r.once.Do(func() { r.entered <- struct{}{}; <-r.release })
 	return r.Reader.Read(p)
 }
+
+// BenchmarkSyncDelta compares what one sync costs the server with full
+// snapshots (every sync before delta chains) and with delta records
+// (docs/sync-deltas.md). Sizes follow the Rust `sync` suite's fixture: the
+// encrypted 1,000- and 10,000-item vaults and one- and 100-item deltas.
+func BenchmarkSyncDelta(b *testing.B) {
+	snapshots := map[string]int{"1k": 560 << 10, "10k": 5600 << 10}
+	deltas := map[string]int{"one-item": 1 << 10, "100-items": 60 << 10}
+	for _, vault := range []string{"1k", "10k"} {
+		size := snapshots[vault]
+		b.Run("vault-"+vault+"/upload-full", func(b *testing.B) { benchmarkUpload(b, size, 0) })
+		for _, change := range []string{"one-item", "100-items"} {
+			b.Run("vault-"+vault+"/upload-delta-"+change, func(b *testing.B) { benchmarkUpload(b, size, deltas[change]) })
+			b.Run("vault-"+vault+"/download-delta-"+change, func(b *testing.B) { benchmarkDownload(b, size, deltas[change]) })
+		}
+		b.Run("vault-"+vault+"/download-full", func(b *testing.B) { benchmarkDownload(b, size, 0) })
+		b.Run("vault-"+vault+"/no-change", func(b *testing.B) { benchmarkDownload(b, size, -1) })
+	}
+}
+
+// benchmarkUpload commits full snapshots (delta == 0) or deltas onto a
+// snapshot of size bytes. Chains restart outside the timer, as a client's
+// compaction would.
+func benchmarkUpload(b *testing.B, size, delta int) {
+	s, _, token := fixture(b)
+	s.budget = 1 << 40
+	id := randomID()
+	snapshot := bytes.Repeat([]byte("s"), size)
+	head := etag(localPut(s, token, id, "*", string(snapshot)))
+	body := string(bytes.Repeat([]byte("d"), max(delta, 1)))
+	seq := 0
+	latencies := make([]int64, 0, b.N)
+	b.ReportAllocs()
+	b.SetBytes(int64(max(delta, size)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		// Restart the chain where a client would compact instead.
+		if delta > 0 && (seq == 32 || (seq+1)*delta > size/2) {
+			b.StopTimer()
+			head = etag(localPut(s, token, id, head, string(snapshot)))
+			seq = 0
+			b.StartTimer()
+		}
+		start := time.Now()
+		var w *httptest.ResponseRecorder
+		if delta == 0 {
+			w = localPut(s, token, id, head, string(snapshot))
+		} else {
+			w = deltaPut(s, token, id, head, body)
+			seq++
+		}
+		latencies = append(latencies, time.Since(start).Nanoseconds())
+		if w.Code != 200 {
+			b.Fatal(w.Code, w.Body)
+		}
+		head = etag(w)
+	}
+	b.StopTimer()
+	reportLatency(b, latencies)
+}
+
+// benchmarkDownload reads the full chain (delta == 0), the one record after
+// the reader's version (delta > 0), or nothing new (delta < 0, a 304).
+func benchmarkDownload(b *testing.B, size, delta int) {
+	s, _, token := fixture(b)
+	s.budget = 1 << 40
+	id := randomID()
+	head := etag(localPut(s, token, id, "*", string(bytes.Repeat([]byte("s"), size))))
+	since := head
+	if delta > 0 {
+		head = etag(deltaPut(s, token, id, head, string(bytes.Repeat([]byte("d"), delta))))
+	}
+	switch {
+	case delta == 0:
+		since = ""
+	case delta < 0:
+		since = head
+	}
+	latencies := make([]int64, 0, b.N)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		start := time.Now()
+		w := chainGet(s, token, id, since)
+		latencies = append(latencies, time.Since(start).Nanoseconds())
+		if (delta < 0 && w.Code != 304) || (delta >= 0 && w.Code != 200) {
+			b.Fatal(w.Code)
+		}
+		if i == 0 {
+			b.SetBytes(int64(w.Body.Len()))
+		}
+	}
+	b.StopTimer()
+	reportLatency(b, latencies)
+}
+
+func reportLatency(b *testing.B, latencies []int64) {
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	if len(latencies) > 0 {
+		b.ReportMetric(float64(latencies[(len(latencies)-1)/2]), "p50-ns/request")
+		b.ReportMetric(float64(latencies[(len(latencies)-1)*95/100]), "p95-ns/request")
+	}
+}

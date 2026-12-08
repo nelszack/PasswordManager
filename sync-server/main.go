@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -29,9 +30,11 @@ type serverVersion struct {
 	Protocol int    `json:"protocol"`
 	Version  string `json:"version"`
 	Build    string `json:"build"`
+	// Features lists optional protocol capabilities (comma-separated).
+	Features string `json:"features"`
 }
 
-func versionInfo() serverVersion { return serverVersion{1, version, buildID} }
+func versionInfo() serverVersion { return serverVersion{1, version, buildID, chainFeature} }
 
 const maxVault = 128 << 20
 
@@ -103,6 +106,13 @@ type snapshot struct {
 	Version string `json:"version"`
 	Size    int64  `json:"size"`
 	record  bool   // v2 immutable record; never part of the HTTP representation
+	// A delta record (delta_store.go): its predecessor, the anchor snapshot,
+	// its 1-based position after the anchor, and the chain's delta bytes.
+	delta bool
+	prev  string
+	base  string
+	seq   uint32
+	total uint64
 }
 type vaultInfo struct {
 	ID string `json:"id"`
@@ -343,7 +353,7 @@ func (s *server) reclaimHistory(id string, current snapshot, exists bool, need i
 	dir := filepath.Join(s.root, "vaults", id)
 	keepName := ""
 	if exists {
-		keepName = current.Version
+		keepName = current.anchor()
 	}
 	removed := false
 	for _, old := range history(dir, keepName) {
@@ -363,6 +373,7 @@ func (s *server) reclaimHistory(id string, current snapshot, exists bool, need i
 	}
 	if removed {
 		_ = syncDirectory(dir)
+		pruneDeltas(dir)
 	}
 }
 
@@ -392,7 +403,8 @@ func removeAbandoned(root string) error {
 		}
 		for _, f := range files {
 			name := f.Name()
-			if strings.HasPrefix(name, ".pending-") || (headless && strings.HasSuffix(name, ".vault")) {
+			if strings.HasPrefix(name, ".pending-") || (headless && (strings.HasSuffix(name, ".vault") ||
+				strings.HasSuffix(name, ".delta") || name == legacyMarker)) {
 				if err := os.Remove(filepath.Join(dir, name)); err != nil {
 					return err
 				}
@@ -400,6 +412,8 @@ func removeAbandoned(root string) error {
 		}
 		if headless {
 			_ = os.Remove(dir) // Only succeeds when nothing else remains.
+		} else {
+			pruneDeltas(dir)
 		}
 	}
 	return syncDirectory(vaults)
@@ -423,6 +437,9 @@ func writeJSON(w http.ResponseWriter, value any) {
 func (s *server) head(id string) (snapshot, error) {
 	dir := filepath.Join(s.root, "vaults", id)
 	if target, err := os.Readlink(filepath.Join(dir, "head.json")); err == nil {
+		if strings.HasSuffix(target, ".delta") {
+			return deltaHead(dir, target)
+		}
 		return s.recordHead(dir, target)
 	}
 	var h snapshot
@@ -456,6 +473,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetReadDeadline(time.Now().Add(requestTimeout))
 	_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(featuresHeader, chainFeature)
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -469,6 +487,7 @@ func (s *server) routes() {
 	// GET patterns also serve HEAD.
 	mux.Handle("GET /v1/vaults/{id}", s.auth(s.limited(s.vault(s.getVault))))
 	mux.Handle("PUT /v1/vaults/{id}", s.auth(s.limited(s.vault(s.putVault))))
+	mux.Handle("PUT /v1/vaults/{id}/delta", s.auth(s.limited(s.vault(s.putDelta))))
 	// Unknown paths still require a device credential before answering 404.
 	mux.Handle("/", s.auth(http.NotFound))
 	s.mux = mux
@@ -591,6 +610,32 @@ func (s *server) getVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		http.NotFound(w, r)
 		return
 	}
+	dir := filepath.Join(s.root, "vaults", id)
+	if acceptsChain(r) {
+		s.serveChain(w, r, v)
+		return
+	}
+	if r.Method == http.MethodGet {
+		markLegacyReader(dir)
+	}
+	if h.delta {
+		// An older client can read neither the delta nor a stale anchor as
+		// current. It retries; new clients now publish a full snapshot.
+		if r.Method == http.MethodHead {
+			size, err := s.anchorSize(dir, h)
+			if err != nil {
+				http.Error(w, "invalid snapshot", 500)
+				return
+			}
+			w.Header().Set("ETag", `"`+h.Version+`"`)
+			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+			w.WriteHeader(200)
+			return
+		}
+		w.Header().Set("Retry-After", "300")
+		http.Error(w, "vault is waiting for an updated client to publish a full snapshot", 503)
+		return
+	}
 	w.Header().Set("ETag", `"`+h.Version+`"`)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	f, err := os.Open(filepath.Join(s.root, "vaults", id, h.Version+".vault"))
@@ -616,15 +661,45 @@ func (s *server) getVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 }
 
 func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultRequest) {
+	s.putRecord(w, r, v, false)
+}
+
+// putDelta appends one opaque client delta after the current head (If-Match).
+func (s *server) putDelta(w http.ResponseWriter, r *http.Request, v *vaultRequest) {
+	s.putRecord(w, r, v, true)
+}
+
+func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultRequest, delta bool) {
 	rc := http.NewResponseController(w)
 	id, h, exists := v.id, v.head, v.exists
-	if !uploadMatches(r, h, exists) {
+	dir := filepath.Join(s.root, "vaults", id)
+	headerSize := int64(recordHeaderSize)
+	if delta {
+		headerSize = deltaHeaderSize
+	}
+	// A delta always names an existing head; If-None-Match never applies.
+	if !uploadMatches(r, h, exists) || (delta && !exists) {
 		http.Error(w, "vault changed; reconcile both copies", 412)
 		return
 	}
+	if delta {
+		reason, err := s.deltaRefusal(dir, h, max(r.ContentLength, 0))
+		if err != nil {
+			http.Error(w, "storage unavailable", 500)
+			return
+		}
+		if reason != "" {
+			http.Error(w, reason, 409)
+			return
+		}
+	}
 	// Reserve quota without holding any lock during the network transfer.
 	s.mu.Lock()
-	if r.ContentLength > maxVault {
+	sizeLimit := int64(maxVault)
+	if delta {
+		sizeLimit = maxDelta
+	}
+	if r.ContentLength > sizeLimit {
 		s.mu.Unlock()
 		http.Error(w, "upload exceeds the vault size limit", 413)
 		return
@@ -635,7 +710,7 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		s.reclaimHistory(id, h, exists, r.ContentLength)
 		s.mu.Lock()
 	}
-	limit := min(int64(maxVault), s.budget-s.used-s.reserved-maxHeadBytes)
+	limit := min(sizeLimit, s.budget-s.used-s.reserved-maxHeadBytes)
 	if limit <= 0 || r.ContentLength > limit {
 		s.mu.Unlock()
 		http.Error(w, "storage quota reached", 507)
@@ -651,7 +726,6 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 	// measured while this vault is still locked.
 	defer quota.settle()
 	v.unlock()
-	dir := filepath.Join(s.root, "vaults", id)
 	// Stage outside vault directories so an interrupted first upload is never listed.
 	f, err := os.CreateTemp(s.root, ".upload-")
 	if err != nil {
@@ -660,7 +734,7 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 	}
 	defer os.Remove(f.Name())
 	// Reserve space for the authenticated header; publish it only after CAS.
-	if _, err = f.Write(make([]byte, recordHeaderSize)); err != nil {
+	if _, err = f.Write(make([]byte, headerSize)); err != nil {
 		f.Close()
 		http.Error(w, "could not save upload", 500)
 		return
@@ -685,7 +759,7 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 	}
 	if n > available {
 		f.Close()
-		if limit >= maxVault {
+		if limit >= sizeLimit {
 			http.Error(w, "upload exceeds the vault size limit", 413)
 		} else {
 			http.Error(w, "storage quota reached", 507)
@@ -704,9 +778,20 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		return
 	}
 	present := err == nil
-	if !uploadMatches(r, current, present) {
+	if !uploadMatches(r, current, present) || (delta && !present) {
 		http.Error(w, "vault changed; reconcile both copies", 412)
 		return
+	}
+	if delta {
+		reason, err := s.deltaRefusal(dir, current, n)
+		if err != nil {
+			http.Error(w, "storage unavailable", 500)
+			return
+		}
+		if reason != "" {
+			http.Error(w, reason, 409)
+			return
+		}
 	}
 	// Only this vault is scanned; unrelated commits continue concurrently.
 	if err = quota.tracking(dir); err != nil {
@@ -727,7 +812,14 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		}
 	}
 	version := randomID()
-	if _, err = f.WriteAt(recordHeader(version, n), 0); err == nil {
+	header, name := recordHeader(version, n), version+".vault"
+	next := snapshot{Version: version, Size: n, record: true}
+	if delta {
+		next = snapshot{Version: version, Size: n, delta: true, prev: current.Version, base: current.anchor(),
+			seq: current.seq + 1, total: current.total + uint64(n)}
+		header, name = deltaHeader(version, next.prev, next.base, next.seq, next.total, n), version+".delta"
+	}
+	if _, err = f.WriteAt(header, 0); err == nil {
 		err = syncFile(f)
 	}
 	if err != nil {
@@ -738,12 +830,11 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		http.Error(w, "could not save upload", 500)
 		return
 	}
-	if err = renameSnapshot(f.Name(), filepath.Join(dir, version+".vault")); err != nil {
+	if err = renameSnapshot(f.Name(), filepath.Join(dir, name)); err != nil {
 		http.Error(w, "could not save snapshot", 500)
 		return
 	}
-	next := snapshot{Version: version, Size: n, record: true}
-	if err = publishHead(dir, version); err != nil {
+	if err = publishHead(dir, name); err != nil {
 		if errors.Is(err, errNotDurable) {
 			s.notifyChanged()
 		}
@@ -751,9 +842,12 @@ func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		return
 	}
 	// Keep current plus a small number of previous versions. Never delete current.
-	previous := history(dir, version)
-	for i := 0; i < len(previous)-max(s.keep-1, 0); i++ {
-		_ = removeSnapshot(filepath.Join(dir, previous[i].Name()))
+	if !delta {
+		previous := history(dir, version)
+		for i := 0; i < len(previous)-max(s.keep-1, 0); i++ {
+			_ = removeSnapshot(filepath.Join(dir, previous[i].Name()))
+		}
+		pruneDeltas(dir)
 	}
 	s.notifyChanged()
 	w.Header().Set("ETag", `"`+version+`"`)

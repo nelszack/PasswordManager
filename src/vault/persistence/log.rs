@@ -184,7 +184,7 @@ struct Record {
     removed: Vec<ItemId>,
 }
 
-fn encode_record(
+pub(super) fn encode_record(
     vault_id: [u8; 16],
     next_item_id: u64,
     revision: u64,
@@ -207,7 +207,10 @@ fn encode_record(
     Ok(bytes)
 }
 
-fn decode_record(plain: &[u8], vault_id: [u8; 16]) -> Result<(VaultData, Vec<ItemId>), VaultError> {
+pub(super) fn decode_record(
+    plain: &[u8],
+    vault_id: [u8; 16],
+) -> Result<(VaultData, Vec<ItemId>), VaultError> {
     let record: Record = rmp_serde::from_slice(plain)
         .map_err(|e| invalid(format!("authenticated storage record is invalid: {e}")))?;
     let data = document_data(record.document)?;

@@ -33,16 +33,111 @@ const MIN_UPLOAD_BYTES_PER_SECOND: u64 = 32 * 1024;
 /// lose the rejection).
 pub(crate) const DIRECT_UPLOAD_BYTES: usize = 192 * 1024;
 
+/// Delta sync capability (docs/sync-deltas.md): requested on downloads and
+/// advertised by servers that store encrypted delta chains.
+const CHAIN: &str = "chain-v1";
+const ACCEPT_HEADER: &str = "pm-sync-accept";
+const FEATURES_HEADER: &str = "pm-sync-features";
+const FORMAT_HEADER: &str = "pm-sync-format";
+const WANTED_HEADER: &str = "pm-sync-snapshot";
+/// The server's limit on records after one full snapshot.
+const MAX_CHAIN: usize = 64;
+
+/// The cloud records a download returned. A server without delta support
+/// always returns one full snapshot.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Remote {
+    /// The cloud version (the newest record).
+    pub version: String,
+    /// The full snapshot the delta chain starts from, with its own version;
+    /// `None` when only records after the requested version were sent.
+    pub snapshot: Option<(String, Vec<u8>)>,
+    /// Encrypted delta records after the snapshot or requested version.
+    pub deltas: Vec<Vec<u8>>,
+    /// The server asks for a full snapshot (an older client uses this vault).
+    pub wanted: bool,
+}
+
+impl Remote {
+    /// Binds a review to exactly these records.
+    pub(crate) fn digest(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        if let Some((version, bytes)) = &self.snapshot {
+            hasher.update(version.as_bytes());
+            hasher.update(blake3::hash(bytes).as_bytes());
+        }
+        for delta in &self.deltas {
+            hasher.update(blake3::hash(delta).as_bytes());
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+}
+
 /// A conditional download.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Fetched {
     /// The cloud version still equals the one supplied.
-    NotModified,
-    Missing,
-    Snapshot {
-        version: String,
-        bytes: Vec<u8>,
+    NotModified {
+        wanted: bool,
     },
+    Missing,
+    Remote(Remote),
+}
+
+/// A conditional delta upload.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DeltaUploaded {
+    Committed(String),
+    /// The cloud version no longer matches the base; nothing was stored.
+    Stale,
+    /// Upload a full snapshot instead (server policy, or no delta support).
+    Snapshot,
+}
+
+/// Servers that answered a delta upload as an unknown path. Deltas are not
+/// tried again in this process until the server advertises support.
+static LEGACY_SERVERS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// An optional anchor snapshot (version, bytes) and the delta records after it.
+type Chain = (Option<(String, Vec<u8>)>, Vec<Vec<u8>>);
+
+/// Parses a chain-v1 body: `PMC1`, then per record kind (1 snapshot, 2
+/// delta) ‖ version[16] ‖ length u64 BE ‖ bytes. A snapshot may only come
+/// first, and the last record must be the cloud version.
+fn parse_chain(mut body: Vec<u8>, head: &str) -> Result<Chain, String> {
+    const INVALID: &str = "Invalid cloud change chain";
+    if !body.starts_with(b"PMC1") {
+        return Err(INVALID.into());
+    }
+    let mut rest = &body[4..];
+    let mut snapshot = None;
+    let mut deltas = Vec::new();
+    let mut last = None;
+    while !rest.is_empty() {
+        let (prefix, tail) = rest.split_at_checked(25).ok_or(INVALID)?;
+        let length = usize::try_from(u64::from_be_bytes(prefix[17..25].try_into().expect("8")))
+            .map_err(|_| INVALID)?;
+        let (bytes, tail) = tail.split_at_checked(length).ok_or(INVALID)?;
+        let version = hex::encode(&prefix[1..17]);
+        match prefix[0] {
+            1 if last.is_none() => {
+                crate::encryption::validate_vault_header(bytes).map_err(str::to_owned)?;
+                snapshot = Some((version.clone(), bytes.to_vec()));
+            }
+            2 if crate::vault::is_delta(bytes) && deltas.len() < MAX_CHAIN => {
+                deltas.push(bytes.to_vec())
+            }
+            _ => return Err(INVALID.into()),
+        }
+        last = Some(version);
+        rest = tail;
+    }
+    body.clear();
+    if last.as_deref() != Some(head) {
+        return Err(INVALID.into());
+    }
+    Ok((snapshot, deltas))
 }
 
 /// A conditional upload.
@@ -89,10 +184,26 @@ pub fn validate_server_url(value: &str) -> Result<(), String> {
 fn binding_path(vault: &Path) -> PathBuf {
     vault.with_extension("sync.json")
 }
+/// The sealed sync base beside a vault's checkpoint (docs/sync-deltas.md).
+pub(crate) fn base_path(vault: &Path) -> PathBuf {
+    vault.with_extension("sync-base")
+}
+/// The sealed sync base, if any. A missing or unreadable base only means the
+/// next transfer is a full snapshot.
+pub(crate) fn read_base(vault: &Path) -> Option<Vec<u8>> {
+    read_bounded_file(&base_path(vault), 64 * 1024 * 1024)
+        .ok()
+        .map(|mut bytes| std::mem::take(&mut *bytes))
+}
 /// Deletes a vault's sync checkpoint, if any, once the vault itself is gone,
 /// so a later vault with the same file name never inherits its binding.
 /// Every client's vault deletion calls this.
 pub(crate) fn remove_binding(vault: &Path) -> Result<(), String> {
+    match fs::remove_file(base_path(vault)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("Vault removed, but its sync settings could not be removed".into()),
+    }
     match fs::remove_file(binding_path(vault)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -355,36 +466,123 @@ impl CloudClient {
             size,
         }))
     }
-    pub async fn download(&self, id: &str) -> Result<(String, Vec<u8>), String> {
+    /// Downloads the complete cloud copy: one snapshot, or a full snapshot
+    /// and the delta records after it.
+    pub(crate) async fn download(&self, id: &str) -> Result<Remote, String> {
         match self.fetch(id, None).await? {
-            Fetched::Snapshot { version, bytes } => Ok((version, bytes)),
+            Fetched::Remote(remote) if remote.snapshot.is_some() => Ok(remote),
             Fetched::Missing => Err("Sync server returned HTTP 404".into()),
-            Fetched::NotModified => Err("Unexpected cloud response".into()),
+            _ => Err("Unexpected cloud response".into()),
         }
     }
-    /// Downloads the current snapshot and its version in one response, unless
-    /// it still equals `known` (If-None-Match).
+    fn header_is(response: &reqwest::Response, name: &str, value: &str) -> bool {
+        response
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|v| v.trim() == value))
+    }
+    /// Remembers whether this server supports delta records.
+    fn note_features(&self, response: &reqwest::Response) {
+        if Self::header_is(response, FEATURES_HEADER, CHAIN)
+            && let Ok(mut legacy) = LEGACY_SERVERS.lock()
+        {
+            legacy.remove(&self.url);
+        }
+    }
+    /// Whether delta uploads may be tried with this server.
+    pub(crate) fn deltas_allowed(&self) -> bool {
+        !LEGACY_SERVERS
+            .lock()
+            .is_ok_and(|legacy| legacy.contains(&self.url))
+    }
+    /// Downloads what changed since `known` (If-None-Match) in one
+    /// response: nothing, the delta records after it, or the full copy.
     pub(crate) async fn fetch(&self, id: &str, known: Option<&str>) -> Result<Fetched, String> {
         if !valid_id(id) || known.is_some_and(|v| !valid_id(v)) {
             return Err("Invalid cloud vault ID".into());
         }
-        let mut request = self.transfer(reqwest::Method::GET, &format!("/v1/vaults/{id}"));
+        let mut request = self
+            .transfer(reqwest::Method::GET, &format!("/v1/vaults/{id}"))
+            .header(ACCEPT_HEADER, CHAIN);
         if let Some(known) = known {
             request = request.header(reqwest::header::IF_NONE_MATCH, format!("\"{known}\""));
         }
         let response = idle(request.send()).await?;
+        self.note_features(&response);
+        let wanted = Self::header_is(&response, WANTED_HEADER, "wanted");
         match response.status() {
             reqwest::StatusCode::NOT_FOUND => return Ok(Fetched::Missing),
             reqwest::StatusCode::NOT_MODIFIED if known.is_some() => {
-                return Ok(Fetched::NotModified);
+                return Ok(Fetched::NotModified { wanted });
             }
             _ => {}
         }
         let response = Self::checked(response)?;
         let version = Self::response_version(&response)?;
+        // Only a body the server labels as a chain is parsed as one; any
+        // other body is a plain snapshot, as from an older server.
+        if Self::header_is(&response, FORMAT_HEADER, CHAIN) {
+            let bytes = Self::read(response, 2 * MAX_BYTES + 4096).await?;
+            let (snapshot, deltas) = parse_chain(bytes, &version)?;
+            return Ok(Fetched::Remote(Remote {
+                version,
+                snapshot,
+                deltas,
+                wanted,
+            }));
+        }
         let bytes = Self::read(response, MAX_BYTES).await?;
         crate::encryption::validate_vault_header(&bytes).map_err(str::to_owned)?;
-        Ok(Fetched::Snapshot { version, bytes })
+        Ok(Fetched::Remote(Remote {
+            snapshot: Some((version.clone(), bytes)),
+            version,
+            deltas: Vec::new(),
+            wanted,
+        }))
+    }
+    /// Appends one encrypted delta record after cloud version `version`.
+    pub(crate) async fn try_upload_delta(
+        &self,
+        id: &str,
+        version: &str,
+        bytes: Vec<u8>,
+    ) -> Result<DeltaUploaded, String> {
+        if !valid_id(id) || !valid_id(version) || bytes.len() as u64 > MAX_BYTES {
+            return Err("Invalid sync upload".into());
+        }
+        let response = self
+            .transfer(reqwest::Method::PUT, &format!("/v1/vaults/{id}/delta"))
+            .timeout(upload_deadline(bytes.len()))
+            .header(reqwest::header::IF_MATCH, format!("\"{version}\""))
+            .body(bytes)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        self.note_features(&response);
+        match response.status() {
+            reqwest::StatusCode::PRECONDITION_FAILED => return Ok(DeltaUploaded::Stale),
+            reqwest::StatusCode::CONFLICT => return Ok(DeltaUploaded::Snapshot),
+            reqwest::StatusCode::NOT_FOUND => {
+                // An older server: the path is unknown and nothing was stored.
+                if !Self::header_is(&response, FEATURES_HEADER, CHAIN)
+                    && let Ok(mut legacy) = LEGACY_SERVERS.lock()
+                {
+                    legacy.insert(self.url.clone());
+                }
+                return Ok(DeltaUploaded::Snapshot);
+            }
+            _ => {}
+        }
+        let response = Self::checked(response)?;
+        let value: serde_json::Value = serde_json::from_slice(&Self::read(response, 4096).await?)
+            .map_err(|e| e.to_string())?;
+        value
+            .get("version")
+            .and_then(|v| v.as_str())
+            .filter(|v| valid_id(v))
+            .map(|v| DeltaUploaded::Committed(v.to_owned()))
+            .ok_or("Invalid upload acknowledgement".into())
     }
     /// Replaces the snapshot only if the cloud version still equals `version`
     /// (or, without one, if no snapshot exists yet).
@@ -407,6 +605,7 @@ impl CloudClient {
             request.header(reqwest::header::IF_NONE_MATCH, "*")
         };
         let response = request.body(bytes).send().await.map_err(transport_error)?;
+        self.note_features(&response);
         if response.status() == reqwest::StatusCode::PRECONDITION_FAILED {
             return Ok(Uploaded::Stale);
         }

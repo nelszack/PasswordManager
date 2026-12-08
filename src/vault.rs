@@ -56,6 +56,7 @@ pub(crate) mod item_rules;
 mod conflicts;
 mod persistence;
 mod sync;
+mod sync_delta;
 pub(crate) use persistence::unlock_selected_vault;
 #[cfg(test)]
 pub(crate) use persistence::with_write_fault;
@@ -65,6 +66,7 @@ use persistence::write_vault_with_key;
 pub use persistence::{LogStore, VaultStore};
 pub(crate) use persistence::{create_vault, delete_vault};
 pub use persistence::{list_vaults, validate_vault_filename};
+pub(crate) use sync_delta::{BaseState, ChainError, Outgoing, is_delta};
 mod transaction;
 use transaction::TransactionScope;
 
