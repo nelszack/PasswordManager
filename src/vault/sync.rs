@@ -240,6 +240,10 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "sync_benchmarks.rs"]
+mod sync_benchmarks;
+
 /// The shared engine against a scripted peer that honors conditional requests.
 #[cfg(test)]
 pub(super) mod engine_tests {
