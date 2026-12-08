@@ -113,11 +113,13 @@ The Rust workspace separates reusable contracts and client infrastructure:
 - `pm-desktop` is the Iced app (`gui::run`). It reaches the vault only through
   `AuthenticatedClient` and the shared types; flow tests start a real service
   in-process.
-- `password_manager` (the root package) is the `pm` executable: CLI dispatch in
-  `src/main.rs` and `src/app/`, with `pm-desktop` behind the default `desktop`
-  feature. Its library only re-exports `pm-service` under the historical
-  `password_manager::` paths for the integration tests, examples, and fuzz
-  targets.
+- `password_manager` (the root package) is the `pm` executable, with
+  `pm-desktop` behind the default `desktop` feature. Its library re-exports
+  `pm-service` under the historical `password_manager::` paths for the
+  integration tests, examples, and fuzz targets, and compiles the CLI dispatch
+  (`src/app/`). `src/main.rs` stays a thin entry point, so a desktop edit only
+  relinks `pm`, and the CLI and `pm-desktop` build in parallel after a core or
+  service change.
 - `pm-mobile` builds the JNI shared library on `pm-core` alone, so the
   service, CLI, and desktop crates never reach Android. Android owns a separate in-process `MobileVault`; it does
   not use `AuthenticatedClient` or run the desktop daemon on the phone.

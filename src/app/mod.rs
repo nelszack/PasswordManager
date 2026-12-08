@@ -6,7 +6,7 @@ use password_manager::{
     types::ServerCommand,
 };
 
-pub(crate) mod output;
+pub mod output;
 use output::Output;
 pub(crate) mod duo;
 mod local;

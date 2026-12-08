@@ -1,4 +1,5 @@
 use clap::CommandFactory;
+use password_manager::app::{self, output::Output};
 use password_manager::{
     cli::{Cli, CliCommands, DuoCommands, cli_parse},
     client, clipboard,
@@ -10,8 +11,6 @@ use password_manager::{
 #[cfg(feature = "desktop")]
 use pm_desktop::gui;
 use std::fs;
-mod app;
-use app::output::Output;
 
 fn main() {
     let invoked_as_native_host = native_messaging::invoked_directly();
