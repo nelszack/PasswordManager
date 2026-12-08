@@ -269,4 +269,4 @@ The desktop app's icons come from a small subset of Google's
 [Material Icons](https://github.com/google/material-design-icons)
 (`assets/material-icons.ttf`), used under the Apache License 2.0; see
 `assets/LICENSE-material-icons.txt`. `scripts/subset_icon_font.py` regenerates the
-font and `src/gui/icon_chars.rs` together when an icon is added.
+font and `crates/pm-desktop/src/gui/icon_chars.rs` together when an icon is added.

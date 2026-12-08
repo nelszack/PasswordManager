@@ -88,6 +88,11 @@ function coverageEnvironment() {
     return env;
 }
 
+// The application: the `pm` package and the crates it is built from. The root
+// package is the only default workspace member, so name these explicitly.
+const cliPackages = ["password_manager", "pm-core", "pm-service"].flatMap(name => ["-p", name]);
+const appPackages = [...cliPackages, "-p", "pm-desktop"];
+
 async function main() {
     const mode = process.argv[2] || "all";
     if (process.argv.length > 3 || !["all", "rust", "rust-tests", "rust-checks", "extension"].includes(mode)) {
@@ -119,15 +124,15 @@ async function main() {
         if (mode !== "rust-tests") {
             run("cargo", ["fmt", "--all", "--", "--check"]);
             run(process.platform === "win32" ? "python" : "python3", ["scripts/check_dependency_boundaries.py"]);
-            run("cargo", ["clippy", "--locked", "-p", "password_manager", "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform", "--all-targets", "--all-features", "--", "-D", "warnings"]);
-            run("cargo", ["check", "--locked", "--no-default-features", "--all-targets"]);
+            run("cargo", ["clippy", "--locked", ...appPackages, "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform", "--all-targets", "--all-features", "--", "-D", "warnings"]);
+            // The CLI/server build without the desktop crate or its renderer.
+            run("cargo", ["check", "--locked", "--no-default-features", "--all-targets", ...cliPackages]);
         }
         if (mode === "rust-checks") return;
         // PM_RUST_COVERAGE_LCOV=PATH runs the same tests instrumented, writes an lcov
         // report to PATH, and enforces the line-coverage gate (CI's Linux leg).
         const coverageReport = process.env.PM_RUST_COVERAGE_LCOV;
-        const coveredPackages = ["password_manager", "pm-contracts", "pm-client", "pm-platform"]
-            .flatMap(name => ["-p", name]);
+        const coveredPackages = [...appPackages, "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform"];
         const testEnv = coverageReport ? coverageEnvironment() : process.env;
         // Drop earlier counters and workspace test binaries so the report covers only this run.
         if (coverageReport) run("cargo", ["llvm-cov", "clean", "--workspace"], true, null, testEnv);
@@ -149,7 +154,7 @@ async function main() {
         }
         // Coverage measures the application and extracted libraries together,
         // excluding the vendored protocol crates' own tests.
-        run("cargo", ["test", "--locked", "--all-features", ...(coverageReport ? coveredPackages : []),
+        run("cargo", ["test", "--locked", "--all-features", ...(coverageReport ? coveredPackages : appPackages),
             "--message-format=json-render-diagnostics"], true, artifacts, testEnv);
         // Cargo reports the exact executable path, including custom target directories
         // and platform suffixes. Reuse it without another build or feature resolution.

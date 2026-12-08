@@ -5,8 +5,8 @@ portable snapshot: a one-item edit on a 10,000-item vault moved the entire
 vault (megabytes) each way and made the server fsync it. Delta sync uploads
 only the changed items as a small end-to-end encrypted record that the server
 stores opaquely and chains after the last full snapshot. Implementation:
-`src/vault/sync_delta.rs` (records, chain verification, local sync base),
-`src/cloud.rs` and `src/cloud/engine.rs` (transport and state machine),
+`crates/pm-core/src/vault/sync_delta.rs` (records, chain verification, local sync base),
+`crates/pm-core/src/cloud.rs` and `crates/pm-core/src/cloud/engine.rs` (transport and state machine),
 `sync-server/delta_store.go` (storage).
 
 ## Model
