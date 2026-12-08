@@ -245,6 +245,20 @@ the executable's tests and the integration tests; `npm run validate -- rust`
 runs all of them. `python3 scripts/measure_build_times.py` times these loops
 (one-file edits per crate, clean builds) on the current machine.
 
+Linking is a large part of each rebuild. On Windows, `npm run validate` links
+debug and test builds with the toolchain's bundled `rust-lld` (an edit followed
+by `cargo build --bin pm` took 3.7 s instead of 4.0 s, and a `pm-desktop` test
+rebuild 3.4 s instead of 4.1 s). Release packaging keeps `link.exe`. To use it
+for direct cargo commands too, set it in your PowerShell profile (the first
+build after switching relinks everything):
+
+```powershell
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = "rust-lld.exe"
+```
+
+Linux x86-64 already links with rustc's bundled `rust-lld`, so the project
+sets no linker there.
+
 Use a test-name prefix to select related cases. The direct Node command is a
 fast unit-only iteration; `npm run test:extension:coverage` also checks generated
 bundles and coverage gates. Run `npm run validate` once the changes are stable,
