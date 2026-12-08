@@ -688,3 +688,70 @@ fn dynamic_banners_preserve_editor_focus_across_view_updates() {
         assert_eq!(focused.1.label(), Some("Private notes"), "pass {pass}");
     }
 }
+
+#[test]
+fn storage_form_names_its_controls_and_fits_narrow_windows() {
+    use password_manager::types::StorageFormat;
+    let mut app = tests::app();
+    app.connection.running = true;
+    app.connection.session = Some("a".repeat(64));
+    app.request_state = RequestState::Idle;
+    app.tab = Tab::Tools;
+    app.workspace.section = workflows::Section::Security;
+    app.workspace.credentials.vault_operation = workflows::VaultOperation::Storage;
+    // Text buttons expose their label through the accessibility tree.
+    let has = |tree: &iced_winit::a11y::A11yTree, label: &str| {
+        format!("{:?}", tree.update).contains(label)
+    };
+    // Not loaded yet: one named button loads it.
+    let tree = accessibility_tree(&app, None);
+    assert!(has(&tree, "Check storage format"));
+    for (format, recovery_copy, buttons) in [
+        (
+            StorageFormat::SingleFile,
+            false,
+            &["Switch to transaction storage"][..],
+        ),
+        (
+            StorageFormat::Transaction,
+            true,
+            &["Compact storage", "Delete recovery copy"][..],
+        ),
+    ] {
+        app.workspace.storage = Some(password_manager::vault::StorageStatus {
+            vault_file: "synthetic.enc".into(),
+            format,
+            frames: 2,
+            footprint_bytes: 8192,
+            recovery_copy,
+        });
+        app.workspace.credentials.password = "synthetic-storage-check".into();
+        let tree = accessibility_tree(&app, None);
+        for button in buttons {
+            assert!(has(&tree, button), "{format:?}: {button}");
+        }
+        // The re-entered password is a protected input that never exposes its value.
+        assert!(
+            !format!("{:?}", tree.update).contains("synthetic-storage-check"),
+            "{format:?}"
+        );
+        assert!(
+            tree.update
+                .nodes
+                .iter()
+                .any(|(_, node)| format!("{:?}", node.role()) == "PasswordInput")
+        );
+        for (width, scale) in [(640, 1.0), (1060, 2.0)] {
+            render(&app, "storage-form", width, 760, scale);
+        }
+    }
+    app.tab = Tab::Settings;
+    app.ui.settings_section = presentation::SettingsSection::Security;
+    let controls = render(&app, "storage-settings", 640, 760, 1.0);
+    assert!(
+        controls
+            .1
+            .iter()
+            .any(|text| text == "Storage format for new vaults")
+    );
+}

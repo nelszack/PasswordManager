@@ -380,6 +380,35 @@ pub(crate) fn password_matches(credentials: &VaultCredentials, password: &str) -
     subtle::ConstantTimeEq::ct_eq(&derived[..], &encryption_key[..]).into()
 }
 
+/// Whether `key` (the master password, or the key file at a path) derives
+/// this unlocked session's key: re-verifies the person before an irreversible
+/// change without reading or decrypting the vault. A password never matches a
+/// key-file session, and a key file never matches a password session.
+pub(crate) fn credentials_match(credentials: &VaultCredentials, key: &PasswordType) -> bool {
+    match key {
+        PasswordType::Password(password) => password_matches(credentials, password),
+        PasswordType::Key(path) => {
+            let VaultCredentials::Session {
+                encryption_key,
+                kdf,
+                ..
+            } = credentials
+            else {
+                return false;
+            };
+            if *kdf != KDF_KEYFILE {
+                return false;
+            }
+            let Ok(master) = try_keyfile_master_key(path, false) else {
+                return false;
+            };
+            let master = Zeroizing::new(master);
+            let derived = Zeroizing::new(encryption_key_from_master(&master));
+            subtle::ConstantTimeEq::ct_eq(&derived[..], &encryption_key[..]).into()
+        }
+    }
+}
+
 pub(crate) fn cached_credentials(
     encrypted: &[u8],
     encryption_key: [u8; 32],

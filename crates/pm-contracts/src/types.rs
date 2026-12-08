@@ -98,6 +98,7 @@ impl Zeroize for ServerCommand {
                 ..
             } => tags.zeroize(),
             Self::New(key) | Self::Rekey(key) => key.zeroize(),
+            Self::Storage(command) => command.zeroize(),
             Self::CreateAndOpen { key, .. } => key.zeroize(),
             Self::Backup(request) | Self::RestoreBackup(request) => request.zeroize(),
             Self::Import(request) => request.zeroize(),
@@ -285,6 +286,8 @@ pub enum ServerCommand {
     /// Keep the connection open and receive a status record whenever the
     /// lock state, vault revision, or warnings change. Carries no secrets.
     StatusEvents,
+    /// How the unlocked vault is stored on disk (docs/storage-log.md).
+    Storage(StorageCommand),
 }
 
 impl ServerCommand {
@@ -319,6 +322,7 @@ impl ServerCommand {
                 | Self::ManagementItem { .. }
                 | Self::GetSecret(_)
                 | Self::OperationStatus(_)
+                | Self::Storage(StorageCommand::Status)
                 | Self::Duo(DuoCommand::Requests { .. })
                 | Self::Get {
                     copy_timeout: 0,
@@ -411,6 +415,63 @@ impl ServerCommand {
                 _ => None,
             },
         }
+    }
+}
+
+/// Storage format management for the unlocked vault. Migration and discarding
+/// the recovery copy are irreversible, so `key` must re-verify the person: the
+/// unlocked vault's own master password or key file, checked against the
+/// session (never stored). The service applies the unlock throttle.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageCommand {
+    Status,
+    /// Move a single-file vault to authenticated transaction storage.
+    Migrate {
+        key: PasswordType,
+    },
+    /// Rewrite transaction storage as one fresh checkpoint.
+    Compact,
+    /// Delete the encrypted pre-migration copy.
+    DiscardRecovery {
+        key: PasswordType,
+    },
+}
+impl Zeroize for StorageCommand {
+    fn zeroize(&mut self) {
+        if let Self::Migrate { key } | Self::DiscardRecovery { key } = self {
+            key.zeroize();
+        }
+    }
+}
+
+/// How a desktop vault is saved on disk (docs/storage-log.md).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageFormat {
+    /// One encrypted file, rewritten on every save. Every client opens it.
+    #[default]
+    SingleFile,
+    /// Authenticated transaction storage: small encrypted records per save.
+    /// Older releases cannot open it; other devices receive portable copies.
+    Transaction,
+}
+impl StorageFormat {
+    pub const ALL: [Self; 2] = [Self::SingleFile, Self::Transaction];
+    /// The configuration and JSON spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SingleFile => "single-file",
+            Self::Transaction => "transaction",
+        }
+    }
+}
+impl std::fmt::Display for StorageFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SingleFile => "Single file (every release)",
+            Self::Transaction => "Transaction storage (faster saves)",
+        })
     }
 }
 

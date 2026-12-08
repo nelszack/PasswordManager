@@ -160,8 +160,40 @@ pub fn render(style: Style, payload: &ResponsePayload) -> String {
                 ))
                 .collect()
         }
+        ResponsePayload::Storage(status) => storage_status(status),
         _ => serde_json::to_string_pretty(payload).unwrap_or_default(),
     }
+}
+
+/// `pm storage status` and the desktop storage panel.
+pub fn storage_status(status: &crate::vault::StorageStatus) -> String {
+    use pm_contracts::types::StorageFormat;
+    let mut text = format!(
+        "Storage: {}\nVault file: {}\nSize on disk: {}\n",
+        status.format,
+        metadata(&status.vault_file).as_str(),
+        byte_size(status.footprint_bytes),
+    );
+    match status.format {
+        StorageFormat::SingleFile => text.push_str(
+            "Every save rewrites the whole vault. `pm storage migrate` switches this vault to \
+             transaction storage; older releases cannot open it afterwards.\n",
+        ),
+        StorageFormat::Transaction => {
+            text.push_str(&format!(
+                "Saves since the last compaction: {}\n",
+                status.frames
+            ));
+            if status.recovery_copy {
+                text.push_str(
+                    "A recovery copy of the vault from before migration is kept (encrypted \
+                     with the credentials it had then). Once the vault works as expected, \
+                     remove it with `pm storage discard-recovery`.\n",
+                );
+            }
+        }
+    }
+    text
 }
 
 pub fn audit(style: Style, findings: &crate::vault::AuditReport) -> String {

@@ -12,7 +12,7 @@ use password_manager::{
     cli::NativeBrowser,
     types::{
         AuditOptions, BackupRequest, ConflictPolicy, DuoCommand, DuoPushRequest, ImportRequest,
-        OtpMode, TotpCommand,
+        OtpMode, StorageCommand, StorageFormat, TotpCommand,
     },
 };
 
@@ -55,6 +55,7 @@ pub enum VaultOperation {
     Rekey,
     Create,
     Delete,
+    Storage,
 }
 impl std::fmt::Display for VaultOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -62,6 +63,7 @@ impl std::fmt::Display for VaultOperation {
             Self::Rekey => "Change vault credentials",
             Self::Create => "Create vault",
             Self::Delete => "Delete selected vault",
+            Self::Storage => "Storage format",
         })
     }
 }
@@ -248,6 +250,10 @@ pub enum Action {
     Rekey,
     NewVault,
     DeleteVault,
+    StorageStatus,
+    MigrateStorage,
+    CompactStorage,
+    DiscardStorageRecovery,
     Search,
     InstallHost,
     UpdateHost,
@@ -265,6 +271,8 @@ impl Action {
             Self::NewVault => "Create vault",
             Self::Rekey => "Change vault credentials",
             Self::DeleteVault => "Permanently delete vault",
+            Self::MigrateStorage => "Switch to transaction storage",
+            Self::DiscardStorageRecovery => "Delete recovery copy",
             Self::Purge(_) => "Permanently erase",
             Self::RestorePassword(_) => "Restore this password",
             Self::RemoveOtp => "Remove authenticator",
@@ -278,6 +286,8 @@ impl Action {
         matches!(
             self,
             Self::DeleteVault
+                | Self::MigrateStorage
+                | Self::DiscardStorageRecovery
                 | Self::Purge(_)
                 | Self::Export
                 | Self::Rekey
@@ -518,6 +528,9 @@ pub struct State {
     pub result_at: Instant,
     pub prepared: Option<Prepared>,
     pub secret_epoch: u64,
+    /// The unlocked vault's storage status, shown in the storage form. Cleared
+    /// with the vault session.
+    pub storage: Option<password_manager::vault::StorageStatus>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -544,6 +557,7 @@ impl Default for State {
             result_at: Instant::now(),
             prepared: None,
             secret_epoch: 0,
+            storage: None,
         }
     }
 }
@@ -602,6 +616,7 @@ impl State {
         self.selected = None;
         self.result = None;
         self.prepared = None;
+        self.storage = None;
     }
     pub fn edit(&mut self, field: Field, value: SecretString) {
         self.prepared = None;
@@ -859,7 +874,13 @@ impl State {
             | Action::RemoveDuo => {
                 self.authenticator_command(action, app, item, &mut confirmation)?
             }
-            Action::Rekey | Action::NewVault | Action::DeleteVault => {
+            Action::Rekey
+            | Action::NewVault
+            | Action::DeleteVault
+            | Action::StorageStatus
+            | Action::MigrateStorage
+            | Action::CompactStorage
+            | Action::DiscardStorageRecovery => {
                 self.vault_command(action, app, &mut confirmation)?
             }
             Action::Search => self.search_command()?,
@@ -1269,6 +1290,55 @@ impl State {
                     key: self.credentials.value(false)?,
                     keep_key: self.credentials.keep_key,
                     vault_file: Some(filename.clone()),
+                })
+            }
+            Action::StorageStatus => ServerCommand::Storage(StorageCommand::Status),
+            Action::CompactStorage => {
+                if self
+                    .storage
+                    .as_ref()
+                    .is_some_and(|status| status.format == StorageFormat::SingleFile)
+                {
+                    return Err("Only transaction storage can be compacted.".into());
+                }
+                ServerCommand::Storage(StorageCommand::Compact)
+            }
+            Action::MigrateStorage => {
+                if self
+                    .storage
+                    .as_ref()
+                    .is_some_and(|status| status.format == StorageFormat::Transaction)
+                {
+                    return Err("This vault already uses transaction storage.".into());
+                }
+                *confirmation = Some(
+                    "Switch the unlocked vault to transaction storage? Saves become small \
+                     encrypted records instead of rewriting the whole vault. Older releases of \
+                     this app cannot open it afterwards (other devices get it through backups, \
+                     exports or cloud sync), and it cannot be \
+                     switched back (restore an encrypted backup for a single-file copy). An \
+                     encrypted copy of the current vault is kept until you delete it."
+                        .into(),
+                );
+                ServerCommand::Storage(StorageCommand::Migrate {
+                    key: self.credentials.value(false)?,
+                })
+            }
+            Action::DiscardStorageRecovery => {
+                if !self
+                    .storage
+                    .as_ref()
+                    .is_some_and(|status| status.recovery_copy)
+                {
+                    return Err("No pre-migration recovery copy is kept.".into());
+                }
+                *confirmation = Some(
+                    "Delete the encrypted copy of this vault kept from before migration? It \
+                     still opens with the credentials the vault had then. This cannot be undone."
+                        .into(),
+                );
+                ServerCommand::Storage(StorageCommand::DiscardRecovery {
+                    key: self.credentials.value(false)?,
                 })
             }
             _ => unreachable!("not a vault action"),
@@ -1699,6 +1769,14 @@ impl App {
                 self.workspace.credentials.vault_operation = operation;
                 self.workspace.prepared = None;
                 self.workspace.clear_inputs();
+                // Show the current format as soon as the form opens.
+                if operation == VaultOperation::Storage
+                    && self.workspace.storage.is_none()
+                    && self.connection.session.is_some()
+                    && !self.busy()
+                {
+                    return self.workflow(Event::Run(Action::StorageStatus));
+                }
             }
             Event::Shell(shell) => self.workspace.utilities.shell = shell,
             Event::Field(field, value) => self.workspace.edit(field, value),
@@ -1919,6 +1997,8 @@ impl App {
                 | Action::Rekey
                 | Action::NewVault
                 | Action::DeleteVault
+                | Action::MigrateStorage
+                | Action::DiscardStorageRecovery
         ) {
             if prepared.action == Action::NewVault {
                 // Kept until the server names the file, then used to name and

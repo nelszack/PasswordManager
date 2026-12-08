@@ -1664,3 +1664,180 @@ fn a_reply_applies_only_to_the_request_context_it_was_sent_with() {
         "a reply without its context is never shown"
     );
 }
+
+fn storage_status(
+    format: password_manager::types::StorageFormat,
+    recovery_copy: bool,
+) -> password_manager::vault::StorageStatus {
+    password_manager::vault::StorageStatus {
+        vault_file: "synthetic.enc".into(),
+        format,
+        frames: 3,
+        footprint_bytes: 4096,
+        recovery_copy,
+    }
+}
+
+#[test]
+fn storage_changes_reverify_the_vault_credentials_and_explain_the_change() {
+    use password_manager::types::{StorageCommand, StorageFormat};
+    let fresh = app;
+    let mut app = fresh();
+    // Reading the format needs only the session, and no confirmation.
+    let status = app.workspace.prepare(Action::StorageStatus, &app).unwrap();
+    assert!(status.confirmation.is_none());
+    assert!(!status.command.is_mutation());
+    assert!(matches!(
+        status.command,
+        ServerCommand::Storage(StorageCommand::Status)
+    ));
+
+    app.workspace.storage = Some(storage_status(StorageFormat::SingleFile, false));
+    assert_eq!(
+        app.workspace
+            .prepare(Action::MigrateStorage, &app)
+            .err()
+            .as_deref(),
+        Some("Enter a password or choose a key file.")
+    );
+    assert!(app.workspace.prepare(Action::CompactStorage, &app).is_err());
+    assert!(
+        app.workspace
+            .prepare(Action::DiscardStorageRecovery, &app)
+            .is_err()
+    );
+    app.workspace.credentials.password = "synthetic master".into();
+    let migrate = app.workspace.prepare(Action::MigrateStorage, &app).unwrap();
+    let explained = migrate.confirmation.as_deref().unwrap();
+    assert!(explained.contains("cloud sync") && explained.contains("Older releases"));
+    assert!(Action::MigrateStorage.dangerous(false));
+    // A re-entered password is never confirmed twice, unlike a new one.
+    assert!(matches!(
+        &migrate.command,
+        ServerCommand::Storage(StorageCommand::Migrate {
+            key: password_manager::types::PasswordType::Password(value)
+        }) if value == "synthetic master"
+    ));
+    assert!(migrate.command.is_mutation());
+    // Sending wipes the typed password from the form.
+    let _ = app.execute_workflow(migrate);
+    assert!(app.workspace.credentials.password.is_empty());
+    assert!(app.busy());
+
+    let mut app = fresh();
+    app.workspace.storage = Some(storage_status(StorageFormat::Transaction, true));
+    app.workspace.credentials.use_key = true;
+    app.workspace.credentials.key_path = absolute("synthetic-vault.key").unwrap();
+    assert!(
+        app.workspace
+            .prepare(Action::MigrateStorage, &app)
+            .err()
+            .unwrap()
+            .contains("already")
+    );
+    assert!(
+        app.workspace
+            .prepare(Action::CompactStorage, &app)
+            .unwrap()
+            .confirmation
+            .is_none()
+    );
+    let discard = app
+        .workspace
+        .prepare(Action::DiscardStorageRecovery, &app)
+        .unwrap();
+    assert!(Action::DiscardStorageRecovery.dangerous(false));
+    assert!(matches!(
+        &discard.command,
+        ServerCommand::Storage(StorageCommand::DiscardRecovery {
+            key: password_manager::types::PasswordType::Key(_)
+        })
+    ));
+
+    app.connection.session = None;
+    for action in [
+        Action::StorageStatus,
+        Action::MigrateStorage,
+        Action::CompactStorage,
+        Action::DiscardStorageRecovery,
+    ] {
+        assert_eq!(
+            app.workspace.prepare(action, &app).err().as_deref(),
+            Some("Unlock a vault first."),
+            "{action:?}"
+        );
+    }
+}
+
+/// Deliver `response` to the request in flight the way the event loop does.
+fn finish(app: &mut App, action: Action, response: RpcResponse) {
+    let _ = app.update(super::super::Message::Finished(
+        app.serial,
+        Job::Workflow(action),
+        Arc::new(Ok(server_reply(response))),
+    ));
+}
+
+#[test]
+fn storage_status_is_shown_in_the_form_and_refreshed_after_changes() {
+    use password_manager::types::StorageFormat;
+    let mut app = app();
+    app.tab = Tab::Tools;
+    app.workspace.section = Section::Security;
+    // Choosing the storage form loads the current format.
+    let serial = app.serial;
+    let _ = app.workflow(Event::VaultOperation(VaultOperation::Storage));
+    assert!(app.serial > serial);
+    assert!(matches!(
+        app.workspace
+            .inflight
+            .as_ref()
+            .map(|inflight| inflight.action),
+        Some(Action::StorageStatus)
+    ));
+    let mut response = RpcResponse::success(ResponsePayload::Storage(storage_status(
+        StorageFormat::Transaction,
+        true,
+    )));
+    response.session_id = app.connection.session.clone();
+    finish(&mut app, Action::StorageStatus, response);
+    assert_eq!(
+        app.workspace.storage,
+        Some(storage_status(StorageFormat::Transaction, true))
+    );
+    // Shown in place: the result pane is left alone.
+    assert!(!app.workspace.show_results);
+    assert!(app.workspace.result.is_none());
+
+    // A completed change reports its message and reloads the status.
+    let mut response = RpcResponse::success(ResponsePayload::Message(
+        "Pre-migration recovery copy deleted.".into(),
+    ));
+    response.session_id = app.connection.session.clone();
+    finish(&mut app, Action::DiscardStorageRecovery, response);
+    assert!(app.notice.contains("recovery copy deleted"));
+    assert!(app.workspace.storage.is_none());
+    assert!(matches!(
+        app.workspace
+            .inflight
+            .as_ref()
+            .map(|inflight| inflight.action),
+        Some(Action::StorageStatus)
+    ));
+
+    // A status from another session is not shown, and locking forgets it.
+    let mut response = RpcResponse::success(ResponsePayload::Storage(storage_status(
+        StorageFormat::SingleFile,
+        false,
+    )));
+    response.session_id = Some("b".repeat(64));
+    app.workspace.inflight = None;
+    finish(&mut app, Action::StorageStatus, response);
+    assert_ne!(
+        app.workspace.storage,
+        Some(storage_status(StorageFormat::SingleFile, false))
+    );
+    app.workspace.storage = Some(storage_status(StorageFormat::SingleFile, false));
+    app.workspace.clear_vault();
+    assert!(app.workspace.storage.is_none());
+}

@@ -36,6 +36,20 @@ pub struct LoginSaveReview {
     /// password almost certainly belongs to it (change-password forms).
     pub prefer_update: bool,
 }
+/// How the unlocked vault is stored on disk. Metadata only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StorageStatus {
+    pub vault_file: String,
+    pub format: crate::types::StorageFormat,
+    /// Saves committed since the last compaction (transaction storage only).
+    pub frames: u64,
+    /// Bytes on disk: the vault file, plus its storage directory and sync
+    /// snapshot for transaction storage.
+    pub footprint_bytes: u64,
+    /// An encrypted copy of the vault from before migration still exists.
+    pub recovery_copy: bool,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]

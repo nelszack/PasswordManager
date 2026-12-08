@@ -762,7 +762,7 @@ an unknown operation plus explicit inspection; it never replays the original wri
 retired editor operations remain reviewable after an extension upgrade.
 
 CLI `list` and `search` and desktop search translate into one `List(SearchFilter)`
-RPC. The current local protocol version is **9**, defined by
+RPC. The current local protocol version is **10**, defined by
 `crates/pm-contracts/src/protocol.rs`; older contracts are rejected. Stop the
 daemon with the previous build before replacing it, then update the native host (`pm native-host update`),
 reload the extension, and start the new daemon. An older daemon cannot accept a
@@ -1043,6 +1043,18 @@ without building, so two builds can be run in alternating rounds; on a shared or
 throttling machine, compare only interleaved runs. Starting the server runs with
 ignored output: on Windows the detached server inherits `pm start`'s
 inheritable handles, so a captured output pipe would stay open.
+
+Whole-process save latency on a large vault, single-file versus transaction
+storage, has its own opt-in runner:
+
+```bash
+node scripts/benchmark_storage_cli.cjs --items 10000 --samples 25 --output test-results/benchmarks/storage-cli
+```
+
+It imports the same synthetic CSV into two key-file vaults, migrates one with
+`pm storage migrate`, and times `pm add` and `pm update` processes against each
+(process creation, authenticated request and durable save). `--bin-dir DIR`
+measures a prebuilt `pm`.
 
 Concurrent sync commits have a separate opt-in Go benchmark:
 

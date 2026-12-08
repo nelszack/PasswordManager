@@ -131,16 +131,24 @@ def main():
             laptop.run("new", "--key", str(key), "--locked")
             laptop.run("unlock", "--key", str(key))
             laptop.run("add", "--name", "Initial", "--generate-password", "--no-copy")
+            # Both devices sync vaults moved to transaction storage; the cloud
+            # still carries portable snapshots.
+            laptop.run("storage", "migrate", "--key", str(key), "--yes")
+            assert laptop.data("storage", "status")["format"] == "transaction"
             laptop.run("sync", "enable")
             remote_id = laptop.data("sync", "vaults")[0]["id"]
             desktop.run("sync", "pull")
             desktop.run("unlock", "--key", str(key))
             assert "Initial" in str(desktop.names())
-            print("PASS: new-device download and authenticated unlock")
+            # Downloads are single files; migrate this copy too.
+            assert desktop.data("storage", "status")["format"] == "single-file"
+            desktop.run("storage", "migrate", "--key", str(key), "--yes")
+            assert desktop.data("storage", "status")["format"] == "transaction"
+            print("PASS: new-device download, authenticated unlock and migration")
 
             laptop.run("update", "--id", "1", "--name", "Automatic remote edit")
             wait_for(lambda: "Automatic remote edit" in str(desktop.names()), "automatic upload and notification download")
-            print("PASS: automatic synchronization between independent local servers")
+            print("PASS: automatic synchronization between independent migrated vaults")
 
             # Stop automatic transfers so both devices edit the same remote base.
             for device in devices:

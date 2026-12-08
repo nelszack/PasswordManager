@@ -1283,6 +1283,35 @@ reports that durability is uncertain. Keep both credentials until the operation
 succeeds durably; after an interruption, verify which credential opens the vault.
 Historical backups and filesystem snapshots still use their original credentials.
 
+### Vault Storage Format
+
+Vaults are saved as one encrypted file that every release opens; each save rewrites the whole file. On the
+desktop, a large vault can instead use **transaction storage**: each save
+writes one small encrypted record and the vault is rewritten only when it
+compacts. The vault keeps its file name, password or key file, and cloud sync
+binding; backups, exports and cloud sync still produce portable copies. See
+[transaction storage](storage-log.md) for the format.
+
+```bash
+pm storage status                      # format, size on disk, recovery copy
+pm storage migrate                     # asks for `yes` and the master password
+pm storage migrate --key ./work.key --yes
+pm storage compact                     # rarely needed; saves compact automatically
+pm storage discard-recovery            # delete the pre-migration copy
+pm config --new-vault-storage transaction   # opt in for vaults created from now on
+```
+
+Migration cannot be undone: older releases of this app cannot open a migrated
+vault (restore an encrypted backup to get a single-file copy). Move it to
+another device or the Android app with an encrypted backup, export or cloud
+sync, not by copying its files; the Android app has no migration switch yet. It and `discard-recovery` re-verify the unlocked vault's own master
+password or key file, with the same slowdown after wrong attempts as unlocking.
+An encrypted copy of the vault from before migration is kept (it opens with the
+credentials the vault had then) until you discard it or rekey. The desktop app
+offers the same actions under **Tools → Vault security → Storage format**, and
+the format for new vaults under **Settings → Security**. New vaults stay single
+files unless you opt in; existing vaults are never migrated automatically.
+
 ### Import/Export
 
 Relative import, export, and backup paths are resolved from the directory where

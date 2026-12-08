@@ -9,15 +9,29 @@ to an append-only log, and rewrites the whole vault only when it compacts. Imple
 
 The schema-2/3 portable encrypted snapshot stays the interchange format for
 backups, exports, cloud synchronization and mobile transfers. Migration is
-explicit (`Vault::migrate_storage`); unmigrated vaults keep the single-file
-atomic writer, and no client migrates automatically yet (see *Follow-up*).
+explicit: `pm storage migrate`, or Tools → Vault security → Storage format on
+the desktop (`ServerCommand::Storage`, local protocol 10). Unmigrated vaults
+keep the single-file atomic writer and no client migrates automatically.
+`storage.new_vaults = "transaction"` in `config.toml` (`pm config
+--new-vault-storage`, desktop Settings → Security) creates new desktop vaults
+in this format; the default stays `single-file` until Windows and Android field
+evidence supports default-on (see *Follow-up*).
+
+Migration and discarding the recovery copy are irreversible, so the service
+re-verifies the person first: the request carries the unlocked vault's master
+password or key-file path, compared in constant time against the session's
+cached key (a password only matches a password session, a key file only a
+key-file session), under the shared unlock throttle, and wiped after the
+check. `pm storage status` reports the format, committed frames since the last
+checkpoint, bytes on disk and whether `legacy-recovery.enc` remains.
 
 | Consumer | Migrated vault |
 |---|---|
 | Desktop server, CLI (`lookup_vault`, `unlock_selected_vault`) | Opens and saves through the log. |
 | Cloud sync (`Vault::sync_path`, unchanged engine and wire format) | Works through a materialized snapshot (below). |
 | Encrypted backup / export | Work from the unlocked state; output is portable single-file data. |
-| Backup restore, cloud download, vault creation | Always create single-file vaults. |
+| Backup restore, cloud download, import into a new vault | Always create single-file vaults. |
+| Vault creation (`pm new`, desktop) | Single-file unless `storage.new_vaults = "transaction"`; then migrated at once and the (empty) recovery copy removed. A failed migration leaves a working single-file vault and a status warning. |
 | Android host (app-private `filesDir/vaults`) | Opens and saves through the log with a password, key file or biometrics; no migration UI yet (see *Android*). |
 | Android file picker (`import_vault`), portable-only hosts (`lookup_vault_in`) | Refuse a manifest with a clear message; picked documents stay single-file. |
 | Older binaries | Reject encrypted file version 2 before any decode. |
@@ -220,8 +234,8 @@ spilled and compacting saves, rekey and deletion).
 
 ## Follow-up
 
-- Migration trigger in CLI (`pm storage migrate`), desktop settings and an
-  eventual default-on policy, after Windows/Android field evidence.
+- Default-on for new desktop vaults (and possibly suggested migration of
+  large vaults), after Windows/Android field evidence.
 - Android: a migration switch in settings once device measurements justify it
   (the host already opens and saves migrated app-private vaults).
 - Attachments as immutable encrypted blobs referenced by `(id, size, digest)`

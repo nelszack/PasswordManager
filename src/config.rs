@@ -15,6 +15,17 @@ pub struct Config {
     pub server: ServerConfig,
     pub desktop: DesktopConfig,
     pub sync: SyncConfig,
+    pub storage: StorageConfig,
+}
+
+/// How the desktop saves vaults (docs/storage-log.md).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// The format of vaults this desktop creates (`pm new`, the desktop app).
+    /// Existing vaults never change format without `pm storage migrate`.
+    /// Transaction storage is opt-in: older releases cannot open it.
+    pub new_vaults: crate::types::StorageFormat,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -160,6 +171,7 @@ pub struct ConfigChanges {
     pub sync_server_url: Option<String>,
     pub sync_automatic: Option<bool>,
     pub ssh_agent: Option<bool>,
+    pub new_vault_storage: Option<crate::types::StorageFormat>,
 }
 
 /// Shared duration syntax for CLI arguments and desktop settings.
@@ -399,6 +411,9 @@ pub fn try_update(
     }
     if let Some(enabled) = modify.ssh_agent {
         config.server.ssh_agent = enabled;
+    }
+    if let Some(format) = modify.new_vault_storage {
+        config.storage.new_vaults = format;
     }
     write_file(&config, config_path)?;
     Ok(config)
