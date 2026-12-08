@@ -521,9 +521,13 @@ fn validate_extension_id(extension_id: &str, browser: NativeBrowser) -> Result<(
 }
 
 pub fn run(client: &AuthenticatedClient) -> Result<(), String> {
+    // One host process serves one extension lane for its whole life, so its
+    // requests share one persistent channel (session commands still use their
+    // own connection; see docs/development.md, "Persistent channels").
+    let client = client.clone().persistent();
     let stdin = io::stdin();
     let stdout = io::stdout();
-    run_with_io(client, &mut stdin.lock(), &mut stdout.lock())
+    run_with_io(&client, &mut stdin.lock(), &mut stdout.lock())
 }
 
 pub(crate) fn run_with_io(

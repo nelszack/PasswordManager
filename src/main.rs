@@ -76,8 +76,7 @@ fn run(invoked_as_native_host: bool) {
                 std::process::exit(1);
             }
         };
-        // One host process serves one extension lane for its whole life.
-        let client = client::AuthenticatedClient::new(conf.server.port).persistent();
+        let client = client::AuthenticatedClient::new(conf.server.port);
         if let Err(error) = native_messaging::run(&client) {
             eprintln!("Native messaging host error: {error}");
             std::process::exit(1);
