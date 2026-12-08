@@ -133,6 +133,20 @@ impl Flow {
         self.settle();
     }
 
+    /// The next message a queued task produces, without delivering it.
+    pub(super) fn next_message(&mut self) -> Message {
+        loop {
+            let next = self.runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(60), self.tasks.next()).await
+            });
+            match next {
+                Ok(Some(iced_runtime::Action::Output(message))) => return message,
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => panic!("no message arrived: {}", self.app.notice),
+            }
+        }
+    }
+
     /// Run queued tasks, feeding their messages back into `update`, until `done`
     /// holds; the remaining tasks stay queued for a later [`Self::settle`].
     pub(super) fn settle_until(&mut self, done: impl Fn(&App) -> bool) {
@@ -313,6 +327,19 @@ pub(super) fn create_vault(flow: &mut Flow) {
 
 /// Import synthetic logins `ids` from a CSV file in one request (one durable commit).
 pub(super) fn import_logins(flow: &Flow, ids: std::ops::RangeInclusive<usize>) {
+    import_logins_as(
+        &flow.app.connection.client,
+        flow.app.connection.session.clone(),
+        ids,
+    );
+}
+
+/// [`import_logins`] into the vault unlocked as `session`.
+pub(super) fn import_logins_as(
+    client: &AuthenticatedClient,
+    session: Option<String>,
+    ids: std::ops::RangeInclusive<usize>,
+) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("items.csv");
     let mut csv = String::from("name,url,username,password,tags\n");
@@ -335,8 +362,8 @@ pub(super) fn import_logins(flow: &Flow, ids: std::ops::RangeInclusive<usize>) {
             review: None,
         },
     ));
-    envelope.expected_session = flow.app.connection.session.clone();
-    backend::request(&flow.app.connection.client, envelope).expect("import");
+    envelope.expected_session = session;
+    backend::request(client, envelope).expect("import");
 }
 
 fn add_login(flow: &mut Flow, name: &str, username: &str, password: &str) {
@@ -545,123 +572,5 @@ fn a_large_vault_lists_its_first_page_then_the_rest() {
         assert_eq!(flow.app.available_tags().len(), 8);
         flow.send(Message::Search("account 0145".into()));
         assert_eq!(flow.app.matching_items().len(), 1);
-    });
-}
-
-/// Opt-in: time from submitting an unlock until the first list is laid out,
-/// running view and layout after every message as the window's event loop
-/// does. The vault uses a key file, so no Argon2 key derivation is timed.
-/// `PM_BENCH_SIZES` (default 100,1000), `PM_BENCH_SAMPLES` (default 15) and
-/// `PM_BENCH_OUTPUT` (a JSON-lines file to append rows to) configure it.
-#[test]
-#[ignore = "opt-in GUI unlock measurement; see docs/development.md"]
-fn unlock_to_first_list_benchmark() {
-    sandboxed("unlock_to_first_list_benchmark", || {
-        use password_manager::types::{ImportRequest, PasswordType};
-        let env = |name: &str, default: &str| std::env::var(name).unwrap_or(default.into());
-        let samples: usize = env("PM_BENCH_SAMPLES", "15").parse().unwrap();
-        let sizes: Vec<usize> = env("PM_BENCH_SIZES", "100,1000")
-            .split(',')
-            .map(|size| size.trim().parse().unwrap())
-            .collect();
-        let home = std::path::PathBuf::from(
-            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap(),
-        );
-        let key = home.join("bench.key").to_string_lossy().into_owned();
-        let mut flow = Flow::start();
-        let client = flow.app.connection.client.clone();
-        let created = client
-            .request_response(ServerCommand::New(PasswordType::Key(key.clone())))
-            .unwrap();
-        let ResponsePayload::Vault(reference) = created.payload else {
-            panic!("no vault created: {}", created.error_message());
-        };
-        let file = reference.vault_file;
-        let mut stored = 0;
-        for count in sizes {
-            let unlocked = client
-                .request_response(ServerCommand::Unlock(UnlockInfo {
-                    key: PasswordType::Key(key.clone()),
-                    timeout: 0,
-                    vault_file: Some(file.clone()),
-                }))
-                .unwrap();
-            assert_eq!(unlocked.code, 0, "{}", unlocked.error_message());
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("items.csv");
-            let mut csv = String::from("name,url,username,password,tags\n");
-            for id in stored + 1..=count {
-                csv += &format!(
-                    "Account {id:05},https://site{id}.example.test,user{id}@example.test,\
-                     Synthetic-{id}-Secret!,team{}\n",
-                    id % 8
-                );
-            }
-            std::fs::write(&path, csv).unwrap();
-            let mut import = RequestEnvelope::new(ServerCommand::Import(ImportRequest {
-                path: path.to_string_lossy().into_owned(),
-                new: false,
-                key_pass: None,
-                preview: false,
-                conflicts: Default::default(),
-                password_history_limit: 0,
-                review: None,
-            }));
-            import.expected_session = unlocked.session_id.clone();
-            let imported = client.request_envelope_tracked(import).ok().unwrap();
-            assert_eq!(imported.code, 0, "{}", imported.error_message());
-            stored = count;
-            let mut times = Vec::new();
-            for sample in 0..samples + 2 {
-                client.request(ServerCommand::Lock(true)).unwrap();
-                let task = flow.app.status();
-                flow.queue(task);
-                flow.settle();
-                assert!(flow.app.connection.session.is_none() && flow.app.vault.items.is_empty());
-                flow.app.connection.key_path = key.clone().into();
-                flow.app.connection.vault = Some(file.clone());
-                let started = Instant::now();
-                let task = flow.app.update(Message::Unlock);
-                flow.queue(task);
-                drop(std::hint::black_box(flow.layout()));
-                while flow.app.vault.items.is_empty() {
-                    let next = flow.runtime.block_on(async {
-                        tokio::time::timeout(Duration::from_secs(60), flow.tasks.next()).await
-                    });
-                    match next {
-                        Ok(Some(iced_runtime::Action::Output(message))) => {
-                            let task = flow.app.update(message);
-                            flow.queue(task);
-                            drop(std::hint::black_box(flow.layout()));
-                        }
-                        Ok(Some(_)) => {}
-                        _ => panic!("the list never arrived: {}", flow.app.notice),
-                    }
-                }
-                let elapsed = started.elapsed().as_nanos();
-                flow.settle();
-                assert_eq!(flow.app.vault.items.len(), count, "{}", flow.app.notice);
-                if sample >= 2 {
-                    times.push(elapsed);
-                }
-            }
-            let mut sorted = times.clone();
-            sorted.sort_unstable();
-            let q = |percent: usize| sorted[(sorted.len() * percent).div_ceil(100) - 1];
-            let row = serde_json::json!({
-                "name": "gui_unlock_first_list", "size": count, "unit": "ns/op",
-                "median_ns": q(50), "p95_ns": q(95), "samples_ns": times,
-            });
-            println!("{row}");
-            if let Ok(output) = std::env::var("PM_BENCH_OUTPUT") {
-                use std::io::Write as _;
-                let mut file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(output)
-                    .unwrap();
-                writeln!(file, "{row}").unwrap();
-            }
-        }
     });
 }

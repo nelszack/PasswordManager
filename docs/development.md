@@ -137,25 +137,25 @@ messaging I/O; GUI dispatch releases an automatically created console only when
 no other process shares it, preserving existing command prompts.
 
 The desktop GUI calls `AuthenticatedClient` from blocking workers dispatched
-through Iced tasks, over one shared persistent channel (see
-[Persistent channels](#persistent-channels)). It never owns a second decrypted
-vault. An unlock fetches the status and vault list in the same worker, both at
+through Iced tasks, over one shared persistent channel (see [Persistent
+channels](#persistent-channels)). It never owns a second decrypted vault. An
+unlock fetches the status and the first list page in the same worker, both at
 once over the channel, and the app applies the three replies in order as one
-message (`Reply::Bootstrap`), so the list appears after one pass of the event
-loop instead of three. A running server
-pushes status over an authenticated `StatusEvents` subscription: each record
-(lock state, session, revision, warnings; never item data) triggers the ordinary
-status request, and polling drops to a 30-second safety check. Record `n` is
-encrypted under a key derived from the connection's response key and `n`, so
-replayed, dropped, or reordered records fail. Each server accepts eight
-subscribers; older or busy servers refuse and the GUI keeps two-second polling.
-Neither pushed nor polled status extends inactivity; session changes clear
-selections and editor state. Reads,
-copies, and edits bind to the selected unlock session, and item writes include
-the reviewed revision. Late responses from before an explicit lock are ignored.
-Mutation IDs are recorded privately under `desktop-operations/` before sending;
-uncertain outcomes block further mutations until reviewed, including after GUI
-restart. Journal records contain only port numbers and random operation IDs.
+message (`Reply::Bootstrap`), so the first page appears after one pass of the
+event loop instead of three; the rest of the list follows in the background as
+before. A running server pushes status over an authenticated `StatusEvents`
+subscription: each record (lock state, session, revision, warnings; never item
+data) triggers the ordinary status request, and polling drops to a 30-second
+safety check. Record `n` is encrypted under a key derived from the connection's
+response key and `n`, so replayed, dropped, or reordered records fail. Each
+server accepts eight subscribers; older or busy servers refuse and the GUI keeps
+two-second polling. Neither pushed nor polled status extends inactivity; session
+changes clear selections and editor state. Reads, copies, and edits bind to the
+selected unlock session, and item writes include the reviewed revision. Late
+responses from before an explicit lock are ignored. Mutation IDs are recorded
+privately under `desktop-operations/` before sending; uncertain outcomes block
+further mutations until reviewed, including after GUI restart. Journal records
+contain only port numbers and random operation IDs.
 
 The GUI workflows module prepares typed requests, confirmation snapshots, and
 reports for recovery, file operations, authenticators, search, and browser
@@ -981,6 +981,11 @@ screenshot, without the window's damage tracking) are reported separately.
 `gui_first_list` runs a real server in a sandboxed child process and measures
 the list request made after unlocking until the first items are laid out;
 `gui_full_list` ends when every item is loaded. Key derivation is excluded.
+`gui_unlock_first_list` starts one step earlier: from submitting an unlock of a
+key-file vault (no Argon2) until the first items are laid out, rebuilding the
+view after every message as the window's event loop does, so it includes the
+unlock bootstrap's status and first-page requests; `gui_unlock_first_reply` is
+the wait for the first reply to reach the app.
 
 The browser suite has two parts. The `dom_*_shadow_N` and
 `controls_position_shadow_N` cases load production observer, detection and
@@ -1110,16 +1115,6 @@ It imports the same synthetic CSV into two key-file vaults, migrates one with
 `pm storage migrate`, and times `pm add` and `pm update` processes against each
 (process creation, authenticated request and durable save). `--bin-dir DIR`
 measures a prebuilt `pm`.
-
-`gui::flow_tests::unlock_to_first_list_benchmark` times the desktop app from
-submitting an unlock until the first list is laid out, against a real server
-in a sandboxed child, running view and layout after every message as the
-window's event loop does. The vault uses a key file, so no Argon2 runs:
-
-```bash
-PM_BENCH_SIZES=100,1000 PM_BENCH_SAMPLES=15 PM_BENCH_OUTPUT=$PWD/test-results/gui-unlock.jsonl \
-cargo test --locked --release --bin pm unlock_to_first_list_benchmark -- --ignored --nocapture
-```
 
 Concurrent sync commits have a separate opt-in Go benchmark:
 
