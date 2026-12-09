@@ -3,62 +3,37 @@ name = "password_manager"
 version.workspace = true
 edition = "2024"
 
+# The `pm` executable (a thin src/main.rs over pm-cli and, with the `desktop`
+# feature, pm-desktop) plus a facade library that re-exports `pm-service` under
+# the historical `password_manager::` paths for the integration tests,
+# examples, and fuzz targets. The implementation lives in crates/: see
+# docs/development.md.
 [[bin]]
 name = "pm"
 path = "src/main.rs"
 
 [features]
 default = ["desktop"]
-fuzzing = []
-desktop = ["dep:iced", "dep:iced_winit", "dep:iced_runtime", "dep:rfd"]
+fuzzing = ["pm-service/fuzzing"]
+desktop = ["dep:pm-desktop", "pm-service/desktop"]
 
 [dependencies]
-pm-contracts = { path = "crates/pm-contracts", features = ["cli"] }
-pm-platform = { path = "crates/pm-platform" }
-pm-client = { path = "crates/pm-client" }
+pm-service = { path = "crates/pm-service" }
+pm-cli = { path = "crates/pm-cli" }
+pm-desktop = { path = "crates/pm-desktop", optional = true }
 clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4", features = ["unstable-dynamic"] }
-rand = "0.10"
-zxcvbn = { version = "3", default-features = false }
-serde = { version = "1.0", features = ["derive"] }
-toml = "1.1"
-rpassword = "7.5"
-zeroize = { version = "1.7", features = ["derive"] }
-rmp-serde = "1"
-# Derive raw keys directly; PHC password-hash strings are not used.
-argon2 = { version = "0.6", default-features = false, features = ["alloc", "parallel", "zeroize"] }
-chacha20poly1305 = { version = "0.11", features = ["alloc"] }
-blake3 = { version = "1.5", features = ["zeroize"] }
-hex = "0.4"
-psl = "2"
-url = "2"
-jiff = "0.2.39"
-csv = "1"
-serde_json = "1"
-memchr = "2.7"
-sha1 = "0.11"
-tempfile = "3"
-directories = "6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
-subtle = "2"
-totp-rs = { version = "6", default-features = false, features = ["otpauth", "zeroize"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "form"] }
-base64 = "0.23"
-ssh-key = { version = "=0.7.0-rc.13", default-features = false, features = ["std", "ed25519", "encryption"] }
-signature = { version = "3", default-features = false }
-aws-lc-rs = "1.18"
-pem-rfc7468 = { version = "1.0", features = ["alloc"] }
-html-escape = "0.3"
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "x11", "wayland", "crisp", "advanced", "lazy"], optional = true }
-iced_winit = { version = "0.14", default-features = false, features = ["a11y"], optional = true }
-rfd = { version = "0.17.2", optional = true }
-# Desktop flow tests drive Iced tasks without opening a window.
-iced_runtime = { version = "0.14", optional = true }
 
 [dev-dependencies]
-pm-platform = { path = "crates/pm-platform", features = ["fixtures"] }
-# Property tests run in-process and do not use bit-set strategies.
-proptest = { version = "1", default-features = false, features = ["std"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "parallel", "zeroize"] }
+csv = "1"
+jiff = "0.2.39"
+rmp-serde = "1"
+serde_json = "1"
+tempfile = "3"
+toml = "1.1"
+zeroize = { version = "1.7", features = ["derive"] }
 
 # Line tables keep file/line backtraces and test-failure locations while skipping
 # full variable debug info, which dominated rebuild and link time for the
@@ -134,27 +109,8 @@ iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
 iced_winit = { path = "vendor/iced_winit" }
 fontdb = { path = "vendor/fontdb-compat" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "6.1", default-features = false, features = ["tokio", "proxy", "service"] }
-futures-lite = "2"
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["std", "stdio", "termios"] }
-
-[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-pm-platform = { path = "crates/pm-platform", features = ["clipboard"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
-block2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSDate", "NSNotification", "NSDistributedNotificationCenter", "NSRunLoop", "NSString", "NSOperation"] }
-
 [workspace]
-members = ["crates/pm-contracts", "crates/pm-platform", "crates/pm-client", "crates/pm-mobile", "vendor/atspi-common", "vendor/zbus-lockstep", "fuzz"]
+members = ["crates/pm-core", "crates/pm-service", "crates/pm-cli", "crates/pm-desktop", "crates/pm-contracts", "crates/pm-platform", "crates/pm-client", "crates/pm-mobile", "vendor/atspi-common", "vendor/zbus-lockstep", "fuzz"]
 default-members = ["."]
 exclude = ["vendor/iced_core", "vendor/iced_widget", "vendor/iced_winit", "vendor/iced_tiny_skia", "vendor/fontdb-compat", "vendor/accesskit_unix", "vendor/accesskit_atspi_common", "vendor/atspi-proxies", "vendor/zbus-lockstep-macros"]
 

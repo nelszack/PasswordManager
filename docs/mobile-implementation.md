@@ -184,8 +184,8 @@ Linux shortcuts are platform-specific and do not need mobile equivalents.
 
 ## Mobile feature parity roadmap
 
-Source comparison: `src/cli.rs`, `src/gui/model.rs`, `src/gui/workflows/`,
-`src/gui/generator.rs`, `src/vault/mobile.rs`, and Android `MainActivity.kt`.
+Source comparison: `crates/pm-service/src/cli.rs`, `crates/pm-desktop/src/gui/model.rs`, `crates/pm-desktop/src/gui/workflows/`,
+`crates/pm-desktop/src/gui/generator.rs`, `crates/pm-core/src/vault/mobile.rs`, and Android `MainActivity.kt`.
 "Available" below describes implementation, not complete
 hardware acceptance. Missing features are now part of the requested parity
 target; they are not completed by preserving their data in the encrypted vault.

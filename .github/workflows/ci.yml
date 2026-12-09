@@ -159,7 +159,7 @@ jobs:
         shell: bash
         run: echo 'Rust cache ${{ steps.rust-cache.outputs.cache-hit == 'true' && 'hit' || 'miss (possible partial restore)' }}' >> "$GITHUB_STEP_SUMMARY"
       - name: Check every Kotlin command against the shared contract
-        run: cargo test --locked --no-default-features --lib android_app_sends_only_known_operations
+        run: cargo test --locked -p pm-core --lib android_app_sends_only_known_operations
 
   extension:
     name: Extension unit tests and generated bundles

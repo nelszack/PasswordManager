@@ -14,3 +14,7 @@ Local additions provide independent text-input names, stable input identities,
 ordinary-input caret/selection metadata, selected button states, and semantic
 menu options forwarded through the overlay. Protected inputs omit both text
 contents and selection offsets.
+
+The keyed column skips drawing children outside the viewport, as the plain
+column already does upstream, so off-screen rows built ahead of a scroll are not
+rendered.

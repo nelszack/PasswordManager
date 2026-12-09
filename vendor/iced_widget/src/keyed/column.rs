@@ -352,11 +352,14 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        // As `Column` does: children outside the viewport draw nothing, so
+        // rows built ahead of a scroll cost no rendering.
         for ((child, state), layout) in self
             .children
             .iter()
             .zip(&tree.children)
             .zip(layout.children())
+            .filter(|(_, layout)| layout.bounds().intersects(viewport))
         {
             child
                 .as_widget()

@@ -15,10 +15,11 @@ SUITES = ("rust", "extension", "browser", "cloud", "fuzz", "rust_audit", "npm_au
 # Audited dedicated Rust test modules; new/unrecognized source paths keep the
 # conservative production-source rule. Integration fixtures cannot ship either.
 RUST_TEST_INPUTS = frozenset((
-    "src/encryption_tests.rs", "src/config_tests.rs", "src/cli_tests.rs",
-    "src/benchmarks.rs", "src/vault_tests.rs", "src/server_tests.rs",
-    "src/password_tests.rs", "src/native_messaging_tests.rs",
-    "src/vault/mobile_sync_tests.rs", "src/vault/benchmarks.rs",
+    "crates/pm-core/src/encryption_tests.rs", "crates/pm-core/src/config_tests.rs",
+    "crates/pm-core/src/benchmarks.rs", "crates/pm-core/src/vault_tests.rs",
+    "crates/pm-core/src/password_tests.rs", "crates/pm-core/src/vault/mobile_sync_tests.rs",
+    "crates/pm-core/src/vault/benchmarks.rs", "crates/pm-service/src/cli_tests.rs",
+    "crates/pm-service/src/server_tests.rs", "crates/pm-service/src/native_messaging_tests.rs",
 ))
 
 
@@ -41,12 +42,21 @@ def select(paths):
             return set(SUITES)
         if path in ("Cargo.toml", "Cargo.lock"):
             selected.update(SUITES)
-        elif path.startswith(("src/gui/", "assets/")) or path == "src/desktop.rs":
-            selected.add("rust")
-        elif path.startswith("crates/"):
-            selected.update(("rust", "browser", "cloud", "fuzz", "rust_audit"))
         elif path.startswith("tests/") or path in RUST_TEST_INPUTS:
             selected.add("rust")
+        elif (path.startswith(("crates/pm-desktop/", "assets/"))
+              and path != "crates/pm-desktop/Cargo.toml"):
+            # Only the desktop app compiles these; the CLI used by the browser,
+            # cloud, and fuzz jobs is built without it.
+            selected.add("rust")
+        elif path.startswith("crates/pm-cli/") and path != "crates/pm-cli/Cargo.toml":
+            # CLI dispatch: the browser and cloud jobs drive the pm binary; no
+            # fuzz target reaches it.
+            selected.update(("rust", "browser", "cloud"))
+        elif path.startswith("crates/"):
+            selected.update(("rust", "browser", "cloud", "fuzz"))
+            if path.endswith("/Cargo.toml"):
+                selected.add("rust_audit")
         elif path.startswith(("src/", "vendor/")):
             selected.update(("rust", "browser", "cloud", "fuzz"))
         elif path.startswith("fuzz/"):

@@ -407,3 +407,48 @@ test("inside a read phase, labels come from one per-tree index in document order
     assert.equal(detection.withVisibilityCache(() => detection.inputDescriptors(input)).at(-1), "native", "detached fields use the browser list");
     delete global.Node;
 });
+
+test("a tree without structural changes since its last read phase keeps the browser's lists", () => {
+    const observers = [];
+    global.MutationObserver = class {
+        constructor(callback) { this.callback = callback; this.records = []; this.watching = []; observers.push(this); }
+        observe(root, options) { this.watching.push({ root, options }); }
+        disconnect() { this.watching = []; this.records = []; }
+        takeRecords() { const records = this.records; this.records = []; return records; }
+    };
+    let queries = 0;
+    const root = { querySelectorAll: () => { queries++; return []; } };
+    const fields = Array.from({ length: 6 }, (_, i) => {
+        const field = new FakeInput("text", { id: `field${i}` });
+        field.getRootNode = () => root;
+        field.labels = [{ textContent: `native ${i}` }];
+        return field;
+    });
+    const readPhase = () => detection.withVisibilityCache(() => fields.map(field => detection.inputDescriptors(field).at(-1)));
+    const change = { target: { getRootNode: () => root } };
+    try {
+        readPhase();
+        assert.equal(queries, 1, "a tree's first read phase indexes its labels");
+        const [observer] = observers;
+        assert.deepEqual(observer.watching.map(watch => watch.root), [root]);
+        assert.deepEqual(observer.watching[0].options.attributeFilter, ["for", "id"]);
+        assert.deepEqual(readPhase(), fields.map((_, i) => `native ${i}`));
+        assert.equal(queries, 1, "an unchanged tree uses the browser's cached lists");
+        observer.records.push(change);
+        readPhase();
+        assert.equal(queries, 2, "a pending structural change is taken synchronously");
+        observer.callback([change]);
+        readPhase();
+        assert.equal(queries, 3, "a delivered change rebuilds the index");
+        readPhase();
+        assert.equal(queries, 3, "each change is counted once");
+        assert.equal(observers.length, 1, "one observer for every tree");
+        assert.equal(observer.watching.length, 1, "a tree is watched once");
+        detection.stopWatchingLabels();
+        assert.deepEqual(observer.watching, [], "disposal stops watching");
+        readPhase();
+        assert.equal(queries, 4, "after disposal every read phase indexes");
+    } finally {
+        delete global.MutationObserver;
+    }
+});

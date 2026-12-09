@@ -3,7 +3,7 @@
 Single-file vaults rewrite, re-encrypt and fsync every item on every save. A
 vault migrated to transaction storage instead commits each change as one small
 encrypted frame inside a small manifest (one fsync), spills accumulated frames
-to an append-only log, and rewrites the whole vault only when it compacts. Implementation: `src/vault/persistence/log.rs`.
+to an append-only log, and rewrites the whole vault only when it compacts. Implementation: `crates/pm-core/src/vault/persistence/log.rs`.
 
 ## Scope and rollout
 
@@ -227,7 +227,7 @@ transaction storage enabled):
   restore as new single-file vaults.
 
 Nothing on Android migrates yet: a migration switch needs field evidence of
-save latency and battery on real devices. Tests: `src/vault/mobile_storage_tests.rs`
+save latency and battery on real devices. Tests: `crates/pm-core/src/vault/mobile_storage_tests.rs`
 (every unlock route, snapshot export and import refusal, tampering and
 truncation, stale sessions, a storage fault at every boundary of embedded,
 spilled and compacting saves, rekey and deletion).

@@ -2,7 +2,7 @@
 // background scripts as an event page rather than a service worker, needs a
 // fixed add-on ID for native messaging, and requires Firefox 128 for the
 // sender origin/documentId checks the extension depends on.
-const FIREFOX_EXTENSION_ID = "password-manager@nelszack.dev"; // Mirrors src/native_messaging.rs.
+const FIREFOX_EXTENSION_ID = "password-manager@nelszack.dev"; // Mirrors crates/pm-service/src/native_messaging.rs.
 const FIREFOX_MIN_VERSION = "128.0";
 
 function firefoxManifest(manifest) {

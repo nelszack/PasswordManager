@@ -1,0 +1,31 @@
+[package]
+name = "pm-desktop"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+pm-service = { path = "../pm-service", features = ["desktop"] }
+pm-contracts = { path = "../pm-contracts" }
+clap = { version = "4", features = ["derive"] }
+clap_complete = { version = "4", features = ["unstable-dynamic"] }
+toml = "1.1"
+zeroize = { version = "1.7", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+url = "2"
+jiff = "0.2.39"
+memchr = "2.7"
+zxcvbn = { version = "3", default-features = false }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "x11", "wayland", "crisp", "advanced", "lazy"] }
+iced_winit = { version = "0.14", default-features = false, features = ["a11y"] }
+rfd = "0.17.2"
+# Desktop flow tests drive Iced tasks without opening a window.
+iced_runtime = "0.14"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6.1", default-features = false, features = ["tokio", "proxy", "service"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }

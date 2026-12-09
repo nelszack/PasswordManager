@@ -20,7 +20,11 @@ class SelectionTests(unittest.TestCase):
             "README.md": set(),
             "vendor/iced_core/README.md": set(),
             "docs/commands.template.html": {"rust"},
-            "src/gui/view.rs": {"rust"},
+            "crates/pm-desktop/src/gui/view.rs": {"rust"},
+            "crates/pm-desktop/Cargo.toml": {"rust", "browser", "cloud", "fuzz", "rust_audit"},
+            "crates/pm-service/src/desktop.rs": {"rust", "browser", "cloud", "fuzz"},
+            "crates/pm-cli/src/remote.rs": {"rust", "browser", "cloud"},
+            "crates/pm-cli/Cargo.toml": {"rust", "browser", "cloud", "fuzz", "rust_audit"},
             "assets/icon.png": {"rust"},
             "src/protocol.rs": {"rust", "browser", "cloud", "fuzz"},
             "vendor/iced_core/src/lib.rs": {"rust", "browser", "cloud", "fuzz"},
@@ -36,7 +40,8 @@ class SelectionTests(unittest.TestCase):
             "package-lock.json": {"extension", "browser", "npm_audit"},
             "fuzz/Cargo.toml": {"fuzz", "rust_audit"},
             "Cargo.lock": set(plan.SUITES),
-            "crates/pm-client/src/client.rs": {"rust", "browser", "cloud", "fuzz", "rust_audit"},
+            "crates/pm-client/src/client.rs": {"rust", "browser", "cloud", "fuzz"},
+            "crates/pm-core/Cargo.toml": {"rust", "browser", "cloud", "fuzz", "rust_audit"},
             ".github/workflows/ci.yml": set(plan.SUITES),
             "scripts/ci/plan.py": set(plan.SUITES),
             ".github/actions/plan-checks/action.yml": set(plan.SUITES),
@@ -45,8 +50,8 @@ class SelectionTests(unittest.TestCase):
             "scripts/gui_screenshots.py": {"rust"},
             "scripts/android_instrumentation.sh": set(),
             "tests/transcripts/items.txt": {"rust"},
-            "src/encryption_tests.rs": {"rust"},
-            "src/vault/mobile_sync_tests.rs": {"rust"},
+            "crates/pm-core/src/encryption_tests.rs": {"rust"},
+            "crates/pm-core/src/vault/mobile_sync_tests.rs": {"rust"},
             "src/not_yet_audited_tests.rs": {"rust", "browser", "cloud", "fuzz"},
             "extension/background.test.js": {"extension"},
             "extension/test_harness.cjs": {"extension"},
@@ -56,14 +61,14 @@ class SelectionTests(unittest.TestCase):
         for path, expected in cases.items():
             with self.subTest(path=path):
                 self.assertEqual(plan.select([path]), expected)
-        self.assertEqual(plan.select(["src/gui/view.rs", "sync-server/main_test.go"]), {"rust", "cloud"})
+        self.assertEqual(plan.select(["crates/pm-desktop/src/gui/view.rs", "sync-server/main_test.go"]), {"rust", "cloud"})
 
     def test_test_only_changes_do_not_hide_production_changes(self):
         self.assertEqual(plan.select(["tests/cli.rs", "src/vault.rs"]),
                          {"rust", "browser", "cloud", "fuzz"})
         self.assertEqual(plan.select(["extension/content.test.js", "extension/content.js"]),
                          {"extension", "browser"})
-        self.assertEqual(plan.select(["src/server_tests.rs", "unknown-input"]), set(plan.SUITES))
+        self.assertEqual(plan.select(["crates/pm-service/src/server_tests.rs", "unknown-input"]), set(plan.SUITES))
 
     def test_cache_inputs(self):
         for path in ("Cargo.toml", "Cargo.lock", "crates/pm-client/Cargo.toml",
@@ -236,7 +241,7 @@ class ReuseTests(unittest.TestCase):
 
     def test_planner_reuse_full_fallback_and_manual_full_run(self):
         cases = [
-            ("push", ["src/gui/view.rs"], "https://github.com/owner/repo/actions/runs/42", set()),
+            ("push", ["crates/pm-desktop/src/gui/view.rs"], "https://github.com/owner/repo/actions/runs/42", set()),
             ("push", subprocess.CalledProcessError(128, "git"), None, set(plan.SUITES)),
             ("workflow_dispatch", None, None, set(plan.SUITES)),
             ("schedule", None, None, set(plan.SUITES)),

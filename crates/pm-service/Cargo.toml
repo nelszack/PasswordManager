@@ -1,0 +1,55 @@
+[package]
+name = "pm-service"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[features]
+fuzzing = ["pm-core/fuzzing"]
+# This build includes the desktop app: the browser's "open in app" action
+# launches it instead of reporting that the build has no desktop interface.
+desktop = []
+
+[dependencies]
+pm-core = { path = "../pm-core" }
+pm-contracts = { path = "../pm-contracts", features = ["cli"] }
+pm-platform = { path = "../pm-platform" }
+pm-client = { path = "../pm-client" }
+clap = { version = "4", features = ["derive"] }
+clap_complete = { version = "4", features = ["unstable-dynamic"] }
+rand = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.1"
+zeroize = { version = "1.7", features = ["derive"] }
+rmp-serde = "1"
+blake3 = { version = "1.5", features = ["zeroize"] }
+hex = "0.4"
+serde_json = "1"
+tempfile = "3"
+directories = "6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+subtle = "2"
+base64 = "0.23"
+ssh-key = { version = "=0.7.0-rc.13", default-features = false, features = ["std", "ed25519", "encryption"] }
+
+[dev-dependencies]
+pm-core = { path = "../pm-core", features = ["fixtures"] }
+pm-platform = { path = "../pm-platform", features = ["fixtures"] }
+# Property tests run in-process and do not use bit-set strategies.
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6.1", default-features = false, features = ["tokio", "proxy", "service"] }
+futures-lite = "2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "stdio", "termios"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSDate", "NSNotification", "NSDistributedNotificationCenter", "NSRunLoop", "NSString", "NSOperation"] }

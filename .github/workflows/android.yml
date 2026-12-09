@@ -5,12 +5,13 @@ on:
     branches: [main]
     paths:
       - 'android/**'
-      - 'src/**'
-      # The desktop GUI belongs to the pm binary (src/main.rs), not the library
-      # pm-mobile links with default features off, so it cannot reach the APK.
-      - '!src/gui/**'
-      - '!src/desktop.rs'
+      # pm-mobile links only pm-core and the small pm-* crates. The service,
+      # desktop app, and CLI (src/, pm-service, pm-cli, pm-desktop) cannot reach
+      # the APK.
       - 'crates/**'
+      - '!crates/pm-service/**'
+      - '!crates/pm-cli/**'
+      - '!crates/pm-desktop/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -21,10 +22,10 @@ on:
   pull_request:
     paths:
       - 'android/**'
-      - 'src/**'
-      - '!src/gui/**'
-      - '!src/desktop.rs'
       - 'crates/**'
+      - '!crates/pm-service/**'
+      - '!crates/pm-cli/**'
+      - '!crates/pm-desktop/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'

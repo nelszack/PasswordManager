@@ -1,0 +1,54 @@
+[package]
+name = "pm-core"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[features]
+# Parsers reachable only from the fuzz harness.
+fuzzing = []
+# Fixtures used by the service crate's tests.
+fixtures = []
+
+[dependencies]
+pm-contracts = { path = "../pm-contracts" }
+pm-platform = { path = "../pm-platform" }
+pm-client = { path = "../pm-client" }
+rand = "0.10"
+zxcvbn = { version = "3", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.1"
+rpassword = "7.5"
+zeroize = { version = "1.7", features = ["derive"] }
+rmp-serde = "1"
+# Derive raw keys directly; PHC password-hash strings are not used.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "parallel", "zeroize"] }
+chacha20poly1305 = { version = "0.11", features = ["alloc"] }
+blake3 = { version = "1.5", features = ["zeroize"] }
+hex = "0.4"
+psl = "2"
+url = "2"
+jiff = "0.2.39"
+csv = "1"
+serde_json = "1"
+memchr = "2.7"
+sha1 = "0.11"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+subtle = "2"
+totp-rs = { version = "6", default-features = false, features = ["otpauth", "zeroize"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "form"] }
+base64 = "0.23"
+ssh-key = { version = "=0.7.0-rc.13", default-features = false, features = ["std", "ed25519", "encryption"] }
+signature = { version = "3", default-features = false }
+aws-lc-rs = "1.18"
+pem-rfc7468 = { version = "1.0", features = ["alloc"] }
+html-escape = "0.3"
+
+[dev-dependencies]
+pm-platform = { path = "../pm-platform", features = ["fixtures"] }
+# Property tests run in-process and do not use bit-set strategies.
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+pm-platform = { path = "../pm-platform", features = ["clipboard"] }

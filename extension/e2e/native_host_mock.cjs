@@ -90,7 +90,7 @@ function handle(request) {
             write({ id: request.id, success: false, error: "Vault is locked" });
             return;
         }
-        // As the vault's rule (src/vault/browser.rs): usernames ignore case and surrounding space.
+        // As the vault's rule (crates/pm-core/src/vault/browser.rs): usernames ignore case and surrounding space.
         const username = String(request.username || "").trim().toLowerCase();
         const same = account => Boolean(username) && String(account.username || "").trim().toLowerCase() === username;
         const site = accounts.filter(account => !account.domain || account.domain === request.domain);

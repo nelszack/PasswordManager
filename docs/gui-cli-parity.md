@@ -2,12 +2,12 @@
 
 All three clients run the same Rust vault code. The CLI and desktop send typed
 server commands to the local service. Android sends the same `ServerCommand`s to
-the shared library in process (`src/vault/mobile.rs`). Item-type labels and
+the shared library in process (`crates/pm-core/src/vault/mobile.rs`). Item-type labels and
 suggested fields come from one shared table (`crates/pm-contracts/src/item_profile.rs`), so a card or
 identity created on any client has the field names that card and identity autofill
 recognize.
 
-A cell describes what is implemented in `src/cli.rs`, `src/gui/`, and the
+A cell describes what is implemented in `crates/pm-service/src/cli.rs`, `crates/pm-desktop/src/gui/`, and the
 Android sources. It does not mean device acceptance; see the [mobile acceptance matrix](mobile-implementation.md#mobile-feature-parity-roadmap).
 
 ## Shared vault operations
@@ -82,7 +82,7 @@ Regression tests cover command construction, secret/session handling, settings,
 generation, recovery and completion output for the CLI and desktop. Rendering
 tests cover native Iced layouts. `every_public_cli_command_has_an_entry_in_the_desktop_feature_map`
 fails if a new public CLI command is not listed here. Android host tests in
-`src/vault/mobile*.rs` run the bridge requests the app uses, and the Android
+`crates/pm-core/src/vault/mobile*.rs` run the bridge requests the app uses, and the Android
 instrumentation tests are described in
 [Android verification](../android/README.md#verification). Interactive
 platform acceptance is separate.

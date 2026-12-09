@@ -495,6 +495,7 @@ module.exports.create = function create({
     kit?.bridge.dispose();
     duo?.dispose();
     credentials.dispose();
+    detection.stopWatchingLabels();
     chrome.runtime.onMessage.removeListener(shortcutListener);
     chrome.runtime.onMessage.removeListener(popupFillListener);
   }
@@ -555,8 +556,38 @@ module.exports = (function () {
     // attribute churn, so a read phase uses it for a tree's first few fields
     // and then indexes the tree's labels that have a `for` attribute once. Each
     // label's live `control` keeps the browser's association rules; results
-    // keep tree order.
+    // keep tree order. A tree with no structural change since its last read
+    // phase still has the browser's lists cached, so it skips the index.
     const NATIVE_LABEL_LOOKUPS = 4;
+    // Changes that invalidate the browser's cached label lists.
+    const LABEL_STRUCTURE = { childList: true, subtree: true, attributes: true, attributeFilter: ["for", "id"] };
+    // One observer for every tree read so far. Observers hold their nodes
+    // weakly, so watching a tree never keeps it alive.
+    let labelObserver;
+    let labelsStopped = false;
+    const watchedTrees = new WeakSet();
+    const changedTrees = new WeakSet();
+    function noteLabelChanges(records) {
+        for (const record of records) changedTrees.add(record.target.getRootNode());
+    }
+    // Whether `root` changed structurally since its previous read phase (or was
+    // never read). Pending records are taken synchronously, so a change made
+    // just before this read phase counts.
+    function structureChanged(root) {
+        if (labelsStopped || typeof MutationObserver !== "function") return true;
+        if (!labelObserver) labelObserver = new MutationObserver(noteLabelChanges);
+        noteLabelChanges(labelObserver.takeRecords());
+        if (!watchedTrees.has(root)) {
+            watchedTrees.add(root);
+            labelObserver.observe(root, LABEL_STRUCTURE);
+            return true;
+        }
+        return changedTrees.delete(root);
+    }
+    function stopWatchingLabels() {
+        labelsStopped = true;
+        labelObserver?.disconnect();
+    }
     function labelsOf(input) {
         if (!scanFieldLabels) return input.labels || [];
         let labels = scanFieldLabels.get(input);
@@ -566,7 +597,12 @@ module.exports = (function () {
     function lookUpLabels(input) {
         const root = input.isConnected ? input.getRootNode?.() : null;
         if (!root?.querySelectorAll) return input.labels || [];
-        let byTarget = scanLabelTargets.get(root) || 0;
+        let byTarget = scanLabelTargets.get(root);
+        if (byTarget === undefined) {
+            byTarget = structureChanged(root) ? 0 : null;
+            scanLabelTargets.set(root, byTarget);
+        }
+        if (byTarget === null) return input.labels || [];
         if (typeof byTarget === "number") {
             scanLabelTargets.set(root, byTarget + 1);
             if (byTarget < NATIVE_LABEL_LOOKUPS) return input.labels || [];
@@ -790,6 +826,7 @@ module.exports = (function () {
         isTotpInput,
         isUsableInput,
         scopeInputs,
+        stopWatchingLabels,
         usernameCandidates,
         withVisibilityCache,
     };

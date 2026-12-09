@@ -74,7 +74,7 @@ try {
         const command = suite === "browser" ? process.execPath : "cargo";
         const argv = suite === "browser" ? [path.join(__dirname, "benchmark_browser.cjs")] : [
             "test", "--locked", ...(options.profile === "release" ? ["--release"] : []),
-            ...(suite === "core" ? ["--no-default-features", "--lib"] : ["--bin", "pm"]),
+            ...(suite === "core" ? ["-p", "pm-core", "--lib"] : ["-p", "pm-desktop", "--lib"]),
             "performance_benchmarks", "--", "--ignored", "--nocapture", "--test-threads=1"
         ];
         const detail = suite === "browser" ? "" : ` (${options.profile}; first compilation can take several minutes)`;

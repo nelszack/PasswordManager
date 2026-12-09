@@ -36,7 +36,10 @@ def render(source, destination, target_dir):
     destination.mkdir(parents=True)
     env = dict(os.environ, PM_GUI_REVIEW_DIR=str(destination), CARGO_TARGET_DIR=str(target_dir))
     print(f"Rendering {source} ...", flush=True)
-    result = subprocess.run(["cargo", "test", "--locked", "--bin", "pm", TEST_FILTER, "--", "--quiet"],
+    # Revisions before the desktop crate split kept the GUI in the `pm` binary.
+    target = (["-p", "pm-desktop", "--lib"] if (Path(source) / "crates" / "pm-desktop").is_dir()
+              else ["--bin", "pm"])
+    result = subprocess.run(["cargo", "test", "--locked", *target, TEST_FILTER, "--", "--quiet"],
                             cwd=source, env=env)
     if result.returncode != 0:
         sys.exit(f"render tests failed in {source} (exit {result.returncode})")

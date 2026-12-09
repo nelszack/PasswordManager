@@ -2,7 +2,8 @@ const { test, expect, chromium } = require("@playwright/test");
 const { bundleSource } = require("../../scripts/build_extension.cjs");
 
 // Discovery indexes labels once per read phase instead of using
-// HTMLInputElement.labels per field. Both paths must give identical results.
+// HTMLInputElement.labels per field, unless the tree is unchanged since its
+// last read phase. Every path must give identical results.
 test("indexed label lookup matches HTMLInputElement.labels", async () => {
     const browser = await chromium.launch({ channel: "chromium", headless: true });
     try {
@@ -31,12 +32,36 @@ test("indexed label lookup matches HTMLInputElement.labels", async () => {
             const detection = window.__pmBenchmark.load("content_detection.js");
             const inputs = [...document.querySelectorAll("input"), ...shadow.querySelectorAll("input"), detached.querySelector("input")];
             const reference = inputs.map(input => detection.inputDescriptors(input));
-            const indexed = detection.withVisibilityCache(() => inputs.map(input => detection.inputDescriptors(input)));
+            let labelQueries = 0;
+            const query = Document.prototype.querySelectorAll;
+            Document.prototype.querySelectorAll = function (selector) {
+                if (selector === "label") labelQueries++;
+                return query.call(this, selector);
+            };
+            const readPhase = () => {
+                const before = labelQueries;
+                const descriptors = detection.withVisibilityCache(() => inputs.map(input => detection.inputDescriptors(input)));
+                return { descriptors, indexed: labelQueries > before };
+            };
+            // A tree's first read phase indexes it; an unchanged tree then
+            // keeps the browser's lists until a structural change.
+            const first = readPhase();
+            const unchanged = readPhase();
+            const late = document.createElement("label");
+            late.htmlFor = "other";
+            late.textContent = "Late";
+            document.body.append(late);
+            const changed = readPhase();
+            const changedReference = inputs.map(input => detection.inputDescriptors(input));
+            Document.prototype.querySelectorAll = query;
             const labels = inputs.map(input => Array.from(input.labels || [], label => label.textContent));
-            return { reference, indexed, labels, count: inputs.length };
+            return { reference, first, unchanged, changed, changedReference, labels, count: inputs.length };
         });
         expect(results.count).toBe(16);
-        expect(results.indexed).toEqual(results.reference);
+        expect(results.first).toEqual({ descriptors: results.reference, indexed: true });
+        expect(results.unchanged).toEqual({ descriptors: results.reference, indexed: false });
+        expect(results.changed).toEqual({ descriptors: results.changedReference, indexed: true });
+        expect(results.changedReference).not.toEqual(results.reference);
         // The fixture exercises real associations, not just empty label lists.
         expect(results.labels.filter(list => list.length).length).toBeGreaterThan(8);
     } finally {

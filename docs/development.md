@@ -10,40 +10,41 @@
 
 ## Architecture
 
-- `src/main.rs` and `src/app/` - CLI initialization, explicit output settings, local commands, and conversion to server requests
-- `src/gui/` - Iced desktop client, asynchronous server adapter, editor state, and native widgets
-- `src/gui/connection.rs`, `editor.rs`, `generator.rs`, and `cloud.rs` - Desktop component state and event handlers; shared request sequencing stays in `App`
-- `src/gui/workflows/forms.rs` - Tool form inputs, separate from results, confirmation, and watch lifetimes
-- `src/gui/settings.rs` - Complete configuration form, input validation, and edits relative to its loaded settings
-- `src/desktop.rs` - Linux application-menu launcher installation for the same executable
-- `src/server.rs` and `src/server/` - Authenticated connections, a bounded vault worker, command handling, and external effects
+- `src/main.rs` - CLI initialization and dispatch to the desktop app or `crates/pm-cli`
+- `crates/pm-cli/src/` - CLI output settings, local commands, and conversion to server requests
+- `crates/pm-desktop/src/gui/` - Iced desktop client, asynchronous server adapter, editor state, and native widgets
+- `crates/pm-desktop/src/gui/connection.rs`, `editor.rs`, `generator.rs`, and `cloud.rs` - Desktop component state and event handlers; shared request sequencing stays in `App`
+- `crates/pm-desktop/src/gui/workflows/forms.rs` - Tool form inputs, separate from results, confirmation, and watch lifetimes
+- `crates/pm-desktop/src/gui/settings.rs` - Complete configuration form, input validation, and edits relative to its loaded settings
+- `crates/pm-service/src/desktop.rs` - Linux application-menu launcher installation for the same executable
+- `crates/pm-service/src/server.rs` and `crates/pm-service/src/server/` - Authenticated connections, a bounded vault worker, command handling, and external effects
 - `crates/pm-client/src/client.rs` and `crates/pm-client/src/client/transport.rs` - Authenticated Result-returning client with explicit connection settings
 - `crates/pm-client/src/client/presentation.rs` - Human-readable rendering of typed response records
-- `src/native_messaging.rs` - Chrome native host protocol and registration
-- `src/vault.rs` and `src/vault/` - Complete item aggregates, staged mutations, import/export, and versioned document storage
-- `src/vault/mobile.rs` and `mobile_tools.rs` - In-process mobile operations, settings, sync, recovery, and byte-based document workflows
-- `src/passkey.rs` - ES256 WebAuthn construction and encrypted passkey-field validation
+- `crates/pm-service/src/native_messaging.rs` - Chrome native host protocol and registration
+- `crates/pm-core/src/vault.rs` and `crates/pm-core/src/vault/` - Complete item aggregates, staged mutations, import/export, and versioned document storage
+- `crates/pm-core/src/vault/mobile.rs` and `mobile_tools.rs` - In-process mobile operations, settings, sync, recovery, and byte-based document workflows
+- `crates/pm-core/src/passkey.rs` - ES256 WebAuthn construction and encrypted passkey-field validation
 - `crates/pm-mobile/` - JNI adapter and cancellation signal over the shared Rust vault library
 - `android/` - Native Kotlin app, secure autofill sheet, Android 14+ credential provider, Keystore integration, and isolated device fixtures
 - `crates/pm-contracts/src/secret.rs` - Redacted secret fields that wipe their contents on drop
-- `src/encryption.rs` - Encryption/decryption utilities
-- `src/password.rs` - Password generation and strength checking
-- `src/cli.rs` - CLI argument parsing
-- `src/config.rs` - Configuration management
-- `src/cloud.rs` - Encrypted cloud transport, device credentials, and local sync checkpoints
-- `src/server/cloud.rs` - Automatic sync and change notifications outside the vault owner queue
-- `src/vault/sync.rs` - Authenticated application of downloaded snapshots on the vault owner
-- `src/vault/sync_delta.rs` - Encrypted, hash-chained delta records and the sealed local sync base ([docs/sync-deltas.md](sync-deltas.md))
-- `src/cloud/engine.rs` - The one sync engine every client runs (desktop service and Android): opt-in binding, conditional upload/download, and conflict review
-- `src/vault/conflicts.rs` - Field-level comparison and merging of a local and cloud vault for conflict resolution
-- `src/vault/item_rules.rs` - Item rules shared by create, edit, import and restore: shape limits, the reserved passkey field, and duplicate identity (name, username, primary website)
+- `crates/pm-core/src/encryption.rs` - Encryption/decryption utilities
+- `crates/pm-core/src/password.rs` - Password generation and strength checking
+- `crates/pm-service/src/cli.rs` - CLI argument parsing
+- `crates/pm-core/src/config.rs` - Configuration management
+- `crates/pm-core/src/cloud.rs` - Encrypted cloud transport, device credentials, and local sync checkpoints
+- `crates/pm-service/src/server/cloud.rs` - Automatic sync and change notifications outside the vault owner queue
+- `crates/pm-core/src/vault/sync.rs` - Authenticated application of downloaded snapshots on the vault owner
+- `crates/pm-core/src/vault/sync_delta.rs` - Encrypted, hash-chained delta records and the sealed local sync base ([docs/sync-deltas.md](sync-deltas.md))
+- `crates/pm-core/src/cloud/engine.rs` - The one sync engine every client runs (desktop service and Android): opt-in binding, conditional upload/download, and conflict review
+- `crates/pm-core/src/vault/conflicts.rs` - Field-level comparison and merging of a local and cloud vault for conflict resolution
+- `crates/pm-core/src/vault/item_rules.rs` - Item rules shared by create, edit, import and restore: shape limits, the reserved passkey field, and duplicate identity (name, username, primary website)
 - `sync-server/` - Independent Go snapshot server, device enrollment, quotas, and Linux service unit; `delta_store.go` stores opaque delta chains
-- `src/http.rs` - The one outbound HTTP policy (no redirects, bounded connects, product user agent) and size-bounded body reader used by cloud sync, Duo, and breach checks
+- `crates/pm-core/src/http.rs` - The one outbound HTTP policy (no redirects, bounded connects, product user agent) and size-bounded body reader used by cloud sync, Duo, and breach checks
 - `crates/pm-contracts/src/generator.rs` and `autofill.rs` - Password generator limits/defaults and login, one-time-code, card/identity field rules shared by the CLI, desktop, Android, and (through the generated `extension/shared_rules.js`) the browser extension
-- `src/clipboard.rs` - Clipboard operations
+- `crates/pm-core/src/clipboard.rs` - Clipboard operations
 - `crates/pm-platform/src/file.rs` - Paths, vault discovery, private permissions, and atomic file writes
 - `crates/pm-contracts/src/protocol.rs` and `crates/pm-contracts/src/protocol/` - Versioned typed requests, responses, receipts, and shared browser command policies
-- `src/lib.rs` - Shared production library used by the desktop/CLI, Android adapter, and fuzz harness
+- `src/lib.rs` - Facade re-exporting `pm-service` as `password_manager::` for the integration tests, examples, and fuzz harness
 - `docs/commands.html` - Browser-friendly CLI reference generated from Clap metadata
 - `docs/commands.template.html` - Static layout used by the command-reference generator
 - `extension/` - Browser extension (Chrome/Chromium, plus a generated Firefox build from `scripts/package_extension.cjs --browser firefox`); `ui_transport.js` shares window messaging and reports failures without retrying mutations
@@ -96,12 +97,34 @@ The Rust workspace separates reusable contracts and client infrastructure:
 - `pm-client` owns authenticated connections and terminal rendering. It depends
   on the contracts and filesystem adapters, without loading vault storage,
   password-strength analysis, HTTP services, the clipboard backend, or Iced.
-- `password_manager` composes the vault owner, persistence, integrations, CLI,
-  native host, and optional desktop. It re-exports the extracted crates under
-  their historical module names (`client`, `file`, `protocol`, `secret`,
-  `types`) from `src/lib.rs`, without separate shim files.
-- `pm-mobile` builds the JNI shared library with the root application's desktop
-  feature disabled. Android owns a separate in-process `MobileVault`; it does
+- `pm-core` is the vault core: items and persistence, encryption, cloud sync,
+  Duo, password generation and strength, configuration, the outbound HTTP
+  policy, and the host-neutral operations layer (`operations`, `cloud::engine`)
+  that both the desktop service and Android run. It re-exports the extracted
+  crates under their historical module names (`client`, `file`, `protocol`,
+  `secret`, `types`). It has no CLI parsing, local server, or renderer.
+  Its `fixtures` feature, enabled only as a `pm-service` dev-dependency, lets
+  the service's tests build vaults directly and inject write faults; `cargo
+  build` never enables it, so shipped binaries do not contain them.
+- `pm-service` is the desktop service: the authenticated local server and vault
+  owner, the browser native host, Clap command definitions, the command
+  reference, and desktop integration shared by the CLI and the app (launcher
+  installation, Duo alerts). It re-exports the `pm-core` modules, so
+  `pm_service::vault` is `pm_core::vault`.
+- `pm-desktop` is the Iced app (`gui::run`). It reaches the vault only through
+  `AuthenticatedClient` and the shared types; flow tests start a real service
+  in-process.
+- `pm-cli` is the CLI command dispatch (output, prompts, local commands, and
+  conversion to server requests). It depends on `pm-service` and never on the
+  desktop app, so a desktop edit doesn't rebuild it, and after a core or
+  service change it builds in parallel with `pm-desktop`.
+- `password_manager` (the root package) is the `pm` executable: a thin
+  `src/main.rs` over `pm-cli`, with `pm-desktop` behind the default `desktop`
+  feature. Its library only re-exports `pm-service` under the historical
+  `password_manager::` paths for the integration tests, examples, and fuzz
+  targets.
+- `pm-mobile` builds the JNI shared library on `pm-core` alone, so the
+  service, CLI, and desktop crates never reach Android. Android owns a separate in-process `MobileVault`; it does
   not use `AuthenticatedClient` or run the desktop daemon on the phone.
   Requests are JSON. File content (imports, restores, attachments, exports,
   backups, snapshots) crosses as raw bytes through `NativeBridge.callBytes`;
@@ -114,7 +137,9 @@ cargo test --locked -p pm-contracts -p pm-client -p pm-platform --features pm-pl
 ```
 
 The main validator runs them separately, and `python3 scripts/check_dependency_boundaries.py`
-guards the lightweight client boundaries. Build packages separately when checking
+guards the layering: the client crates load no vault or service code, `pm-core`
+and `pm-mobile` load no service, Clap, or renderer, and `pm-service` loads no
+renderer. Build packages separately when checking
 these boundaries: Cargo unifies features selected within one invocation. The root
 application's CLI and clipboard features are intentionally absent from standalone
 client builds, even though all packages share the workspace lockfile. The application
@@ -181,7 +206,7 @@ suppresses late secret replies without discarding mutation receipts (including
 HOTP counter updates). Hidden field drafts preserve redacted values unless
 explicitly replaced.
 
-`src/gui/flow_tests.rs` drives the real desktop app through whole flows without
+`crates/pm-desktop/src/gui/flow_tests.rs` drives the real desktop app through whole flows without
 a window: create a vault, add and find items, edit, lock and unlock, trash and
 undo, save settings, and an edit that races another client. Each flow re-runs
 the test binary as a child process with a temporary home, config and data
@@ -191,20 +216,48 @@ flow. Every task the app returns, including its server requests, runs to
 completion. To add a flow, use `Flow::start`, `click`, `send`, `expect_shows`,
 and wrap the test body in `sandboxed`.
 
-For desktop changes, run `cargo test --locked --bin pm` and the CLI integration
+For desktop changes, run `cargo test --locked -p pm-desktop` and the CLI integration
 tests in addition to shared validation. Manually check create/unlock, list/search,
 editing, timed reveal, copy cleanup, external locking, and GUI close/reopen while
 the server remains up. Native widget state, keyboard/IME behavior, accessibility,
 and compositor integration require platform testing; browser tests do not exercise
 the Iced window.
 
-For short edit/test cycles, run the affected boundary first:
+For short edit/test cycles, run the affected crate first. Each crate builds
+and tests only itself and what it depends on, so a vault test does not compile
+the server or the GUI, and a server or CLI edit does not recompile the vault:
 
 ```bash
-cargo test --locked --no-default-features --lib vault::test::normalized_search
-cargo test --locked --bin pm gui::presentation::tests
+cargo test --locked -p pm-core --lib vault::test::normalized_search
+cargo test --locked -p pm-service --lib server::approvals
+cargo test --locked -p pm-cli --lib
+cargo test --locked -p pm-desktop --lib gui::presentation::tests
 node --test extension/background_native.test.js
 ```
+
+The application's crates are `pm-core` (vault, crypto, sync, configuration),
+`pm-service` (local server, native host, CLI definitions), `pm-cli` (CLI
+dispatch), `pm-desktop` (Iced app), and the root package (the `pm` executable).
+The CLI and the GUI do not depend on each other, so a GUI edit rebuilds only
+`pm-desktop` and relinks `pm`. The root package is the only default workspace
+member, so `cargo test` alone runs just
+the executable's tests and the integration tests; `npm run validate -- rust`
+runs all of them. `python3 scripts/measure_build_times.py` times these loops
+(one-file edits per crate, clean builds) on the current machine.
+
+Linking is a large part of each rebuild. On Windows, `npm run validate` links
+debug and test builds with the toolchain's bundled `rust-lld` (an edit followed
+by `cargo build --bin pm` took 3.7 s instead of 4.0 s, and a `pm-desktop` test
+rebuild 3.4 s instead of 4.1 s). Release packaging keeps `link.exe`. To use it
+for direct cargo commands too, set it in your PowerShell profile (the first
+build after switching relinks everything):
+
+```powershell
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = "rust-lld.exe"
+```
+
+Linux x86-64 already links with rustc's bundled `rust-lld`, so the project
+sets no linker there.
 
 Use a test-name prefix to select related cases. The direct Node command is a
 fast unit-only iteration; `npm run test:extension:coverage` also checks generated
@@ -222,9 +275,13 @@ including deletions and both sides of renames:
   planner's conservative rules; for example, `assets/` selects Rust and an
   unrecognized path selects all suites. Generated command references run Rust
   validation. The separate Android workflow has its own path filters.
-- GUI/assets changes run Rust tests, coverage, and platform checks; the Android
-  workflow ignores `src/gui/` and `src/desktop.rs`, which only the desktop
-  binary compiles.
+- Desktop app (`crates/pm-desktop/`) and `assets/` changes run Rust tests,
+  coverage, and platform checks only: the CLI used by browser, cloud, and fuzz
+  jobs is built without the desktop crate. The Android workflow runs only for
+  `android/`, `pm-core`, and the small `pm-*` crates, since `pm-mobile` cannot
+  reach `src/`, `pm-service`, or `pm-desktop`.
+- Source changes in `crates/` select Rust, browser, cloud, and fuzz checks;
+  a crate manifest also selects the dependency audit.
 - Shared Rust and vendor changes also run browser, cloud, and fuzz integration
   checks. Integration tests and the planner's explicit list of audited Rust test
   modules select Rust only; new source paths keep the conservative fallback.
@@ -353,7 +410,7 @@ python3 scripts/gui_screenshots.py --baseline main    # what changed visually si
 Baselines are rendered on the same machine rather than committed, because text is
 drawn with system fonts: pixels differ between machines but not between runs. For
 raw PPM files, set `PM_GUI_REVIEW_DIR=/absolute/path` when running
-`cargo test --locked --bin pm gui::render_tests`.
+`cargo test --locked -p pm-desktop --lib gui::render_tests`.
 
 These checks cover minimum windows, enlargement, themes, long content, recovery
 banners, and bounded large-vault lists. They verify widget layout and rendering;
@@ -388,8 +445,8 @@ Run Rust and extension unit checks from the repository root:
 
 ```bash
 cargo fmt --all -- --check
-cargo test --locked --all-features
-cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features -p password_manager -p pm-core -p pm-service -p pm-cli -p pm-desktop
+cargo clippy --locked --all-targets --all-features -p password_manager -p pm-core -p pm-service -p pm-cli -p pm-desktop -- -D warnings
 npm ci
 npm run test:extension
 npm run test:extension:coverage
@@ -459,7 +516,7 @@ Linux:
 
 ```bash
 cargo install cargo-llvm-cov --locked
-cargo llvm-cov --locked --all-features -p password_manager -p pm-contracts -p pm-client -p pm-platform --fail-under-lines 65
+cargo llvm-cov --locked --all-features -p password_manager -p pm-core -p pm-service -p pm-cli -p pm-desktop -p pm-contracts -p pm-client -p pm-platform --fail-under-lines 65
 PM_RUST_COVERAGE_LCOV=rust-lcov.info npm run validate -- rust
 ```
 
@@ -500,7 +557,7 @@ from the checked-in workflows.
 Coverage-guided fuzz targets and scheduled CI sessions exercise encrypted headers,
 native messages, and import parsers. See [fuzz/README.md](../fuzz/README.md) for local
 setup, synthetic seeds, and reproducing findings. The CLI and fuzzers share the
-production implementation through `src/lib.rs`.
+production implementation through `pm-service` (re-exported by `src/lib.rs`).
 
 Vault persistence tests distinguish failures before atomic replacement from
 failures afterward. The latter retain committed memory and keys and report
@@ -564,7 +621,7 @@ vault/home/settings screens in `MainActivity.kt`.
 `FillActivity.kt` retains the separate compact secure autofill sheet. The root
 Rust library owns encryption, validation, persistence, history, import/backup,
 OTP/Duo, sync and passkey rules. Mobile preference defaults/ranges live in
-`src/vault/mobile_tools.rs`; keep `MobilePreferences.kt` explanations consistent.
+`crates/pm-core/src/vault/mobile_tools.rs`; keep `MobilePreferences.kt` explanations consistent.
 
 `SecureActivity` invalidates results on background/lock and captures a screen
 revision so late callbacks cannot replace a newer page. Native cancellation
@@ -638,7 +695,7 @@ publish them.
 
 ## Development
 
-Vault logic lives in `src/vault/`, grouped by entries, queries, recovery, OTP, Duo,
+Vault logic lives in `crates/pm-core/src/vault/`, grouped by entries, queries, recovery, OTP, Duo,
 imports, exports, backups, and persistence. Each complete item owns its metadata,
 secret history, authenticators, Duo enrollment, revision, and active/trash state.
 The encrypted `VaultDocument` has its own schema version and vault identity;
@@ -846,7 +903,7 @@ notes and secret custom-field values are excluded from that index. Indexes are w
 on invalidation or lock and never enter the encrypted document.
 
 The unlocked session keeps runtime-only read indexes beside the items
-(`ReadIndexes` in `src/vault/query.rs`): name and public-metadata search columns
+(`ReadIndexes` in `crates/pm-core/src/vault/query.rs`): name and public-metadata search columns
 in blocks of 256 item IDs, a saved-origin index for browser and Android matching
 (exact `(scheme, host, port)` keys plus wildcard parents, so a lookup touches
 only candidate items and still re-checks each with the ordinary matcher),
@@ -1032,18 +1089,18 @@ by the test. Chromium caps a native message at 1 MiB, so the 10,000-account size
 the production rendering code. The script refuses to finish if extension sources
 change while it runs. It has workload version 1.
 
-Ignored Rust tests in `src/vault/benchmarks.rs` hold narrower opt-in comparisons
+Ignored Rust tests in `crates/pm-core/src/vault/benchmarks.rs` hold narrower opt-in comparisons
 (search strategies, list pipelines, cursors and bulk edits). Run one by name with
 release optimizations; `PM_BENCH_OUTPUT` appends JSON lines, so use a fresh file:
 
 ```bash
 PM_BENCH_SIZES=100,1000,10000 PM_BENCH_SAMPLES=15 PM_BENCH_SAMPLE_MS=20 \
 PM_BENCH_OUTPUT=test-results/simd-search.jsonl \
-cargo test --locked --release --no-default-features --lib \
+cargo test --locked --release -p pm-core --lib \
   simd_search_benchmarks -- --ignored --nocapture --test-threads=1
 ```
 
-`storage_benchmarks` (`src/vault/persistence/log_benchmarks.rs`, suite
+`storage_benchmarks` (`crates/pm-core/src/vault/persistence/log_benchmarks.rs`, suite
 `storage`) runs the single-file writer (`legacy_*`) and transaction storage
 (`log_*`) on the core fixture in one run: durable single and two-item
 mutations, the same mutation in an attachment-heavy vault (20 × 1 MiB), and
@@ -1056,7 +1113,7 @@ created outside timings. Run it like the command above with
 
 Compare results only from the same machine and toolchain.
 
-`mobile_latency_benchmarks` (in `src/vault/mobile_latency_tests.rs`) compares each
+`mobile_latency_benchmarks` (in `crates/pm-core/src/vault/mobile_latency_tests.rs`) compares each
 Android bridge fast path with the reference path it replaced, in the same build:
 fill-request chips against the full autofill reply, list and status JNI replies,
 request parsing, passkey listing, and pre-consent validation. Sizes are matching
@@ -1065,7 +1122,7 @@ test-only reference route (generic parser, generic envelope, runtime always ente
 
 ```bash
 PM_BENCH_SIZES=10,100,1000 PM_BENCH_SAMPLES=15 \
-cargo test --locked --release --no-default-features --lib \
+cargo test --locked --release -p pm-core --lib \
   mobile_latency_benchmarks -- --ignored --nocapture --test-threads=1
 ```
 
@@ -1073,7 +1130,7 @@ Its `hostname_chip_match_*` cases time the chip matcher alone: the full
 choice list cut to a prefix (before) against the lazy match iterator that
 builds no summaries (after).
 
-`mobile_storage_benchmarks` (in `src/vault/mobile_storage_tests.rs`) runs on a
+`mobile_storage_benchmarks` (in `crates/pm-core/src/vault/mobile_storage_tests.rs`) runs on a
 file-backed vault of `size` logins: biometric unlock (cached key, no Argon2)
 reading the vault once against the reference route's second read, a one-item
 save before and after migrating that vault to transaction storage, and
@@ -1154,20 +1211,20 @@ cd sync-server
 go test -run '^$' -bench BenchmarkSyncDelta -benchmem -count=5
 ```
 
-The end-to-end `sync` suite (`sync_benchmarks`, `src/vault/sync_benchmarks.rs`)
+The end-to-end `sync` suite (`sync_benchmarks`, `crates/pm-core/src/vault/sync_benchmarks.rs`)
 runs two devices against a real `pm-sync` (`PM_SYNC_BIN`) on loopback behind a
 byte-counting proxy, with the core fixture: a no-change sync, and a one-item and
 a 100-item change timed from the sender's sync until the receiver has applied
 it. It reports wire bytes up and down per operation (`*_bytes_up`,
 `*_bytes_down`) next to the timings. It uses only engine APIs that predate
 delta sync, so for a baseline copy the file into an older checkout (with its
-`mod sync_benchmarks;` line in `src/vault/sync.rs`) and build that checkout's
+`mod sync_benchmarks;` line in `crates/pm-core/src/vault/sync.rs`) and build that checkout's
 server:
 
 ```bash
 (cd sync-server && go build -o /tmp/pm-sync .)
 PM_SYNC_BIN=/tmp/pm-sync PM_BENCH_SIZES=1000,10000 PM_BENCH_OUTPUT=test-results/sync.jsonl \
-cargo test --locked --release --lib sync_benchmarks -- --ignored --nocapture --test-threads=1
+cargo test --locked --release -p pm-core --lib sync_benchmarks -- --ignored --nocapture --test-threads=1
 ```
 
 Snapshot commits use the v2 record layout (see `sync-server/snapshot_store.go`

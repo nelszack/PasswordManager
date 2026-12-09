@@ -1,0 +1,30 @@
+[package]
+name = "pm-cli"
+version.workspace = true
+edition = "2024"
+publish = false
+
+# CLI command dispatch for the `pm` executable: local commands, output
+# formatting, prompts, and conversion to server requests. It depends on the
+# service only, never on the desktop app, so a desktop edit doesn't rebuild it.
+
+[dependencies]
+pm-service = { path = "../pm-service" }
+clap = { version = "4", features = ["derive"] }
+clap_complete = { version = "4", features = ["unstable-dynamic"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+toml = "1.1"
+rpassword = "7.5"
+zeroize = { version = "1.7", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+
+[dev-dependencies]
+rmp-serde = "1"
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "stdio", "termios"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
