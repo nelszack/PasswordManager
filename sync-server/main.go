@@ -262,8 +262,15 @@ func (r *reservation) settle() {
 	r.s.mu.Unlock()
 }
 func validID(s string, size int) bool {
-	b, err := hex.DecodeString(s)
-	return err == nil && len(b) == size && s == strings.ToLower(s)
+	if len(s) != size*2 {
+		return false
+	}
+	for i := range s {
+		if !(s[i] >= '0' && s[i] <= '9' || s[i] >= 'a' && s[i] <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // Check both before streaming and under the commit lock: writers can race
@@ -427,8 +434,17 @@ func (s *server) authorized(r *http.Request) bool {
 		return false
 	}
 	digest := sha256.Sum256([]byte(token))
-	expected, err := os.ReadFile(filepath.Join(s.root, "devices", hex.EncodeToString(digest[:])+".json"))
-	return err == nil && len(expected) > 0
+	f, err := os.Open(filepath.Join(s.root, "devices", hex.EncodeToString(digest[:])+".json"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	// Device metadata is never decoded for authorization: registration is a
+	// readable, nonempty file. Read one byte instead of allocating/statting the
+	// whole document. Reopen on every request so revocation takes effect now.
+	var expected [1]byte
+	n, err := f.Read(expected[:])
+	return err == nil && n == 1
 }
 func writeJSON(w http.ResponseWriter, value any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -742,7 +758,7 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	finish := transferDeadline(maxVault)
 	_ = rc.SetWriteDeadline(finish)
 	disk := &diskWriter{f: f}
-	n, err := io.Copy(disk, io.LimitReader(progressReader{r.Body, rc, finish}, available+1))
+	n, err := copyCiphertext(disk, io.LimitReader(progressReader{r.Body, rc, finish}, available+1))
 	// The reply itself gets an ordinary deadline from here on.
 	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
