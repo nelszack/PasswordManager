@@ -11,6 +11,7 @@
     "bench": "node scripts/benchmark.cjs"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.2"
+    "@playwright/test": "1.65.2",
+    "terser": "5.51.4"
   }
 }

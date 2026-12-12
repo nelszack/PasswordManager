@@ -1,11 +1,13 @@
 module.exports = (function () {
     "use strict";
 
-    const { loginHints, isCardCode, loginRole } = require("./content_fields.js");
+    const { loginHints, isCardCode, loginRole, withDescriptorCache } = require("./content_fields.js");
     const USERNAME_INPUT_TYPES = new Set(["text", "email", "tel"]);
 
     function inputDescriptors(input) {
-        return [
+        let descriptors = scanDescriptors?.get(input);
+        if (descriptors) return descriptors;
+        descriptors = [
             input.name,
             input.id,
             input.className,
@@ -18,25 +20,36 @@ module.exports = (function () {
         ]
             .filter(Boolean)
             .map(String);
+        scanDescriptors?.set(input, descriptors);
+        return descriptors;
     }
 
     function autocompleteTokens(input) {
-        return (input.autocomplete || "").toLowerCase().split(/\s+/).filter(Boolean);
+        let tokens = scanTokens?.get(input);
+        if (!tokens) {
+            tokens = (input.autocomplete || "").toLowerCase().split(/\s+/).filter(Boolean);
+            scanTokens?.set(input, tokens);
+        }
+        return tokens;
     }
 
     let scanVisibility = null;
     let scanLabelTargets = null;
     let scanFieldLabels = null;
+    let scanDescriptors = null;
+    let scanTokens = null;
     // Cache only within one synchronous read phase; page changes never reuse it.
     function withVisibilityCache(action) {
-        const previous = [scanVisibility, scanLabelTargets, scanFieldLabels];
+        const previous = [scanVisibility, scanLabelTargets, scanFieldLabels, scanDescriptors, scanTokens];
         scanVisibility = new WeakMap();
         scanLabelTargets = new WeakMap();
         scanFieldLabels = new WeakMap();
+        scanDescriptors = new WeakMap();
+        scanTokens = new WeakMap();
         try {
-            return action();
+            return withDescriptorCache(action);
         } finally {
-            [scanVisibility, scanLabelTargets, scanFieldLabels] = previous;
+            [scanVisibility, scanLabelTargets, scanFieldLabels, scanDescriptors, scanTokens] = previous;
         }
     }
     // HTMLInputElement.labels walks the whole tree scope for each field whose

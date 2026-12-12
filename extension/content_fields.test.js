@@ -2,6 +2,21 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fields = require("./content_fields.js");
 
+test("read-phase classifications distinguish password fields and discard cached misses", () => {
+    const descriptors = ["unrelated"];
+    fields.withDescriptorCache(() => {
+        assert.equal(fields.loginRole(descriptors), null);
+        assert.equal(fields.loginRole(descriptors), null);
+        assert.equal(fields.loginRole(descriptors, true), "current-password");
+        assert.equal(fields.loginRole(descriptors, true), "current-password");
+        assert.equal(fields.inferCard(descriptors), null);
+    });
+    descriptors[0] = "one-time-code";
+    assert.equal(fields.loginRole(descriptors), "one-time-code");
+    descriptors[0] = "username";
+    assert.equal(fields.loginRole(descriptors), "username", "uncached calls inspect current descriptors");
+});
+
 test("card fields are inferred from common accessible descriptors", () => {
     assert.equal(fields.inferCard(["Card number"]), "cc-number");
     assert.equal(fields.inferCard(["expiration month"]), "cc-exp-month");

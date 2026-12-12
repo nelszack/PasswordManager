@@ -899,7 +899,24 @@ After editing frontend modules, regenerate the checked-in bundles:
 npm run build:extension
 ```
 
-The dependency-free build writes one `*_runtime.js` per entry point
+Release bundles use the exact Terser dev dependency pinned in `package-lock.json`.
+Run `npm ci` first, then `npm run build:extension`; `node
+scripts/build_extension.cjs --check` rebuilds in memory and checks byte-for-byte
+equality. Minification compresses syntax and local identifiers, preserves all
+property names (including browser APIs and protocol fields), and adds no runtime
+dependency or obfuscation. Builds contain no timestamps, random names, absolute
+paths or source maps. Authored CommonJS modules remain readable in `extension/`.
+
+For Firefox AMO source review, submit the matching repository source archive,
+including `extension/`, `scripts/build_extension.cjs`, `package.json` and
+`package-lock.json`, with these commands and the Node version from CI. After
+rebuilding, `node scripts/package_extension.cjs --browser firefox DESTINATION`
+copies the checked runtime assets and derives the Firefox manifest. Chrome uses
+the same command without `--browser firefox`. The runtime package intentionally
+excludes development sources; reviewers reproduce it from the separate source
+submission. Never submit only a minified bundle as the source archive.
+
+The local-module packer writes one minified `*_runtime.js` per entry point
 (`content_runtime.js`, `background_runtime.js`, `popup_runtime.js`, …), which the
 manifest and pages load; Firefox's event page loads the same worker bundle.
 Unit tests run the authored modules (`loadModule` in `extension/test_harness.cjs`);

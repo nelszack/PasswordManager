@@ -37,6 +37,36 @@ global.document = { body: {}, querySelectorAll() { return []; } };
 
 const detection = require("./content_detection.js");
 
+test("field descriptors and autocomplete are shared only during a synchronous read phase", () => {
+    const input = new FakeInput("password", { name: "login", autocomplete: "current-password" });
+    let first;
+    detection.withVisibilityCache(() => {
+        first = detection.inputDescriptors(input);
+        assert.equal(detection.inputDescriptors(input), first);
+        assert.equal(detection.autocompleteTokens(input), detection.autocompleteTokens(input));
+        assert.equal(detection.isLoginPasswordInput(input), true);
+        assert.equal(detection.isLoginPasswordInput(input), true);
+        assert.equal(detection.isNewPasswordInput(input), false);
+        detection.withVisibilityCache(() => assert.notEqual(detection.inputDescriptors(input), first));
+        assert.equal(detection.inputDescriptors(input), first, "nested reads restore the outer cache");
+    });
+    input.name = "new_password";
+    input.autocomplete = "new-password";
+    assert.notEqual(detection.inputDescriptors(input), first);
+    assert.deepEqual(detection.autocompleteTokens(input), ["new-password"]);
+    detection.withVisibilityCache(() => {
+        assert.equal(detection.isLoginPasswordInput(input), false);
+        assert.equal(detection.isNewPasswordInput(input), true);
+    });
+    assert.throws(() => detection.withVisibilityCache(() => {
+        detection.inputDescriptors(input);
+        throw new Error("interrupted read");
+    }), /interrupted read/);
+    input.name = "login";
+    input.autocomplete = "current-password";
+    assert.equal(detection.isLoginPasswordInput(input), true, "failed scans discard their cache too");
+});
+
 test("credential detection distinguishes login, registration, search, and TOTP fields", () => {
     const username = new FakeInput("email", { autocomplete: "username", "aria-label": "Email" });
     const password = new FakeInput("password", { autocomplete: "current-password" });
