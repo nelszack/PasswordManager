@@ -47,6 +47,8 @@ pub use pm_contracts::vault::{
 };
 pub use pm_contracts::vault::{AutofillItem, BrowserLogin};
 mod query;
+#[cfg(test)]
+mod profile;
 use browser::hostname;
 #[cfg(test)]
 use browser::hosts_match;
