@@ -12,6 +12,11 @@ var ciphertextBuffers = sync.Pool{New: func() any { return new([32 << 10]byte) }
 
 func copyCiphertext(dst io.Writer, src io.Reader) (int64, error) {
 	buffer := ciphertextBuffers.Get().(*[32 << 10]byte)
-	defer ciphertextBuffers.Put(buffer)
+	defer func() {
+		clear(buffer[:])
+		ciphertextBuffers.Put(buffer)
+	}()
+	// CopyBuffer writes only the bytes read in the current iteration. io.Writer
+	// forbids retaining that slice; no goroutine keeps it after this call.
 	return io.CopyBuffer(dst, src, buffer[:])
 }
