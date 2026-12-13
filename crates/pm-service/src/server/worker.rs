@@ -629,6 +629,14 @@ impl VaultWorker {
         )
         .await
     }
+    #[cfg(test)]
+    pub(super) fn pending_jobs(&self, priority: bool) -> usize {
+        if priority {
+            CONTROL_CAPACITY - self.control.capacity()
+        } else {
+            QUEUE_CAPACITY - self.normal.capacity()
+        }
+    }
     pub async fn with_session<T: Send + 'static>(
         &self,
         action: impl FnOnce(&mut VaultSession) -> T + Send + 'static,
