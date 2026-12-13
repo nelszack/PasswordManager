@@ -2,7 +2,12 @@ use super::*;
 use crate::core::Renderer as _;
 use crate::graphics::damage;
 
-fn scene(renderer: &mut Renderer, viewport: &Viewport, origin: f32, offset: f32) {
+fn scene(
+    renderer: &mut Renderer,
+    viewport: &Viewport,
+    origin: f32,
+    offset: f32,
+) {
     renderer.reset(Rectangle::with_size(viewport.logical_size()));
     renderer.fill_quad(
         renderer::Quad {
@@ -37,7 +42,8 @@ fn scene(renderer: &mut Renderer, viewport: &Viewport, origin: f32, offset: f32)
 fn scrolling_fractional_clip_edges_matches_a_full_redraw() {
     for scale in [1.0, 1.25, 1.5, 2.0] {
         for origin in [10.0, 10.2, 10.4, 10.6, 10.8] {
-            let viewport = Viewport::with_physical_size(Size::new(128, 128), scale);
+            let viewport =
+                Viewport::with_physical_size(Size::new(128, 128), scale);
             let full = Rectangle::with_size(viewport.logical_size());
             let mut renderer = Renderer::new(Font::default(), Pixels(16.0));
             let mut pixels = tiny_skia::Pixmap::new(128, 128).unwrap();
@@ -92,4 +98,197 @@ fn scrolling_fractional_clip_edges_matches_a_full_redraw() {
             }
         }
     }
+}
+
+/// The lazily rendered clip mask matches clearing and refilling the whole mask
+/// for every rectangle, across fractional, overlapping, edge-crossing and
+/// repeated rectangles.
+#[test]
+fn lazy_clip_masks_match_eagerly_cleared_masks() {
+    let rectangles = [
+        Rectangle::new(Point::new(10.0, 12.0), Size::new(50.0, 40.0)),
+        Rectangle::new(Point::new(10.4, 12.6), Size::new(50.2, 39.7)),
+        Rectangle::new(Point::new(10.4, 12.6), Size::new(50.2, 39.7)),
+        Rectangle::new(Point::new(0.5, 0.5), Size::new(127.0, 3.5)),
+        Rectangle::new(Point::new(-20.0, 100.3), Size::new(70.0, 60.0)),
+        Rectangle::new(Point::new(90.7, -5.2), Size::new(60.6, 20.1)),
+        Rectangle::new(Point::new(30.25, 30.75), Size::new(0.5, 0.5)),
+        Rectangle::new(Point::new(0.0, 0.0), Size::new(128.0, 128.0)),
+        Rectangle::new(Point::new(64.5, 64.5), Size::new(10.0, 10.0)),
+        Rectangle::new(Point::new(2.49, 7.51), Size::new(99.02, 1.0)),
+    ];
+    let mut lazy_mask = tiny_skia::Mask::new(128, 128).unwrap();
+    // Start from leftover contents, as a surface's mask holds the last frame's.
+    lazy_mask.data_mut().fill(255);
+    let mut clip = engine::ClipMask::new(&mut lazy_mask);
+
+    for (step, &bounds) in
+        rectangles.iter().chain(rectangles.iter().rev()).enumerate()
+    {
+        let mut expected = tiny_skia::Mask::new(128, 128).unwrap();
+        expected.data_mut().fill(255);
+        engine::adjust_clip_mask(&mut expected, bounds);
+
+        clip.set(Rectangle::new(Point::ORIGIN, Size::new(1.0, 1.0)));
+        clip.set(bounds);
+        assert!(
+            clip.get().data() == expected.data(),
+            "clip mask differs at step {step} for {bounds:?}"
+        );
+    }
+}
+
+/// A small deterministic generator, so the comparisons below cover many
+/// glyphs, backgrounds and masks without a random-number dependency.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) as u32
+    }
+
+    fn byte(&mut self) -> u8 {
+        // Favor the extremes that glyph masks and clip masks mostly hold.
+        match self.next() % 4 {
+            0 => 0,
+            1 => 255,
+            _ => self.next() as u8,
+        }
+    }
+
+    fn premultiplied(&mut self) -> [u8; 4] {
+        let alpha = self.byte();
+        let channel = |value: u32| (value % (u32::from(alpha) + 1)) as u8;
+        [
+            channel(self.next()),
+            channel(self.next()),
+            channel(self.next()),
+            alpha,
+        ]
+    }
+}
+
+/// Every 8-bit value survives the pipeline's float round trip, which lets the
+/// glyph blitter skip pixels that blend to the unchanged destination.
+#[test]
+fn pipeline_store_rounds_every_byte_back_to_itself() {
+    for value in 0..=255u8 {
+        let float = f32::from(value) * (1.0 / 255.0);
+        assert_eq!(
+            (float.max(0.0).min(1.0) * 255.0).round_ties_even() as u8,
+            value
+        );
+    }
+}
+
+/// The glyph blitter draws exactly what `draw_pixmap` draws: with and without
+/// clip masks, on and off the edges of the target, over opaque, translucent
+/// and transparent backgrounds.
+#[test]
+fn glyph_blits_match_draw_pixmap() {
+    let mut random = Lcg(0x5eed);
+    let (width, height) = (61, 47);
+
+    for case in 0..3000 {
+        let glyph_width = 1 + random.next() % 19;
+        let glyph_height = 1 + random.next() % 23;
+        let mut glyph =
+            tiny_skia::Pixmap::new(glyph_width, glyph_height).unwrap();
+        for pixel in glyph.data_mut().chunks_exact_mut(4) {
+            pixel.copy_from_slice(&random.premultiplied());
+        }
+
+        let mut background = tiny_skia::Pixmap::new(width, height).unwrap();
+        for pixel in background.data_mut().chunks_exact_mut(4) {
+            pixel.copy_from_slice(&random.premultiplied());
+        }
+
+        let mask = (case % 2 == 1).then(|| {
+            let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+            for value in mask.data_mut() {
+                *value = random.byte();
+            }
+            mask
+        });
+
+        let x = (random.next() % (width + 30)) as i32 - 20;
+        let y = (random.next() % (height + 30)) as i32 - 20;
+        let opacity = if case % 7 == 0 { 0.5 } else { 1.0 };
+
+        let mut expected = background.clone();
+        expected.draw_pixmap(
+            x,
+            y,
+            glyph.as_ref(),
+            &tiny_skia::PixmapPaint {
+                opacity,
+                ..tiny_skia::PixmapPaint::default()
+            },
+            tiny_skia::Transform::identity(),
+            mask.as_ref(),
+        );
+
+        let mut blitted = background.clone();
+        crate::text::blit_glyph(
+            &mut blitted.as_mut(),
+            x,
+            y,
+            glyph.as_ref(),
+            opacity,
+            mask.as_ref(),
+        );
+
+        let mismatch = blitted
+            .data()
+            .chunks_exact(4)
+            .zip(expected.data().chunks_exact(4))
+            .position(|(a, b)| a != b);
+        assert!(
+            mismatch.is_none(),
+            "case {case}: glyph {glyph_width}x{glyph_height} at ({x}, {y}) differs at pixel {:?}: background {:?}, glyph {:?}, mask {:?}, expected {:?}, blitted {:?}",
+            mismatch.map(|i| (i as u32 % width, i as u32 / width)),
+            mismatch.map(|i| &background.data()[i * 4..i * 4 + 4]),
+            mismatch.map(|i| {
+                let (px, py) = (
+                    (i as u32 % width) as i32 - x,
+                    (i as u32 / width) as i32 - y,
+                );
+                let at = (py as u32 * glyph_width + px as u32) as usize * 4;
+                glyph.data()[at..at + 4].to_vec()
+            }),
+            mismatch.and_then(|i| mask.as_ref().map(|mask| mask.data()[i])),
+            mismatch.map(|i| &expected.data()[i * 4..i * 4 + 4]),
+            mismatch.map(|i| &blitted.data()[i * 4..i * 4 + 4]),
+        );
+    }
+}
+
+/// Screenshots are RGBA, unpremultiplied only by the renderer's own blending.
+#[test]
+fn screenshots_are_rgba() {
+    use crate::core::renderer::Headless as _;
+
+    let mut renderer = Renderer::new(Font::default(), Pixels(16.0));
+    renderer.reset(Rectangle::with_size(Size::new(4.0, 2.0)));
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds: Rectangle::new(Point::ORIGIN, Size::new(2.0, 2.0)),
+            ..renderer::Quad::default()
+        },
+        Color::from_rgb8(200, 100, 50),
+    );
+    let pixels = renderer.screenshot(
+        Size::new(4, 2),
+        1.0,
+        Color::from_rgba8(10, 20, 30, 1.0),
+    );
+    assert_eq!(pixels.len(), 4 * 2 * 4);
+    assert_eq!(&pixels[0..4], &[200, 100, 50, 255]);
+    assert_eq!(&pixels[8..12], &[10, 20, 30, 255]);
+    assert_eq!(&pixels[16..20], &[200, 100, 50, 255]);
+    assert_eq!(&pixels[28..32], &[10, 20, 30, 255]);
 }

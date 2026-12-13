@@ -15,6 +15,10 @@ use std::collections::hash_map;
 pub struct Pipeline {
     glyph_cache: GlyphCache,
     cache: RefCell<Cache>,
+    /// Kept across draws: its scale context caches the hinting instance of
+    /// each font and size, which glyph rasterization would otherwise rebuild
+    /// (running the font's hinting programs) for every paragraph.
+    swash: cosmic_text::SwashCache,
 }
 
 impl Pipeline {
@@ -22,6 +26,7 @@ impl Pipeline {
         Pipeline {
             glyph_cache: GlyphCache::new(),
             cache: RefCell::new(Cache::new()),
+            swash: cosmic_text::SwashCache::new(),
         }
     }
 
@@ -54,6 +59,7 @@ impl Pipeline {
         draw(
             font_system.raw(),
             &mut self.glyph_cache,
+            &mut self.swash,
             paragraph.buffer(),
             position,
             color,
@@ -81,6 +87,7 @@ impl Pipeline {
         draw(
             font_system.raw(),
             &mut self.glyph_cache,
+            &mut self.swash,
             editor.buffer(),
             position,
             color,
@@ -142,6 +149,7 @@ impl Pipeline {
         draw(
             font_system,
             &mut self.glyph_cache,
+            &mut self.swash,
             &entry.buffer,
             Point::new(x, y),
             color,
@@ -165,6 +173,7 @@ impl Pipeline {
         draw(
             font_system.raw(),
             &mut self.glyph_cache,
+            &mut self.swash,
             buffer,
             position,
             color,
@@ -183,6 +192,7 @@ impl Pipeline {
 fn draw(
     font_system: &mut cosmic_text::FontSystem,
     glyph_cache: &mut GlyphCache,
+    swash: &mut cosmic_text::SwashCache,
     buffer: &cosmic_text::Buffer,
     position: Point,
     color: Color,
@@ -191,8 +201,6 @@ fn draw(
     transformation: Transformation,
 ) {
     let position = position * transformation;
-
-    let mut swash = cosmic_text::SwashCache::new();
 
     for run in buffer.layout_runs() {
         for glyph in run.glyphs {
@@ -205,7 +213,7 @@ fn draw(
                 physical_glyph.cache_key,
                 glyph.color_opt.map(from_color).unwrap_or(color),
                 font_system,
-                &mut swash,
+                swash,
             ) {
                 let pixmap = tiny_skia::PixmapRef::from_bytes(
                     buffer,
@@ -220,19 +228,125 @@ fn draw(
                         .map(|c| c.a() as f32 / 255.0)
                         .unwrap_or(1.0);
 
-                pixels.draw_pixmap(
+                blit_glyph(
+                    pixels,
                     physical_glyph.x + placement.left,
                     physical_glyph.y - placement.top
                         + (run.line_y * transformation.scale_factor()).round()
                             as i32,
                     pixmap,
-                    &tiny_skia::PixmapPaint {
-                        opacity,
-                        ..tiny_skia::PixmapPaint::default()
-                    },
-                    tiny_skia::Transform::identity(),
+                    opacity,
                     clip_mask,
                 );
+            }
+        }
+    }
+}
+
+/// Draws a premultiplied glyph image at an integer position with source-over
+/// blending.
+///
+/// The result is exactly that of [`tiny_skia::PixmapMut::draw_pixmap`] with the
+/// default (nearest) paint, which builds a pattern shader and compiles raster
+/// pipelines for every glyph and then blends it in the floating-point pipeline.
+/// Glyphs are small and drawn by the hundred per frame, so that setup dominated
+/// text rendering. The arithmetic below follows the pipeline's stages (gather,
+/// clip-mask scaling, source-over and store) operation by operation. Anything
+/// else (partial opacity, oversized targets, mismatched masks) still goes
+/// through `draw_pixmap`, as do glyphs crossing the top or left edge of the
+/// target: `draw_pixmap` shifts those inward instead of clipping them.
+pub(crate) fn blit_glyph(
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+    x: i32,
+    y: i32,
+    glyph: tiny_skia::PixmapRef<'_>,
+    opacity: f32,
+    clip_mask: Option<&tiny_skia::Mask>,
+) {
+    // `draw_pixmap` tiles targets beyond this size, and ignores masks of
+    // another size; leave those cases to it.
+    const MAX_UNTILED: u32 = 8191;
+
+    let (width, height) = (pixels.width(), pixels.height());
+
+    if opacity != 1.0
+        || x < 0
+        || y < 0
+        || width > MAX_UNTILED
+        || height > MAX_UNTILED
+        || clip_mask.is_some_and(|mask| {
+            mask.width() != width || mask.height() != height
+        })
+    {
+        pixels.draw_pixmap(
+            x,
+            y,
+            glyph,
+            &tiny_skia::PixmapPaint {
+                opacity,
+                ..tiny_skia::PixmapPaint::default()
+            },
+            tiny_skia::Transform::identity(),
+            clip_mask,
+        );
+        return;
+    }
+
+    // The pipeline's 8-bit to float factor, and its float to 8-bit store.
+    const FACTOR: f32 = 1.0 / 255.0;
+    let store = |value: f32| {
+        (value.max(0.0).min(1.0) * 255.0).round_ties_even() as i32 as u8
+    };
+
+    let glyph_width = glyph.width() as usize;
+    let (left, top) = (x as usize, y as usize);
+    let right = (left + glyph_width).min(width as usize);
+    let bottom = (top + glyph.height() as usize).min(height as usize);
+
+    let source = glyph.data();
+    let stride = width as usize;
+    let mask = clip_mask.map(tiny_skia::Mask::data);
+    let target = pixels.data_mut();
+
+    for row in top..bottom {
+        let source_row = (row - top) * glyph_width;
+        let target_row = row * stride;
+
+        for column in left..right {
+            let from = (source_row + column - left) * 4;
+            let src = &source[from..from + 4];
+
+            // A transparent glyph pixel blends to the unchanged destination
+            // (the store rounds every 8-bit value back to itself).
+            if src == [0, 0, 0, 0] {
+                continue;
+            }
+
+            let index = target_row + column;
+            let mut s = [
+                f32::from(src[0]) * FACTOR,
+                f32::from(src[1]) * FACTOR,
+                f32::from(src[2]) * FACTOR,
+                f32::from(src[3]) * FACTOR,
+            ];
+
+            if let Some(mask) = mask {
+                let coverage = f32::from(mask[index]) / 255.0;
+
+                if coverage == 0.0 {
+                    continue;
+                }
+
+                for channel in &mut s {
+                    *channel *= coverage;
+                }
+            }
+
+            let inverse = 1.0 - s[3];
+            let dst = &mut target[index * 4..index * 4 + 4];
+
+            for (d, s) in dst.iter_mut().zip(s) {
+                *d = store(f32::from(*d) * FACTOR * inverse + s);
             }
         }
     }

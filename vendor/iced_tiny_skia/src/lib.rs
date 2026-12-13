@@ -79,6 +79,8 @@ impl Renderer {
 
         self.layers.flush();
 
+        let mut clip_mask = engine::ClipMask::new(clip_mask);
+
         for &damage_bounds in damage {
             let damage_bounds = damage_bounds * scale_factor;
 
@@ -126,7 +128,7 @@ impl Renderer {
                     continue;
                 };
 
-                engine::adjust_clip_mask(clip_mask, layer_bounds);
+                clip_mask.set(layer_bounds);
 
                 if !layer.quads.is_empty() {
                     let render_span = debug::render(debug::Primitive::Quad);
@@ -136,7 +138,7 @@ impl Renderer {
                             background,
                             Transformation::scale(scale_factor),
                             pixels,
-                            clip_mask,
+                            &mut clip_mask,
                             layer_bounds,
                         );
                     }
@@ -154,7 +156,7 @@ impl Renderer {
                             continue;
                         };
 
-                        engine::adjust_clip_mask(clip_mask, group_bounds);
+                        clip_mask.set(group_bounds);
 
                         for primitive in group.as_slice() {
                             self.engine.draw_primitive(
@@ -162,12 +164,12 @@ impl Renderer {
                                 Transformation::scale(scale_factor)
                                     * group.transformation(),
                                 pixels,
-                                clip_mask,
+                                &mut clip_mask,
                                 group_bounds,
                             );
                         }
 
-                        engine::adjust_clip_mask(clip_mask, layer_bounds);
+                        clip_mask.set(layer_bounds);
                     }
 
                     render_span.finish();
@@ -181,7 +183,7 @@ impl Renderer {
                             image,
                             Transformation::scale(scale_factor),
                             pixels,
-                            clip_mask,
+                            &mut clip_mask,
                             layer_bounds,
                         );
                     }
@@ -199,7 +201,7 @@ impl Renderer {
                                 Transformation::scale(scale_factor)
                                     * group.transformation(),
                                 pixels,
-                                clip_mask,
+                                &mut clip_mask,
                                 layer_bounds,
                             );
                         }

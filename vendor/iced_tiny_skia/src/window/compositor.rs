@@ -248,21 +248,16 @@ pub fn screenshot(
         background_color,
     );
 
-    offscreen_buffer.iter().fold(
-        Vec::with_capacity(offscreen_buffer.len() * 4),
-        |mut acc, pixel| {
-            const A_MASK: u32 = 0xFF_00_00_00;
-            const R_MASK: u32 = 0x00_FF_00_00;
-            const G_MASK: u32 = 0x00_00_FF_00;
-            const B_MASK: u32 = 0x00_00_00_FF;
+    // Pixels hold premultiplied BGRA (`0xAARRGGBB`); screenshots are RGBA.
+    // Writing into a buffer sized up front lets this loop vectorize, unlike
+    // growing the result four bytes at a time.
+    let mut rgba = vec![0; offscreen_buffer.len() * 4];
 
-            let a = ((A_MASK & pixel) >> 24) as u8;
-            let r = ((R_MASK & pixel) >> 16) as u8;
-            let g = ((G_MASK & pixel) >> 8) as u8;
-            let b = (B_MASK & pixel) as u8;
+    for (pixel, target) in offscreen_buffer.iter().zip(rgba.chunks_exact_mut(4))
+    {
+        let [b, g, r, a] = pixel.to_le_bytes();
+        target.copy_from_slice(&[r, g, b, a]);
+    }
 
-            acc.extend([r, g, b, a]);
-            acc
-        },
-    )
+    rgba
 }

@@ -33,7 +33,7 @@ impl Engine {
         background: &Background,
         transformation: Transformation,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: &mut tiny_skia::Mask,
+        clip_mask: &mut ClipMask<'_>,
         clip_bounds: Rectangle,
     ) {
         let physical_bounds = quad.bounds * transformation;
@@ -42,8 +42,11 @@ impl Engine {
             return;
         }
 
-        let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-            .then_some(clip_mask as &_);
+        let clip_mask = if physical_bounds.is_within(&clip_bounds) {
+            None
+        } else {
+            Some(clip_mask.get())
+        };
 
         let transform = into_transform(transformation);
 
@@ -322,7 +325,7 @@ impl Engine {
         text: &Text,
         transformation: Transformation,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: &mut tiny_skia::Mask,
+        clip_mask: &mut ClipMask<'_>,
         clip_bounds: Rectangle,
     ) {
         match text {
@@ -351,8 +354,8 @@ impl Engine {
                 let clip_mask = match physical_bounds.is_within(&clip_bounds) {
                     true => None,
                     false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
-                        Some(clip_mask as &_)
+                        clip_mask.set(clip_bounds);
+                        Some(clip_mask.get())
                     }
                 };
 
@@ -389,8 +392,8 @@ impl Engine {
                 let clip_mask = match physical_bounds.is_within(&clip_bounds) {
                     true => None,
                     false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
-                        Some(clip_mask as &_)
+                        clip_mask.set(clip_bounds);
+                        Some(clip_mask.get())
                     }
                 };
 
@@ -424,8 +427,8 @@ impl Engine {
                 let clip_mask = match physical_bounds.is_within(&clip_bounds) {
                     true => None,
                     false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
-                        Some(clip_mask as &_)
+                        clip_mask.set(clip_bounds);
+                        Some(clip_mask.get())
                     }
                 };
 
@@ -467,8 +470,11 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let clip_mask = if physical_bounds.is_within(&clip_bounds) {
+                    None
+                } else {
+                    Some(clip_mask.get())
+                };
 
                 self.text_pipeline.draw_raw(
                     &buffer,
@@ -487,7 +493,7 @@ impl Engine {
         primitive: &Primitive,
         transformation: Transformation,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: &mut tiny_skia::Mask,
+        clip_mask: &mut ClipMask<'_>,
         clip_bounds: Rectangle,
     ) {
         match primitive {
@@ -507,8 +513,11 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let clip_mask = if physical_bounds.is_within(&clip_bounds) {
+                    None
+                } else {
+                    Some(clip_mask.get())
+                };
 
                 pixels.fill_path(
                     path,
@@ -538,8 +547,11 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&clip_bounds))
-                    .then_some(clip_mask as &_);
+                let clip_mask = if physical_bounds.is_within(&clip_bounds) {
+                    None
+                } else {
+                    Some(clip_mask.get())
+                };
 
                 pixels.stroke_path(
                     path,
@@ -557,7 +569,7 @@ impl Engine {
         image: &Image,
         _transformation: Transformation,
         _pixels: &mut tiny_skia::PixmapMut<'_>,
-        _clip_mask: &mut tiny_skia::Mask,
+        _clip_mask: &mut ClipMask<'_>,
         _clip_bounds: Rectangle,
     ) {
         match image {
@@ -569,8 +581,11 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&_clip_bounds))
-                    .then_some(_clip_mask as &_);
+                let clip_mask = if physical_bounds.is_within(&_clip_bounds) {
+                    None
+                } else {
+                    Some(_clip_mask.get())
+                };
 
                 let center = physical_bounds.center();
                 let radians = f32::from(image.rotation);
@@ -599,8 +614,11 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&_clip_bounds))
-                    .then_some(_clip_mask as &_);
+                let clip_mask = if physical_bounds.is_within(&_clip_bounds) {
+                    None
+                } else {
+                    Some(_clip_mask.get())
+                };
 
                 let center = physical_bounds.center();
                 let radians = f32::from(svg.rotation);
@@ -833,9 +851,87 @@ fn rounded_box_sdf(
     (x.powf(2.0) + y.powf(2.0)).sqrt() - radius
 }
 
+/// The clip mask of one [`crate::Renderer::draw`] call, rendered only when a
+/// masked draw needs it.
+///
+/// Drawing sets the clip rectangle for every layer, primitive group and
+/// clipped text, but most of them draw only primitives that lie within their
+/// bounds and never read the mask. Rendering the mask on first use, and only
+/// when the rectangle it holds changed, gives every masked draw the same mask
+/// as clearing and refilling it eagerly would, without repainting a full-window
+/// mask for each layer.
+pub struct ClipMask<'a> {
+    mask: &'a mut tiny_skia::Mask,
+    /// The rectangle the mask holds; `None` while its contents are unknown.
+    current: Option<Rectangle>,
+    /// The rectangle the next masked draw needs.
+    wanted: Rectangle,
+}
+
+impl<'a> ClipMask<'a> {
+    /// Wraps a mask whose contents are unknown (left from an earlier frame).
+    pub fn new(mask: &'a mut tiny_skia::Mask) -> Self {
+        Self {
+            mask,
+            current: None,
+            wanted: Rectangle::INFINITE,
+        }
+    }
+
+    /// Clips the following masked draws to `bounds`.
+    pub fn set(&mut self, bounds: Rectangle) {
+        self.wanted = bounds;
+    }
+
+    /// The mask for the current clip rectangle.
+    pub fn get(&mut self) -> &tiny_skia::Mask {
+        if self.current != Some(self.wanted) {
+            match self.current {
+                // A rectangle filled without antialiasing covers no pixel
+                // outside its outward-rounded bounds; clearing those leaves
+                // the mask as clear as a full clear would.
+                Some(previous) => clear_region(self.mask, previous),
+                None => self.mask.clear(),
+            }
+            fill_clip_rectangle(self.mask, self.wanted);
+            self.current = Some(self.wanted);
+        }
+        self.mask
+    }
+}
+
+/// Zeroes the pixels of `mask` within `bounds`, rounded outward.
+fn clear_region(mask: &mut tiny_skia::Mask, bounds: Rectangle) {
+    let width = mask.width() as usize;
+    let height = mask.height() as usize;
+    let span = |start: f32, length: f32, limit: usize| {
+        let limit_f = limit as f32;
+        let from = start.floor().clamp(0.0, limit_f) as usize;
+        let to = (start + length).ceil().clamp(0.0, limit_f) as usize;
+        from..to.max(from)
+    };
+    let columns = span(bounds.x, bounds.width, width);
+    let rows = span(bounds.y, bounds.height, height);
+
+    if columns.is_empty() {
+        return;
+    }
+
+    let data = mask.data_mut();
+
+    for row in rows {
+        data[row * width + columns.start..row * width + columns.end].fill(0);
+    }
+}
+
+/// Clears `clip_mask` and fills `bounds`, without antialiasing.
+#[cfg(test)]
 pub fn adjust_clip_mask(clip_mask: &mut tiny_skia::Mask, bounds: Rectangle) {
     clip_mask.clear();
+    fill_clip_rectangle(clip_mask, bounds);
+}
 
+fn fill_clip_rectangle(clip_mask: &mut tiny_skia::Mask, bounds: Rectangle) {
     let path = {
         let mut builder = tiny_skia::PathBuilder::new();
         builder.push_rect(
