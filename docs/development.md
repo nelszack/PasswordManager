@@ -1184,6 +1184,11 @@ compilation (no JavaScript frame yet) does not. CDP `ScriptDuration` was not
 used because it omits content-script injection. `renderer_task_median_ns` adds
 all renderer main-thread time, including the page's own parsing, style, layout
 and paint, so moving work between tasks cannot hide its cost; compare both.
+Each mutation phase starts after a forced garbage collection (CDP
+`HeapProfiler.collectGarbage`), so a collection of garbage left by an earlier
+phase is not charged to whichever phase the allocation schedule happens to put
+it in; without this, a build that allocates less during load can appear
+slower in a later mutation phase.
 Load records also report injected script bytes. These workloads do not measure
 the background service worker, native host or desktop UI.
 
