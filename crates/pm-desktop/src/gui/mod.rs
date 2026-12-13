@@ -58,6 +58,7 @@ pub fn run(conf: Config, client: AuthenticatedClient, open: Option<usize>) -> Re
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return Err("No desktop display is available. Run pm --help for CLI commands.".into());
     }
+    prepare_fonts();
     iced::application(
         move || App::boot(conf.clone(), client.clone(), open),
         App::update_and_publish,
@@ -91,6 +92,17 @@ pub fn run(conf: Config, client: AuthenticatedClient, open: Option<usize>) -> Re
     .subscription(App::subscription)
     .run()
     .map_err(|error| format!("could not open the desktop interface: {error}"))
+}
+
+/// Scan the system fonts on a worker thread while the window, renderer and
+/// service connection start. The first text layout waits for this scan (the
+/// font system is a process-wide `OnceLock`), so overlapping it with the rest
+/// of startup brings the first frame forward, most of all when the font files
+/// are not yet in the page cache.
+fn prepare_fonts() {
+    let _ = std::thread::Builder::new()
+        .name("pm-font-scan".into())
+        .spawn(|| drop(iced::advanced::graphics::text::font_system()));
 }
 
 fn window_size_path() -> Option<std::path::PathBuf> {
