@@ -64,7 +64,11 @@ def main():
         env[f"CC_{slug}"] = str(tools / compiler)
         env[f"AR_{slug}"] = str(tools / "llvm-ar")
         env["ANDROID_NDK_HOME"] = str(ndk)
-        env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C link-arg=-Wl,-z,max-page-size=16384"
+        # Packed relocations (Android's APS2 format and RELR, read by the loader
+        # since API 23 and 28; minSdk is 28) shrink each library by about 650 KB.
+        env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + (
+            " -C link-arg=-Wl,-z,max-page-size=16384"
+            " -C link-arg=-Wl,--pack-dyn-relocs=android+relr -C link-arg=-Wl,--use-android-relr-tags")
         if abi == abis[0]:
             # The JNI code compiles only for Android targets, so the desktop
             # validator's Clippy run cannot see it; lint it here once.

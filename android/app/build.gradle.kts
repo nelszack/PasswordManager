@@ -52,6 +52,11 @@ android {
         release {
             signingConfig = signingConfigs.getByName("privateRelease")
             isDebuggable = false
+            // R8 removes unused Kotlin/AndroidX/Material code and resources; native
+            // code's lookups by name are kept in proguard-rules.pro.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
     compileOptions {
