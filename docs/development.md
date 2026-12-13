@@ -1220,7 +1220,7 @@ the main item types. Pick the workload with `PM_PROFILE_CASE`: `fixture`,
 
 ```sh
 PM_PROFILE_CASE=search_warm cargo test --locked --release -p pm-core --lib \
-  profile_core_paths -- --ignored --nocapture --exact
+  vault::profile::profile_core_paths -- --ignored --nocapture --exact
 ```
 
 For a stack sampler, `profile_loop` instead repeats one benchmark-shaped
