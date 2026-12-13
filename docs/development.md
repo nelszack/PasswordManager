@@ -710,8 +710,8 @@ D-Bus/AT-SPI accessibility stack, windowing, clipboard and file dialogs, Clap,
 HTTP/TLS framing (bulk encryption stays in aws-lc at the default level), and
 configuration, SSH-key and OTP setup parsing. The workspace crates, crypto,
 serialization, search, strength scoring, Tokio, text shaping and rasterization
-keep opt-level 3. Add a crate to that list only when it is not on a measured
-hot path; `npm run bench -- --suite core` and `--suite desktop` show whether a
+keep opt-level 3. Add a crate to the `opt-level = "s"` list only when it is not
+on a measured hot path; `npm run bench -- --suite core` and `--suite desktop` show whether a
 change slows anything down. The release workflow builds with this same profile.
 
 The Linux release job also links with `-z pack-relative-relocs` (DT_RELR). It
@@ -722,20 +722,30 @@ there. Android libraries use the equivalent packed relocations
 (`scripts/build_android.py`), which the loader reads from API 28, the app's
 `minSdk`.
 
-Measured on Linux x86-64 (WSL Ubuntu, Rust 1.100, one release build each):
+Measured with Rust 1.100, one release build each (`pm` on WSL Ubuntu x86-64, the
+Android rows on an Arch Linux host with NDK 28):
 
 | Artifact | Before (thin LTO) | After | Change |
 |---|---|---|---|
-| `pm`, default features | 32,283,248 B | 28,460,576 B | -11.8% |
-| `pm`, default features, with DT_RELR (release job) | | 27,502,216 B | -14.8% |
+| `pm`, default features | 32,283,248 B | 28,456,576 B | -11.9% |
+| `pm`, default features, with DT_RELR (release job) | | 27,498,216 B | -14.8% |
 | `pm --no-default-features` | 21,225,288 B | 19,548,192 B | -7.9% |
 | `pm --no-default-features`, with DT_RELR | | 18,970,760 B | -10.6% |
-| `libpm_mobile.so`, x86_64 release | 13,843,224 B | 13,697,376 B | -1.1% |
-| `libpm_mobile.so`, packed relocations only | | 13,192,064 B | -4.7% |
+| `libpm_mobile.so`, x86_64 release | 13,843,224 B | 13,013,448 B | -6.0% |
+| Release APK, x86_64 only, with R8 | 25,961,768 B | 15,942,162 B | -38.6% |
 
-Fat LTO alone gave 29,827,488 B (default) and 20,213,056 B (CLI). Building every
-crate at `opt-level = "z"` would reach about 20.2 MB and 13.6 MB, but it also
-slows key derivation, serialization and rendering, so the profile does not.
+Fat LTO alone gave 29,827,488 B (default) and 20,213,056 B (CLI); thin LTO with
+the same size-optimized crates gave 30,880,792 B. Building every crate at
+`opt-level = "z"` would reach about 20.2 MB and 13.6 MB, but it also slows key
+derivation, serialization and rendering, so the profile does not.
+
+Fat LTO makes a clean release build of the default `pm` slower: 345 s and 366 s
+against 232 s and 302 s with the previous thin-LTO profile, in two pairs of runs
+on the same 12-thread machine (thin LTO with the size-optimized crates: 292 s).
+Debug and test builds are unaffected. Interleaved runs of the core and desktop
+benchmark workloads and `scripts/benchmark_ipc.cjs` showed no slowdown against
+the thin-LTO profile (core and desktop geometric means 1.5% faster; IPC cases
+within 7% either way, with overlapping rounds).
 
 ## Development
 
