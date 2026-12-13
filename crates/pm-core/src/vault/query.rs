@@ -426,6 +426,35 @@ pub(super) struct Column {
     ends: Vec<usize>,
 }
 const COLUMN_SEPARATOR: u8 = 0xFF;
+/// Append exactly `value.to_lowercase()` without a temporary string. ASCII
+/// runs are copied and lowered in place; other characters use the same
+/// per-character mapping as `str::to_lowercase`. Only the capital sigma is
+/// context-dependent there (final form), so text containing it falls back.
+fn push_lowercase(out: &mut SecretBuffer, value: &str) {
+    if value.contains('\u{3A3}') {
+        let normalized = Zeroizing::new(value.to_lowercase());
+        out.extend_from_slice(normalized.as_bytes());
+        return;
+    }
+    let mut rest = value;
+    while !rest.is_empty() {
+        let ascii = rest
+            .bytes()
+            .position(|byte| !byte.is_ascii())
+            .unwrap_or(rest.len());
+        let start = out.len();
+        out.extend_from_slice(&rest.as_bytes()[..ascii]);
+        out[start..].make_ascii_lowercase();
+        rest = &rest[ascii..];
+        if let Some(c) = rest.chars().next() {
+            let mut encoded = Zeroizing::new([0u8; 4]);
+            for lower in c.to_lowercase() {
+                out.extend_from_slice(lower.encode_utf8(&mut *encoded).as_bytes());
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+}
 impl Column {
     fn new(items: &[&Item], normalize: bool, values: impl Fn(&Item, &mut dyn FnMut(&str))) -> Self {
         let mut len = 0;
@@ -438,15 +467,10 @@ impl Column {
         let mut ends = Vec::with_capacity(items.len());
         for item in items {
             values(item, &mut |value| {
-                if !normalize {
-                    bytes.extend_from_slice(value.as_bytes());
-                } else if value.is_ascii() {
-                    let start = bytes.len();
-                    bytes.extend_from_slice(value.as_bytes());
-                    bytes[start..].make_ascii_lowercase();
+                if normalize {
+                    push_lowercase(&mut bytes, value);
                 } else {
-                    let normalized = Zeroizing::new(value.to_lowercase());
-                    bytes.extend_from_slice(normalized.as_bytes());
+                    bytes.extend_from_slice(value.as_bytes());
                 }
                 bytes.extend_from_slice(&[COLUMN_SEPARATOR]);
             });
@@ -620,6 +644,38 @@ pub(super) mod read_reference;
 #[cfg(test)]
 mod compact_column_tests {
     use super::*;
+
+    #[test]
+    fn direct_lowercase_matches_str_to_lowercase() {
+        let samples = [
+            "",
+            "plain ascii",
+            "MiXeD ASCII 123 !@#",
+            "École account 000001",
+            "İSTANBUL",
+            "ΟΔΟΣ ΟΣ Σ σ",
+            "ΣΑΣ.",
+            "Straße ẞ ǅ ǈ",
+            "ÅNGSTRÖM Ωhm K",
+            "日本語 テキスト",
+            "emoji 😀 MIXED",
+            "\u{130}\u{307}x",
+            "ꞫꞬꞭ ᏸᏹ Ꭰ",
+        ];
+        // Every scalar value in the multilingual planes, alone and in context.
+        let all: String = (0u32..0x3_0000).filter_map(char::from_u32).collect();
+        for value in samples.iter().copied().chain([all.as_str()]) {
+            let mut out = SecretBuffer::default();
+            push_lowercase(&mut out, value);
+            assert_eq!(&out[..], value.to_lowercase().as_bytes(), "{value:?}");
+        }
+        for c in (0u32..0x11_0000).filter_map(char::from_u32) {
+            let value = format!("A{c}b{c}");
+            let mut out = SecretBuffer::default();
+            push_lowercase(&mut out, &value);
+            assert_eq!(&out[..], value.to_lowercase().as_bytes(), "{c:?}");
+        }
+    }
 
     #[test]
     fn columns_preserve_unicode_and_field_boundaries_without_duplicate_item_caches() {

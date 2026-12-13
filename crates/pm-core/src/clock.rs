@@ -159,14 +159,23 @@ mod formatter_differential_tests {
 
     #[test]
     fn direct_formatter_matches_strftime_across_years_and_fraction_precisions() {
+        // jiff's whole range: year -9999 through 9999, including the year
+        // 0/1 boundary, negative years (where %Y pads after the sign), and
+        // four-digit edges.
         for seconds in [
+            -377_705_023_201,
+            -377_705_023_200,
             -63_000_000_000,
+            -62_198_755_200,
+            -62_167_219_201,
             -62_167_219_200,
+            -62_135_596_800,
+            -30_610_224_000,
             -1,
             0,
             1,
             1_700_000_000,
-            253_402_300_799,
+            253_402_207_199,
         ] {
             for nanos in [
                 0,
