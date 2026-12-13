@@ -183,11 +183,8 @@ pub(super) fn encode_document(
     };
     let mut bytes = SecretBuffer::with_capacity(capacity);
     write_document(&mut bytes, data, overlay)?;
-    if items > 0 {
-        ENCODED_BYTES_PER_ITEM.store(
-            bytes.len().saturating_mul(16) / items,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+    if let Some(per_item) = bytes.len().saturating_mul(16).checked_div(items) {
+        ENCODED_BYTES_PER_ITEM.store(per_item, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(bytes.into_inner())
 }

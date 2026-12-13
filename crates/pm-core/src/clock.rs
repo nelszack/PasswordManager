@@ -56,9 +56,9 @@ pub(crate) fn rfc3339(at: Timestamp) -> String {
     let nanos = civil.subsec_nanosecond() as u32;
     if nanos != 0 {
         text.push('.');
-        if nanos % 1_000_000 == 0 {
+        if nanos.is_multiple_of(1_000_000) {
             digits(&mut text, nanos / 1_000_000, 3);
-        } else if nanos % 1_000 == 0 {
+        } else if nanos.is_multiple_of(1_000) {
             digits(&mut text, nanos / 1_000, 6);
         } else {
             digits(&mut text, nanos, 9);
