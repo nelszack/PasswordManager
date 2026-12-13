@@ -1116,7 +1116,9 @@ struct PrivateWriter<'a> {
 impl Write for PrivateWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         const CAPACITY: usize = 64 * 1024;
-        if self.buffer.len().saturating_add(bytes.len()) > CAPACITY {
+        // An empty buffer has nothing to write or wipe; large writes (for
+        // example a caller's own full chunks) then go straight to the file.
+        if !self.buffer.is_empty() && self.buffer.len().saturating_add(bytes.len()) > CAPACITY {
             self.flush()?;
         }
         if bytes.len() >= CAPACITY {

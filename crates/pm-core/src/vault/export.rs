@@ -66,6 +66,40 @@ impl Serialize for ExportAttachments<'_> {
     }
 }
 
+/// Fixed-size plaintext staging for an export stream. The buffer never
+/// reallocates and is wiped once, when the export finishes or fails.
+struct ChunkWriter<'a> {
+    inner: &'a mut dyn Write,
+    buffer: Zeroizing<Vec<u8>>,
+}
+impl ChunkWriter<'_> {
+    const CAPACITY: usize = 64 * 1024;
+}
+impl Write for ChunkWriter<'_> {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.buffer.len() + bytes.len() > Self::CAPACITY {
+            self.inner.write_all(&self.buffer)?;
+            self.buffer.clear();
+            if bytes.len() >= Self::CAPACITY {
+                self.inner.write_all(bytes)?;
+                return Ok(bytes.len());
+            }
+        }
+        self.buffer.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.write(bytes).map(|_| ())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.write_all(&self.buffer)?;
+        self.buffer.clear();
+        self.inner.flush()
+    }
+}
+
 #[derive(Serialize)]
 struct PortableRevisionRef<'a> {
     password: &'a str,
@@ -80,7 +114,16 @@ impl Vault {
             .map_err(VaultError::InvalidInput)?
             == crate::types::ExportFormat::Json;
         persistence::persist_private_stream(Path::new(&path), force, |file| {
-            self.write_export(file, json)
+            // Encoders issue many tiny writes; collect them in a statically
+            // dispatched chunk instead of a dynamic call for each.
+            let mut chunked = ChunkWriter {
+                inner: file,
+                buffer: Zeroizing::new(Vec::with_capacity(ChunkWriter::CAPACITY)),
+            };
+            self.write_export(&mut chunked, json)?;
+            chunked
+                .flush()
+                .map_err(|e| VaultError::Persistence(format!("could not write export: {e}")))
         })
     }
     pub(crate) fn export_bytes(&self, json: bool) -> Result<Zeroizing<Vec<u8>>, VaultError> {

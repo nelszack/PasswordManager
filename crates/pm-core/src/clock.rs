@@ -20,29 +20,49 @@ pub(crate) fn rfc3339(at: Timestamp) -> String {
     let civil = TimeZone::UTC.to_datetime(at);
     let year = civil.year();
     // One final allocation, without a strftime parser or temporary fraction.
-    // Numeric padding includes the sign, matching strftime's %Y exactly.
     let mut text = String::with_capacity(35 + usize::from(year < 0));
-    write!(
-        text,
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        year,
-        civil.month(),
-        civil.day(),
-        civil.hour(),
-        civil.minute(),
-        civil.second()
-    )
-    .expect("writing a timestamp to String");
-    let nanos = civil.subsec_nanosecond();
-    if nanos != 0 {
-        if nanos % 1_000_000 == 0 {
-            write!(text, ".{:03}", nanos / 1_000_000)
-        } else if nanos % 1_000 == 0 {
-            write!(text, ".{:06}", nanos / 1_000)
-        } else {
-            write!(text, ".{nanos:09}")
+    // Every field is a fixed number of ASCII digits.
+    fn digits(text: &mut String, value: u32, width: u32) {
+        for place in (0..width).rev() {
+            text.push(char::from(b'0' + (value / 10u32.pow(place) % 10) as u8));
         }
-        .expect("writing a timestamp fraction to String");
+    }
+    if let Ok(year) = u32::try_from(year) {
+        digits(&mut text, year, 4);
+        for (separator, value) in [
+            ('-', civil.month()),
+            ('-', civil.day()),
+            ('T', civil.hour()),
+            (':', civil.minute()),
+            (':', civil.second()),
+        ] {
+            text.push(separator);
+            digits(&mut text, value as u32, 2);
+        }
+    } else {
+        // Numeric padding includes the sign, matching strftime's %Y exactly.
+        write!(
+            text,
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            year,
+            civil.month(),
+            civil.day(),
+            civil.hour(),
+            civil.minute(),
+            civil.second()
+        )
+        .expect("writing a timestamp to String");
+    }
+    let nanos = civil.subsec_nanosecond() as u32;
+    if nanos != 0 {
+        text.push('.');
+        if nanos % 1_000_000 == 0 {
+            digits(&mut text, nanos / 1_000_000, 3);
+        } else if nanos % 1_000 == 0 {
+            digits(&mut text, nanos / 1_000, 6);
+        } else {
+            digits(&mut text, nanos, 9);
+        }
     }
     text.push_str("+00:00");
     text
