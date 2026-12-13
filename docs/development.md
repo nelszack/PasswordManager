@@ -589,7 +589,11 @@ the rustls-platform-verifier companion classes by name, so
 over JNI there too, and check a release APK after changing that bridge: R8
 removes anything not kept, and a missing class only fails when Rust looks it up
 at run time. R8 mostly shrinks `classes.dex`, which makes up most of an
-unshrunk APK's Java side.
+unshrunk APK's Java side. R8 also renames app classes, so keep
+`android/app/build/outputs/mapping/release/mapping.txt` from each release
+build: `retrace` needs it to read that build's stack traces and log messages
+that name exception classes. CI builds only debug APKs, so build and smoke-test
+a release APK whenever the keep rules or JNI bridge change.
 
 The helper runs Android JVM tests and lint. Shared Rust changes still need the
 normal root validation and `pm-mobile` checks; Kotlin/resource changes need the
