@@ -36,7 +36,8 @@ remove repeated work from each frame.
 - Quads with a fully transparent solid background (bordered controls without
   a fill) skip the fill: source-over with zero alpha leaves every pixel as it
   was, but upstream still runs an anti-aliased fill over the whole quad.
-- `screenshot` converts BGRA to RGBA into a buffer sized up front.
+- `screenshot` renders straight into the returned buffer and swaps BGRA to
+  RGBA in place, instead of converting into a second full-size buffer.
 
 `src/tests.rs` compares incremental scrolling with full redraws at multiple clip
 positions and display scales, including controls crossing clip boundaries. It

@@ -226,15 +226,18 @@ pub fn screenshot(
 ) -> Vec<u8> {
     let size = viewport.physical_size();
 
-    let mut offscreen_buffer: Vec<u32> =
-        vec![0; size.width as usize * size.height as usize];
+    // Rendered straight into the returned buffer (tiny-skia pixmaps are plain
+    // bytes), then converted in place, instead of copying a second full-size
+    // buffer.
+    let mut rgba: Vec<u8> =
+        vec![0; size.width as usize * size.height as usize * 4];
 
     let mut clip_mask = tiny_skia::Mask::new(size.width, size.height)
         .expect("Create clip mask");
 
     renderer.draw(
         &mut tiny_skia::PixmapMut::from_bytes(
-            bytemuck::cast_slice_mut(&mut offscreen_buffer),
+            &mut rgba,
             size.width,
             size.height,
         )
@@ -249,14 +252,8 @@ pub fn screenshot(
     );
 
     // Pixels hold premultiplied BGRA (`0xAARRGGBB`); screenshots are RGBA.
-    // Writing into a buffer sized up front lets this loop vectorize, unlike
-    // growing the result four bytes at a time.
-    let mut rgba = vec![0; offscreen_buffer.len() * 4];
-
-    for (pixel, target) in offscreen_buffer.iter().zip(rgba.chunks_exact_mut(4))
-    {
-        let [b, g, r, a] = pixel.to_le_bytes();
-        target.copy_from_slice(&[r, g, b, a]);
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
     }
 
     rgba
