@@ -1,6 +1,6 @@
 use clap::CommandFactory;
 use password_manager::{
-    cli::{Cli, CliCommands, DuoCommands, cli_parse},
+    cli::{Cli, CliCommands, DuoCommands, NativeHostCommands, cli_parse},
     client, clipboard,
     config::try_read_config,
     desktop,
@@ -14,7 +14,7 @@ use std::fs;
 
 fn main() {
     let invoked_as_native_host = native_messaging::invoked_directly();
-    if !invoked_as_native_host {
+    if !invoked_as_native_host && std::env::var_os("COMPLETE").is_some() {
         // CompleteEnv modifies its activation environment. Run it while the
         // process is single-threaded, before Tokio or vault/config startup.
         clap_complete::CompleteEnv::with_factory(Cli::command).complete();
@@ -151,6 +151,20 @@ fn run(invoked_as_native_host: bool) {
     // seconds; keep the former probe's bound on that wait.
     client.connect_timeout = client::AuthenticatedClient::probe(port).connect_timeout;
     let command = cli.command.expect("GUI dispatch handles a missing command");
+    // Native messaging uses the blocking authenticated client and its own
+    // reader thread. Like an installed native-host entry point, it needs no
+    // async runtime or reactor for the lifetime of the browser lane.
+    if matches!(
+        command,
+        CliCommands::NativeHost {
+            command: NativeHostCommands::Run
+        }
+    ) {
+        if let Err(error) = native_messaging::run(&client) {
+            output.exit_error(&format!("Native messaging host error: {error}"), 1);
+        }
+        return;
+    }
     // Only the server needs worker threads; a one-request CLI process would
     // otherwise start (and tear down) a thread per core.
     let mut runtime = if matches!(command, CliCommands::Run) {
