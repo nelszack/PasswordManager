@@ -358,6 +358,13 @@ fn from_color(color: cosmic_text::Color) -> Color {
     Color::from_rgba8(r, g, b, a as f32 / 255.0)
 }
 
+const EMPTY_PLACEMENT: cosmic_text::Placement = cosmic_text::Placement {
+    left: 0,
+    top: 0,
+    width: 0,
+    height: 0,
+};
+
 #[derive(Debug, Clone, Default)]
 struct GlyphCache {
     entries: FxHashMap<
@@ -388,14 +395,23 @@ impl GlyphCache {
 
         if let hash_map::Entry::Vacant(entry) = self.entries.entry(key) {
             // TODO: Outline support
-            let image = swash.get_image_uncached(font_system, cache_key)?;
+            let image = swash
+                .get_image_uncached(font_system, cache_key)
+                .filter(|image| {
+                    image.placement.width > 0 && image.placement.height > 0
+                });
+
+            // Glyphs without an image (spaces, mostly) are remembered as
+            // empty entries; otherwise every frame would scale and hint
+            // their outlines again only to draw nothing.
+            let Some(image) = image else {
+                let _ = entry.insert((Vec::new(), EMPTY_PLACEMENT));
+                let _ = self.recently_used.insert(key);
+                return None;
+            };
 
             let glyph_size = image.placement.width as usize
                 * image.placement.height as usize;
-
-            if glyph_size == 0 {
-                return None;
-            }
 
             let mut buffer = vec![0u32; glyph_size];
 
@@ -451,9 +467,12 @@ impl GlyphCache {
 
         let _ = self.recently_used.insert(key);
 
-        self.entries.get(&key).map(|(buffer, placement)| {
-            (bytemuck::cast_slice(buffer.as_slice()), *placement)
-        })
+        self.entries
+            .get(&key)
+            .filter(|(buffer, _)| !buffer.is_empty())
+            .map(|(buffer, placement)| {
+                (bytemuck::cast_slice(buffer.as_slice()), *placement)
+            })
     }
 
     pub fn trim(&mut self) {
@@ -472,5 +491,61 @@ impl GlyphCache {
         } else {
             self.trim_count += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Glyphs without an image are cached as empty entries, so drawing the
+    /// same text again does not rasterize them again.
+    #[test]
+    fn glyphs_without_images_are_cached() {
+        let mut fonts = font_system().write().expect("Write font system");
+        let font_system = fonts.raw();
+        let mut buffer = cosmic_text::Buffer::new(
+            font_system,
+            cosmic_text::Metrics::new(16.0, 20.0),
+        );
+        buffer.set_text(
+            font_system,
+            "a b",
+            &cosmic_text::Attrs::new(),
+            cosmic_text::Shaping::Advanced,
+            None,
+        );
+        buffer.shape_until_scroll(font_system, false);
+
+        let keys: Vec<_> = buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter())
+            .map(|glyph| glyph.physical((0.0, 0.0), 1.0).cache_key)
+            .collect();
+        assert_eq!(keys.len(), 3);
+
+        let mut cache = GlyphCache::new();
+        let mut swash = cosmic_text::SwashCache::new();
+        let drawn: Vec<bool> = keys
+            .iter()
+            .map(|key| {
+                cache
+                    .allocate(*key, Color::BLACK, font_system, &mut swash)
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(drawn, [true, false, true]);
+        assert_eq!(cache.entries.len(), 3);
+
+        // Cached: the same answers, without new entries.
+        for (key, drawn) in keys.iter().zip(drawn) {
+            assert_eq!(
+                cache
+                    .allocate(*key, Color::BLACK, font_system, &mut swash)
+                    .is_some(),
+                drawn
+            );
+        }
+        assert_eq!(cache.entries.len(), 3);
     }
 }
