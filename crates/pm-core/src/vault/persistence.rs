@@ -171,27 +171,15 @@ pub(super) fn encode_document(
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     // Reserve the expected size once: growing would copy and wipe every
     // intermediate buffer, and the drop-time wipe covers the whole capacity.
-    let items = data.items.len() + overlay.map_or(0, |(staged, _)| staged.items.len());
-    let capacity = match ENCODED_BYTES_PER_ITEM.load(std::sync::atomic::Ordering::Relaxed) {
-        // A document's per-item size rarely changes between saves; allow a
-        // little growth before one doubling would be needed.
-        0 => encoded_size_hint(data) + overlay.map_or(0, |(staged, _)| encoded_size_hint(staged)),
-        per_item => {
-            let expected = items.saturating_mul(per_item) / 16;
-            expected.saturating_add(expected / 32).saturating_add(4096)
-        }
-    };
+    // The hint comes from this document's own lengths, so it stays a close
+    // upper bound whatever was encoded before. Staged replacements are counted
+    // twice, which at worst over-reserves by the staged items' size.
+    let capacity = encoded_size_hint(data)
+        .saturating_add(overlay.map_or(0, |(staged, _)| encoded_size_hint(staged)));
     let mut bytes = SecretBuffer::with_capacity(capacity);
     write_document(&mut bytes, data, overlay)?;
-    if let Some(per_item) = bytes.len().saturating_mul(16).checked_div(items) {
-        ENCODED_BYTES_PER_ITEM.store(per_item, std::sync::atomic::Ordering::Relaxed);
-    }
     Ok(bytes.into_inner())
 }
-/// Encoded bytes per item (in sixteenths) of the most recent document. Only
-/// a non-secret capacity hint, like the previous file size used by saves.
-static ENCODED_BYTES_PER_ITEM: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 /// A close upper estimate of the named MessagePack document size, from
 /// lengths only (no plaintext is read or copied). Only sizes a buffer.
 pub(super) fn encoded_size_hint(data: &VaultData) -> usize {
@@ -1306,6 +1294,30 @@ mod tests {
             assert!(
                 hint <= actual + actual / 8 + 128,
                 "{size}: hint {hint} far above actual {actual}"
+            );
+        }
+    }
+    #[test]
+    fn reservation_follows_each_document_not_the_previous_one() {
+        // One item with a large attachment, then many small items: an estimate
+        // carried over from the first document would reserve about item count
+        // times the attachment size for the second.
+        let mut large = crate::vault::query::read_reference::read_fixture(1, 5);
+        for item in large.data.items.values_mut() {
+            item.attachments = vec![Attachment {
+                name: "large.bin".into(),
+                added: "2026-02-03T04:05:06Z".into(),
+                data: vec![7; 256 * 1024].into(),
+            }];
+        }
+        let small = crate::vault::query::read_reference::read_fixture(500, 6);
+        for data in [&large.data, &small.data, &large.data] {
+            let encoded = encode_document(data, None).unwrap();
+            assert!(
+                encoded.capacity() <= encoded.len() + encoded.len() / 8 + 128,
+                "reserved {} for {} bytes",
+                encoded.capacity(),
+                encoded.len()
             );
         }
     }
