@@ -2,6 +2,7 @@ const { chromium, expect } = require("@playwright/test");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { createHash } = require("node:crypto");
 
 const PROJECT_ROOT = path.resolve(__dirname, "../..");
 const EXTENSION_PATH = path.join(PROJECT_ROOT, "extension");
@@ -57,6 +58,17 @@ async function launchExtension(options = {}) {
         const profile = path.join(temporaryRoot, "profile");
         const nativeLog = path.join(temporaryRoot, "native-messages.jsonl");
         fs.mkdirSync(testHome, { recursive: true });
+        // Chrome derives the fixed ID from the manifest's public key. Register
+        // the fixture before launch: the worker checks status during startup,
+        // so installing after its event can cache "host not found" for 10 s.
+        const expectedExtensionId = createHash("sha256")
+            .update(Buffer.from(testManifest.key, "base64")).digest("hex").slice(0, 32)
+            .replace(/[0-9a-f]/g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
+        if (options.installHost !== false) {
+            const hostPath = options.hostPath || MOCK_HOST;
+            fs.chmodSync(hostPath, 0o755);
+            installNativeManifest(testHome, profile, expectedExtensionId, hostPath);
+        }
         context = await chromium.launchPersistentContext(profile, {
             // The Chromium channel supports extensions in headless mode, keeping
             // test windows and focus changes off the user's desktop.
@@ -99,11 +111,7 @@ async function launchExtension(options = {}) {
         let worker = context.serviceWorkers()[0];
         if (!worker) worker = await context.waitForEvent("serviceworker");
         const extensionId = new URL(worker.url()).host;
-        if (options.installHost !== false) {
-            const hostPath = options.hostPath || MOCK_HOST;
-            fs.chmodSync(hostPath, 0o755);
-            installNativeManifest(testHome, profile, extensionId, hostPath);
-        }
+        if (extensionId !== expectedExtensionId) throw new Error("Fixture extension ID does not match its public key");
         return {
             context, extensionId, nativeLog, profile, temporaryRoot, testHome, coverPage,
             async close() {
