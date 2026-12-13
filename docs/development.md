@@ -702,9 +702,14 @@ publish them.
 
 ### Release builds
 
-The release profile in `Cargo.toml` uses whole-program (fat) LTO with one codegen
-unit, keeps `panic = "unwind"` (drop-time secret wiping depends on it) and integer
-overflow checks, and strips symbols. Dependencies whose code runs once per
+Shipped artifacts (the release workflow's archives and `scripts/build_android.py
+--release`) use the `dist` profile in `Cargo.toml`: the release profile with
+whole-program (fat) LTO. The release profile itself, used by everyday
+`cargo build --release`, `npm run bench` and fuzzing, keeps thin LTO so those
+builds stay as fast as before. Both use one codegen unit, keep `panic = "unwind"`
+(drop-time secret wiping depends on it) and integer overflow checks, and strip
+symbols. To build the smallest local binary, use `cargo build --profile dist
+--locked` (output in `target/dist/`). Dependencies whose code runs once per
 window, command, connection or file are built with `opt-level = "s"`: the
 D-Bus/AT-SPI accessibility stack, windowing, clipboard and file dialogs, Clap,
 HTTP/TLS framing (bulk encryption stays in aws-lc at the default level), and
@@ -712,7 +717,7 @@ configuration, SSH-key and OTP setup parsing. The workspace crates, crypto,
 serialization, search, strength scoring, Tokio, text shaping and rasterization
 keep opt-level 3. Add a crate to the `opt-level = "s"` list only when it is not
 on a measured hot path; `npm run bench -- --suite core` and `--suite desktop` show whether a
-change slows anything down. The release workflow builds with this same profile.
+change slows anything down. The `dist` profile inherits these per-package settings.
 
 The Linux release job also links with `-z pack-relative-relocs` (DT_RELR). It
 needs glibc 2.36, older than the 2.38 the binary already needs when built on the
@@ -739,10 +744,12 @@ the same size-optimized crates gave 30,880,792 B. Building every crate at
 `opt-level = "z"` would reach about 20.2 MB and 13.6 MB, but it also slows key
 derivation, serialization and rendering, so the profile does not.
 
-Fat LTO makes a clean release build of the default `pm` slower: 345 s and 366 s
+Fat LTO makes a clean build of the default `pm` slower: 345 s and 366 s
 against 232 s and 302 s with the previous thin-LTO profile, in two pairs of runs
 on the same 12-thread machine (thin LTO with the size-optimized crates: 292 s).
-Debug and test builds are unaffected. Interleaved runs of the core and desktop
+That is why only `dist` uses it; debug, test and `--release` builds are
+unaffected. Two clean builds of each on the same machine: `--release` 225 s and
+318 s (30,919,448 B), `--profile dist` 349 s and 371 s (28,486,568 B). Interleaved runs of the core and desktop
 benchmark workloads and `scripts/benchmark_ipc.cjs` showed no slowdown against
 the thin-LTO profile (core and desktop geometric means 1.5% faster; IPC cases
 within 7% either way, with overlapping rounds).

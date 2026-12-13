@@ -76,12 +76,13 @@ def main():
                             "--", "-D", "warnings"], cwd=ROOT, env=env, check=True)
         command = ["cargo", "build", "--locked", "-p", "pm-mobile", "--target", target]
         if args.release:
-            command.append("--release")
+            # Shipped APKs use the fat-LTO dist profile (Cargo.toml).
+            command += ["--profile", "dist"]
         subprocess.run(command, cwd=ROOT, env=env, check=True)
         output = Path(env.get("CARGO_TARGET_DIR", str(ROOT / "target")))
         if not output.is_absolute():
             output = ROOT / output
-        library = output / target / ("release" if args.release else "debug") / "libpm_mobile.so"
+        library = output / target / ("dist" if args.release else "debug") / "libpm_mobile.so"
         (destination / abi).mkdir(parents=True, exist_ok=True)
         shutil.copy2(library, destination / abi / library.name)
         subprocess.run([str(tools / "llvm-strip"), "--strip-debug", str(destination / abi / library.name)], check=True)
