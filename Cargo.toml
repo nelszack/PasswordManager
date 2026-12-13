@@ -125,7 +125,6 @@ accesskit_macos = { opt-level = "s" }
 # Windowing, input, clipboard and file dialogs.
 iced_winit = { opt-level = "s" }
 iced_program = { opt-level = "s" }
-iced_debug = { opt-level = "s" }
 winit = { opt-level = "s" }
 wayland-backend = { opt-level = "s" }
 wayland-client = { opt-level = "s" }
@@ -168,7 +167,6 @@ sys-locale = { opt-level = "s" }
 cursor-icon = { opt-level = "s" }
 dpi = { opt-level = "s" }
 raw-window-handle = { opt-level = "s" }
-smol_str = { opt-level = "s" }
 downcast-rs = { opt-level = "s" }
 dlib = { opt-level = "s" }
 libloading = { opt-level = "s" }
@@ -249,7 +247,6 @@ rpassword = { opt-level = "s" }
 rtoolbox = { opt-level = "s" }
 tempfile = { opt-level = "s" }
 uuid = { opt-level = "s" }
-ouroboros = { opt-level = "s" }
 
 [patch.crates-io]
 zbus-lockstep = { path = "vendor/zbus-lockstep" }
