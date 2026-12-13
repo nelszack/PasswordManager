@@ -6,7 +6,7 @@
 //! a replayed, reordered, dropped or reflected record fails authentication.
 //! Requests are plain request envelopes; server records start with a tag byte.
 //! See docs/development.md, "Persistent channels".
-use super::{RpcResponse, decode_responses, encode_rpc_response};
+use super::{RpcResponse, decode_responses, write_rpc_response};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -69,20 +69,23 @@ const CLOSED: u8 = 2;
 
 /// Encode a server record into a buffer wiped on drop.
 pub fn encode_channel_frame(frame: &ChannelFrame) -> Result<Zeroizing<Vec<u8>>, String> {
-    let (tag, body) = match frame {
-        ChannelFrame::Response(response) => (RESPONSE, encode_rpc_response(response)?),
-        ChannelFrame::Opened(opened) => (OPENED, named(opened)?),
-        ChannelFrame::Closed(closed) => (CLOSED, named(closed)?),
+    let (tag, capacity) = match frame {
+        ChannelFrame::Response(_) => (RESPONSE, 512),
+        ChannelFrame::Opened(_) => (OPENED, 128),
+        ChannelFrame::Closed(_) => (CLOSED, 128),
     };
-    let mut bytes = Zeroizing::new(Vec::with_capacity(body.len() + 1));
-    bytes.push(tag);
-    bytes.extend_from_slice(&body);
-    Ok(bytes)
+    let mut bytes = crate::secret::SecretBuffer::with_capacity(capacity);
+    bytes.extend_from_slice(&[tag]);
+    match frame {
+        ChannelFrame::Response(response) => write_rpc_response(&mut bytes, response)?,
+        ChannelFrame::Opened(opened) => named(&mut bytes, opened)?,
+        ChannelFrame::Closed(closed) => named(&mut bytes, closed)?,
+    }
+    Ok(bytes.into_inner())
 }
 
-fn named(value: &impl Serialize) -> Result<Zeroizing<Vec<u8>>, String> {
-    rmp_serde::to_vec_named(value)
-        .map(Zeroizing::new)
+fn named(bytes: &mut crate::secret::SecretBuffer, value: &impl Serialize) -> Result<(), String> {
+    rmp_serde::encode::write_named(bytes, value)
         .map_err(|_| "could not encode channel record".to_string())
 }
 

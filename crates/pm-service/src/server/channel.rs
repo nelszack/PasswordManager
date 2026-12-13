@@ -28,6 +28,7 @@ impl Records {
             encrypt_record(&key, &plaintext)
                 .ok_or_else(|| std::io::Error::other("could not encrypt channel record"))?,
         );
+        drop(plaintext);
         self.sequence += 1;
         tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, async {
             self.half.write_all(&record).await?;

@@ -2,7 +2,7 @@ pub mod channel;
 pub mod native_contract;
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
-    aead::{Aead, Generate, KeyInit},
+    aead::{Aead, AeadInOut, Generate, KeyInit},
 };
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
@@ -24,10 +24,12 @@ impl Drop for TransportKeys {
 }
 
 fn token_key(token: &str) -> Option<[u8; 32]> {
-    let mut decoded = hex::decode(token).ok()?;
-    let result = decoded.as_slice().try_into().ok();
-    decoded.zeroize();
-    result
+    let mut key = [0u8; 32];
+    if hex::decode_to_slice(token, &mut key).is_err() {
+        key.zeroize();
+        return None;
+    }
+    Some(key)
 }
 
 fn keyed_value(key: &[u8; 32], label: &[u8], challenge: &[u8; 32]) -> [u8; 32] {
@@ -91,13 +93,23 @@ pub fn stream_record_key(response_key: &[u8; 32], sequence: u64) -> zeroize::Zer
 pub fn encrypt_record(key: &[u8; 32], plaintext: &[u8]) -> Option<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new(key.into());
     let nonce = XNonce::generate();
-    let ciphertext = cipher.encrypt(&nonce, plaintext).ok()?;
-    let length = u32::try_from(ciphertext.len()).ok()?;
-    let mut record = Vec::with_capacity(SECURE_RECORD_HEADER_LEN + ciphertext.len());
+    let length = u32::try_from(plaintext.len().checked_add(16)?).ok()?;
+    let capacity = SECURE_RECORD_HEADER_LEN.checked_add(length as usize)?;
+    // The final record owns the plaintext while it is encrypted. Wipe it on
+    // errors too, and reserve the tag so plaintext never reallocates unwiped.
+    let mut record = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
     record.extend_from_slice(&nonce);
     record.extend_from_slice(&length.to_be_bytes());
-    record.extend_from_slice(&ciphertext);
-    Some(record)
+    record.extend_from_slice(plaintext);
+    let tag = cipher
+        .encrypt_inout_detached(
+            &nonce,
+            &[],
+            (&mut record[SECURE_RECORD_HEADER_LEN..]).into(),
+        )
+        .ok()?;
+    record.extend_from_slice(&tag);
+    Some(std::mem::take(&mut *record))
 }
 
 pub fn decrypt_record(key: &[u8; 32], nonce: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
@@ -138,6 +150,11 @@ pub fn decrypt_record_stream(
             part.zeroize();
             plaintext.zeroize();
             return Err("server response exceeds the configured limit".to_string());
+        }
+        // Ordinary RPC replies fit one record. Transfer its authenticated
+        // buffer instead of allocating and copying the same plaintext again.
+        if plaintext.is_empty() && records.len() == length {
+            return Ok(part);
         }
         plaintext.extend_from_slice(&part);
         part.zeroize();
@@ -532,10 +549,17 @@ pub type ProtocolResponse = RpcResponse;
 
 /// Encode a response that may carry secrets into a buffer wiped on growth and drop.
 pub fn encode_rpc_response(response: &RpcResponse) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
-    let mut bytes = crate::secret::SecretBuffer::default();
-    rmp_serde::encode::write_named(&mut bytes, response)
-        .map_err(|_| "could not encode server response".to_string())?;
+    let mut bytes = crate::secret::SecretBuffer::with_capacity(512);
+    write_rpc_response(&mut bytes, response)?;
     Ok(bytes.into_inner())
+}
+
+fn write_rpc_response(
+    bytes: &mut crate::secret::SecretBuffer,
+    response: &RpcResponse,
+) -> Result<(), String> {
+    rmp_serde::encode::write_named(bytes, response)
+        .map_err(|_| "could not encode server response".to_string())
 }
 pub fn decode_responses(bytes: &[u8]) -> Result<RpcResponse, String> {
     use serde::Deserialize;
@@ -564,6 +588,58 @@ pub fn decode_responses(bytes: &[u8]) -> Result<RpcResponse, String> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn in_place_records_match_the_existing_aead_wire_format() {
+        let key = [42; 32];
+        let cipher = XChaCha20Poly1305::new((&key).into());
+        for length in [0, 1, 15, 16, 17, 1024, 65_536] {
+            let plaintext: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
+            let record = encrypt_record(&key, &plaintext).unwrap();
+            let nonce = XNonce::try_from(&record[..24]).unwrap();
+            let legacy = cipher.encrypt(&nonce, plaintext.as_slice()).unwrap();
+            assert_eq!(&record[SECURE_RECORD_HEADER_LEN..], legacy);
+            assert_eq!(
+                u32::from_be_bytes(record[24..28].try_into().unwrap()) as usize,
+                length + 16
+            );
+            assert_eq!(
+                decrypt_record_stream(&key, &record, length).unwrap(),
+                plaintext
+            );
+            let mut damaged = record;
+            *damaged.last_mut().unwrap() ^= 1;
+            assert!(decrypt_record_stream(&key, &damaged, length).is_err());
+        }
+    }
+
+    #[test]
+    fn single_and_split_response_records_keep_limits_and_truncation_checks() {
+        let key = [7; 32];
+        let plaintext = b"synthetic response bytes";
+        for split in 0..=plaintext.len() {
+            let mut records = encrypt_record(&key, &plaintext[..split]).unwrap();
+            records.extend(encrypt_record(&key, &plaintext[split..]).unwrap());
+            assert_eq!(
+                decrypt_record_stream(&key, &records, plaintext.len()).unwrap(),
+                plaintext
+            );
+            assert!(decrypt_record_stream(&key, &records, plaintext.len() - 1).is_err());
+            records.pop();
+            assert!(decrypt_record_stream(&key, &records, plaintext.len()).is_err());
+        }
+        let mut record = encrypt_record(&key, plaintext).unwrap();
+        record.push(0);
+        assert!(decrypt_record_stream(&key, &record, plaintext.len()).is_err());
+        for token in [
+            "00".repeat(31),
+            "00".repeat(33),
+            format!("{}zz", "00".repeat(31)),
+        ] {
+            assert!(token_key(&token).is_none());
+        }
+        assert_eq!(token_key(&"aB".repeat(32)), Some([0xab; 32]));
+    }
 
     #[test]
     fn operation_states_have_one_classification_and_description() {
