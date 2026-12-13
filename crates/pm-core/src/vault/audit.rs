@@ -519,6 +519,11 @@ fn score_passwords(
 ) -> Result<(), &'static str> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     const CHANGED: &str = "Vault changed during audit; run it again";
+    // Warm audits and already-scored weak lists need no thread discovery or
+    // sorting. Keep cancellation checks even when there is no scoring work.
+    if cold.is_empty() {
+        return if cancelled() { Err(CHANGED) } else { Ok(()) };
+    }
     let mut order: Vec<usize> = (0..cold.len()).collect();
     order.sort_unstable_by(|&a, &b| cold[a].0.expose().cmp(cold[b].0.expose()));
     let groups: Vec<&[usize]> = order

@@ -20,12 +20,12 @@ impl Vault {
             configuration: configuration.into(),
             state,
         };
-        if item.authenticator.as_ref() == Some(&authenticator) {
+        if item.authenticator.as_deref() == Some(&authenticator) {
             return Ok(Some(bits));
         }
         self.transaction(TransactionScope::Entry(id), key, |v| {
             let item = v.item_mut(id).unwrap();
-            item.authenticator = Some(authenticator);
+            item.authenticator = Some(Box::new(authenticator));
             item.entry.modified = Timestamp::now();
             Ok((true, Some(bits)))
         })
@@ -108,7 +108,7 @@ impl Vault {
             *counter = next;
         }
         self.transaction(TransactionScope::Entry(id), key, |v| {
-            v.item_mut(id).unwrap().authenticator = Some(configuration);
+            v.item_mut(id).unwrap().authenticator = Some(Box::new(configuration));
             Ok((
                 true,
                 AuthenticatorCode {

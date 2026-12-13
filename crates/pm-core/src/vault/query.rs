@@ -87,9 +87,6 @@ impl Vault {
         let username = prepare(&username);
         let url = prepare(&url);
         let notes = prepare(&notes);
-        // An unfiltered list needs neither an index nor copies of metadata.
-        let metadata_needed =
-            query.is_some() || name.is_some() || username.is_some() || url.is_some();
         // Name and general-query metadata are each scanned once, over every
         // item's values in one buffer; notes are still searched per item.
         // Kind, favorite, tag, and code filters reject items first instead, so
@@ -105,6 +102,12 @@ impl Vault {
                     .map(|finder| self.column_hits(finder, true))
             })
             .flatten();
+        // Columns already answered these constraints. Materialize individual
+        // normalized fields only for constraints without a column answer.
+        let metadata_needed = (query.is_some() && query_hits.is_none())
+            || (name.is_some() && name_hits.is_none())
+            || username.is_some()
+            || url.is_some();
         // Hits and items are both in ID order: one forward cursor per column
         // answers each membership check in amortized constant time.
         let cursors = [std::cell::Cell::new(0), std::cell::Cell::new(0)];
@@ -144,18 +147,21 @@ impl Vault {
                         normalized_notes.get_or_init(|| Zeroizing::new(text.to_lowercase()));
                     needle.find(normalized.as_bytes()).is_some()
                 };
-                metadata.is_none_or(|m| {
-                    // Reject cheap field constraints before scanning notes.
-                    column_hit(&name_hits).unwrap_or_else(|| contains(Some(&m.name), &name))
-                        && contains(m.username.as_deref().map(String::as_str), &username)
-                        && url
-                            .as_ref()
-                            .is_none_or(|q| m.urls.iter().any(|v| q.find(v.as_bytes()).is_some()))
-                        && query.as_ref().is_none_or(|q| {
-                            column_hit(&query_hits).unwrap_or_else(|| m.matches_public(q))
-                                || notes_match(q)
-                        })
-                }) && notes.as_ref().is_none_or(notes_match)
+                // Reject cheap field constraints before scanning notes.
+                column_hit(&name_hits)
+                    .unwrap_or_else(|| metadata.is_none_or(|m| contains(Some(&m.name), &name)))
+                    && metadata.is_none_or(|m| {
+                        contains(m.username.as_deref().map(String::as_str), &username)
+                            && url.as_ref().is_none_or(|q| {
+                                m.urls.iter().any(|v| q.find(v.as_bytes()).is_some())
+                            })
+                    })
+                    && query.as_ref().is_none_or(|q| {
+                        column_hit(&query_hits)
+                            .unwrap_or_else(|| metadata.is_some_and(|m| m.matches_public(q)))
+                            || notes_match(q)
+                    })
+                    && notes.as_ref().is_none_or(notes_match)
             })
             .collect()
     }
@@ -193,14 +199,14 @@ impl Vault {
 pub(super) struct CachedSearch(pub ItemSearch);
 #[derive(Default)]
 pub(super) struct ItemSearch {
-    metadata: std::sync::OnceLock<SearchMetadata>,
+    metadata: std::sync::OnceLock<Box<SearchMetadata>>,
     name: std::sync::OnceLock<Zeroizing<String>>,
 }
 impl ItemSearch {
     /// The full normalized metadata, if computed (the name alone may be).
     #[cfg(test)]
     pub fn get(&self) -> Option<&SearchMetadata> {
-        self.metadata.get()
+        self.metadata.get().map(Box::as_ref)
     }
     pub fn take(&mut self) {
         self.metadata.take();
@@ -232,6 +238,26 @@ pub(super) struct SearchMetadata {
     fields: Vec<(Zeroizing<String>, Option<Zeroizing<String>>)>,
 }
 impl Item {
+    /// Borrow searchable values without populating a second per-item index.
+    /// Notes and secret custom-field values remain outside the column cache.
+    fn public_search_values(&self, mut each: impl FnMut(&str)) {
+        each(&self.entry.name);
+        if let Some(username) = &self.entry.username {
+            each(username);
+        }
+        for value in self
+            .urls()
+            .chain(self.metadata.tags.iter().map(String::as_str))
+        {
+            each(value);
+        }
+        for field in &self.metadata.custom_fields {
+            each(&field.name);
+            if !field.secret {
+                each(field.value.expose());
+            }
+        }
+    }
     pub(super) fn search_name(&self) -> &str {
         self.search
             .0
@@ -243,7 +269,7 @@ impl Item {
         self.search
             .0
             .metadata
-            .get_or_init(|| SearchMetadata::new(self))
+            .get_or_init(|| Box::new(SearchMetadata::new(self)))
     }
 }
 impl SearchMetadata {
@@ -260,23 +286,6 @@ impl SearchMetadata {
                 .iter()
                 .map(|f| (lower(&f.name), (!f.secret).then(|| lower(&f.value))))
                 .collect(),
-        }
-    }
-    /// Every public value a general query reads, in a fixed order. Notes and
-    /// secret custom-field values are not part of the cached metadata.
-    fn public_values(&self, mut each: impl FnMut(&[u8])) {
-        each(self.name.as_bytes());
-        if let Some(username) = &self.username {
-            each(username.as_bytes());
-        }
-        for value in self.urls.iter().chain(&self.tags) {
-            each(value.as_bytes());
-        }
-        for (name, value) in &self.fields {
-            each(name.as_bytes());
-            if let Some(value) = value {
-                each(value.as_bytes());
-            }
         }
     }
     /// Whether any public value contains the needle, stopping at the first.
@@ -373,13 +382,11 @@ impl CachedColumns {
             }
         }
         // The adopted map keeps unselected old IDs and adds every staged one.
-        let kept = old
-            .keys()
-            .filter(|id| !selected.contains(id) && !new.contains_key(id))
-            .count();
-        indexes
-            .items
-            .store(kept + new.len(), std::sync::atomic::Ordering::Release);
+        let replaced = changed.iter().filter(|id| old.contains_key(id)).count();
+        indexes.items.store(
+            old.len() - replaced + new.len(),
+            std::sync::atomic::Ordering::Release,
+        );
     }
 }
 // Staged mutations don't need copies of the columns they invalidate.
@@ -420,27 +427,38 @@ pub(super) struct Column {
 }
 const COLUMN_SEPARATOR: u8 = 0xFF;
 impl Column {
-    fn new(items: &[&Item], values: impl Fn(&Item, &mut dyn FnMut(&[u8]))) -> Self {
-        // Size exactly first: growing would free unwiped copies of the text.
+    fn new(items: &[&Item], normalize: bool, values: impl Fn(&Item, &mut dyn FnMut(&str))) -> Self {
         let mut len = 0;
         for item in items {
             values(item, &mut |value| len += value.len() + 1);
         }
-        let mut bytes = Zeroizing::new(Vec::with_capacity(len));
+        // Usually exact for ASCII and same-width Unicode lowercasing. If
+        // Unicode expands, SecretBuffer wipes the allocation it replaces.
+        let mut bytes = SecretBuffer::with_capacity(len);
         let mut ends = Vec::with_capacity(items.len());
         for item in items {
             values(item, &mut |value| {
-                bytes.extend_from_slice(value);
-                bytes.push(COLUMN_SEPARATOR);
+                if !normalize {
+                    bytes.extend_from_slice(value.as_bytes());
+                } else if value.is_ascii() {
+                    let start = bytes.len();
+                    bytes.extend_from_slice(value.as_bytes());
+                    bytes[start..].make_ascii_lowercase();
+                } else {
+                    let normalized = Zeroizing::new(value.to_lowercase());
+                    bytes.extend_from_slice(normalized.as_bytes());
+                }
+                bytes.extend_from_slice(&[COLUMN_SEPARATOR]);
             });
             ends.push(bytes.len());
         }
-        debug_assert_eq!(bytes.len(), len);
-        Self { bytes, ends }
+        Self {
+            bytes: bytes.into_inner(),
+            ends,
+        }
     }
     /// Whether each position holds a value containing `finder`'s needle.
-    fn hits(&self, finder: &memchr::memmem::Finder<'_>) -> Vec<bool> {
-        let mut hits = vec![false; self.ends.len()];
+    fn hits(&self, finder: &memchr::memmem::Finder<'_>, mut hit: impl FnMut(usize)) {
         let mut start = 0;
         let mut position = 0;
         while start < self.bytes.len()
@@ -452,11 +470,10 @@ impl Column {
             while self.ends[position] <= at {
                 position += 1;
             }
-            hits[position] = true;
+            hit(position);
             start = self.ends[position];
             position += 1;
         }
-        hits
     }
 }
 impl Vault {
@@ -496,21 +513,17 @@ impl Vault {
                 &block.names
             };
             let column = column.get_or_init(|| {
-                Column::new(&block_items, |item, push| {
+                Column::new(&block_items, metadata, |item, push| {
                     if metadata {
-                        item.search_metadata().public_values(|value| push(value));
+                        item.public_search_values(|value| push(value));
                     } else {
-                        push(item.search_name().as_bytes());
+                        // Keep the small name cache: rebuilding one edited
+                        // block can reuse unchanged items' normalized names.
+                        push(item.search_name());
                     }
                 })
             });
-            matches.extend(
-                block
-                    .ids
-                    .iter()
-                    .zip(column.hits(finder))
-                    .filter_map(|(&id, hit)| hit.then_some(id)),
-            );
+            column.hits(finder, |position| matches.push(block.ids[position]));
         }
         if search.blocks.len() != live {
             // Drop blocks whose items were all deleted or trashed.
@@ -603,3 +616,97 @@ mod dispatch_reference;
 #[cfg(test)]
 #[path = "query_read_reference.rs"]
 pub(super) mod read_reference;
+
+#[cfg(test)]
+mod compact_column_tests {
+    use super::*;
+
+    #[test]
+    fn columns_preserve_unicode_and_field_boundaries_without_duplicate_item_caches() {
+        let mut vault = Vault::from_entries(
+            vec![
+                VaultEntry {
+                    id: 1,
+                    name: "ΟΣ".into(),
+                    username: Some("İSTANBUL".into()),
+                    ..Default::default()
+                },
+                VaultEntry {
+                    id: 2,
+                    name: "cross".into(),
+                    username: Some("boundary".into()),
+                    ..Default::default()
+                },
+                VaultEntry {
+                    id: 3,
+                    name: "Note".into(),
+                    notes: Some("Never-cache-note-value".into()),
+                    ..Default::default()
+                },
+            ],
+            None,
+        );
+        vault.item_mut(1).unwrap().metadata.custom_fields = vec![
+            CustomField {
+                name: "Public".into(),
+                value: "PUBLIC-VALUE".into(),
+                secret: false,
+            },
+            CustomField {
+                name: "Protected".into(),
+                value: "Never-cache-secret".into(),
+                secret: true,
+            },
+        ];
+        for (query, expected) in [
+            ("ος", vec![1]),
+            ("i\u{307}stanbul", vec![1]),
+            ("public-value", vec![1]),
+            ("never-cache-secret", vec![]),
+            ("crossboundary", vec![]),
+            ("never-cache-note-value", vec![3]),
+        ] {
+            let page = vault
+                .management_list(SearchFilter {
+                    query: Some(query.into()),
+                    list: ListOptions {
+                        sort: SortField::Id,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                page.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+                expected,
+                "{query}"
+            );
+        }
+        for item in vault.active_items() {
+            assert!(item.search.0.metadata.get().is_none());
+            assert!(item.search.0.name.get().is_none());
+        }
+        let page = vault
+            .management_list(SearchFilter {
+                name: Some("ος".into()),
+                list: ListOptions {
+                    sort: SortField::Id,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.items[0].id, 1);
+        for item in vault.active_items() {
+            assert!(item.search.0.metadata.get().is_none());
+        }
+        let search = cache_lock(&vault.read_indexes().search);
+        for block in search.blocks.values() {
+            if let Some(column) = block.metadata.get() {
+                for private in ["never-cache-secret", "never-cache-note-value"] {
+                    assert!(memchr::memmem::find(&column.bytes, private.as_bytes()).is_none());
+                }
+            }
+        }
+    }
+}

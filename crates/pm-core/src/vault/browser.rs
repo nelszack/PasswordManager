@@ -323,7 +323,7 @@ impl Vault {
 
 // Normalized sites contain metadata only and are erased with the item/session.
 #[derive(Debug, Default, Clone)]
-pub(super) struct CachedSites(std::sync::Arc<std::sync::OnceLock<Vec<Site>>>);
+pub(super) struct CachedSites(std::sync::OnceLock<std::sync::Arc<Vec<Site>>>);
 impl PartialEq for CachedSites {
     fn eq(&self, _: &Self) -> bool {
         true
@@ -352,9 +352,11 @@ fn same_username(item: &Item, username: &str) -> bool {
 /// The item's saved sites, parsed once and reset whenever the item changes.
 fn cached_sites(item: &Item) -> &[Site] {
     item.sites.0.get_or_init(|| {
-        item.urls()
-            .filter_map(|value| parse_site(value, true))
-            .collect()
+        std::sync::Arc::new(
+            item.urls()
+                .filter_map(|value| parse_site(value, true))
+                .collect(),
+        )
     })
 }
 fn item_matches_site(item: &Item, requested: &Site) -> bool {

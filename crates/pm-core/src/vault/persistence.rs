@@ -256,10 +256,12 @@ fn document_data(document: VaultDocument) -> Result<VaultData, VaultError> {
         let value = Item {
             revision: item.revision,
             history: item.history,
-            authenticator,
-            duo: item.duo.map(|credentials| DuoRecord {
-                credentials,
-                review_key: None,
+            authenticator: authenticator.map(Box::new),
+            duo: item.duo.map(|credentials| {
+                Box::new(DuoRecord {
+                    credentials,
+                    review_key: None,
+                })
             }),
             lifecycle: item.lifecycle,
             attachments: item.attachments,

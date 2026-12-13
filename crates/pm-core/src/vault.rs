@@ -46,9 +46,9 @@ pub use pm_contracts::vault::{
     StorageStatus, TrashPage, TrashSummary,
 };
 pub use pm_contracts::vault::{AutofillItem, BrowserLogin};
-mod query;
 #[cfg(test)]
 mod profile;
+mod query;
 use browser::hostname;
 #[cfg(test)]
 use browser::hosts_match;
@@ -200,7 +200,19 @@ impl From<&str> for Timestamp {
 }
 impl<'de> Deserialize<'de> for Timestamp {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+        struct TimestampVisitor;
+        impl serde::de::Visitor<'_> for TimestampVisitor {
+            type Value = Timestamp;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an item timestamp string")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Timestamp, E> {
+                Timestamp::parse(value).map_err(E::custom)
+            }
+        }
+        // JSON and MessagePack can lend unescaped strings directly. Parsing
+        // and canonicalization still apply to every timestamp.
+        d.deserialize_str(TimestampVisitor)
     }
 }
 impl Zeroize for Timestamp {
@@ -303,8 +315,8 @@ struct Item {
     revision: u64,
     metadata: EntryMetadata,
     history: Vec<PasswordRevision>,
-    authenticator: Option<Authenticator>,
-    duo: Option<DuoRecord>,
+    authenticator: Option<Box<Authenticator>>,
+    duo: Option<Box<DuoRecord>>,
     attachments: Vec<Attachment>,
     lifecycle: Lifecycle,
     strength: CachedStrength,
@@ -518,7 +530,7 @@ impl Vault {
     /// Mutable access to an item's runtime Duo state. Duo records feed none of
     /// the derived strength, site, or search caches, so unlike `item_mut` this
     /// keeps them.
-    fn duo_mut(&mut self, id: usize) -> Option<&mut Option<DuoRecord>> {
+    fn duo_mut(&mut self, id: usize) -> Option<&mut Option<Box<DuoRecord>>> {
         let item = self.data.items.get_mut(&ItemId::from_public(id).ok()?)?;
         Some(&mut item.duo)
     }
@@ -826,8 +838,9 @@ impl Vault {
         vault
     }
     pub fn set_test_totp(&mut self, id: usize, value: &str) {
-        self.item_mut(id).unwrap().authenticator =
-            Some(Authenticator::parse(value).expect("valid fixture authenticator"));
+        self.item_mut(id).unwrap().authenticator = Some(Box::new(
+            Authenticator::parse(value).expect("valid fixture authenticator"),
+        ));
     }
     pub fn set_test_metadata(
         &mut self,
@@ -850,10 +863,10 @@ impl Vault {
         };
     }
     pub fn set_test_duo(&mut self, id: usize, credentials: DuoCredentials) {
-        self.item_mut(id).unwrap().duo = Some(DuoRecord {
+        self.item_mut(id).unwrap().duo = Some(Box::new(DuoRecord {
             credentials,
             review_key: None,
-        });
+        }));
     }
 }
 

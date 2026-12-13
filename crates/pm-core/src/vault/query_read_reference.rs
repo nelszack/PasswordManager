@@ -143,13 +143,13 @@ pub(in crate::vault) fn read_fixture(size: usize, seed: u64) -> Vault {
                 }
             }
             1 => {
-                item.authenticator = Some(
+                item.authenticator = Some(Box::new(
                     Authenticator::parse("otpauth://totp/T?secret=GEZDGNBVGY3TQOJQ")
                         .expect("fixture TOTP"),
-                )
+                ))
             }
             2 => {
-                item.duo = Some(DuoRecord {
+                item.duo = Some(Box::new(DuoRecord {
                     credentials: DuoCredentials {
                         host: "api-12345678.duosecurity.com".into(),
                         akey: "akey".into(),
@@ -157,7 +157,7 @@ pub(in crate::vault) fn read_fixture(size: usize, seed: u64) -> Vault {
                         private_key: "key".into(),
                     },
                     review_key: None,
-                })
+                }))
             }
             _ => {}
         }
