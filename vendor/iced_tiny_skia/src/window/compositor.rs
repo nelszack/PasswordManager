@@ -232,8 +232,18 @@ pub fn screenshot(
     let mut rgba: Vec<u8> =
         vec![0; size.width as usize * size.height as usize * 4];
 
-    let mut clip_mask = tiny_skia::Mask::new(size.width, size.height)
-        .expect("Create clip mask");
+    // `Renderer::draw` treats the mask's contents as unknown, so the previous
+    // screenshot's mask can be reused instead of allocating and zeroing one.
+    let mut clip_mask = renderer
+        .screenshot_mask
+        .take()
+        .filter(|mask| {
+            mask.width() == size.width && mask.height() == size.height
+        })
+        .unwrap_or_else(|| {
+            tiny_skia::Mask::new(size.width, size.height)
+                .expect("Create clip mask")
+        });
 
     renderer.draw(
         &mut tiny_skia::PixmapMut::from_bytes(
@@ -250,6 +260,8 @@ pub fn screenshot(
         ))],
         background_color,
     );
+
+    renderer.screenshot_mask = Some(clip_mask);
 
     // Pixels hold premultiplied BGRA (`0xAARRGGBB`); screenshots are RGBA.
     for pixel in rgba.chunks_exact_mut(4) {

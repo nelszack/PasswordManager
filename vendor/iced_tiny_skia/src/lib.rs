@@ -50,6 +50,9 @@ pub struct Renderer {
     default_text_size: Pixels,
     layers: layer::Stack,
     engine: Engine, // TODO: Shared engine
+    /// The clip mask of the last screenshot, reused by the next one of the
+    /// same size (presented frames use the surface's mask instead).
+    screenshot_mask: Option<tiny_skia::Mask>,
 }
 
 impl Renderer {
@@ -59,6 +62,7 @@ impl Renderer {
             default_text_size,
             layers: layer::Stack::new(),
             engine: Engine::new(),
+            screenshot_mask: None,
         }
     }
 

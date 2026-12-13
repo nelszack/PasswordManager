@@ -367,3 +367,29 @@ fn screenshots_are_rgba() {
     assert_eq!(&pixels[16..20], &[200, 100, 50, 255]);
     assert_eq!(&pixels[28..32], &[10, 20, 30, 255]);
 }
+
+/// Screenshots reuse the previous screenshot's clip mask; each must still
+/// match the screenshot of a fresh renderer.
+#[test]
+fn screenshots_reusing_a_clip_mask_match_fresh_ones() {
+    use crate::core::renderer::Headless as _;
+
+    let size = Size::new(120, 100);
+    let viewport = Viewport::with_physical_size(size, 1.0);
+    let background = Color::from_rgb8(10, 20, 30);
+    let mut reused = Renderer::new(Font::default(), Pixels(16.0));
+
+    for (origin, offset) in
+        [(10.0, 12.0), (35.5, 3.25), (20.25, 0.0), (5.0, 9.5)]
+    {
+        scene(&mut reused, &viewport, origin, offset);
+        let pixels = reused.screenshot(size, 1.0, background);
+
+        let mut fresh = Renderer::new(Font::default(), Pixels(16.0));
+        scene(&mut fresh, &viewport, origin, offset);
+        assert!(
+            pixels == fresh.screenshot(size, 1.0, background),
+            "screenshot at origin {origin}, offset {offset} differs"
+        );
+    }
+}

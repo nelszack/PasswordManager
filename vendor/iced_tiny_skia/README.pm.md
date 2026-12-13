@@ -33,11 +33,16 @@ remove repeated work from each frame.
 - Glyph rasterization keeps one `cosmic_text::SwashCache` for the renderer
   instead of one per paragraph, so the scaler's hinting instances (built by
   running each font's hinting programs) are reused when new glyphs appear.
+- Glyphs without an image (spaces) are cached as empty entries. Upstream
+  caches only glyphs with pixels, so every space was scaled and hinted again
+  on every frame.
 - Quads with a fully transparent solid background (bordered controls without
   a fill) skip the fill: source-over with zero alpha leaves every pixel as it
   was, but upstream still runs an anti-aliased fill over the whole quad.
 - `screenshot` renders straight into the returned buffer and swaps BGRA to
   RGBA in place, instead of converting into a second full-size buffer.
+  It also keeps its window-sized clip mask for the next screenshot of the
+  same size instead of allocating and zeroing a new one.
 
 `src/tests.rs` compares incremental scrolling with full redraws at multiple clip
 positions and display scales, including controls crossing clip boundaries. It
