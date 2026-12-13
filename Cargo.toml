@@ -105,9 +105,11 @@ inherits = "release"
 lto = "fat"
 
 # Code that runs once per window, command, connection or file is optimized for
-# size; everything else (the workspace crates, crypto, serialization, search,
-# strength scoring, async runtime, text shaping and rasterization) keeps the
-# default opt-level 3. Each entry also applies to every version of that crate
+# size; everything else (the workspace crates, vault and transport encryption,
+# key derivation, serialization, search, strength scoring, async runtime, text
+# shaping and rasterization) keeps the default opt-level 3. The SSH-key, TOTP
+# and SHA-1 crates are size-optimized: they run once per key load, code or
+# password revision (audit verifiers are cached), not per byte of vault data. Each entry also applies to every version of that crate
 # in the lockfile. docs/development.md#release-builds lists the measurements.
 [profile.release.package]
 # Linux accessibility and session bus (AT-SPI over D-Bus).
@@ -232,7 +234,8 @@ ipnet = { opt-level = "s" }
 serde_urlencoded = { opt-level = "s" }
 tracing = { opt-level = "s" }
 tracing-core = { opt-level = "s" }
-# Configuration, SSH keys, OTP setup and other one-shot work.
+# Configuration, SSH keys, OTP codes, SHA-1 audit verifiers and other
+# once-per-item or one-shot work.
 ssh-key = { opt-level = "s" }
 ssh-cipher = { opt-level = "s" }
 ssh-encoding = { opt-level = "s" }

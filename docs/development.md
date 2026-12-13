@@ -721,9 +721,12 @@ build the same binary locally that a release ships, use
 Dependencies whose code runs once per window, command, connection or file are
 built with `opt-level = "s"`: the D-Bus/AT-SPI accessibility stack, windowing,
 clipboard and file dialogs, Clap, HTTP/TLS framing (bulk encryption stays in
-aws-lc at the default level), and configuration, SSH-key and OTP setup parsing.
-The workspace crates, crypto, serialization, search, strength scoring, Tokio,
-text shaping and rasterization keep opt-level 3. Add a crate to the
+aws-lc at the default level), configuration parsing, and the SSH-key, TOTP and
+SHA-1 crates. Those last three run once per key load, one-time code or password
+revision (audit verifiers are cached per revision), not per byte of vault data.
+The workspace crates, vault and transport encryption, key derivation,
+serialization, search, strength scoring, Tokio, text shaping and rasterization
+keep opt-level 3. Add a crate to the
 `opt-level = "s"` list only when it is not on a measured hot path; `npm run
 bench -- --suite core` and `--suite desktop` show whether a change slows
 anything down. The `dist` profile inherits these per-package settings.
