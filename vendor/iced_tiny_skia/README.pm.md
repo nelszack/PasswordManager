@@ -33,13 +33,17 @@ remove repeated work from each frame.
 - Glyph rasterization keeps one `cosmic_text::SwashCache` for the renderer
   instead of one per paragraph, so the scaler's hinting instances (built by
   running each font's hinting programs) are reused when new glyphs appear.
+- Quads with a fully transparent solid background (bordered controls without
+  a fill) skip the fill: source-over with zero alpha leaves every pixel as it
+  was, but upstream still runs an anti-aliased fill over the whole quad.
 - `screenshot` converts BGRA to RGBA into a buffer sized up front.
 
 `src/tests.rs` compares incremental scrolling with full redraws at multiple clip
 positions and display scales, including controls crossing clip boundaries. It
 fails against the unmodified renderer. It also checks the lazily rendered clip
 masks against eagerly cleared ones, and blitted glyphs against `draw_pixmap` for
-thousands of random glyphs, backgrounds, positions and clip masks. Run it from
+thousands of random glyphs, backgrounds, positions and clip masks, and that
+transparent fills of random rounded rectangles change no pixel. Run it from
 the project root:
 
 ```sh

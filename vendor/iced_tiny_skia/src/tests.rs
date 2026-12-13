@@ -268,6 +268,81 @@ fn glyph_blits_match_draw_pixmap() {
 }
 
 /// Screenshots are RGBA, unpremultiplied only by the renderer's own blending.
+/// `Engine::draw_quad` skips the fill of a fully transparent background; that
+/// fill must leave every pixel as it was, whatever the shape, position, scale
+/// and clip mask.
+#[test]
+fn transparent_quad_fills_leave_pixels_unchanged() {
+    let mut random = Lcg(0x7a11);
+    let (width, height) = (53, 41);
+
+    let mut covered = 0;
+
+    for case in 0..2000 {
+        let mut background = tiny_skia::Pixmap::new(width, height).unwrap();
+        for pixel in background.data_mut().chunks_exact_mut(4) {
+            pixel.copy_from_slice(&random.premultiplied());
+        }
+
+        let mask = (case % 2 == 1).then(|| {
+            let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+            for value in mask.data_mut() {
+                *value = random.byte();
+            }
+            mask
+        });
+
+        let mut fraction = || (random.next() % 1024) as f32 / 64.0;
+        let bounds = Rectangle {
+            x: fraction() * 3.0 - 8.0,
+            y: fraction() * 2.0 - 8.0,
+            width: 0.5 + fraction() * 3.0,
+            height: 0.5 + fraction() * 2.0,
+        };
+        let radii =
+            [fraction(), fraction(), fraction(), fraction()].map(|radius| {
+                (radius / 2.0)
+                    .min(bounds.width / 2.0)
+                    .min(bounds.height / 2.0)
+            });
+        let scale = [1.0, 1.25, 1.5, 2.0][case % 4];
+        let color = Color {
+            a: 0.0,
+            ..Color::from_rgb8(random.byte(), random.byte(), random.byte())
+        };
+
+        let fill = |color: Color| {
+            let mut filled = background.clone();
+            filled.fill_path(
+                &engine::rounded_rectangle(bounds, radii),
+                &tiny_skia::Paint {
+                    shader: tiny_skia::Shader::SolidColor(engine::into_color(
+                        color,
+                    )),
+                    anti_alias: true,
+                    ..tiny_skia::Paint::default()
+                },
+                tiny_skia::FillRule::EvenOdd,
+                tiny_skia::Transform::from_scale(scale, scale),
+                mask.as_ref(),
+            );
+            filled
+        };
+        let filled = fill(color);
+        // The same shape, opaque, must touch the pixmap for the case to count.
+        if fill(Color { a: 1.0, ..color }).data() != background.data() {
+            covered += 1;
+        }
+
+        assert!(
+            filled.data() == background.data(),
+            "case {case}: transparent fill of {bounds:?} (radii {radii:?}, scale {scale}) changed pixels"
+        );
+    }
+
+    assert!(covered > 1500, "only {covered} shapes touched the pixmap");
+}
+
 #[test]
 fn screenshots_are_rgba() {
     use crate::core::renderer::Headless as _;
