@@ -582,6 +582,13 @@ python3 scripts/build_android.py
 python3 scripts/build_android.py --abi arm64-v8a
 ```
 
+Release APKs are shrunk by R8 with resource shrinking (`isMinifyEnabled` and
+`isShrinkResources`); debug APKs are not. Native code finds the JNI bridge and
+the rustls-platform-verifier companion classes by name, so
+`android/app/proguard-rules.pro` keeps them. Keep any class that Rust looks up
+over JNI there too. An x86_64-only release APK went from 25,961,768 to
+16,771,938 bytes (classes.dex 9.5 MB to 1.6 MB).
+
 The helper runs Android JVM tests and lint. Shared Rust changes still need the
 normal root validation and `pm-mobile` checks; Kotlin/resource changes need the
 Android build and the relevant isolated instrumentation tests. A host build of
@@ -692,6 +699,43 @@ cannot be packaged by the current workflow. Draft releases include generated not
 GitHub build-provenance attestations. Prerelease tags such as
 `v0.2.0-beta.1` are marked as prereleases, but still remain drafts until you
 publish them.
+
+### Release builds
+
+The release profile in `Cargo.toml` uses whole-program (fat) LTO with one codegen
+unit, keeps `panic = "unwind"` (drop-time secret wiping depends on it) and integer
+overflow checks, and strips symbols. Dependencies whose code runs once per
+window, command, connection or file are built with `opt-level = "s"`: the
+D-Bus/AT-SPI accessibility stack, windowing, clipboard and file dialogs, Clap,
+HTTP/TLS framing (bulk encryption stays in aws-lc at the default level), and
+configuration, SSH-key and OTP setup parsing. The workspace crates, crypto,
+serialization, search, strength scoring, Tokio, text shaping and rasterization
+keep opt-level 3. Add a crate to that list only when it is not on a measured
+hot path; `npm run bench -- --suite core` and `--suite desktop` show whether a
+change slows anything down. The release workflow builds with this same profile.
+
+The Linux release job also links with `-z pack-relative-relocs` (DT_RELR). It
+needs glibc 2.36, older than the 2.38 the binary already needs when built on the
+runner (aws-lc's `__isoc23_strtol`), and the job fails if that stops being true.
+Local builds leave it out, so a binary built on an older distribution still runs
+there. Android libraries use the equivalent packed relocations
+(`scripts/build_android.py`), which the loader reads from API 28, the app's
+`minSdk`.
+
+Measured on Linux x86-64 (WSL Ubuntu, Rust 1.100, one release build each):
+
+| Artifact | Before (thin LTO) | After | Change |
+|---|---|---|---|
+| `pm`, default features | 32,283,248 B | 28,460,576 B | -11.8% |
+| `pm`, default features, with DT_RELR (release job) | | 27,502,216 B | -14.8% |
+| `pm --no-default-features` | 21,225,288 B | 19,548,192 B | -7.9% |
+| `pm --no-default-features`, with DT_RELR | | 18,970,760 B | -10.6% |
+| `libpm_mobile.so`, x86_64 release | 13,843,224 B | 13,697,376 B | -1.1% |
+| `libpm_mobile.so`, packed relocations only | | 13,192,064 B | -4.7% |
+
+Fat LTO alone gave 29,827,488 B (default) and 20,213,056 B (CLI). Building every
+crate at `opt-level = "z"` would reach about 20.2 MB and 13.6 MB, but it also
+slows key derivation, serialization and rendering, so the profile does not.
 
 ## Development
 
