@@ -85,16 +85,171 @@ opt-level = 2
 [profile.dev.package.fontdb]
 opt-level = 2
 
-# Runtime speed for shipped binaries (serialization, search, strength scoring)
-# at the cost of slower release builds. Keep the default `panic = "unwind"`:
-# aborting would skip the drop-time wiping of secrets during a panic.
-# Shipped binaries drop symbol tables (panic messages keep file/line locations)
-# and keep integer overflow checks, turning a silent wraparound into a panic.
+# Shipped binaries: whole-program (fat) LTO and one codegen unit. Keep the
+# default `panic = "unwind"`: aborting would skip the drop-time wiping of
+# secrets during a panic. Shipped binaries drop symbol tables (panic messages
+# keep file/line locations) and keep integer overflow checks, turning a silent
+# wraparound into a panic.
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 overflow-checks = true
+
+# Code that runs once per window, command, connection or file is optimized for
+# size; everything else (the workspace crates, crypto, serialization, search,
+# strength scoring, async runtime, text shaping and rasterization) keeps the
+# default opt-level 3. Each entry also applies to every version of that crate
+# in the lockfile. docs/development.md#release-builds lists the measurements.
+[profile.release.package]
+# Linux accessibility and session bus (AT-SPI over D-Bus).
+zbus = { opt-level = "s" }
+zbus_utils = { opt-level = "s" }
+zbus_xml = { opt-level = "s" }
+zbus-lockstep = { opt-level = "s" }
+zruntime = { opt-level = "s" }
+zcheapstr = { opt-level = "s" }
+endi = { opt-level = "s" }
+enumflags2 = { opt-level = "s" }
+ordered-stream = { opt-level = "s" }
+atspi = { opt-level = "s" }
+atspi-common = { opt-level = "s" }
+atspi-proxies = { opt-level = "s" }
+accesskit = { opt-level = "s" }
+accesskit_consumer = { opt-level = "s" }
+accesskit_atspi_common = { opt-level = "s" }
+accesskit_unix = { opt-level = "s" }
+accesskit_winit = { opt-level = "s" }
+accesskit_windows = { opt-level = "s" }
+accesskit_macos = { opt-level = "s" }
+# Windowing, input, clipboard and file dialogs.
+iced_winit = { opt-level = "s" }
+iced_program = { opt-level = "s" }
+iced_debug = { opt-level = "s" }
+winit = { opt-level = "s" }
+wayland-backend = { opt-level = "s" }
+wayland-client = { opt-level = "s" }
+wayland-cursor = { opt-level = "s" }
+wayland-protocols = { opt-level = "s" }
+wayland-protocols-experimental = { opt-level = "s" }
+wayland-protocols-misc = { opt-level = "s" }
+wayland-protocols-plasma = { opt-level = "s" }
+wayland-protocols-wlr = { opt-level = "s" }
+wayland-csd-frame = { opt-level = "s" }
+wayland-sys = { opt-level = "s" }
+smithay-client-toolkit = { opt-level = "s" }
+smithay-clipboard = { opt-level = "s" }
+sctk-adwaita = { opt-level = "s" }
+calloop = { opt-level = "s" }
+calloop-wayland-source = { opt-level = "s" }
+x11rb = { opt-level = "s" }
+x11rb-protocol = { opt-level = "s" }
+x11-dl = { opt-level = "s" }
+xkbcommon-dl = { opt-level = "s" }
+xkeysym = { opt-level = "s" }
+xcursor = { opt-level = "s" }
+tiny-xlib = { opt-level = "s" }
+crossfont = { opt-level = "s" }
+freetype-rs = { opt-level = "s" }
+yeslogic-fontconfig-sys = { opt-level = "s" }
+fontconfig-parser = { opt-level = "s" }
+roxmltree = { opt-level = "s" }
+quick-xml = { opt-level = "s" }
+clipboard_wayland = { opt-level = "s" }
+clipboard_x11 = { opt-level = "s" }
+clipboard-win = { opt-level = "s" }
+clipboard_macos = { opt-level = "s" }
+window_clipboard = { opt-level = "s" }
+arboard = { opt-level = "s" }
+rfd = { opt-level = "s" }
+pollster = { opt-level = "s" }
+gethostname = { opt-level = "s" }
+sys-locale = { opt-level = "s" }
+cursor-icon = { opt-level = "s" }
+dpi = { opt-level = "s" }
+raw-window-handle = { opt-level = "s" }
+smol_str = { opt-level = "s" }
+downcast-rs = { opt-level = "s" }
+dlib = { opt-level = "s" }
+libloading = { opt-level = "s" }
+memmap2 = { opt-level = "s" }
+polling = { opt-level = "s" }
+objc2 = { opt-level = "s" }
+objc2-app-kit = { opt-level = "s" }
+objc2-foundation = { opt-level = "s" }
+objc2-core-foundation = { opt-level = "s" }
+objc2-core-graphics = { opt-level = "s" }
+objc2-quartz-core = { opt-level = "s" }
+dispatch2 = { opt-level = "s" }
+core-foundation = { opt-level = "s" }
+core-graphics = { opt-level = "s" }
+core-text = { opt-level = "s" }
+dwrote = { opt-level = "s" }
+# Command-line parsing and completions.
+clap = { opt-level = "s" }
+clap_builder = { opt-level = "s" }
+clap_lex = { opt-level = "s" }
+clap_complete = { opt-level = "s" }
+anstream = { opt-level = "s" }
+anstyle = { opt-level = "s" }
+anstyle-parse = { opt-level = "s" }
+anstyle-query = { opt-level = "s" }
+anstyle-wincon = { opt-level = "s" }
+strsim = { opt-level = "s" }
+# HTTP and TLS framing (bulk encryption stays in aws-lc, built at the default level).
+reqwest = { opt-level = "s" }
+hyper = { opt-level = "s" }
+hyper-util = { opt-level = "s" }
+hyper-rustls = { opt-level = "s" }
+http = { opt-level = "s" }
+http-body = { opt-level = "s" }
+http-body-util = { opt-level = "s" }
+httparse = { opt-level = "s" }
+tower = { opt-level = "s" }
+tower-http = { opt-level = "s" }
+tower-service = { opt-level = "s" }
+tower-layer = { opt-level = "s" }
+tokio-rustls = { opt-level = "s" }
+rustls = { opt-level = "s" }
+rustls-webpki = { opt-level = "s" }
+rustls-pki-types = { opt-level = "s" }
+rustls-native-certs = { opt-level = "s" }
+rustls-platform-verifier = { opt-level = "s" }
+webpki-root-certs = { opt-level = "s" }
+openssl-probe = { opt-level = "s" }
+security-framework = { opt-level = "s" }
+schannel = { opt-level = "s" }
+want = { opt-level = "s" }
+try-lock = { opt-level = "s" }
+sync_wrapper = { opt-level = "s" }
+ipnet = { opt-level = "s" }
+serde_urlencoded = { opt-level = "s" }
+tracing = { opt-level = "s" }
+tracing-core = { opt-level = "s" }
+# Configuration, SSH keys, OTP setup and other one-shot work.
+ssh-key = { opt-level = "s" }
+ssh-cipher = { opt-level = "s" }
+ssh-encoding = { opt-level = "s" }
+pem-rfc7468 = { opt-level = "s" }
+base64ct = { opt-level = "s" }
+const-oid = { opt-level = "s" }
+totp-rs = { opt-level = "s" }
+base32 = { opt-level = "s" }
+sha1 = { opt-level = "s" }
+toml = { opt-level = "s" }
+toml_parser = { opt-level = "s" }
+toml_writer = { opt-level = "s" }
+toml_datetime = { opt-level = "s" }
+serde_spanned = { opt-level = "s" }
+winnow = { opt-level = "s" }
+directories = { opt-level = "s" }
+dirs-sys = { opt-level = "s" }
+html-escape = { opt-level = "s" }
+rpassword = { opt-level = "s" }
+rtoolbox = { opt-level = "s" }
+tempfile = { opt-level = "s" }
+uuid = { opt-level = "s" }
+ouroboros = { opt-level = "s" }
 
 [patch.crates-io]
 zbus-lockstep = { path = "vendor/zbus-lockstep" }
