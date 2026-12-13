@@ -102,7 +102,9 @@ pub fn run(conf: Config, client: AuthenticatedClient, open: Option<usize>) -> Re
 fn prepare_fonts() {
     let _ = std::thread::Builder::new()
         .name("pm-font-scan".into())
-        .spawn(|| drop(iced::advanced::graphics::text::font_system()));
+        .spawn(|| {
+            let _ = iced::advanced::graphics::text::font_system();
+        });
 }
 
 fn window_size_path() -> Option<std::path::PathBuf> {
