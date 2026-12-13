@@ -25,7 +25,9 @@ internal class Overlapped<T>(
         }
 
     fun cancel() {
-        onCancel()
+        // Settle the task as cancelled before signalling the work: the signal can let the work
+        // finish at once, and if it finished first the join would still yield its result.
         task.cancel(true)
+        onCancel()
     }
 }
