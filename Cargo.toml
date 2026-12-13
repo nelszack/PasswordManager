@@ -98,7 +98,7 @@ overflow-checks = true
 
 # Release archives and APKs: the release profile (including the per-package
 # opt-levels below) with whole-program (fat) LTO, which makes `pm` about 8%
-# smaller but its clean build about a third slower. Everyday `--release`
+# smaller but its clean build about 20-50% slower. Everyday `--release`
 # builds, benchmarks and fuzzing keep thin LTO. docs/development.md#release-builds.
 [profile.dist]
 inherits = "release"

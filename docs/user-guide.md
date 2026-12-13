@@ -338,6 +338,12 @@ Add that directory to your `PATH`, or use the full executable path in the
 commands below. Release archives include a prebuilt binary and the extension;
 keep the binary at a stable path before registering the browser native host.
 
+Published releases are built with `cargo build --profile dist --locked`, which
+adds whole-program optimization: the binary is about 8% smaller, but a clean
+build takes noticeably longer. It behaves the same. That build lands in
+`target/dist/pm` instead, so use that path in the commands below if you
+choose it.
+
 Building does not change shell setup or browser native-host registrations.
 Enable dynamic completions as described in [Shell Completions](#shell-completions),
 and register the native host once with
