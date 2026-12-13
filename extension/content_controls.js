@@ -161,7 +161,10 @@ module.exports.create = function create({ bridge, credentials, autofill }) {
     function createSecurePickerButton(input, kind, icon, title, onSelection, selectionScope = () => undefined) {
         const existing = securePickerControls.get(input);
         if (existing?.kind === kind) {
-            schedulePosition();
+            // Discovery may revisit many unchanged fields after a mutation.
+            // Keep the mutation's targeted overlay invalidation instead of
+            // turning every revisit into a full-page hit-test pass.
+            reposition(false);
             return;
         }
         existing?.remove();

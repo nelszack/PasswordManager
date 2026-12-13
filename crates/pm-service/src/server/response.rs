@@ -19,6 +19,9 @@ pub(super) async fn deliver_responses(
         encrypt_record(response_key, &frame)
             .ok_or_else(|| std::io::Error::other("could not encrypt server response"))?,
     );
+    // The socket needs only ciphertext while it waits for a slow reader.
+    drop(frame);
+    drop(response);
     tokio::time::timeout(Duration::from_secs(2), async {
         stream.write_all(&encrypted).await?;
         stream.flush().await

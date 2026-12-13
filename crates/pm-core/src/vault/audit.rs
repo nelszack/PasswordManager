@@ -169,7 +169,9 @@ struct AuditFact {
     revision: u64,
     digest: [u8; 20],
     identity_digest: [u8; 20],
-    identity: (String, String),
+    /// Wiped by its own drop once no snapshot shares it.
+    #[zeroize(skip)]
+    labels: std::sync::Arc<AuditLabels>,
     #[zeroize(skip)]
     changed: Option<jiff::Timestamp>,
 }
@@ -200,11 +202,18 @@ impl AuditFact {
         hash.update((identity.0.len() as u64).to_le_bytes());
         hash.update(identity.0.as_bytes());
         hash.update(identity.1.as_bytes());
+        let digest: [u8; 20] = Sha1::digest(item.entry.password.as_bytes()).into();
         Self {
             revision: item.revision,
-            digest: Sha1::digest(item.entry.password.as_bytes()).into(),
+            digest,
             identity_digest: hash.finalize().into(),
-            identity,
+            labels: std::sync::Arc::new(AuditLabels {
+                name: item.entry.name.clone(),
+                username: item.entry.username.clone(),
+                password_hash: hex::encode_upper(digest),
+                password_changed: item.password_changed().to_owned(),
+                identity,
+            }),
             changed: crate::clock::parse(item.password_changed()),
         }
     }
@@ -391,11 +400,25 @@ impl Vault {
                     stale
                 })
             });
+            // Facts match this revision, so their labels normally match the
+            // item; any difference is copied fresh, exactly as before.
+            let labels = if fact.labels.name == entry.name
+                && fact.labels.username == entry.username
+                && fact.labels.password_changed == item.password_changed()
+            {
+                fact.labels.clone()
+            } else {
+                std::sync::Arc::new(AuditLabels {
+                    name: entry.name.clone(),
+                    username: entry.username.clone(),
+                    password_hash: fact.labels.password_hash.clone(),
+                    password_changed: item.password_changed().to_owned(),
+                    identity: fact.labels.identity.clone(),
+                })
+            };
             snapshot.entries.push(AuditEntrySnapshot {
                 id: entry.id,
-                name: entry.name.clone(),
-                username: entry.username.clone(),
-                password_hash: hex::encode_upper(fact.digest),
+                labels,
                 weak: match item.strength.0.get() {
                     Some(score) => *score <= zxcvbn::Score::Two,
                     None => {
@@ -404,12 +427,10 @@ impl Vault {
                     }
                 },
                 stale,
-                password_changed: item.password_changed().to_owned(),
                 // Authenticator codes belong to website accounts.
                 missing_totp: options.require_totp
                     && item.metadata.kind == ItemKind::Login
                     && item.authenticator.is_none(),
-                identity: fact.identity.clone(),
             });
         }
         // Every audited item has a current fact and there are no others, so
@@ -519,6 +540,11 @@ fn score_passwords(
 ) -> Result<(), &'static str> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     const CHANGED: &str = "Vault changed during audit; run it again";
+    // Warm audits and already-scored weak lists need no thread discovery or
+    // sorting. Keep cancellation checks even when there is no scoring work.
+    if cold.is_empty() {
+        return if cancelled() { Err(CHANGED) } else { Ok(()) };
+    }
     let mut order: Vec<usize> = (0..cold.len()).collect();
     order.sort_unstable_by(|&a, &b| cold[a].0.expose().cmp(cold[b].0.expose()));
     let groups: Vec<&[usize]> = order
@@ -758,14 +784,16 @@ mod tests {
     fn reused_and_duplicate_groups_are_ordered_by_id() {
         let entry = |id: usize, password: &str, identity: &str| AuditEntrySnapshot {
             id,
-            name: format!("Item {id}"),
-            username: None,
-            password_hash: password.into(),
+            labels: Arc::new(AuditLabels {
+                name: format!("Item {id}"),
+                username: None,
+                password_hash: password.into(),
+                password_changed: String::new(),
+                identity: (identity.into(), String::new()),
+            }),
             weak: false,
             stale: false,
-            password_changed: String::new(),
             missing_totp: false,
-            identity: (identity.into(), String::new()),
         };
         let snapshot = AuditSnapshot {
             cached: None,

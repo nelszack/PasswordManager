@@ -5,6 +5,11 @@ mod connection;
 mod discovery;
 mod editor;
 mod file_picker;
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+))]
+mod font_prefetch;
 mod generator;
 #[rustfmt::skip]
 mod icon_chars;
@@ -58,6 +63,7 @@ pub fn run(conf: Config, client: AuthenticatedClient, open: Option<usize>) -> Re
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return Err("No desktop display is available. Run pm --help for CLI commands.".into());
     }
+    prepare_fonts();
     iced::application(
         move || App::boot(conf.clone(), client.clone(), open),
         App::update_and_publish,
@@ -91,6 +97,25 @@ pub fn run(conf: Config, client: AuthenticatedClient, open: Option<usize>) -> Re
     .subscription(App::subscription)
     .run()
     .map_err(|error| format!("could not open the desktop interface: {error}"))
+}
+
+/// Scan the system fonts on a worker thread while the window, renderer and
+/// service connection start. The first text layout waits for this scan (the
+/// font system is a process-wide `OnceLock`), so overlapping it with the rest
+/// of startup brings the first frame forward. When the font files are not yet
+/// in the page cache, the scan is bound by disk reads; on Linux they are also
+/// read ahead in parallel (see [`font_prefetch`]).
+fn prepare_fonts() {
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    font_prefetch::start();
+    let _ = std::thread::Builder::new()
+        .name("pm-font-scan".into())
+        .spawn(|| {
+            let _ = iced::advanced::graphics::text::font_system();
+        });
 }
 
 fn window_size_path() -> Option<std::path::PathBuf> {

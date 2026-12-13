@@ -22,20 +22,27 @@ pub(super) fn identity(entry: &VaultEntry) -> Identity {
 }
 
 pub(super) fn identity_of(name: &str, username: Option<&str>, url: Option<&str>) -> Identity {
-    let present = |value: Option<&str>| {
-        value
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    };
-    (name.to_owned(), present(username), present(url))
+    (
+        name.to_owned(),
+        present(username).map(str::to_owned),
+        present(url).map(str::to_owned),
+    )
+}
+
+fn present(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 impl Vault {
     /// Another active item with this identity, ignoring item `except`.
     pub(super) fn duplicate_of(&self, wanted: &Identity, except: Option<usize>) -> Option<usize> {
         self.active_entries()
-            .find(|other| Some(other.id) != except && identity(other) == *wanted)
+            .find(|other| {
+                Some(other.id) != except
+                    && other.name == wanted.0
+                    && present(other.username.as_deref()) == wanted.1.as_deref()
+                    && present(other.url.as_deref()) == wanted.2.as_deref()
+            })
             .map(|other| other.id)
     }
 }
@@ -510,5 +517,54 @@ mod tests {
                 .update_typed_entry_with_limit(shrink, &mut key, 10)
                 .unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod borrowed_identity_tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_duplicates_match_owned_identities_for_blanks_whitespace_and_exclusions() {
+        for username in [None, Some(""), Some(" "), Some(" user "), Some("User")] {
+            for url in [
+                None,
+                Some(""),
+                Some("\t"),
+                Some(" https://example.invalid "),
+            ] {
+                let mut vault = Vault::from_entries(
+                    vec![VaultEntry {
+                        id: 1,
+                        name: " Exact name ".into(),
+                        username: username.map(str::to_owned),
+                        url: url.map(str::to_owned),
+                        ..Default::default()
+                    }],
+                    None,
+                );
+                for wanted_name in [" Exact name ", "Exact name", "exact name"] {
+                    for wanted_username in [None, Some(""), Some("user"), Some("User")] {
+                        let wanted = identity_of(
+                            wanted_name,
+                            wanted_username,
+                            Some("https://example.invalid"),
+                        );
+                        for except in [None, Some(1), Some(2)] {
+                            let expected = vault
+                                .active_entries()
+                                .find(|entry| Some(entry.id) != except && identity(entry) == wanted)
+                                .map(|entry| entry.id);
+                            assert_eq!(vault.duplicate_of(&wanted, except), expected);
+                        }
+                    }
+                }
+                let wanted = identity(&vault.item(1).unwrap().entry);
+                vault.item_mut(1).unwrap().lifecycle = Lifecycle::Trashed {
+                    deleted_at: Timestamp::now(),
+                };
+                assert_eq!(vault.duplicate_of(&wanted, None), None);
+            }
+        }
     }
 }

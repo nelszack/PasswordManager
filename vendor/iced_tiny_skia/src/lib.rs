@@ -50,6 +50,9 @@ pub struct Renderer {
     default_text_size: Pixels,
     layers: layer::Stack,
     engine: Engine, // TODO: Shared engine
+    /// The clip mask of the last screenshot, reused by the next one of the
+    /// same size (presented frames use the surface's mask instead).
+    screenshot_mask: Option<tiny_skia::Mask>,
 }
 
 impl Renderer {
@@ -59,6 +62,7 @@ impl Renderer {
             default_text_size,
             layers: layer::Stack::new(),
             engine: Engine::new(),
+            screenshot_mask: None,
         }
     }
 
@@ -78,6 +82,8 @@ impl Renderer {
         let scale_factor = viewport.scale_factor();
 
         self.layers.flush();
+
+        let mut clip_mask = engine::ClipMask::new(clip_mask);
 
         for &damage_bounds in damage {
             let damage_bounds = damage_bounds * scale_factor;
@@ -126,7 +132,7 @@ impl Renderer {
                     continue;
                 };
 
-                engine::adjust_clip_mask(clip_mask, layer_bounds);
+                clip_mask.set(layer_bounds);
 
                 if !layer.quads.is_empty() {
                     let render_span = debug::render(debug::Primitive::Quad);
@@ -136,7 +142,7 @@ impl Renderer {
                             background,
                             Transformation::scale(scale_factor),
                             pixels,
-                            clip_mask,
+                            &mut clip_mask,
                             layer_bounds,
                         );
                     }
@@ -154,7 +160,7 @@ impl Renderer {
                             continue;
                         };
 
-                        engine::adjust_clip_mask(clip_mask, group_bounds);
+                        clip_mask.set(group_bounds);
 
                         for primitive in group.as_slice() {
                             self.engine.draw_primitive(
@@ -162,12 +168,12 @@ impl Renderer {
                                 Transformation::scale(scale_factor)
                                     * group.transformation(),
                                 pixels,
-                                clip_mask,
+                                &mut clip_mask,
                                 group_bounds,
                             );
                         }
 
-                        engine::adjust_clip_mask(clip_mask, layer_bounds);
+                        clip_mask.set(layer_bounds);
                     }
 
                     render_span.finish();
@@ -181,7 +187,7 @@ impl Renderer {
                             image,
                             Transformation::scale(scale_factor),
                             pixels,
-                            clip_mask,
+                            &mut clip_mask,
                             layer_bounds,
                         );
                     }
@@ -199,7 +205,7 @@ impl Renderer {
                                 Transformation::scale(scale_factor)
                                     * group.transformation(),
                                 pixels,
-                                clip_mask,
+                                &mut clip_mask,
                                 layer_bounds,
                             );
                         }

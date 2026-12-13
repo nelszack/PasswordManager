@@ -512,11 +512,13 @@ module.exports.create = function create({
 module.exports = (function () {
     "use strict";
 
-    const { loginHints, isCardCode, loginRole } = require("content_fields.js");
+    const { loginHints, isCardCode, loginRole, withDescriptorCache } = require("content_fields.js");
     const USERNAME_INPUT_TYPES = new Set(["text", "email", "tel"]);
 
     function inputDescriptors(input) {
-        return [
+        let descriptors = scanDescriptors?.get(input);
+        if (descriptors) return descriptors;
+        descriptors = [
             input.name,
             input.id,
             input.className,
@@ -529,25 +531,36 @@ module.exports = (function () {
         ]
             .filter(Boolean)
             .map(String);
+        scanDescriptors?.set(input, descriptors);
+        return descriptors;
     }
 
     function autocompleteTokens(input) {
-        return (input.autocomplete || "").toLowerCase().split(/\s+/).filter(Boolean);
+        let tokens = scanTokens?.get(input);
+        if (!tokens) {
+            tokens = (input.autocomplete || "").toLowerCase().split(/\s+/).filter(Boolean);
+            scanTokens?.set(input, tokens);
+        }
+        return tokens;
     }
 
     let scanVisibility = null;
     let scanLabelTargets = null;
     let scanFieldLabels = null;
+    let scanDescriptors = null;
+    let scanTokens = null;
     // Cache only within one synchronous read phase; page changes never reuse it.
     function withVisibilityCache(action) {
-        const previous = [scanVisibility, scanLabelTargets, scanFieldLabels];
+        const previous = [scanVisibility, scanLabelTargets, scanFieldLabels, scanDescriptors, scanTokens];
         scanVisibility = new WeakMap();
         scanLabelTargets = new WeakMap();
         scanFieldLabels = new WeakMap();
+        scanDescriptors = new WeakMap();
+        scanTokens = new WeakMap();
         try {
-            return action();
+            return withDescriptorCache(action);
         } finally {
-            [scanVisibility, scanLabelTargets, scanFieldLabels] = previous;
+            [scanVisibility, scanLabelTargets, scanFieldLabels, scanDescriptors, scanTokens] = previous;
         }
     }
     // HTMLInputElement.labels walks the whole tree scope for each field whose
@@ -840,59 +853,74 @@ const { autofill: rules } = require("shared_rules.js");
 // same Rust tables as Android autofill (pm-contracts autofill.rs).
 var PasswordManagerContentFields = (() => {
     function normalize(value) {
-        return String(value || "")
-            .toLowerCase()
-            .replace(/[^a-z0-9]/g, "");
+        return String(value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
     }
 
+    let descriptions = null;
+    // A discovery/event read phase shares immutable descriptor arrays. Never
+    // retain classifications across a page mutation or an autofill write.
+    function withDescriptorCache(action) {
+        const previous = descriptions;
+        descriptions = new WeakMap();
+        try { return action(); }
+        finally { descriptions = previous; }
+    }
+    function describe(descriptors) {
+        let result = descriptions?.get(descriptors);
+        if (!result) {
+            const text = descriptors.filter(Boolean).join(" ").toLowerCase();
+            result = { text, normalized: normalize(text), roles: [] };
+            descriptions?.set(descriptors, result);
+        }
+        return result;
+    }
+    function hints(key, description) {
+        return rules.login[key].some(hint => description.normalized.includes(hint));
+    }
     function infer(guesses, descriptors) {
-        const description = normalize(descriptors.filter(Boolean).join(" "));
+        const { normalized } = describe(descriptors);
         const match = guesses.find(guess =>
-            guess.any.some(fragments => fragments.every(fragment => description.includes(fragment)))
+            guess.any.some(fragments => fragments.every(fragment => normalized.includes(fragment)))
         );
         return match ? match.role : null;
     }
-
     const inferCard = descriptors => infer(rules.cardGuesses, descriptors);
     const inferIdentity = descriptors => infer(rules.identityGuesses, descriptors);
-
     function loginHints(key, descriptors) {
-        const description = normalize(descriptors.filter(Boolean).join(" "));
-        return rules.login[key].some(hint => description.includes(hint));
+        return hints(key, describe(descriptors));
     }
-
-    function isCardCode(descriptors) {
-        const description = descriptors.filter(Boolean).join(" ").toLowerCase();
-        return description.split(/\s+/).some(token => rules.login.cardTokens.includes(token)) ||
-            description.split(/[^a-z0-9]+/).some(word => rules.login.cardCodeWords.includes(word)) ||
-            loginHints("cardCodeHints", descriptors);
+    function cardCode(description) {
+        return description.text.split(/\s+/).some(token => rules.login.cardTokens.includes(token)) ||
+            description.text.split(/[^a-z0-9]+/).some(word => rules.login.cardCodeWords.includes(word)) ||
+            hints("cardCodeHints", description);
     }
+    function isCardCode(descriptors) { return cardCode(describe(descriptors)); }
 
     function loginRole(descriptors, passwordInput = false) {
-        const description = descriptors.filter(Boolean).join(" ").toLowerCase();
-        const words = description.split(/[^a-z0-9]+/);
-        const password = passwordInput || loginHints("passwordHints", descriptors);
+        const description = describe(descriptors);
+        const key = passwordInput ? 1 : 0;
+        if (description.roles[key] !== undefined) return description.roles[key];
+        const words = description.text.split(/[^a-z0-9]+/);
+        const password = passwordInput || hints("passwordHints", description);
         for (const role of rules.login.priority) {
             let matches;
             switch (role) {
-                case "card-code": matches = isCardCode(descriptors); break;
+                case "card-code": matches = cardCode(description); break;
                 case "one-time-code":
-                    matches = words.some(word => rules.login.otpWords.includes(word)) || loginHints("otpHints", descriptors);
+                    matches = words.some(word => rules.login.otpWords.includes(word)) || hints("otpHints", description);
                     break;
-                case "new-password": matches = password && loginHints("newPasswordHints", descriptors); break;
+                case "new-password": matches = password && hints("newPasswordHints", description); break;
                 case "current-password": matches = password; break;
-                case "search": matches = loginHints("searchHints", descriptors); break;
-                case "username": matches = loginHints("usernameHints", descriptors); break;
+                case "search": matches = hints("searchHints", description); break;
+                case "username": matches = hints("usernameHints", description); break;
                 default: throw new Error(`Unknown login rule: ${role}`);
             }
-            if (matches) return role === "card-code" || role === "search" ? null : role;
+            if (matches) return description.roles[key] = role === "card-code" || role === "search" ? null : role;
         }
-        return null;
+        return description.roles[key] = null;
     }
-
-    return { inferCard, inferIdentity, normalize, loginHints, isCardCode, loginRole };
+    return { inferCard, inferIdentity, normalize, loginHints, isCardCode, loginRole, withDescriptorCache };
 })();
-
 module.exports = PasswordManagerContentFields;
 
 },
@@ -2039,7 +2067,10 @@ module.exports.create = function create({ bridge, credentials, autofill }) {
     function createSecurePickerButton(input, kind, icon, title, onSelection, selectionScope = () => undefined) {
         const existing = securePickerControls.get(input);
         if (existing?.kind === kind) {
-            schedulePosition();
+            // Discovery may revisit many unchanged fields after a mutation.
+            // Keep the mutation's targeted overlay invalidation instead of
+            // turning every revisit into a full-page hit-test pass.
+            reposition(false);
             return;
         }
         existing?.remove();

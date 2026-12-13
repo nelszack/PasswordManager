@@ -134,6 +134,12 @@ pub fn command() -> clap::Command {
 pub fn cli_parse() -> Cli {
     use clap::{CommandFactory, FromArgMatches};
     let args: Vec<_> = std::env::args_os().collect();
+    if let Some(version) = fast::version(&args) {
+        version.exit();
+    }
+    if let Some(cli) = fast::parse(&args) {
+        return cli;
+    }
     // The grouped root help builds every subcommand up front. Parsing is the
     // same either way, so only an invocation that can print help pays for it
     // (a false positive, such as a value spelled "help", is merely slower).
@@ -258,6 +264,9 @@ pub fn cli_parse() -> Cli {
         Err(error) => error.exit(),
     }
 }
+
+mod fast;
+
 #[derive(Subcommand, Debug)]
 pub enum CliCommands {
     /// Open the desktop vault manager (also the default when no command is given).

@@ -164,7 +164,7 @@ mod tests {
                 None,
             );
             let duo_key = crate::duo::crypto::new_key().unwrap();
-            vault.item_mut(2).unwrap().duo = Some(DuoRecord {
+            vault.item_mut(2).unwrap().duo = Some(Box::new(DuoRecord {
                 credentials: DuoCredentials {
                     host: "api-test.duosecurity.com".into(),
                     akey: "syntheticAccount".into(),
@@ -175,7 +175,7 @@ mod tests {
                         .into(),
                 },
                 review_key: Some([37; 32]),
-            });
+            }));
             let (directory, mut vault, mut credentials) =
                 crate::vault::test::persist_fixture(vault, "test.enc");
             let original = vault.data.clone();

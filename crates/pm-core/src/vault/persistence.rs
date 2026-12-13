@@ -169,9 +169,96 @@ pub(super) fn encode_document(
     data: &VaultData,
     overlay: Option<(&VaultData, &HashSet<ItemId>)>,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let mut bytes = SecretBuffer::default();
+    // Reserve the expected size once: growing would copy and wipe every
+    // intermediate buffer, and the drop-time wipe covers the whole capacity.
+    // The hint comes from this document's own lengths, so it stays a close
+    // upper bound whatever was encoded before. Staged replacements are counted
+    // twice, which at worst over-reserves by the staged items' size.
+    let capacity = encoded_size_hint(data)
+        .saturating_add(overlay.map_or(0, |(staged, _)| encoded_size_hint(staged)));
+    let mut bytes = SecretBuffer::with_capacity(capacity);
     write_document(&mut bytes, data, overlay)?;
     Ok(bytes.into_inner())
+}
+/// A close upper estimate of the named MessagePack document size, from
+/// lengths only (no plaintext is read or copied). Only sizes a buffer.
+pub(super) fn encoded_size_hint(data: &VaultData) -> usize {
+    // A MessagePack string, binary, or array header plus its payload.
+    fn sized(len: usize) -> usize {
+        len + match len {
+            0..32 => 1,
+            32..256 => 2,
+            256..65_536 => 3,
+            _ => 5,
+        }
+    }
+    fn text(value: Option<&str>) -> usize {
+        value.map_or(1, |value| sized(value.len()))
+    }
+    // Map headers, field names, and scalar values of `ItemDocumentRef`, its
+    // entry, metadata (the longest kind name), and an active lifecycle, with
+    // 64-bit integers at their widest. Nested records add their own names.
+    const ITEM: usize = 264;
+    const TRASHED: usize = 32;
+    const FIELD: usize = 20;
+    const REVISION: usize = 18;
+    const ATTACHMENT: usize = 17;
+    const DUO: usize = 28;
+    let mut total: usize = 128;
+    for item in data.items.values() {
+        let e = &item.entry;
+        let m = &item.metadata;
+        total = total
+            .saturating_add(ITEM)
+            .saturating_add(sized(e.name.len()))
+            .saturating_add(text(e.username.as_deref()))
+            .saturating_add(sized(e.password.expose().len()))
+            .saturating_add(text(e.url.as_deref()))
+            .saturating_add(text(e.notes.as_ref().map(SecretString::expose)))
+            .saturating_add(sized(e.created.len()))
+            .saturating_add(sized(e.modified.len()))
+            .saturating_add(text(m.password_changed.as_deref().map(String::as_str)));
+        if let Lifecycle::Trashed { deleted_at } = &item.lifecycle {
+            total = total
+                .saturating_add(TRASHED)
+                .saturating_add(sized(deleted_at.len()));
+        }
+        for value in m.additional_urls.iter().chain(&m.tags) {
+            total = total.saturating_add(sized(value.len()));
+        }
+        for field in &m.custom_fields {
+            total = total
+                .saturating_add(FIELD)
+                .saturating_add(sized(field.name.len()))
+                .saturating_add(sized(field.value.expose().len()));
+        }
+        for revision in &item.history {
+            total = total
+                .saturating_add(REVISION)
+                .saturating_add(sized(revision.password.expose().len()))
+                .saturating_add(sized(revision.changed.len()));
+        }
+        for attachment in &item.attachments {
+            total = total
+                .saturating_add(ATTACHMENT)
+                .saturating_add(sized(attachment.name.len()))
+                .saturating_add(sized(attachment.added.len()))
+                .saturating_add(sized(attachment.data.len()));
+        }
+        if let Some(authenticator) = &item.authenticator {
+            total = total.saturating_add(sized(authenticator.configuration.expose().len()));
+        }
+        if let Some(duo) = &item.duo {
+            let c = &duo.credentials;
+            total = total
+                .saturating_add(DUO)
+                .saturating_add(sized(c.host.len()))
+                .saturating_add(sized(c.akey.len()))
+                .saturating_add(sized(c.pkey.len()))
+                .saturating_add(sized(c.private_key.expose().len()));
+        }
+    }
+    total
 }
 fn write_document(
     out: &mut SecretBuffer,
@@ -256,10 +343,12 @@ fn document_data(document: VaultDocument) -> Result<VaultData, VaultError> {
         let value = Item {
             revision: item.revision,
             history: item.history,
-            authenticator,
-            duo: item.duo.map(|credentials| DuoRecord {
-                credentials,
-                review_key: None,
+            authenticator: authenticator.map(Box::new),
+            duo: item.duo.map(|credentials| {
+                Box::new(DuoRecord {
+                    credentials,
+                    review_key: None,
+                })
             }),
             lifecycle: item.lifecycle,
             attachments: item.attachments,
@@ -1012,7 +1101,9 @@ struct PrivateWriter<'a> {
 impl Write for PrivateWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         const CAPACITY: usize = 64 * 1024;
-        if self.buffer.len().saturating_add(bytes.len()) > CAPACITY {
+        // An empty buffer has nothing to write or wipe; large writes (for
+        // example a caller's own full chunks) then go straight to the file.
+        if !self.buffer.is_empty() && self.buffer.len().saturating_add(bytes.len()) > CAPACITY {
             self.flush()?;
         }
         if bytes.len() >= CAPACITY {
@@ -1171,6 +1262,65 @@ fn remove_deleted_vault_files(path: &Path, key: Option<String>) -> Result<(), Va
 mod tests {
     use super::*;
     use crate::vault::test::{key as session, persist_fixture};
+    #[test]
+    fn size_hint_is_a_close_upper_bound_of_the_encoded_document() {
+        for (size, seed) in [(0, 1), (1, 2), (40, 3), (500, 4)] {
+            let mut vault = crate::vault::query::read_reference::read_fixture(size, seed);
+            for (n, item) in vault.data.items.values_mut().enumerate() {
+                if n % 3 == 0 {
+                    item.history = vec![PasswordRevision {
+                        password: "older synthetic password".into(),
+                        changed: "2026-02-03T04:05:06.789Z".into(),
+                    }];
+                    item.metadata.password_changed = Some("2026-02-03T04:05:06Z".into());
+                }
+                if n % 7 == 0 {
+                    item.attachments = vec![Attachment {
+                        name: "file.bin".into(),
+                        added: "2026-02-03T04:05:06Z".into(),
+                        data: vec![n as u8; 300 + n].into(),
+                    }];
+                }
+                if n % 11 == 0 {
+                    item.lifecycle = Lifecycle::Trashed {
+                        deleted_at: "2026-02-03T04:05:06Z".into(),
+                    };
+                    item.entry.notes = Some("x".repeat(70_000).into());
+                }
+            }
+            let actual = encode_document(&vault.data, None).unwrap().len();
+            let hint = encoded_size_hint(&vault.data);
+            assert!(hint >= actual, "{size}: hint {hint} < actual {actual}");
+            assert!(
+                hint <= actual + actual / 8 + 128,
+                "{size}: hint {hint} far above actual {actual}"
+            );
+        }
+    }
+    #[test]
+    fn reservation_follows_each_document_not_the_previous_one() {
+        // One item with a large attachment, then many small items: an estimate
+        // carried over from the first document would reserve about item count
+        // times the attachment size for the second.
+        let mut large = crate::vault::query::read_reference::read_fixture(1, 5);
+        for item in large.data.items.values_mut() {
+            item.attachments = vec![Attachment {
+                name: "large.bin".into(),
+                added: "2026-02-03T04:05:06Z".into(),
+                data: vec![7; 256 * 1024].into(),
+            }];
+        }
+        let small = crate::vault::query::read_reference::read_fixture(500, 6);
+        for data in [&large.data, &small.data, &large.data] {
+            let encoded = encode_document(data, None).unwrap();
+            assert!(
+                encoded.capacity() <= encoded.len() + encoded.len() / 8 + 128,
+                "reserved {} for {} bytes",
+                encoded.capacity(),
+                encoded.len()
+            );
+        }
+    }
     #[test]
     fn overlay_preserves_document_bytes_for_replacements_deletions_and_insertions() {
         let entry = |id, name: &str| VaultEntry {

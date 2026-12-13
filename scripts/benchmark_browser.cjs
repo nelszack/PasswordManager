@@ -315,6 +315,14 @@ async function measurePage(context, kind, size) {
         // Also record all renderer main-thread time (page parsing, style, layout
         // and paint included) so moving work between tasks cannot hide its cost.
         const sampled = async (phase, action) => {
+            // Start each mutation phase with an empty heap. Otherwise garbage
+            // left by an earlier phase is collected wherever the allocation
+            // schedule happens to land, and a build that allocates less can
+            // look slower in the phase that inherits the collection.
+            if (phase !== "load") {
+                await cdp.send("HeapProfiler.collectGarbage");
+                await page.waitForTimeout(50);
+            }
             const before = await taskTime();
             await cdp.send("Profiler.start");
             await action();

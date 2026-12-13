@@ -134,20 +134,22 @@ impl Vault {
                 index
             }
         };
-        let items = (filter.list.offset.min(total)..total)
-            .take(filter.list.limit.unwrap_or(usize::MAX))
-            .map(|index| {
-                self.item(ids[position(index)])
-                    .filter(|item| item.active())
-                    .map(|item| self.summary(item))
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(items) = items else {
-            // The order missed an invalidation; never serve it again.
-            debug_assert!(false, "cached list order names a missing item");
-            query::cache_lock(&self.read_indexes().lists).clear();
-            return None;
-        };
+        // The page length is known even though missing/stale IDs can abort it.
+        // Reserve it directly instead of growing through Option's collector.
+        let count = total
+            .saturating_sub(filter.list.offset)
+            .min(filter.list.limit.unwrap_or(usize::MAX));
+        let mut items = Vec::with_capacity(count);
+        for index in (filter.list.offset.min(total)..total).take(count) {
+            let Some(item) = self.item(ids[position(index)]).filter(|item| item.active()) else {
+                drop(items);
+                // The order missed an invalidation; never serve it again.
+                debug_assert!(false, "cached list order names a missing item");
+                query::cache_lock(&self.read_indexes().lists).clear();
+                return None;
+            };
+            items.push(self.summary(item));
+        }
         let cursor = (filter.list.cache_results && filter.list.limit.is_some())
             .then(|| {
                 let ordered = if filter.list.descending {

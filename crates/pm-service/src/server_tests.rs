@@ -2354,21 +2354,49 @@ async fn a_lock_closes_open_channels_and_drops_replies_still_in_flight() {
 
     // A request queued behind the lock: accepted, but its reply never arrives.
     let (release, held) = std::sync::mpsc::channel::<()>();
+    let (entered, holding) = tokio::sync::oneshot::channel();
     let holder = {
         let worker = worker.clone();
-        tokio::spawn(async move { worker.with_session(move |_| held.recv()).await })
+        tokio::spawn(async move {
+            worker
+                .with_session(move |_| {
+                    let _ = entered.send(());
+                    held.recv()
+                })
+                .await
+        })
     };
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    holding.await.unwrap();
     let queued = RequestEnvelope::new(ServerCommand::GetSecret(Target::Id(1)));
     channel.send(&channel.record(1, &queued)).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let locking = {
-        let worker = worker.clone();
-        tokio::spawn(async move { worker.lock().await })
-    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while worker.pending_jobs(false) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the secret request was accepted and queued");
+    let locking = worker.lock();
+    tokio::pin!(locking);
+    // Poll the lock through its send before releasing the held owner. Merely
+    // spawning it could let the secret job run before the lock was queued.
+    std::future::poll_fn(|context| {
+        assert!(std::future::Future::poll(locking.as_mut(), context).is_pending());
+        if worker.pending_jobs(true) > 0 {
+            std::task::Poll::Ready(())
+        } else {
+            // A cooperative scheduling yield can precede the channel send.
+            context.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
     release.send(()).unwrap();
     holder.await.unwrap().unwrap().unwrap();
-    locking.await.unwrap();
+    assert_eq!(
+        locking.await.reply.unwrap().code,
+        ResponseCode::Success as i32
+    );
     let closed = channel.closed().await;
     assert_eq!(closed.accepted, 2, "both requests were accepted");
     assert!(closed.reason.contains("locked"), "{}", closed.reason);

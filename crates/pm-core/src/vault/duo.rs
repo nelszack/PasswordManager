@@ -109,7 +109,7 @@ impl Vault {
     }
     fn duo_record(&mut self, target: &Target) -> Result<&mut DuoRecord, VaultError> {
         let id = self.require_target(target)?.entry.id;
-        self.duo_mut(id).unwrap().as_mut().ok_or_else(|| {
+        self.duo_mut(id).unwrap().as_deref_mut().ok_or_else(|| {
             VaultError::NotFound(
                 "item has no push credentials; enroll a fresh link using pm duo enroll".into(),
             )
@@ -124,11 +124,11 @@ impl Vault {
         let authenticator = Authenticator::parse(&enrollment.configuration)?;
         self.transaction(TransactionScope::Entry(id), key, |v| {
             let item = v.item_mut(id).unwrap();
-            item.authenticator = Some(authenticator);
-            item.duo = Some(DuoRecord {
+            item.authenticator = Some(Box::new(authenticator));
+            item.duo = Some(Box::new(DuoRecord {
                 credentials: std::mem::take(&mut enrollment.credentials),
                 review_key: None,
-            });
+            }));
             item.entry.modified = Timestamp::now();
             Ok((true, ()))
         })

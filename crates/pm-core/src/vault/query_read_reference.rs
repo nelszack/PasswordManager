@@ -143,13 +143,13 @@ pub(in crate::vault) fn read_fixture(size: usize, seed: u64) -> Vault {
                 }
             }
             1 => {
-                item.authenticator = Some(
+                item.authenticator = Some(Box::new(
                     Authenticator::parse("otpauth://totp/T?secret=GEZDGNBVGY3TQOJQ")
                         .expect("fixture TOTP"),
-                )
+                ))
             }
             2 => {
-                item.duo = Some(DuoRecord {
+                item.duo = Some(Box::new(DuoRecord {
                     credentials: DuoCredentials {
                         host: "api-12345678.duosecurity.com".into(),
                         akey: "akey".into(),
@@ -157,7 +157,7 @@ pub(in crate::vault) fn read_fixture(size: usize, seed: u64) -> Vault {
                         private_key: "key".into(),
                     },
                     review_key: None,
-                })
+                }))
             }
             _ => {}
         }
@@ -267,28 +267,30 @@ impl Vault {
                 let changed = item.password_changed();
                 AuditEntrySnapshot {
                     id: entry.id,
-                    name: entry.name.clone(),
-                    username: entry.username.clone(),
-                    password_hash: audit::password_hash(&entry.password),
+                    labels: std::sync::Arc::new(AuditLabels {
+                        name: entry.name.clone(),
+                        username: entry.username.clone(),
+                        password_hash: audit::password_hash(&entry.password),
+                        password_changed: changed.to_string(),
+                        identity: (
+                            format!(
+                                "{kind}:{}",
+                                entry
+                                    .url
+                                    .as_deref()
+                                    .and_then(hostname)
+                                    .unwrap_or_else(|| entry.name.to_ascii_lowercase())
+                            ),
+                            entry.username.as_deref().unwrap_or("").to_ascii_lowercase(),
+                        ),
+                    }),
                     weak: item.password_score() <= zxcvbn::Score::Two,
                     stale: options
                         .stale_days
                         .is_some_and(|days| password_is_stale_at(changed, days, now)),
-                    password_changed: changed.to_string(),
                     missing_totp: options.require_totp
                         && kind == ItemKind::Login
                         && item.authenticator.is_none(),
-                    identity: (
-                        format!(
-                            "{kind}:{}",
-                            entry
-                                .url
-                                .as_deref()
-                                .and_then(hostname)
-                                .unwrap_or_else(|| entry.name.to_ascii_lowercase())
-                        ),
-                        entry.username.as_deref().unwrap_or("").to_ascii_lowercase(),
-                    ),
                 }
             })
             .collect();

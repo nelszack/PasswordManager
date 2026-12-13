@@ -582,6 +582,19 @@ python3 scripts/build_android.py
 python3 scripts/build_android.py --abi arm64-v8a
 ```
 
+Release APKs are shrunk by R8 with resource shrinking (`isMinifyEnabled` and
+`isShrinkResources`); debug APKs are not. Native code finds the JNI bridge and
+the rustls-platform-verifier companion classes by name, so
+`android/app/proguard-rules.pro` keeps them. Keep any class that Rust looks up
+over JNI there too, and check a release APK after changing that bridge: R8
+removes anything not kept, and a missing class only fails when Rust looks it up
+at run time. R8 mostly shrinks `classes.dex`, which makes up most of an
+unshrunk APK's Java side. R8 also renames app classes, so keep
+`android/app/build/outputs/mapping/release/mapping.txt` from each release
+build: `retrace` needs it to read that build's stack traces and log messages
+that name exception classes. CI builds only debug APKs, so build and smoke-test
+a release APK whenever the keep rules or JNI bridge change.
+
 The helper runs Android JVM tests and lint. Shared Rust changes still need the
 normal root validation and `pm-mobile` checks; Kotlin/resource changes need the
 Android build and the relevant isolated instrumentation tests. A host build of
@@ -692,6 +705,56 @@ cannot be packaged by the current workflow. Draft releases include generated not
 GitHub build-provenance attestations. Prerelease tags such as
 `v0.2.0-beta.1` are marked as prereleases, but still remain drafts until you
 publish them.
+
+### Release builds
+
+Shipped artifacts (the release workflow's archives and `scripts/build_android.py
+--release`) use the `dist` profile in `Cargo.toml`: the release profile with
+whole-program (fat) LTO. The release profile itself, used by everyday
+`cargo build --release`, `npm run bench` and fuzzing, keeps thin LTO so those
+builds stay fast. Both use one codegen unit, keep `panic = "unwind"` (drop-time
+secret wiping depends on it) and integer overflow checks, and strip symbols. To
+build the same binary locally that a release ships, use
+`cargo build --profile dist --locked`; the output is in `target/dist/` (or
+`target/<triple>/dist/` with `--target`).
+
+Dependencies whose code runs once per window, command, connection or file are
+built with `opt-level = "s"`: the D-Bus/AT-SPI accessibility stack, windowing,
+clipboard and file dialogs, Clap, HTTP/TLS framing (bulk encryption stays in
+aws-lc at the default level), configuration parsing, and the SSH-key, TOTP and
+SHA-1 crates. Those last three run once per key load, one-time code or password
+revision (audit verifiers are cached per revision), not per byte of vault data.
+The workspace crates, vault and transport encryption, key derivation,
+serialization, search, strength scoring, Tokio, text shaping and rasterization
+keep opt-level 3. Add a crate to the
+`opt-level = "s"` list only when it is not on a measured hot path; `npm run
+bench -- --suite core` and `--suite desktop` show whether a change slows
+anything down. The `dist` profile inherits these per-package settings.
+
+The Linux release job also links with `-z pack-relative-relocs` (DT_RELR). That
+needs glibc 2.36, which is older than the glibc the binary already requires when
+built on the runner (aws-lc references `__isoc23_strtol`, from glibc 2.38). The
+job checks the binary's required glibc version and fails if packed relocations
+ever raise it. Local builds leave the flag out, so a binary built on an older
+distribution still runs there. Android libraries use the equivalent packed
+relocations (`scripts/build_android.py`), which the loader reads from API 28,
+the app's `minSdk`.
+
+What each setting buys, as measured when they were introduced (sizes are
+approximate and shift with dependencies and the toolchain):
+
+| Setting | Effect |
+|---|---|
+| Fat LTO (`dist`) | `pm` about 8% smaller than thin LTO; a clean build takes about 20–50% longer |
+| `opt-level = "s"` for the crates above | `pm` about 4% smaller with either LTO mode; no measurable slowdown in the core, desktop or IPC benchmarks |
+| Both together | `pm` about 12% smaller with default features, 8% without |
+| DT_RELR (Linux release job) | about another 1 MB off `pm` |
+| R8 for release APKs | the APK about 35–40% smaller |
+| Packed relocations for `libpm_mobile.so` | about 650 KB smaller per ABI |
+
+Building every crate at `opt-level = "z"` would shrink `pm` by about a third,
+but it slows key derivation, serialization and rendering, so no profile does
+that.
 
 ## Development
 
@@ -917,6 +980,20 @@ changes, search blocks are rebuilt whenever their ID layout differs from the
 item map, and list/audit fast paths fall back to whole-vault scans when an index
 names a missing item. Notes and secret custom fields are never indexed.
 
+Search columns lowercase each public value straight into a buffer that is wiped
+when it grows or drops (`push_lowercase`, which matches `str::to_lowercase`
+exactly, including the context-dependent final sigma). A query that the columns
+answer never builds an item's per-field search metadata; it is computed only for
+a constraint no column answers (username or URL filters, or a block without a
+column yet). List pages are allocated at their known length, and a stale cached
+order still drops the partial page, clears the list cache and falls back.
+Rarely used item data lives behind a pointer: authenticator and Duo records are
+boxed, and the decrypted SSH key cache allocates only once an SSH item's key is
+used, so a large vault of ordinary logins stays compact. Audit snapshots share
+each item revision's labels (`AuditLabels`) instead of copying them; the last
+owner wipes them. Exports stage plaintext in one fixed 64 KiB wiped buffer that
+never reallocates.
+
 Portable imports decode the document once with direct typed decoding (keeping
 duplicate-field errors), gated by a substring check so other JSON never pays for
 the attempt. Plain external login exports (generic arrays and unencrypted
@@ -960,6 +1037,46 @@ Controls are positioned only while their field is near the viewport
 (`elementsFromPoint`) repeats only when the field moved or resized, an ancestor
 changed, or something changed within three levels of it (not past its form);
 window resizes and unknown layout changes still repeat it for every field.
+
+Authenticated RPC records are encrypted in place inside the outgoing record
+(`encrypt_record`); the plaintext is copied once into a buffer that is wiped on
+failure and overwritten by the ciphertext on success. A reply that fits one
+record is returned as its decrypted buffer instead of being copied again, and
+callers drop their plaintext before waiting on the socket. Tests compare the
+records byte for byte with the plain AEAD output and cover tampered, split and
+oversized records.
+
+`pm` resolves a few exact argument shapes without building the full Clap command
+tree (`crates/pm-service/src/cli/fast.rs`): `status`, `run`, `list`,
+`get --id <digits>` and `native-host run`, each optionally after one
+`--port <digits>`, plus `--version`/`-V`. Anything else, including help, other
+flags, option terminators and invalid input, goes through the full parser.
+Unit tests compare each accepted shape with Clap's result and each rejected one
+with Clap's errors, so the fast path cannot change behavior. Shell-completion
+setup runs only when the `COMPLETE` variable is set, and `native-host run`
+starts no async runtime.
+
+The desktop scans system fonts on a worker thread while the window, renderer
+and service connection start (`prepare_fonts`). On Linux and other Unix
+desktops, a few threads also read ahead the font tables that the scan parses
+(`crates/pm-desktop/src/gui/font_prefetch.rs`), which helps when the font files
+are not yet in the page cache; it only warms the cache and never changes which
+fonts are found. The vendored renderer's per-frame changes, and the tests that
+keep its pixels identical to upstream, are described in
+`vendor/iced_tiny_skia/README.pm.md`.
+
+Inside one synchronous read phase, the content scripts also cache each field's
+descriptors, autocomplete tokens and login-role classification, so discovery
+classifies every field once. These caches never outlive the phase, so a page
+mutation or an autofill write always sees fresh values. A field that already
+has its picker control only schedules a reposition when discovery revisits it,
+and the mutation's targeted hit-test invalidation still decides whether it is
+probed again.
+
+The sync server copies ciphertext through pooled 32 KiB buffers, cleared before
+each reuse. Authorization still opens the device's registration file on every
+request, so revoking a device takes effect immediately, but reads only one byte
+to confirm the file is non-empty.
 
 Android opens the local vault list first and queues the startup sync behind the
 first drawn page; a sync that changes the vault revision reloads the list through
@@ -1067,6 +1184,11 @@ compilation (no JavaScript frame yet) does not. CDP `ScriptDuration` was not
 used because it omits content-script injection. `renderer_task_median_ns` adds
 all renderer main-thread time, including the page's own parsing, style, layout
 and paint, so moving work between tasks cannot hide its cost; compare both.
+Each mutation phase starts after a forced garbage collection (CDP
+`HeapProfiler.collectGarbage`), so a collection of garbage left by an earlier
+phase is not charged to whichever phase the allocation schedule happens to put
+it in; without this, a build that allocates less during load can appear
+slower in a later mutation phase.
 Load records also report injected script bytes. These workloads do not measure
 the background service worker, native host or desktop UI.
 
@@ -1088,6 +1210,25 @@ by the test. Chromium caps a native message at 1 MiB, so the 10,000-account size
 (`*_renderer_fixture`) replaces only the listing inside the page and still runs
 the production rendering code. The script refuses to finish if extension sources
 change while it runs. It has workload version 1.
+
+The benchmarks adapt their iteration counts to speed, so they cannot compare
+allocation totals. For heap or CPU profilers, the ignored `profile_core_paths`
+test (`crates/pm-core/src/vault/profile.rs`) runs a fixed number of iterations
+of one workload on a synthetic 10,000-item vault. It also prints the sizes of
+the main item types. Pick the workload with `PM_PROFILE_CASE`: `fixture`,
+`search_cold`, `search_warm`, `audit_warm`, `mutation` or `duplicate`.
+
+```sh
+PM_PROFILE_CASE=search_warm cargo test --locked --release -p pm-core --lib \
+  vault::profile::profile_core_paths -- --ignored --nocapture --exact
+```
+
+For a stack sampler, `profile_loop` instead repeats one benchmark-shaped
+workload for `PM_PROFILE_SECS` seconds (default 10) on a vault of
+`PM_PROFILE_SIZE` items (default 10,000). Pick the workload with
+`PM_PROFILE_LOOP`: `serialize_full`, `search_cold`, `search_warm`,
+`search_notes`, `search_cold_name`, `audit_one_change`, `mutation_durable`,
+`export`, `import_portable` or `clone`.
 
 Ignored Rust tests in `crates/pm-core/src/vault/benchmarks.rs` hold narrower opt-in comparisons
 (search strategies, list pipelines, cursors and bulk edits). Run one by name with

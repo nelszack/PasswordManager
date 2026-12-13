@@ -235,11 +235,12 @@ impl AuthenticatedClient {
         } else {
             None
         };
-        let mut data = crate::secret::SecretBuffer::default();
+        let mut data = crate::secret::SecretBuffer::with_capacity(256);
         rmp_serde::encode::write_named(&mut data, envelope)
             .map_err(|e| format!("could not encode command: {e}"))?;
         let mut encrypted_request = encrypt_record(&keys.request, &data)
             .ok_or_else(|| "could not encrypt command".to_string())?;
+        drop(data);
         *sent = true;
         let send_result = connection
             .write_all(&encrypted_request)
@@ -248,7 +249,9 @@ impl AuthenticatedClient {
         encrypted_request.zeroize();
         send_result?;
 
-        let mut buf = vec![0u8; 64 * 1024];
+        // This holds ciphertext only. Small replies need no 64 KiB heap
+        // allocation; large replies keep the same aggregate response limit.
+        let mut buf = [0u8; 8 * 1024];
         let mut total = Vec::new();
         loop {
             match connection.read(&mut buf) {
@@ -345,11 +348,12 @@ impl AuthenticatedClient {
         let envelope = RequestEnvelope::new(ServerCommand::StatusEvents);
         let (mut connection, keys) =
             self.open_secure(STATUS_EVENT_TIMEOUT, &mut RequestFailureKind::Other)?;
-        let mut data = crate::secret::SecretBuffer::default();
+        let mut data = crate::secret::SecretBuffer::with_capacity(256);
         rmp_serde::encode::write_named(&mut data, &envelope)
             .map_err(|e| format!("could not encode command: {e}"))?;
         let request = encrypt_record(&keys.request, &data)
             .ok_or_else(|| "could not encrypt command".to_string())?;
+        drop(data);
         connection
             .write_all(&request)
             .and_then(|_| connection.flush())

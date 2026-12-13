@@ -314,6 +314,30 @@ test("page changes away from a field reuse its overlay hit test", t => {
     assert.equal(host.style.top, "36px");
 });
 
+test("rediscovering an unchanged picker preserves targeted overlay invalidation", t => {
+    const dom = installDom(t);
+    const input = dom.input("text", { left: 20, width: 100, height: 20, right: 120, top: 10 });
+    dom.document.body.appendChild(input);
+    const elsewhere = dom.document.createElement("section");
+    dom.document.body.appendChild(elsewhere);
+    let probes = 0;
+    dom.document.elementsFromPoint = () => { probes++; return [input]; };
+    const controls = create({ bridge: {}, credentials: {}, autofill: {} });
+    t.after(() => controls.dispose());
+    controls.createSecureCredentialButton(input);
+    dom.flushFrames();
+    dom.flushFrames();
+    const before = probes;
+    controls.layoutChanged([elsewhere]);
+    controls.createSecureCredentialButton(input);
+    dom.flushFrames();
+    assert.equal(probes, before, "rediscovery keeps the unrelated mutation's cached hit test");
+    controls.layoutChanged([input]);
+    controls.createSecureCredentialButton(input);
+    dom.flushFrames();
+    assert.equal(probes, before + 1, "a changed field is still hit-tested again");
+});
+
 test("off-screen fields keep their controls hidden and skip geometry reads", t => {
     const observers = [];
     const dom = installDom(t, {

@@ -267,11 +267,13 @@ impl Vault {
             tags: std::mem::take(&mut imported.tags),
             favorite: imported.favorite,
         };
-        item.duo = imported.duo.take().map(|credentials| DuoRecord {
-            credentials,
-            review_key: None,
+        item.duo = imported.duo.take().map(|credentials| {
+            Box::new(DuoRecord {
+                credentials,
+                review_key: None,
+            })
         });
-        item.authenticator = authenticator;
+        item.authenticator = authenticator.map(Box::new);
         item.history = std::mem::take(&mut imported.password_history)
             .into_iter()
             .map(|r| PasswordRevision {
@@ -460,13 +462,13 @@ impl Vault {
                     }
                     item.metadata.favorite |= imported.favorite;
                     if let Some(config) = imported.totp.take() {
-                        item.authenticator = Some(Authenticator::parse(&config)?);
+                        item.authenticator = Some(Box::new(Authenticator::parse(&config)?));
                     }
                     if let Some(credentials) = imported.duo.take() {
-                        item.duo = Some(DuoRecord {
+                        item.duo = Some(Box::new(DuoRecord {
                             credentials,
                             review_key: None,
-                        });
+                        }));
                     }
                     if let Some(password) = old_password {
                         item.metadata.password_changed = Some(Timestamp::now());

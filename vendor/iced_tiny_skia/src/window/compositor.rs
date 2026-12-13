@@ -226,15 +226,28 @@ pub fn screenshot(
 ) -> Vec<u8> {
     let size = viewport.physical_size();
 
-    let mut offscreen_buffer: Vec<u32> =
-        vec![0; size.width as usize * size.height as usize];
+    // Rendered straight into the returned buffer (tiny-skia pixmaps are plain
+    // bytes), then converted in place, instead of copying a second full-size
+    // buffer.
+    let mut rgba: Vec<u8> =
+        vec![0; size.width as usize * size.height as usize * 4];
 
-    let mut clip_mask = tiny_skia::Mask::new(size.width, size.height)
-        .expect("Create clip mask");
+    // `Renderer::draw` treats the mask's contents as unknown, so the previous
+    // screenshot's mask can be reused instead of allocating and zeroing one.
+    let mut clip_mask = renderer
+        .screenshot_mask
+        .take()
+        .filter(|mask| {
+            mask.width() == size.width && mask.height() == size.height
+        })
+        .unwrap_or_else(|| {
+            tiny_skia::Mask::new(size.width, size.height)
+                .expect("Create clip mask")
+        });
 
     renderer.draw(
         &mut tiny_skia::PixmapMut::from_bytes(
-            bytemuck::cast_slice_mut(&mut offscreen_buffer),
+            &mut rgba,
             size.width,
             size.height,
         )
@@ -248,21 +261,12 @@ pub fn screenshot(
         background_color,
     );
 
-    offscreen_buffer.iter().fold(
-        Vec::with_capacity(offscreen_buffer.len() * 4),
-        |mut acc, pixel| {
-            const A_MASK: u32 = 0xFF_00_00_00;
-            const R_MASK: u32 = 0x00_FF_00_00;
-            const G_MASK: u32 = 0x00_00_FF_00;
-            const B_MASK: u32 = 0x00_00_00_FF;
+    renderer.screenshot_mask = Some(clip_mask);
 
-            let a = ((A_MASK & pixel) >> 24) as u8;
-            let r = ((R_MASK & pixel) >> 16) as u8;
-            let g = ((G_MASK & pixel) >> 8) as u8;
-            let b = (B_MASK & pixel) as u8;
+    // Pixels hold premultiplied BGRA (`0xAARRGGBB`); screenshots are RGBA.
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
 
-            acc.extend([r, g, b, a]);
-            acc
-        },
-    )
+    rgba
 }

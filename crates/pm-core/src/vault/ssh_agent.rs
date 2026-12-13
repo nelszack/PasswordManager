@@ -36,7 +36,9 @@ const AGENT_FIELD: &str = "ssh agent";
 /// The decrypted key, kept until the item changes or its vault locks. Like the
 /// other derived caches it never affects equality or persistence.
 #[derive(Default)]
-pub(super) struct CachedSshKey(std::sync::Arc<std::sync::OnceLock<Option<PrivateKey>>>);
+// Ordinary items reserve no private-key allocation. The box is created only
+// after a real key is parsed, and drops at the same item/session boundary.
+pub(super) struct CachedSshKey(std::sync::OnceLock<Option<Box<PrivateKey>>>);
 impl Clone for CachedSshKey {
     fn clone(&self) -> Self {
         Self::default()
@@ -93,12 +95,14 @@ impl Item {
             .get_or_init(|| {
                 let key = self.ssh_key()?;
                 if key.is_encrypted() {
-                    key.decrypt(self.ssh_field(PASSPHRASE_FIELD)?.expose()).ok()
+                    key.decrypt(self.ssh_field(PASSPHRASE_FIELD)?.expose())
+                        .ok()
+                        .map(Box::new)
                 } else {
-                    Some(key)
+                    Some(Box::new(key))
                 }
             })
-            .as_ref()
+            .as_deref()
     }
 }
 

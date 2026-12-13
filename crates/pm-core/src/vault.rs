@@ -46,6 +46,8 @@ pub use pm_contracts::vault::{
     StorageStatus, TrashPage, TrashSummary,
 };
 pub use pm_contracts::vault::{AutofillItem, BrowserLogin};
+#[cfg(test)]
+mod profile;
 mod query;
 use browser::hostname;
 #[cfg(test)]
@@ -198,7 +200,27 @@ impl From<&str> for Timestamp {
 }
 impl<'de> Deserialize<'de> for Timestamp {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+        struct TimestampVisitor;
+        impl serde::de::Visitor<'_> for TimestampVisitor {
+            type Value = Timestamp;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                // The same expectation `String::deserialize` reported.
+                f.write_str("a string")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Timestamp, E> {
+                Timestamp::parse(value).map_err(E::custom)
+            }
+            // `String::deserialize` also accepted UTF-8 byte strings (for
+            // example a MessagePack bin or a str with a bin marker).
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Timestamp, E> {
+                let value = std::str::from_utf8(value)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(value), &self))?;
+                self.visit_str(value)
+            }
+        }
+        // JSON and MessagePack can lend unescaped strings directly, without an
+        // owned copy. Parsing and canonicalization still apply to every value.
+        d.deserialize_str(TimestampVisitor)
     }
 }
 impl Zeroize for Timestamp {
@@ -301,8 +323,8 @@ struct Item {
     revision: u64,
     metadata: EntryMetadata,
     history: Vec<PasswordRevision>,
-    authenticator: Option<Authenticator>,
-    duo: Option<DuoRecord>,
+    authenticator: Option<Box<Authenticator>>,
+    duo: Option<Box<DuoRecord>>,
     attachments: Vec<Attachment>,
     lifecycle: Lifecycle,
     strength: CachedStrength,
@@ -516,7 +538,7 @@ impl Vault {
     /// Mutable access to an item's runtime Duo state. Duo records feed none of
     /// the derived strength, site, or search caches, so unlike `item_mut` this
     /// keeps them.
-    fn duo_mut(&mut self, id: usize) -> Option<&mut Option<DuoRecord>> {
+    fn duo_mut(&mut self, id: usize) -> Option<&mut Option<Box<DuoRecord>>> {
         let item = self.data.items.get_mut(&ItemId::from_public(id).ok()?)?;
         Some(&mut item.duo)
     }
@@ -607,17 +629,31 @@ pub(crate) struct AuditSnapshot {
     entries: Vec<AuditEntrySnapshot>,
 }
 
-#[derive(zeroize::Zeroize)]
-struct AuditEntrySnapshot {
-    id: usize,
+/// Labels and verifiers of one audited item revision. The session's audit
+/// facts and every snapshot built from them share one copy, so a snapshot
+/// copies no strings; the last owner to drop wipes it.
+#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+struct AuditLabels {
     name: String,
     username: Option<String>,
     password_hash: String,
+    password_changed: String,
+    identity: (String, String),
+}
+#[derive(zeroize::Zeroize)]
+struct AuditEntrySnapshot {
+    id: usize,
+    #[zeroize(skip)]
+    labels: std::sync::Arc<AuditLabels>,
     weak: bool,
     stale: bool,
-    password_changed: String,
     missing_totp: bool,
-    identity: (String, String),
+}
+impl std::ops::Deref for AuditEntrySnapshot {
+    type Target = AuditLabels;
+    fn deref(&self) -> &AuditLabels {
+        &self.labels
+    }
 }
 
 impl Drop for AuditSnapshot {
@@ -824,8 +860,9 @@ impl Vault {
         vault
     }
     pub fn set_test_totp(&mut self, id: usize, value: &str) {
-        self.item_mut(id).unwrap().authenticator =
-            Some(Authenticator::parse(value).expect("valid fixture authenticator"));
+        self.item_mut(id).unwrap().authenticator = Some(Box::new(
+            Authenticator::parse(value).expect("valid fixture authenticator"),
+        ));
     }
     pub fn set_test_metadata(
         &mut self,
@@ -848,10 +885,10 @@ impl Vault {
         };
     }
     pub fn set_test_duo(&mut self, id: usize, credentials: DuoCredentials) {
-        self.item_mut(id).unwrap().duo = Some(DuoRecord {
+        self.item_mut(id).unwrap().duo = Some(Box::new(DuoRecord {
             credentials,
             review_key: None,
-        });
+        }));
     }
 }
 

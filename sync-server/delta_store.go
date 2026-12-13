@@ -323,7 +323,7 @@ func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequ
 		if _, err := w.Write(prefix); err != nil {
 			return
 		}
-		if _, err := io.Copy(w, io.NewSectionReader(p.file, p.offset, p.record.Size)); err != nil {
+		if _, err := copyCiphertext(w, io.NewSectionReader(p.file, p.offset, p.record.Size)); err != nil {
 			return
 		}
 	}

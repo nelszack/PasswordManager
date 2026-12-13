@@ -100,7 +100,14 @@ jobs:
             workspace="$(cygpath -w "$workspace")"
             cargo_home="$(cygpath -w "$cargo_home")"
           fi
-          echo "RUSTFLAGS=--remap-path-prefix=$workspace=/build --remap-path-prefix=$cargo_home=/cargo" >> "$GITHUB_ENV"
+          rustflags="--remap-path-prefix=$workspace=/build --remap-path-prefix=$cargo_home=/cargo"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Packed relative relocations (DT_RELR, glibc 2.36+) save about 1 MB.
+            # The binary already needs the runner's glibc 2.38+ (aws-lc uses
+            # __isoc23_strtol); the step after the build checks that.
+            rustflags+=" -C link-arg=-Wl,-z,pack-relative-relocs"
+          fi
+          echo "RUSTFLAGS=$rustflags" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
@@ -108,7 +115,19 @@ jobs:
         with:
           node-version: 26
       - name: Build optimized binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --profile dist --locked --target ${{ matrix.target }}
+      - name: Check the Linux glibc requirement
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # DT_RELR must not raise the oldest glibc the binary runs on.
+          floor="$(objdump -T "target/${{ matrix.target }}/dist/pm" | grep -o 'GLIBC_2\.[0-9]*' | sort -V | tail -1)"
+          echo "Requires $floor"
+          if [[ "$(printf '%s\n' GLIBC_2.36 "$floor" | sort -V | head -1)" != GLIBC_2.36 ]]; then
+            echo "Release binary needs only $floor; drop -z pack-relative-relocs (needs glibc 2.36)" >&2
+            exit 1
+          fi
       - name: Generate shell completions from the release binary
         shell: bash
         env:
@@ -120,7 +139,7 @@ jobs:
           if [[ "$TARGET" == x86_64-apple-darwin ]] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
             sudo softwareupdate --install-rosetta --agree-to-license
           fi
-          binary="target/$TARGET/release/$EXECUTABLE"
+          binary="target/$TARGET/dist/$EXECUTABLE"
           mkdir release-completions
           "$binary" completions bash --output release-completions/pm.bash
           "$binary" completions zsh --output release-completions/_pm
@@ -134,7 +153,7 @@ jobs:
           set -euo pipefail
           package="pm-${RELEASE_TAG}-${{ matrix.target }}"
           mkdir -p "dist/$package/completions"
-          cp "target/${{ matrix.target }}/release/${{ matrix.executable }}" "dist/$package/"
+          cp "target/${{ matrix.target }}/dist/${{ matrix.executable }}" "dist/$package/"
           cp README.md SECURITY.md "dist/$package/"
           cp -R docs "dist/$package/"
           mkdir -p "dist/$package/fuzz"
@@ -152,7 +171,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $Package = "pm-$env:RELEASE_TAG-${{ matrix.target }}"
           New-Item -ItemType Directory -Force "dist/$Package/completions" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.executable }}" "dist/$Package/"
+          Copy-Item "target/${{ matrix.target }}/dist/${{ matrix.executable }}" "dist/$Package/"
           Copy-Item README.md, SECURITY.md "dist/$Package/"
           Copy-Item assets/password-manager.ico "dist/$Package/"
           Copy-Item -Recurse docs "dist/$Package/"

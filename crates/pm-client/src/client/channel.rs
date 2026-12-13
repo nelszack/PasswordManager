@@ -192,11 +192,12 @@ impl Channel {
     ) -> Result<Option<Arc<Self>>, String> {
         let (mut stream, keys) = client.open_secure(client.io_timeout, kind)?;
         let envelope = RequestEnvelope::new(crate::types::ServerCommand::OpenChannel);
-        let mut data = crate::secret::SecretBuffer::default();
+        let mut data = crate::secret::SecretBuffer::with_capacity(256);
         rmp_serde::encode::write_named(&mut data, &envelope)
             .map_err(|e| format!("could not encode command: {e}"))?;
         let request = encrypt_record(&keys.request, &data)
             .ok_or_else(|| "could not encrypt command".to_string())?;
+        drop(data);
         if stream
             .write_all(&request)
             .and_then(|_| stream.flush())
@@ -242,7 +243,7 @@ impl Channel {
     /// Send one request and wait up to `wait` for its reply. `None` means the
     /// channel is already at its in-flight limit; nothing was sent.
     pub(super) fn exchange(&self, envelope: &RequestEnvelope, wait: Duration) -> Option<Exchange> {
-        let mut data = crate::secret::SecretBuffer::default();
+        let mut data = crate::secret::SecretBuffer::with_capacity(256);
         if let Err(e) = rmp_serde::encode::write_named(&mut data, envelope) {
             return Some(Exchange::Failed(format!("could not encode command: {e}")));
         }
@@ -266,6 +267,7 @@ impl Channel {
                     self.finish(&id, Exchange::Failed("could not encrypt command".into())),
                 );
             };
+            drop(data);
             {
                 let mut state = lock(&self.shared.state);
                 if state.closed.is_some() {
