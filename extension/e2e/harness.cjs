@@ -67,6 +67,7 @@ async function launchExtension(options = {}) {
         if (options.installHost !== false) {
             const hostPath = options.hostPath || MOCK_HOST;
             fs.chmodSync(hostPath, 0o755);
+            fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
             installNativeManifest(testHome, profile, expectedExtensionId, hostPath);
         }
         context = await chromium.launchPersistentContext(profile, {
