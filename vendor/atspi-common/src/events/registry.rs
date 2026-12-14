@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use zbus::message::{Body as DbusBody, Header};
 use zbus::names::{OwnedUniqueName, UniqueName};
 use zbus::wire::Type;
-use zbus_lockstep_macros::validate;
 
 use crate::{
     events::{DBusInterface, DBusMatchRule, DBusMember, RegistryEventString},
@@ -126,7 +125,7 @@ impl_member_interface_registry_string_and_match_rule_for_event!(
 
 /// Signal type emitted by `EventListenerRegistered` and `EventListenerDeregistered` signals,
 /// which belong to the `Registry` interface, implemented by the registry-daemon.
-#[validate(signal: "EventListenerRegistered")]
+#[cfg_attr(test, zbus_lockstep_macros::validate(signal: "EventListenerRegistered"))]
 #[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq, Eq, Hash)]
 pub struct EventListeners {
     pub bus_name: OwnedUniqueName,

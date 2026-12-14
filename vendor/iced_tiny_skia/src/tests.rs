@@ -100,6 +100,101 @@ fn scrolling_fractional_clip_edges_matches_a_full_redraw() {
     }
 }
 
+/// A quad flush with the edge of its layer changes colour. Its damage must
+/// keep the antialiasing pixel the quad is expanded by, rather than clipping
+/// it to the layer's own bounds.
+#[test]
+fn quads_flush_with_a_layer_edge_match_a_full_redraw() {
+    fn edge_scene(
+        renderer: &mut Renderer,
+        viewport: &Viewport,
+        origin: f32,
+        color: Color,
+    ) {
+        let layer = Rectangle {
+            x: origin,
+            y: origin,
+            width: 40.0,
+            height: 30.0,
+        };
+        renderer.reset(Rectangle::with_size(viewport.logical_size()));
+        renderer.start_layer(layer);
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: layer,
+                border: core::border::rounded(4),
+                ..renderer::Quad::default()
+            },
+            color,
+        );
+        renderer.end_layer();
+    }
+
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        for origin in [10.0, 10.3, 10.5, 10.7] {
+            let viewport =
+                Viewport::with_physical_size(Size::new(96, 96), scale);
+            let full = Rectangle::with_size(viewport.logical_size());
+            let mut renderer = Renderer::new(Font::default(), Pixels(16.0));
+            let mut pixels = tiny_skia::Pixmap::new(96, 96).unwrap();
+            let mut mask = tiny_skia::Mask::new(96, 96).unwrap();
+            let colors = [
+                Color::from_rgb8(42, 195, 222),
+                Color::from_rgb8(240, 90, 40),
+                Color::from_rgb8(42, 195, 222),
+            ];
+            edge_scene(&mut renderer, &viewport, origin, colors[0]);
+            renderer.draw(
+                &mut pixels.as_mut(),
+                &mut mask,
+                &viewport,
+                &[full],
+                Color::BLACK,
+            );
+
+            for color in &colors[1..] {
+                let previous = renderer.layers().to_vec();
+                edge_scene(&mut renderer, &viewport, origin, *color);
+                let damage = damage::group(
+                    damage::diff(
+                        &previous,
+                        renderer.layers(),
+                        |layer| vec![layer.bounds],
+                        Layer::damage,
+                    ),
+                    full,
+                );
+                renderer.draw(
+                    &mut pixels.as_mut(),
+                    &mut mask,
+                    &viewport,
+                    &damage,
+                    Color::BLACK,
+                );
+
+                let mut expected = tiny_skia::Pixmap::new(96, 96).unwrap();
+                renderer.draw(
+                    &mut expected.as_mut(),
+                    &mut mask,
+                    &viewport,
+                    &[full],
+                    Color::BLACK,
+                );
+                let mismatch = pixels
+                    .pixels()
+                    .iter()
+                    .zip(expected.pixels())
+                    .position(|(a, b)| a != b);
+                assert!(
+                    mismatch.is_none(),
+                    "incremental redraw left stale pixels: scale={scale}, origin={origin}, pixel={:?}",
+                    mismatch.map(|i| (i % 96, i / 96))
+                );
+            }
+        }
+    }
+}
+
 /// The lazily rendered clip mask matches clearing and refilling the whole mask
 /// for every rectangle, across fractional, overlapping, edge-crossing and
 /// repeated rectangles.
@@ -392,4 +487,66 @@ fn screenshots_reusing_a_clip_mask_match_fresh_ones() {
             "screenshot at origin {origin}, offset {offset} differs"
         );
     }
+}
+
+/// A text editor clipped to its own bounds never draws outside them, even
+/// when the last visible line is taller than the space left for it.
+#[test]
+fn text_editors_stay_inside_their_clip_bounds() {
+    use crate::core::text::highlighter::PlainText;
+    use crate::core::text::{Editor as _, LineHeight, Renderer as _, Wrapping};
+
+    let viewport = Viewport::with_physical_size(Size::new(96, 96), 1.0);
+    let full = Rectangle::with_size(viewport.logical_size());
+    let bounds = Rectangle {
+        x: 8.0,
+        y: 8.0,
+        width: 80.0,
+        height: 26.0,
+    };
+
+    let mut editor =
+        graphics::text::Editor::with_text("MMMM\nMMMM\nMMMM\nMMMM");
+    editor.update(
+        bounds.size(),
+        Font::default(),
+        Pixels(16.0),
+        LineHeight::Absolute(Pixels(20.0)),
+        Wrapping::None,
+        &mut PlainText,
+    );
+
+    let mut renderer = Renderer::new(Font::default(), Pixels(16.0));
+    renderer.reset(full);
+    renderer.fill_editor(&editor, bounds.position(), Color::WHITE, bounds);
+
+    let mut pixels = tiny_skia::Pixmap::new(96, 96).unwrap();
+    let mut mask = tiny_skia::Mask::new(96, 96).unwrap();
+    renderer.draw(
+        &mut pixels.as_mut(),
+        &mut mask,
+        &viewport,
+        &[full],
+        Color::BLACK,
+    );
+
+    let inside = |x: usize, y: usize| {
+        (bounds.x as usize..(bounds.x + bounds.width) as usize).contains(&x)
+            && (bounds.y as usize..(bounds.y + bounds.height) as usize)
+                .contains(&y)
+    };
+    let background = pixels.pixel(0, 0).unwrap();
+    let mut drawn_inside = false;
+    for (index, pixel) in pixels.pixels().iter().enumerate() {
+        let (x, y) = (index % 96, index / 96);
+        if inside(x, y) {
+            drawn_inside |= *pixel != background;
+        } else {
+            assert_eq!(
+                *pixel, background,
+                "editor drew outside its clip at ({x}, {y})"
+            );
+        }
+    }
+    assert!(drawn_inside, "the editor drew no text");
 }

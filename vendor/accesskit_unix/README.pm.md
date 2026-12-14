@@ -13,6 +13,13 @@ The root accessible also retains the desktop address returned by the registry's
 `Embed` handshake and exposes it as `Parent`. Returning a null parent caused
 Orca 51 to reject the application's focus events as unknown to the desktop.
 
+D-Bus errors caused by the bus, the registry or an assistive technology no
+longer end the adapter's event loop or panic its thread (AccessKit#741, from
+`accesskit_unix` 0.22.1). Only `InterfaceExists` and `MissingParameter`,
+which indicate a bug in the adapter, are still treated as fatal. Previously
+any error other than a broken pipe stopped accessibility for the rest of the
+session.
+
 The adapter and its local AT-SPI protocol helpers use maintained `zbus` 6 rather
 than the abandoned standalone `zvariant` and `zbus_names` crates. Connection IO
 is driven by zbus's runtime; the old manual executor tick tasks are removed.

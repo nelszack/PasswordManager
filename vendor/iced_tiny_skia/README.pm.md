@@ -13,6 +13,25 @@ along scrollable clip edges. These appear as blue lines across different GUI
 screens, and disappear on a full redraw. Rounding happens after display scaling,
 so it also covers fractional DPI scales.
 
+## Fixes from upstream master
+
+These are on Iced's master branch (0.15 development) but not in a 0.14 release.
+
+- Background per frame (`window/compositor.rs`, iced `82b06a6`): each kept
+  buffer remembers the background it was drawn with. The surface previously
+  kept only the newest background, so with a buffer age above one, a buffer
+  drawn before a theme switch was diffed as if it had the new background and
+  only partly repainted.
+- Text editors always clip (`engine.rs`, iced `2317011`): the text editor
+  passes its own bounds as the clip, and the last visible line can be taller
+  than the space left in them. Upstream skipped the clip mask when the
+  editor's bounds were inside the clip, so that line was drawn into the
+  padding below the field.
+
+Iced `d9ea120` (expanding layer bounds for quad damage) is not needed here:
+damage rectangles are already rounded outward to whole pixels, which keeps the
+pixel it adds. A test covers quads flush with a layer edge.
+
 ## Rendering speed
 
 These changes keep every pixel identical to the upstream renderer; they only
@@ -49,7 +68,11 @@ positions and display scales, including controls crossing clip boundaries. It
 fails against the unmodified renderer. It also checks the lazily rendered clip
 masks against eagerly cleared ones, and blitted glyphs against `draw_pixmap` for
 thousands of random glyphs, backgrounds, positions and clip masks, and that
-transparent fills of random rounded rectangles change no pixel. Run it from
+transparent fills of random rounded rectangles change no pixel. It checks
+that quads flush with a layer edge redraw incrementally like a full redraw,
+that a text editor draws nothing outside its clip (it fails against the 0.14
+engine), and that a reused buffer with an older background is repainted in
+full. Run it from
 the project root:
 
 ```sh

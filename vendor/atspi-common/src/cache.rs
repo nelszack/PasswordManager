@@ -4,12 +4,11 @@
 use crate::{object_ref::ObjectRefOwned, InterfaceSet, ObjectRef, Role, StateSet};
 use serde::{Deserialize, Serialize};
 use zbus::wire::Type;
-use zbus_lockstep_macros::validate;
 
 /// The item type provided by `Cache:Add` signals
 #[allow(clippy::module_name_repetitions)]
 #[derive(Clone, Debug, Serialize, Deserialize, Type, PartialEq, Eq, Hash)]
-#[validate(signal: "AddAccessible")]
+#[cfg_attr(test, zbus_lockstep_macros::validate(signal: "AddAccessible"))]
 pub struct CacheItem {
     /// The accessible object (within the application)   (so)
     pub object: ObjectRefOwned,
