@@ -26,7 +26,11 @@ internal class LoginFieldRules(readList: (String) -> List<String>) {
 
     private fun readList(key: String): List<String> = tables.getValue(key)
 
-    fun role(description: String, passwordInput: Boolean = false): String? {
+    fun role(description: String, passwordInput: Boolean = false): String? =
+        rule(description, passwordInput)?.takeUnless { it == "card-code" || it == "search" }
+
+    /** The first rule that matches, including the card-code and search exclusions. */
+    fun rule(description: String, passwordInput: Boolean = false): String? {
         val lower = description.lowercase()
         val normalized = lower.replace(Regex("[^a-z0-9]"), "")
         val words = lower.split(Regex("[^a-z0-9]+"))
@@ -45,7 +49,7 @@ internal class LoginFieldRules(readList: (String) -> List<String>) {
                     "username" -> hints("usernameHints")
                     else -> error("Unknown login rule: $role")
                 }
-            if (matches) return role.takeUnless { it == "card-code" || it == "search" }
+            if (matches) return role
         }
         return null
     }

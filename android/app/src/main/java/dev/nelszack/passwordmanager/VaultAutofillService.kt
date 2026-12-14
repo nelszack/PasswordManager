@@ -86,22 +86,91 @@ object Forms {
     }
 
     /** Platform input types supply masking; keyword matching comes only from Rust. */
-    fun loginRole(hints: String, inputType: Int): LoginRole? =
-        loginRole(hints, inputType, AutofillRules.login())
+    internal fun loginRole(hints: String, inputType: Int, rules: LoginFieldRules): LoginRole? =
+        signInRole(rules.rule(hints, passwordInput(inputType)))
 
-    internal fun loginRole(hints: String, inputType: Int, rules: LoginFieldRules): LoginRole? {
+    private fun passwordInput(inputType: Int): Boolean {
         val variation = inputType and InputType.TYPE_MASK_VARIATION
-        val password =
-            variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
-                variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD &&
-                    inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_NUMBER
-        return when (rules.role(hints, password)) {
+        return variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+            variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+            variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD &&
+                inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_NUMBER
+    }
+
+    private fun signInRole(rule: String?): LoginRole? =
+        when (rule) {
             "username" -> LoginRole.USERNAME
             "current-password" -> LoginRole.PASSWORD
             "new-password" -> LoginRole.NEW_PASSWORD
             "one-time-code" -> LoginRole.CODE
             else -> null
+        }
+
+    /** HTML input types that can hold a username, as in the extension's USERNAME_INPUT_TYPES. */
+    private val USERNAME_INPUT_TYPES = setOf("text", "email", "tel")
+    /** Autocomplete tokens that neither name nor rule out a username field. */
+    private val NEUTRAL_AUTOCOMPLETE = setOf("shipping", "billing", "on", "off", "webauthn")
+    /** Autocomplete tokens and native autofill hints that allow a username field. */
+    private val USERNAME_TOKENS =
+        setOf("username", "email", "tel", "emailaddress", "phone", "phonenumber")
+    private val TEXT_VARIATIONS =
+        setOf(
+            InputType.TYPE_TEXT_VARIATION_NORMAL,
+            InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+            InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT,
+        )
+
+    /**
+     * Whether a field that matched no rule (so no sign-in, search, code or card wording) could
+     * still be the username: a text, email or phone input whose autocomplete tokens (or, in an
+     * app, autofill hints) do not give it another purpose. Such a field counts only when it
+     * precedes the password field (see [chooseUsername]), as the extension's form detection does
+     * for sites like `<input name="j_id12"> <input type="password">`.
+     */
+    internal fun usernameCandidate(
+        rule: String?,
+        web: Boolean,
+        htmlType: String?,
+        inputType: Int,
+        tokens: List<String>,
+    ): Boolean {
+        if (rule != null) return false
+        val textLike =
+            if (web) (htmlType ?: "text").lowercase() in USERNAME_INPUT_TYPES
+            else
+                when (inputType and InputType.TYPE_MASK_CLASS) {
+                    InputType.TYPE_CLASS_PHONE -> true
+                    InputType.TYPE_CLASS_TEXT ->
+                        inputType and InputType.TYPE_MASK_VARIATION in TEXT_VARIATIONS
+                    else -> false
+                }
+        val purposes =
+            tokens
+                .map { it.lowercase() }
+                .filter { it.isNotEmpty() && !it.startsWith("section-") && it !in NEUTRAL_AUTOCOMPLETE }
+        return textLike && (purposes.isEmpty() || purposes.any { it in USERNAME_TOKENS })
+    }
+
+    /**
+     * The username fields to fill, anchored on the first current-password field as the
+     * extension's form detection does: several hinted fields (a login form beside a signup or
+     * newsletter form) narrow to the last one before the password, and with none, the last
+     * unhinted [usernameCandidate] before the password is the username. More than one result
+     * stays ambiguous for the caller to refuse.
+     */
+    internal fun <T> chooseUsername(
+        hinted: List<T>,
+        unhinted: List<T>,
+        password: T?,
+        order: (T) -> Int,
+    ): List<T> {
+        val anchor = password?.let(order) ?: return hinted
+        val before = { fields: List<T> -> fields.lastOrNull { order(it) < anchor } }
+        return when {
+            hinted.size > 1 -> before(hinted)?.let(::listOf) ?: hinted
+            hinted.isEmpty() -> listOfNotNull(before(unhinted))
+            else -> hinted
         }
     }
 
@@ -121,6 +190,8 @@ object Forms {
         val value: String?,
         val origin: String?,
         val newPassword: Boolean = false,
+        /** Position in the structure walk, for [chooseUsername]. */
+        val order: Int = 0,
     )
 
     /**
@@ -132,10 +203,12 @@ object Forms {
     internal constructor(
         private val packageName: String,
         private val logins: List<LoginField>,
+        private val unhinted: List<LoginField>,
         private val typedFields: List<Described>,
         private val addresses: List<String>,
     ) {
-        fun login(context: Context): LoginForm? = loginForm(context, packageName, logins, addresses)
+        fun login(context: Context): LoginForm? =
+            loginForm(context, packageName, logins, unhinted, addresses)
 
         fun typed(context: Context): TypedForm? =
             typedForm(context, packageName, typedFields, addresses)
@@ -146,10 +219,14 @@ object Forms {
         val packageName = structure.activityComponent.packageName
         if (packageName == context.packageName) return null
         val logins = mutableListOf<LoginField>()
+        val unhinted = mutableListOf<LoginField>()
         val typed = mutableListOf<Described>()
         val addresses = mutableListOf<String>()
+        val rules = AutofillRules.login()
+        var order = 0
         fun walk(node: AssistStructure.ViewNode, depth: Int = 0, inheritedOrigin: String? = null) {
             if (depth > 100 || node.visibility != View.VISIBLE) return
+            order++
             val wantLogin = logins.size <= 1000
             val wantTyped = typed.size <= 200
             if (!wantLogin && !wantTyped) return
@@ -176,18 +253,35 @@ object Forms {
                         .plus(node.autofillHints?.toList().orEmpty())
                         .joinToString(" ")
                         .lowercase()
-                val role = loginRole(hints, node.inputType)
-                if (role != null && id != null)
-                    logins.add(
-                        LoginField(
-                            id,
-                            role == LoginRole.USERNAME,
-                            role == LoginRole.CODE,
-                            node.autofillValue?.takeIf { it.isText }?.textValue?.toString(),
-                            nodeOrigin,
-                            role == LoginRole.NEW_PASSWORD,
-                        )
+                val rule = rules.rule(hints, passwordInput(node.inputType))
+                val role = signInRole(rule)
+                fun field(user: Boolean = role == LoginRole.USERNAME) =
+                    LoginField(
+                        checkNotNull(id),
+                        user,
+                        role == LoginRole.CODE,
+                        node.autofillValue?.takeIf { it.isText }?.textValue?.toString(),
+                        nodeOrigin,
+                        role == LoginRole.NEW_PASSWORD,
+                        order,
                     )
+                if (id != null && role != null) logins.add(field())
+                else if (
+                    id != null &&
+                        unhinted.size <= 200 &&
+                        node.isEnabled &&
+                        node.autofillType == View.AUTOFILL_TYPE_TEXT &&
+                        usernameCandidate(
+                            rule,
+                            node.htmlInfo != null,
+                            html["type"],
+                            node.inputType,
+                            html["autocomplete"]?.split(Regex("\\s+"))
+                                ?: if (node.htmlInfo == null) node.autofillHints?.toList().orEmpty()
+                                else emptyList(),
+                        )
+                )
+                    unhinted.add(field(user = true))
             }
             if (wantTyped) {
                 val variation = node.inputType and InputType.TYPE_MASK_VARIATION
@@ -215,7 +309,7 @@ object Forms {
             for (i in 0 until node.childCount) walk(node.getChildAt(i), depth + 1, nodeOrigin)
         }
         for (i in 0 until structure.windowNodeCount) walk(structure.getWindowNodeAt(i).rootViewNode)
-        return Scan(packageName, logins, typed, addresses)
+        return Scan(packageName, logins, unhinted, typed, addresses)
     }
 
     /**
@@ -280,15 +374,27 @@ object Forms {
     private fun loginForm(
         context: Context,
         packageName: String,
-        fields: List<LoginField>,
+        hinted: List<LoginField>,
+        unhinted: List<LoginField>,
         addresses: List<String>,
     ): LoginForm? {
+        val passwordFields = hinted.filter { !it.user && !it.code }.distinctBy { it.id }
+        val users =
+            chooseUsername(
+                hinted.filter { it.user }.distinctBy { it.id },
+                unhinted,
+                passwordFields.firstOrNull { !it.newPassword },
+                LoginField::order,
+            )
+        val inferred = users.singleOrNull()?.takeIf { it in unhinted }
+        val fields = hinted.filter { !it.user } + users
         val domains = fields.mapNotNull { it.origin }.toSet()
         // Counts and fixed reason codes only: never log a structure, origin,
         // username, password, or field value.
         Log.d(
             "PMAutofill",
-            "Parsed fields=${fields.size} web_origins=${domains.size} native_addresses=${addresses.size}",
+            "Parsed fields=${fields.size} inferred_username=${inferred != null} " +
+                "web_origins=${domains.size} native_addresses=${addresses.size}",
         )
         var hostnameOnly = false
         val origin =
@@ -304,13 +410,11 @@ object Forms {
                 hostnameOnly = site.hostnameOnly
                 site.origin
             }
-        val passwordFields = fields.filter { !it.user && !it.code }.distinctBy { it.id }
         val passwords =
             loginPasswordFields(
                 passwordFields.filter { !it.newPassword }.map { it.id to it.value },
                 passwordFields.filter { it.newPassword }.map { it.id to it.value },
             ) ?: return null
-        val users = fields.filter { it.user }.distinctBy { it.id }
         val codes = fields.filter { it.code }.distinctBy { it.id }
         if (users.size > 1 || codes.size > 1)
             return null // don't combine login/signup/frame partitions
