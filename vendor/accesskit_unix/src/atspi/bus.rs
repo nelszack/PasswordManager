@@ -16,7 +16,7 @@ use atspi::{
     events::EventBodyBorrowed,
     proxy::{bus::BusProxy, socket::SocketProxy},
 };
-use std::{env::var, io};
+use std::env::var;
 use zbus::{
     Address, Connection, Result,
     connection::Builder,
@@ -135,7 +135,7 @@ impl Bus {
     where
         T: zbus::object_server::Interface,
     {
-        map_or_ignoring_broken_pipe(
+        map_or_ignoring_recoverable_error(
             self.conn.object_server().at(path, interface).await,
             false,
             |result| result.is_none(),
@@ -186,7 +186,7 @@ impl Bus {
     where
         T: zbus::object_server::Interface,
     {
-        map_or_ignoring_broken_pipe(
+        map_or_ignoring_recoverable_error(
             self.conn.object_server().remove::<T, _>(path).await,
             false,
             |result| result,
@@ -363,7 +363,7 @@ impl Bus {
         signal_name: &str,
         body: EventBodyBorrowed<'_>,
     ) -> Result<()> {
-        map_or_ignoring_broken_pipe(
+        map_or_ignoring_recoverable_error(
             self.conn
                 .emit_signal(
                     Option::<BusName>::None,
@@ -379,7 +379,16 @@ impl Bus {
     }
 }
 
-pub(crate) fn map_or_ignoring_broken_pipe<T, U, F>(
+/// Errors that indicate a bug in this adapter rather than a misbehaving bus
+/// peer, registry or system configuration.
+pub(crate) fn zbus_error_is_unrecoverable(error: &zbus::Error) -> bool {
+    matches!(
+        error,
+        zbus::Error::InterfaceExists(..) | zbus::Error::MissingParameter(..)
+    )
+}
+
+pub(crate) fn map_or_ignoring_recoverable_error<T, U, F>(
     result: zbus::Result<T>,
     default: U,
     f: F,
@@ -389,9 +398,54 @@ where
 {
     match result {
         Ok(result) => Ok(f(result)),
-        Err(zbus::Error::InputOutput(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
-            Ok(default)
+        Err(error) if zbus_error_is_unrecoverable(&error) => Err(error),
+        Err(_) => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{map_or_ignoring_recoverable_error, zbus_error_is_unrecoverable};
+    use std::{io, sync::Arc};
+    use zbus::names::InterfaceName;
+    use zbus::wire::ObjectPath;
+
+    fn interface_exists() -> zbus::Error {
+        zbus::Error::InterfaceExists(
+            InterfaceName::from_static_str_unchecked("org.a11y.atspi.Accessible"),
+            ObjectPath::from_static_str_unchecked("/org/a11y/atspi/accessible/root"),
+        )
+    }
+
+    #[test]
+    fn errors_from_bus_peers_do_not_stop_the_adapter() {
+        // A broken registry, a vanished screen reader or a malformed reply must
+        // not end the accessibility event loop or panic its thread.
+        let recoverable = [
+            zbus::Error::InputOutput(Arc::new(io::Error::from(io::ErrorKind::BrokenPipe))),
+            zbus::Error::InputOutput(Arc::new(io::Error::from(io::ErrorKind::ConnectionReset))),
+            zbus::Error::InvalidReply,
+            zbus::Error::Failure("registry failed".into()),
+            zbus::Error::NameTaken,
+        ];
+        for error in recoverable {
+            assert!(!zbus_error_is_unrecoverable(&error), "{error:?}");
+            assert_eq!(
+                map_or_ignoring_recoverable_error(Err::<u8, _>(error), 7, |_| 0).unwrap(),
+                7
+            );
         }
-        Err(error) => Err(error),
+    }
+
+    #[test]
+    fn adapter_bugs_remain_errors() {
+        for error in [interface_exists(), zbus::Error::MissingParameter("path")] {
+            assert!(zbus_error_is_unrecoverable(&error), "{error:?}");
+            assert!(map_or_ignoring_recoverable_error(Err::<u8, _>(error), 7, |_| 0).is_err());
+        }
+        assert_eq!(
+            map_or_ignoring_recoverable_error(Ok(3_u8), 7, |value| value * 2).unwrap(),
+            6
+        );
     }
 }

@@ -156,7 +156,6 @@ async function main() {
             // Keep workspace protocol packages separate: combining them changes their
             // dependency feature sets and stops testing the existing configurations.
             run("cargo", ["test", "--locked", "-p", "atspi-common", "--lib"], true, null, testEnv);
-            run("cargo", ["test", "--locked", "-p", "zbus-lockstep", "--lib"], true, null, testEnv);
         }
         // Coverage measures the application and extracted libraries together,
         // excluding the vendored protocol crates' own tests.

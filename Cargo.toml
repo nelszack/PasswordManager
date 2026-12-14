@@ -115,8 +115,6 @@ lto = "fat"
 # Linux accessibility and session bus (AT-SPI over D-Bus).
 zbus = { opt-level = "s" }
 zbus_utils = { opt-level = "s" }
-zbus_xml = { opt-level = "s" }
-zbus-lockstep = { opt-level = "s" }
 zruntime = { opt-level = "s" }
 zcheapstr = { opt-level = "s" }
 endi = { opt-level = "s" }
@@ -260,8 +258,6 @@ tempfile = { opt-level = "s" }
 uuid = { opt-level = "s" }
 
 [patch.crates-io]
-zbus-lockstep = { path = "vendor/zbus-lockstep" }
-zbus-lockstep-macros = { path = "vendor/zbus-lockstep-macros" }
 atspi-common = { path = "vendor/atspi-common" }
 atspi-proxies = { path = "vendor/atspi-proxies" }
 accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
@@ -273,9 +269,9 @@ iced_winit = { path = "vendor/iced_winit" }
 fontdb = { path = "vendor/fontdb-compat" }
 
 [workspace]
-members = ["crates/pm-core", "crates/pm-service", "crates/pm-cli", "crates/pm-desktop", "crates/pm-contracts", "crates/pm-platform", "crates/pm-client", "crates/pm-mobile", "vendor/atspi-common", "vendor/zbus-lockstep", "fuzz"]
+members = ["crates/pm-core", "crates/pm-service", "crates/pm-cli", "crates/pm-desktop", "crates/pm-contracts", "crates/pm-platform", "crates/pm-client", "crates/pm-mobile", "vendor/atspi-common", "fuzz"]
 default-members = ["."]
-exclude = ["vendor/iced_core", "vendor/iced_widget", "vendor/iced_winit", "vendor/iced_tiny_skia", "vendor/fontdb-compat", "vendor/accesskit_unix", "vendor/accesskit_atspi_common", "vendor/atspi-proxies", "vendor/zbus-lockstep-macros"]
+exclude = ["vendor/iced_core", "vendor/iced_widget", "vendor/iced_winit", "vendor/iced_tiny_skia", "vendor/fontdb-compat", "vendor/accesskit_unix", "vendor/accesskit_atspi_common", "vendor/atspi-proxies"]
 
 [workspace.package]
 version = "0.1.0"

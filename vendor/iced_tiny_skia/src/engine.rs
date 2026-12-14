@@ -391,27 +391,17 @@ impl Engine {
                     return;
                 };
 
-                let physical_bounds =
-                    Rectangle::new(*position, editor.bounds) * transformation;
-
-                if !clip_bounds.intersects(&physical_bounds) {
-                    return;
-                }
-
-                let clip_mask = match physical_bounds.is_within(&clip_bounds) {
-                    true => None,
-                    false => {
-                        clip_mask.set(clip_bounds);
-                        Some(clip_mask.get())
-                    }
-                };
+                // An editor's content can extend past its own bounds (a
+                // scrolled multiline editor), so its bounds cannot prove that
+                // drawing stays inside the clip: always clip.
+                clip_mask.set(clip_bounds);
 
                 self.text_pipeline.draw_editor(
                     editor,
                     *position,
                     *color,
                     pixels,
-                    clip_mask,
+                    Some(clip_mask.get()),
                     transformation,
                 );
             }
@@ -479,9 +469,12 @@ impl Engine {
                     return;
                 }
 
+                // Earlier text in the group may have left the mask on its
+                // own clip (an editor always does), so set this one's.
                 let clip_mask = if physical_bounds.is_within(&clip_bounds) {
                     None
                 } else {
+                    clip_mask.set(clip_bounds);
                     Some(clip_mask.get())
                 };
 

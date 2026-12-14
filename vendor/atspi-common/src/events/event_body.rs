@@ -4,7 +4,6 @@ use serde::{
     Deserialize, Serialize,
 };
 use zbus::wire::{ObjectPath, OwnedVariant as OwnedValue, Type, Variant as Value};
-use zbus_lockstep_macros::validate;
 
 /// Event body as used exclusively by 'Qt' toolkit.
 ///
@@ -119,7 +118,7 @@ impl Serialize for Properties {
 /// own type: [`EventBodyQtOwned`].
 ///
 /// Signature `(siiva{sv})`,
-#[validate(signal: "PropertyChange")]
+#[cfg_attr(test, zbus_lockstep_macros::validate(signal: "PropertyChange"))]
 #[derive(Debug, Serialize, Deserialize, PartialEq, Type)]
 pub struct EventBodyOwned {
     /// kind variant, used for specifying an event triple "object:state-changed:focused",

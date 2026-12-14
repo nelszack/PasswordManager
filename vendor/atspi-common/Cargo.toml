@@ -65,11 +65,6 @@ version = "6.1"
 features = []
 default-features = false
 
-[dependencies.zbus-lockstep]
-version = "0.7"
-
-[dependencies.zbus-lockstep-macros]
-version = "0.7"
 
 
 
@@ -108,3 +103,9 @@ default-features = false
 
 [dev-dependencies.zbus_xml]
 version = "6.0"
+
+[dev-dependencies.zbus-lockstep]
+version = "0.8"
+
+[dev-dependencies.zbus-lockstep-macros]
+version = "0.8"
