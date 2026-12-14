@@ -469,9 +469,12 @@ impl Engine {
                     return;
                 }
 
+                // Earlier text in the group may have left the mask on its
+                // own clip (an editor always does), so set this one's.
                 let clip_mask = if physical_bounds.is_within(&clip_bounds) {
                     None
                 } else {
+                    clip_mask.set(clip_bounds);
                     Some(clip_mask.get())
                 };
 

@@ -550,3 +550,105 @@ fn text_editors_stay_inside_their_clip_bounds() {
     }
     assert!(drawn_inside, "the editor drew no text");
 }
+
+/// Raw text drawn after an editor uses its own clip, not the editor's: the
+/// editor leaves the shared mask on its bounds, and raw text that crosses
+/// the viewport edge reads the mask.
+#[test]
+fn raw_text_after_an_editor_uses_its_own_clip() {
+    use crate::core::text::highlighter::PlainText;
+    use crate::core::text::{Editor as _, LineHeight, Renderer as _, Wrapping};
+    use crate::graphics::text::Renderer as _;
+    use std::sync::Arc;
+
+    let viewport = Viewport::with_physical_size(Size::new(96, 96), 1.0);
+    let full = Rectangle::with_size(viewport.logical_size());
+    let editor_bounds = Rectangle {
+        x: 8.0,
+        y: 8.0,
+        width: 80.0,
+        height: 26.0,
+    };
+    let mut editor = graphics::text::Editor::with_text("MMMM");
+    editor.update(
+        editor_bounds.size(),
+        Font::default(),
+        Pixels(16.0),
+        LineHeight::Absolute(Pixels(20.0)),
+        Wrapping::None,
+        &mut PlainText,
+    );
+
+    // Wider than the viewport, so drawing it needs the clip mask.
+    let buffer = {
+        let mut fonts = graphics::text::font_system().write().unwrap();
+        let fonts = fonts.raw();
+        let mut buffer = cosmic_text::Buffer::new(
+            fonts,
+            cosmic_text::Metrics::new(16.0, 20.0),
+        );
+        buffer.set_size(fonts, Some(110.0), Some(20.0));
+        buffer.set_text(
+            fonts,
+            "MMMMMMMM",
+            &cosmic_text::Attrs::new(),
+            cosmic_text::Shaping::Advanced,
+            None,
+        );
+        buffer.shape_until_scroll(fonts, false);
+        Arc::new(buffer)
+    };
+    let raw = graphics::text::Raw {
+        buffer: Arc::downgrade(&buffer),
+        position: Point::new(0.0, 50.0),
+        color: Color::WHITE,
+        clip_bounds: full,
+    };
+
+    let mut renderer = Renderer::new(Font::default(), Pixels(16.0));
+    let mut mask = tiny_skia::Mask::new(96, 96).unwrap();
+
+    let mut expected = tiny_skia::Pixmap::new(96, 96).unwrap();
+    renderer.reset(full);
+    renderer.fill_raw(raw.clone());
+    renderer.draw(
+        &mut expected.as_mut(),
+        &mut mask,
+        &viewport,
+        &[full],
+        Color::BLACK,
+    );
+    let background = expected.pixel(0, 0).unwrap();
+    assert!(
+        expected.pixels()[50 * 96..]
+            .iter()
+            .any(|p| *p != background),
+        "the raw text drew nothing"
+    );
+
+    let mut actual = tiny_skia::Pixmap::new(96, 96).unwrap();
+    renderer.reset(full);
+    renderer.fill_editor(
+        &editor,
+        editor_bounds.position(),
+        Color::WHITE,
+        editor_bounds,
+    );
+    renderer.fill_raw(raw);
+    renderer.draw(
+        &mut actual.as_mut(),
+        &mut mask,
+        &viewport,
+        &[full],
+        Color::BLACK,
+    );
+    for y in 50..96 {
+        for x in 0..96 {
+            assert_eq!(
+                actual.pixel(x, y),
+                expected.pixel(x, y),
+                "raw text after an editor differs at ({x}, {y})"
+            );
+        }
+    }
+}

@@ -27,6 +27,11 @@ These are on Iced's master branch (0.15 development) but not in a 0.14 release.
   than the space left in them. Upstream skipped the clip mask when the
   editor's bounds were inside the clip, so that line was drawn into the
   padding below the field.
+- Raw text sets its own clip (local): text items share one clip mask, and
+  the paragraph, cached and editor branches leave it on their own clip. Raw
+  text read the mask without setting it, so raw text crossing the layer edge
+  after an editor (or a clipped paragraph) was clipped to that item's
+  rectangle and could disappear.
 
 Iced `d9ea120` (expanding layer bounds for quad damage) is not needed here:
 damage rectangles are already rounded outward to whole pixels, which keeps the
@@ -71,7 +76,7 @@ thousands of random glyphs, backgrounds, positions and clip masks, and that
 transparent fills of random rounded rectangles change no pixel. It checks
 that quads flush with a layer edge redraw incrementally like a full redraw,
 that a text editor draws nothing outside its clip (it fails against the 0.14
-engine), and that a reused buffer with an older background is repainted in
+engine), that raw text after an editor keeps its own clip, and that a reused buffer with an older background is repainted in
 full. Run it from
 the project root:
 
