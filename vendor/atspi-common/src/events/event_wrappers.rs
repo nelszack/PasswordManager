@@ -50,6 +50,52 @@ use zbus::wire::ObjectPath;
 #[cfg(feature = "zbus")]
 use zbus::wire::Type;
 
+// Delegate with the same static matches as the individual implementations. Keeping
+// the variants in one list prevents the six property methods from drifting apart.
+macro_rules! delegate_event_properties {
+    ($event:ident { $($variant:ident),+ $(,)? }) => {
+        impl EventTypeProperties for $event {
+            fn member(&self) -> &'static str {
+                match self {
+                    $(Self::$variant(inner) => inner.member(),)+
+                }
+            }
+
+            fn interface(&self) -> &'static str {
+                match self {
+                    $(Self::$variant(inner) => inner.interface(),)+
+                }
+            }
+
+            fn match_rule(&self) -> &'static str {
+                match self {
+                    $(Self::$variant(inner) => inner.match_rule(),)+
+                }
+            }
+
+            fn registry_string(&self) -> &'static str {
+                match self {
+                    $(Self::$variant(inner) => inner.registry_string(),)+
+                }
+            }
+        }
+
+        impl EventProperties for $event {
+            fn path(&self) -> ObjectPath<'_> {
+                match self {
+                    $(Self::$variant(inner) => inner.path(),)+
+                }
+            }
+
+            fn sender(&self) -> UniqueName<'_> {
+                match self {
+                    $(Self::$variant(inner) => inner.sender(),)+
+                }
+            }
+        }
+    };
+}
+
 impl_from_user_facing_event_for_interface_event_enum!(
     EventListenerRegisteredEvent,
     EventListenerEvents,
@@ -92,39 +138,9 @@ impl_from_user_facing_event_for_interface_event_enum!(
     KeyboardEvents,
     KeyboardEvents::Modifiers
 );
-impl EventTypeProperties for KeyboardEvents {
-    fn member(&self) -> &'static str {
-        match self {
-            Self::Modifiers(inner) => inner.member(),
-        }
-    }
-    fn match_rule(&self) -> &'static str {
-        match self {
-            Self::Modifiers(inner) => inner.match_rule(),
-        }
-    }
-    fn interface(&self) -> &'static str {
-        match self {
-            Self::Modifiers(inner) => inner.interface(),
-        }
-    }
-    fn registry_string(&self) -> &'static str {
-        match self {
-            Self::Modifiers(inner) => inner.registry_string(),
-        }
-    }
-}
-
-impl EventProperties for KeyboardEvents {
-    fn path(&self) -> ObjectPath<'_> {
-        match self {
-            Self::Modifiers(inner) => inner.path(),
-        }
-    }
-    fn sender(&self) -> UniqueName<'_> {
-        match self {
-            Self::Modifiers(inner) => inner.sender(),
-        }
+delegate_event_properties! {
+    KeyboardEvents {
+        Modifiers,
     }
 }
 
@@ -205,51 +221,11 @@ impl EventWrapperMessageConversion for KeyboardEvents {
     }
 }
 
-impl EventProperties for MouseEvents {
-    fn path(&self) -> ObjectPath<'_> {
-        match self {
-            Self::Abs(inner) => inner.path(),
-            Self::Rel(inner) => inner.path(),
-            Self::Button(inner) => inner.path(),
-        }
-    }
-    fn sender(&self) -> UniqueName<'_> {
-        match self {
-            Self::Abs(inner) => inner.sender(),
-            Self::Rel(inner) => inner.sender(),
-            Self::Button(inner) => inner.sender(),
-        }
-    }
-}
-
-impl EventTypeProperties for MouseEvents {
-    fn member(&self) -> &'static str {
-        match self {
-            Self::Abs(inner) => inner.member(),
-            Self::Rel(inner) => inner.member(),
-            Self::Button(inner) => inner.member(),
-        }
-    }
-    fn interface(&self) -> &'static str {
-        match self {
-            Self::Abs(inner) => inner.interface(),
-            Self::Rel(inner) => inner.interface(),
-            Self::Button(inner) => inner.interface(),
-        }
-    }
-    fn match_rule(&self) -> &'static str {
-        match self {
-            Self::Abs(inner) => inner.match_rule(),
-            Self::Rel(inner) => inner.match_rule(),
-            Self::Button(inner) => inner.match_rule(),
-        }
-    }
-    fn registry_string(&self) -> &'static str {
-        match self {
-            Self::Abs(inner) => inner.registry_string(),
-            Self::Rel(inner) => inner.registry_string(),
-            Self::Button(inner) => inner.registry_string(),
-        }
+delegate_event_properties! {
+    MouseEvents {
+        Abs,
+        Rel,
+        Button,
     }
 }
 
@@ -355,165 +331,30 @@ pub enum ObjectEvents {
 
 impl_tryfrommessage_for_event_wrapper!(ObjectEvents);
 
-impl EventTypeProperties for ObjectEvents {
-    fn member(&self) -> &'static str {
-        match self {
-            Self::PropertyChange(inner) => inner.member(),
-            Self::BoundsChanged(inner) => inner.member(),
-            Self::LinkSelected(inner) => inner.member(),
-            Self::StateChanged(inner) => inner.member(),
-            Self::ChildrenChanged(inner) => inner.member(),
-            Self::VisibleDataChanged(inner) => inner.member(),
-            Self::SelectionChanged(inner) => inner.member(),
-            Self::ModelChanged(inner) => inner.member(),
-            Self::ActiveDescendantChanged(inner) => inner.member(),
-            Self::Announcement(inner) => inner.member(),
-            Self::AttributesChanged(inner) => inner.member(),
-            Self::RowInserted(inner) => inner.member(),
-            Self::RowReordered(inner) => inner.member(),
-            Self::RowDeleted(inner) => inner.member(),
-            Self::ColumnInserted(inner) => inner.member(),
-            Self::ColumnReordered(inner) => inner.member(),
-            Self::ColumnDeleted(inner) => inner.member(),
-            Self::TextBoundsChanged(inner) => inner.member(),
-            Self::TextSelectionChanged(inner) => inner.member(),
-            Self::TextChanged(inner) => inner.member(),
-            Self::TextAttributesChanged(inner) => inner.member(),
-            Self::TextCaretMoved(inner) => inner.member(),
-        }
-    }
-    fn interface(&self) -> &'static str {
-        match self {
-            Self::PropertyChange(inner) => inner.interface(),
-            Self::BoundsChanged(inner) => inner.interface(),
-            Self::LinkSelected(inner) => inner.interface(),
-            Self::StateChanged(inner) => inner.interface(),
-            Self::ChildrenChanged(inner) => inner.interface(),
-            Self::VisibleDataChanged(inner) => inner.interface(),
-            Self::SelectionChanged(inner) => inner.interface(),
-            Self::ModelChanged(inner) => inner.interface(),
-            Self::ActiveDescendantChanged(inner) => inner.interface(),
-            Self::Announcement(inner) => inner.interface(),
-            Self::AttributesChanged(inner) => inner.interface(),
-            Self::RowInserted(inner) => inner.interface(),
-            Self::RowReordered(inner) => inner.interface(),
-            Self::RowDeleted(inner) => inner.interface(),
-            Self::ColumnInserted(inner) => inner.interface(),
-            Self::ColumnReordered(inner) => inner.interface(),
-            Self::ColumnDeleted(inner) => inner.interface(),
-            Self::TextBoundsChanged(inner) => inner.interface(),
-            Self::TextSelectionChanged(inner) => inner.interface(),
-            Self::TextChanged(inner) => inner.interface(),
-            Self::TextAttributesChanged(inner) => inner.interface(),
-            Self::TextCaretMoved(inner) => inner.interface(),
-        }
-    }
-    fn match_rule(&self) -> &'static str {
-        match self {
-            Self::PropertyChange(inner) => inner.match_rule(),
-            Self::BoundsChanged(inner) => inner.match_rule(),
-            Self::LinkSelected(inner) => inner.match_rule(),
-            Self::StateChanged(inner) => inner.match_rule(),
-            Self::ChildrenChanged(inner) => inner.match_rule(),
-            Self::VisibleDataChanged(inner) => inner.match_rule(),
-            Self::SelectionChanged(inner) => inner.match_rule(),
-            Self::ModelChanged(inner) => inner.match_rule(),
-            Self::ActiveDescendantChanged(inner) => inner.match_rule(),
-            Self::Announcement(inner) => inner.match_rule(),
-            Self::AttributesChanged(inner) => inner.match_rule(),
-            Self::RowInserted(inner) => inner.match_rule(),
-            Self::RowReordered(inner) => inner.match_rule(),
-            Self::RowDeleted(inner) => inner.match_rule(),
-            Self::ColumnInserted(inner) => inner.match_rule(),
-            Self::ColumnReordered(inner) => inner.match_rule(),
-            Self::ColumnDeleted(inner) => inner.match_rule(),
-            Self::TextBoundsChanged(inner) => inner.match_rule(),
-            Self::TextSelectionChanged(inner) => inner.match_rule(),
-            Self::TextChanged(inner) => inner.match_rule(),
-            Self::TextAttributesChanged(inner) => inner.match_rule(),
-            Self::TextCaretMoved(inner) => inner.match_rule(),
-        }
-    }
-    fn registry_string(&self) -> &'static str {
-        match self {
-            Self::PropertyChange(inner) => inner.registry_string(),
-            Self::BoundsChanged(inner) => inner.registry_string(),
-            Self::LinkSelected(inner) => inner.registry_string(),
-            Self::StateChanged(inner) => inner.registry_string(),
-            Self::ChildrenChanged(inner) => inner.registry_string(),
-            Self::VisibleDataChanged(inner) => inner.registry_string(),
-            Self::SelectionChanged(inner) => inner.registry_string(),
-            Self::ModelChanged(inner) => inner.registry_string(),
-            Self::ActiveDescendantChanged(inner) => inner.registry_string(),
-            Self::Announcement(inner) => inner.registry_string(),
-            Self::AttributesChanged(inner) => inner.registry_string(),
-            Self::RowInserted(inner) => inner.registry_string(),
-            Self::RowReordered(inner) => inner.registry_string(),
-            Self::RowDeleted(inner) => inner.registry_string(),
-            Self::ColumnInserted(inner) => inner.registry_string(),
-            Self::ColumnReordered(inner) => inner.registry_string(),
-            Self::ColumnDeleted(inner) => inner.registry_string(),
-            Self::TextBoundsChanged(inner) => inner.registry_string(),
-            Self::TextSelectionChanged(inner) => inner.registry_string(),
-            Self::TextChanged(inner) => inner.registry_string(),
-            Self::TextAttributesChanged(inner) => inner.registry_string(),
-            Self::TextCaretMoved(inner) => inner.registry_string(),
-        }
-    }
-}
-
-impl EventProperties for ObjectEvents {
-    fn path(&self) -> ObjectPath<'_> {
-        match self {
-            Self::PropertyChange(inner) => inner.path(),
-            Self::BoundsChanged(inner) => inner.path(),
-            Self::LinkSelected(inner) => inner.path(),
-            Self::StateChanged(inner) => inner.path(),
-            Self::ChildrenChanged(inner) => inner.path(),
-            Self::VisibleDataChanged(inner) => inner.path(),
-            Self::SelectionChanged(inner) => inner.path(),
-            Self::ModelChanged(inner) => inner.path(),
-            Self::ActiveDescendantChanged(inner) => inner.path(),
-            Self::Announcement(inner) => inner.path(),
-            Self::AttributesChanged(inner) => inner.path(),
-            Self::RowInserted(inner) => inner.path(),
-            Self::RowReordered(inner) => inner.path(),
-            Self::RowDeleted(inner) => inner.path(),
-            Self::ColumnInserted(inner) => inner.path(),
-            Self::ColumnReordered(inner) => inner.path(),
-            Self::ColumnDeleted(inner) => inner.path(),
-            Self::TextBoundsChanged(inner) => inner.path(),
-            Self::TextSelectionChanged(inner) => inner.path(),
-            Self::TextChanged(inner) => inner.path(),
-            Self::TextAttributesChanged(inner) => inner.path(),
-            Self::TextCaretMoved(inner) => inner.path(),
-        }
-    }
-    fn sender(&self) -> UniqueName<'_> {
-        match self {
-            Self::PropertyChange(inner) => inner.sender(),
-            Self::BoundsChanged(inner) => inner.sender(),
-            Self::LinkSelected(inner) => inner.sender(),
-            Self::StateChanged(inner) => inner.sender(),
-            Self::ChildrenChanged(inner) => inner.sender(),
-            Self::VisibleDataChanged(inner) => inner.sender(),
-            Self::SelectionChanged(inner) => inner.sender(),
-            Self::ModelChanged(inner) => inner.sender(),
-            Self::ActiveDescendantChanged(inner) => inner.sender(),
-            Self::Announcement(inner) => inner.sender(),
-            Self::AttributesChanged(inner) => inner.sender(),
-            Self::RowInserted(inner) => inner.sender(),
-            Self::RowReordered(inner) => inner.sender(),
-            Self::RowDeleted(inner) => inner.sender(),
-            Self::ColumnInserted(inner) => inner.sender(),
-            Self::ColumnReordered(inner) => inner.sender(),
-            Self::ColumnDeleted(inner) => inner.sender(),
-            Self::TextBoundsChanged(inner) => inner.sender(),
-            Self::TextSelectionChanged(inner) => inner.sender(),
-            Self::TextChanged(inner) => inner.sender(),
-            Self::TextAttributesChanged(inner) => inner.sender(),
-            Self::TextCaretMoved(inner) => inner.sender(),
-        }
+delegate_event_properties! {
+    ObjectEvents {
+        PropertyChange,
+        BoundsChanged,
+        LinkSelected,
+        StateChanged,
+        ChildrenChanged,
+        VisibleDataChanged,
+        SelectionChanged,
+        ModelChanged,
+        ActiveDescendantChanged,
+        Announcement,
+        AttributesChanged,
+        RowInserted,
+        RowReordered,
+        RowDeleted,
+        ColumnInserted,
+        ColumnReordered,
+        ColumnDeleted,
+        TextBoundsChanged,
+        TextSelectionChanged,
+        TextChanged,
+        TextAttributesChanged,
+        TextCaretMoved,
     }
 }
 
@@ -564,69 +405,14 @@ impl RegistryEventString for DocumentEvents {
     const REGISTRY_EVENT_STRING: &'static str = "Document:";
 }
 
-impl EventTypeProperties for DocumentEvents {
-    fn member(&self) -> &'static str {
-        match self {
-            Self::LoadComplete(inner) => inner.member(),
-            Self::Reload(inner) => inner.member(),
-            Self::LoadStopped(inner) => inner.member(),
-            Self::ContentChanged(inner) => inner.member(),
-            Self::AttributesChanged(inner) => inner.member(),
-            Self::PageChanged(inner) => inner.member(),
-        }
-    }
-    fn interface(&self) -> &'static str {
-        match self {
-            Self::LoadComplete(inner) => inner.interface(),
-            Self::Reload(inner) => inner.interface(),
-            Self::LoadStopped(inner) => inner.interface(),
-            Self::ContentChanged(inner) => inner.interface(),
-            Self::AttributesChanged(inner) => inner.interface(),
-            Self::PageChanged(inner) => inner.interface(),
-        }
-    }
-    fn match_rule(&self) -> &'static str {
-        match self {
-            Self::LoadComplete(inner) => inner.match_rule(),
-            Self::Reload(inner) => inner.match_rule(),
-            Self::LoadStopped(inner) => inner.match_rule(),
-            Self::ContentChanged(inner) => inner.match_rule(),
-            Self::AttributesChanged(inner) => inner.match_rule(),
-            Self::PageChanged(inner) => inner.match_rule(),
-        }
-    }
-    fn registry_string(&self) -> &'static str {
-        match self {
-            Self::LoadComplete(inner) => inner.registry_string(),
-            Self::Reload(inner) => inner.registry_string(),
-            Self::LoadStopped(inner) => inner.registry_string(),
-            Self::ContentChanged(inner) => inner.registry_string(),
-            Self::AttributesChanged(inner) => inner.registry_string(),
-            Self::PageChanged(inner) => inner.registry_string(),
-        }
-    }
-}
-
-impl EventProperties for DocumentEvents {
-    fn path(&self) -> ObjectPath<'_> {
-        match self {
-            Self::LoadComplete(inner) => inner.path(),
-            Self::Reload(inner) => inner.path(),
-            Self::LoadStopped(inner) => inner.path(),
-            Self::ContentChanged(inner) => inner.path(),
-            Self::AttributesChanged(inner) => inner.path(),
-            Self::PageChanged(inner) => inner.path(),
-        }
-    }
-    fn sender(&self) -> UniqueName<'_> {
-        match self {
-            Self::LoadComplete(inner) => inner.sender(),
-            Self::Reload(inner) => inner.sender(),
-            Self::LoadStopped(inner) => inner.sender(),
-            Self::ContentChanged(inner) => inner.sender(),
-            Self::AttributesChanged(inner) => inner.sender(),
-            Self::PageChanged(inner) => inner.sender(),
-        }
+delegate_event_properties! {
+    DocumentEvents {
+        LoadComplete,
+        Reload,
+        LoadStopped,
+        ContentChanged,
+        AttributesChanged,
+        PageChanged,
     }
 }
 
@@ -773,93 +559,18 @@ pub enum Event {
     Listener(EventListenerEvents),
 }
 
-impl EventTypeProperties for Event {
-    fn member(&self) -> &'static str {
-        match self {
-            Self::Document(inner) => inner.member(),
-            Self::Focus(inner) => inner.member(),
-            Self::Keyboard(inner) => inner.member(),
-            Self::Mouse(inner) => inner.member(),
-            Self::Object(inner) => inner.member(),
-            Self::Terminal(inner) => inner.member(),
-            Self::Window(inner) => inner.member(),
-            Self::Available(inner) => inner.member(),
-            Self::Cache(inner) => inner.member(),
-            Self::Listener(inner) => inner.member(),
-        }
-    }
-    fn interface(&self) -> &'static str {
-        match self {
-            Self::Document(inner) => inner.interface(),
-            Self::Focus(inner) => inner.interface(),
-            Self::Keyboard(inner) => inner.interface(),
-            Self::Mouse(inner) => inner.interface(),
-            Self::Object(inner) => inner.interface(),
-            Self::Terminal(inner) => inner.interface(),
-            Self::Window(inner) => inner.interface(),
-            Self::Available(inner) => inner.interface(),
-            Self::Cache(inner) => inner.interface(),
-            Self::Listener(inner) => inner.interface(),
-        }
-    }
-    fn match_rule(&self) -> &'static str {
-        match self {
-            Self::Document(inner) => inner.match_rule(),
-            Self::Focus(inner) => inner.match_rule(),
-            Self::Keyboard(inner) => inner.match_rule(),
-            Self::Mouse(inner) => inner.match_rule(),
-            Self::Object(inner) => inner.match_rule(),
-            Self::Terminal(inner) => inner.match_rule(),
-            Self::Window(inner) => inner.match_rule(),
-            Self::Available(inner) => inner.match_rule(),
-            Self::Cache(inner) => inner.match_rule(),
-            Self::Listener(inner) => inner.match_rule(),
-        }
-    }
-    fn registry_string(&self) -> &'static str {
-        match self {
-            Self::Document(inner) => inner.registry_string(),
-            Self::Focus(inner) => inner.registry_string(),
-            Self::Keyboard(inner) => inner.registry_string(),
-            Self::Mouse(inner) => inner.registry_string(),
-            Self::Object(inner) => inner.registry_string(),
-            Self::Terminal(inner) => inner.registry_string(),
-            Self::Window(inner) => inner.registry_string(),
-            Self::Available(inner) => inner.registry_string(),
-            Self::Cache(inner) => inner.registry_string(),
-            Self::Listener(inner) => inner.registry_string(),
-        }
-    }
-}
-
-impl EventProperties for Event {
-    fn path(&self) -> ObjectPath<'_> {
-        match self {
-            Self::Document(inner) => inner.path(),
-            Self::Focus(inner) => inner.path(),
-            Self::Keyboard(inner) => inner.path(),
-            Self::Mouse(inner) => inner.path(),
-            Self::Object(inner) => inner.path(),
-            Self::Terminal(inner) => inner.path(),
-            Self::Window(inner) => inner.path(),
-            Self::Available(inner) => inner.path(),
-            Self::Cache(inner) => inner.path(),
-            Self::Listener(inner) => inner.path(),
-        }
-    }
-    fn sender(&self) -> UniqueName<'_> {
-        match self {
-            Self::Document(inner) => inner.sender(),
-            Self::Focus(inner) => inner.sender(),
-            Self::Keyboard(inner) => inner.sender(),
-            Self::Mouse(inner) => inner.sender(),
-            Self::Object(inner) => inner.sender(),
-            Self::Terminal(inner) => inner.sender(),
-            Self::Window(inner) => inner.sender(),
-            Self::Available(inner) => inner.sender(),
-            Self::Cache(inner) => inner.sender(),
-            Self::Listener(inner) => inner.sender(),
-        }
+delegate_event_properties! {
+    Event {
+        Document,
+        Focus,
+        Keyboard,
+        Mouse,
+        Object,
+        Terminal,
+        Window,
+        Available,
+        Cache,
+        Listener,
     }
 }
 
@@ -1272,51 +983,11 @@ impl DBusInterface for CacheEvents {
     const DBUS_INTERFACE: &'static str = "org.a11y.atspi.Cache";
 }
 
-impl EventTypeProperties for CacheEvents {
-    fn member(&self) -> &'static str {
-        match self {
-            Self::Add(inner) => inner.member(),
-            Self::LegacyAdd(inner) => inner.member(),
-            Self::Remove(inner) => inner.member(),
-        }
-    }
-    fn interface(&self) -> &'static str {
-        match self {
-            Self::Add(inner) => inner.interface(),
-            Self::LegacyAdd(inner) => inner.interface(),
-            Self::Remove(inner) => inner.interface(),
-        }
-    }
-    fn match_rule(&self) -> &'static str {
-        match self {
-            Self::Add(inner) => inner.match_rule(),
-            Self::LegacyAdd(inner) => inner.match_rule(),
-            Self::Remove(inner) => inner.match_rule(),
-        }
-    }
-    fn registry_string(&self) -> &'static str {
-        match self {
-            Self::Add(inner) => inner.registry_string(),
-            Self::LegacyAdd(inner) => inner.registry_string(),
-            Self::Remove(inner) => inner.registry_string(),
-        }
-    }
-}
-
-impl EventProperties for CacheEvents {
-    fn path(&self) -> ObjectPath<'_> {
-        match self {
-            Self::Add(inner) => inner.path(),
-            Self::LegacyAdd(inner) => inner.path(),
-            Self::Remove(inner) => inner.path(),
-        }
-    }
-    fn sender(&self) -> UniqueName<'_> {
-        match self {
-            Self::Add(inner) => inner.sender(),
-            Self::LegacyAdd(inner) => inner.sender(),
-            Self::Remove(inner) => inner.sender(),
-        }
+delegate_event_properties! {
+    CacheEvents {
+        Add,
+        LegacyAdd,
+        Remove,
     }
 }
 
@@ -1412,39 +1083,9 @@ impl TryFrom<&zbus::Message> for FocusEvents {
 impl_from_interface_event_enum_for_event!(FocusEvents, Event::Focus);
 impl_try_from_event_for_user_facing_type!(FocusEvent, FocusEvents::Focus, Event::Focus);
 
-impl EventTypeProperties for FocusEvents {
-    fn member(&self) -> &'static str {
-        match self {
-            Self::Focus(inner) => inner.member(),
-        }
-    }
-    fn match_rule(&self) -> &'static str {
-        match self {
-            Self::Focus(inner) => inner.match_rule(),
-        }
-    }
-    fn interface(&self) -> &'static str {
-        match self {
-            Self::Focus(inner) => inner.interface(),
-        }
-    }
-    fn registry_string(&self) -> &'static str {
-        match self {
-            Self::Focus(inner) => inner.registry_string(),
-        }
-    }
-}
-
-impl EventProperties for FocusEvents {
-    fn path(&self) -> ObjectPath<'_> {
-        match self {
-            Self::Focus(inner) => inner.path(),
-        }
-    }
-    fn sender(&self) -> UniqueName<'_> {
-        match self {
-            Self::Focus(inner) => inner.sender(),
-        }
+delegate_event_properties! {
+    FocusEvents {
+        Focus,
     }
 }
 
@@ -1502,63 +1143,13 @@ pub enum TerminalEvents {
 
 impl_tryfrommessage_for_event_wrapper!(TerminalEvents);
 
-impl EventTypeProperties for TerminalEvents {
-    fn member(&self) -> &'static str {
-        match self {
-            Self::LineChanged(inner) => inner.member(),
-            Self::ColumnCountChanged(inner) => inner.member(),
-            Self::LineCountChanged(inner) => inner.member(),
-            Self::ApplicationChanged(inner) => inner.member(),
-            Self::CharWidthChanged(inner) => inner.member(),
-        }
-    }
-    fn interface(&self) -> &'static str {
-        match self {
-            Self::LineChanged(inner) => inner.interface(),
-            Self::ColumnCountChanged(inner) => inner.interface(),
-            Self::LineCountChanged(inner) => inner.interface(),
-            Self::ApplicationChanged(inner) => inner.interface(),
-            Self::CharWidthChanged(inner) => inner.interface(),
-        }
-    }
-    fn match_rule(&self) -> &'static str {
-        match self {
-            Self::LineChanged(inner) => inner.match_rule(),
-            Self::ColumnCountChanged(inner) => inner.match_rule(),
-            Self::LineCountChanged(inner) => inner.match_rule(),
-            Self::ApplicationChanged(inner) => inner.match_rule(),
-            Self::CharWidthChanged(inner) => inner.match_rule(),
-        }
-    }
-    fn registry_string(&self) -> &'static str {
-        match self {
-            Self::LineChanged(inner) => inner.registry_string(),
-            Self::ColumnCountChanged(inner) => inner.registry_string(),
-            Self::LineCountChanged(inner) => inner.registry_string(),
-            Self::ApplicationChanged(inner) => inner.registry_string(),
-            Self::CharWidthChanged(inner) => inner.registry_string(),
-        }
-    }
-}
-
-impl EventProperties for TerminalEvents {
-    fn path(&self) -> ObjectPath<'_> {
-        match self {
-            Self::LineChanged(inner) => inner.path(),
-            Self::ColumnCountChanged(inner) => inner.path(),
-            Self::LineCountChanged(inner) => inner.path(),
-            Self::ApplicationChanged(inner) => inner.path(),
-            Self::CharWidthChanged(inner) => inner.path(),
-        }
-    }
-    fn sender(&self) -> UniqueName<'_> {
-        match self {
-            Self::LineChanged(inner) => inner.sender(),
-            Self::ColumnCountChanged(inner) => inner.sender(),
-            Self::LineCountChanged(inner) => inner.sender(),
-            Self::ApplicationChanged(inner) => inner.sender(),
-            Self::CharWidthChanged(inner) => inner.sender(),
-        }
+delegate_event_properties! {
+    TerminalEvents {
+        LineChanged,
+        ColumnCountChanged,
+        LineCountChanged,
+        ApplicationChanged,
+        CharWidthChanged,
     }
 }
 
@@ -1722,147 +1313,27 @@ pub enum WindowEvents {
 
 impl_tryfrommessage_for_event_wrapper!(WindowEvents);
 
-impl EventTypeProperties for WindowEvents {
-    fn member(&self) -> &'static str {
-        match self {
-            Self::PropertyChange(inner) => inner.member(),
-            Self::Minimize(inner) => inner.member(),
-            Self::Maximize(inner) => inner.member(),
-            Self::Restore(inner) => inner.member(),
-            Self::Close(inner) => inner.member(),
-            Self::Create(inner) => inner.member(),
-            Self::Reparent(inner) => inner.member(),
-            Self::DesktopCreate(inner) => inner.member(),
-            Self::DesktopDestroy(inner) => inner.member(),
-            Self::Destroy(inner) => inner.member(),
-            Self::Activate(inner) => inner.member(),
-            Self::Deactivate(inner) => inner.member(),
-            Self::Raise(inner) => inner.member(),
-            Self::Lower(inner) => inner.member(),
-            Self::Move(inner) => inner.member(),
-            Self::Resize(inner) => inner.member(),
-            Self::Shade(inner) => inner.member(),
-            Self::UUshade(inner) => inner.member(),
-            Self::Restyle(inner) => inner.member(),
-        }
-    }
-    fn interface(&self) -> &'static str {
-        match self {
-            Self::PropertyChange(inner) => inner.interface(),
-            Self::Minimize(inner) => inner.interface(),
-            Self::Maximize(inner) => inner.interface(),
-            Self::Restore(inner) => inner.interface(),
-            Self::Close(inner) => inner.interface(),
-            Self::Create(inner) => inner.interface(),
-            Self::Reparent(inner) => inner.interface(),
-            Self::DesktopCreate(inner) => inner.interface(),
-            Self::DesktopDestroy(inner) => inner.interface(),
-            Self::Destroy(inner) => inner.interface(),
-            Self::Activate(inner) => inner.interface(),
-            Self::Deactivate(inner) => inner.interface(),
-            Self::Raise(inner) => inner.interface(),
-            Self::Lower(inner) => inner.interface(),
-            Self::Move(inner) => inner.interface(),
-            Self::Resize(inner) => inner.interface(),
-            Self::Shade(inner) => inner.interface(),
-            Self::UUshade(inner) => inner.interface(),
-            Self::Restyle(inner) => inner.interface(),
-        }
-    }
-    fn match_rule(&self) -> &'static str {
-        match self {
-            Self::PropertyChange(inner) => inner.match_rule(),
-            Self::Minimize(inner) => inner.match_rule(),
-            Self::Maximize(inner) => inner.match_rule(),
-            Self::Restore(inner) => inner.match_rule(),
-            Self::Close(inner) => inner.match_rule(),
-            Self::Create(inner) => inner.match_rule(),
-            Self::Reparent(inner) => inner.match_rule(),
-            Self::DesktopCreate(inner) => inner.match_rule(),
-            Self::DesktopDestroy(inner) => inner.match_rule(),
-            Self::Destroy(inner) => inner.match_rule(),
-            Self::Activate(inner) => inner.match_rule(),
-            Self::Deactivate(inner) => inner.match_rule(),
-            Self::Raise(inner) => inner.match_rule(),
-            Self::Lower(inner) => inner.match_rule(),
-            Self::Move(inner) => inner.match_rule(),
-            Self::Resize(inner) => inner.match_rule(),
-            Self::Shade(inner) => inner.match_rule(),
-            Self::UUshade(inner) => inner.match_rule(),
-            Self::Restyle(inner) => inner.match_rule(),
-        }
-    }
-    fn registry_string(&self) -> &'static str {
-        match self {
-            Self::PropertyChange(inner) => inner.registry_string(),
-            Self::Minimize(inner) => inner.registry_string(),
-            Self::Maximize(inner) => inner.registry_string(),
-            Self::Restore(inner) => inner.registry_string(),
-            Self::Close(inner) => inner.registry_string(),
-            Self::Create(inner) => inner.registry_string(),
-            Self::Reparent(inner) => inner.registry_string(),
-            Self::DesktopCreate(inner) => inner.registry_string(),
-            Self::DesktopDestroy(inner) => inner.registry_string(),
-            Self::Destroy(inner) => inner.registry_string(),
-            Self::Activate(inner) => inner.registry_string(),
-            Self::Deactivate(inner) => inner.registry_string(),
-            Self::Raise(inner) => inner.registry_string(),
-            Self::Lower(inner) => inner.registry_string(),
-            Self::Move(inner) => inner.registry_string(),
-            Self::Resize(inner) => inner.registry_string(),
-            Self::Shade(inner) => inner.registry_string(),
-            Self::UUshade(inner) => inner.registry_string(),
-            Self::Restyle(inner) => inner.registry_string(),
-        }
-    }
-}
-
-impl EventProperties for WindowEvents {
-    fn path(&self) -> ObjectPath<'_> {
-        match self {
-            Self::PropertyChange(inner) => inner.path(),
-            Self::Minimize(inner) => inner.path(),
-            Self::Maximize(inner) => inner.path(),
-            Self::Restore(inner) => inner.path(),
-            Self::Close(inner) => inner.path(),
-            Self::Create(inner) => inner.path(),
-            Self::Reparent(inner) => inner.path(),
-            Self::DesktopCreate(inner) => inner.path(),
-            Self::DesktopDestroy(inner) => inner.path(),
-            Self::Destroy(inner) => inner.path(),
-            Self::Activate(inner) => inner.path(),
-            Self::Deactivate(inner) => inner.path(),
-            Self::Raise(inner) => inner.path(),
-            Self::Lower(inner) => inner.path(),
-            Self::Move(inner) => inner.path(),
-            Self::Resize(inner) => inner.path(),
-            Self::Shade(inner) => inner.path(),
-            Self::UUshade(inner) => inner.path(),
-            Self::Restyle(inner) => inner.path(),
-        }
-    }
-    fn sender(&self) -> UniqueName<'_> {
-        match self {
-            Self::PropertyChange(inner) => inner.sender(),
-            Self::Minimize(inner) => inner.sender(),
-            Self::Maximize(inner) => inner.sender(),
-            Self::Restore(inner) => inner.sender(),
-            Self::Close(inner) => inner.sender(),
-            Self::Create(inner) => inner.sender(),
-            Self::Reparent(inner) => inner.sender(),
-            Self::DesktopCreate(inner) => inner.sender(),
-            Self::DesktopDestroy(inner) => inner.sender(),
-            Self::Destroy(inner) => inner.sender(),
-            Self::Activate(inner) => inner.sender(),
-            Self::Deactivate(inner) => inner.sender(),
-            Self::Raise(inner) => inner.sender(),
-            Self::Lower(inner) => inner.sender(),
-            Self::Move(inner) => inner.sender(),
-            Self::Resize(inner) => inner.sender(),
-            Self::Shade(inner) => inner.sender(),
-            Self::UUshade(inner) => inner.sender(),
-            Self::Restyle(inner) => inner.sender(),
-        }
+delegate_event_properties! {
+    WindowEvents {
+        PropertyChange,
+        Minimize,
+        Maximize,
+        Restore,
+        Close,
+        Create,
+        Reparent,
+        DesktopCreate,
+        DesktopDestroy,
+        Destroy,
+        Activate,
+        Deactivate,
+        Raise,
+        Lower,
+        Move,
+        Resize,
+        Shade,
+        UUshade,
+        Restyle,
     }
 }
 
@@ -2132,48 +1603,10 @@ impl RegistryEventString for EventListenerEvents {
     const REGISTRY_EVENT_STRING: &'static str = "Event";
 }
 
-impl EventTypeProperties for EventListenerEvents {
-    fn member(&self) -> &'static str {
-        match self {
-            Self::Registered(inner) => inner.member(),
-            Self::Deregistered(inner) => inner.member(),
-        }
-    }
-
-    fn match_rule(&self) -> &'static str {
-        match self {
-            Self::Registered(inner) => inner.match_rule(),
-            Self::Deregistered(inner) => inner.match_rule(),
-        }
-    }
-
-    fn interface(&self) -> &'static str {
-        match self {
-            Self::Registered(inner) => inner.interface(),
-            Self::Deregistered(inner) => inner.interface(),
-        }
-    }
-
-    fn registry_string(&self) -> &'static str {
-        match self {
-            Self::Registered(inner) => inner.registry_string(),
-            Self::Deregistered(inner) => inner.registry_string(),
-        }
-    }
-}
-
-impl EventProperties for EventListenerEvents {
-    fn path(&self) -> ObjectPath<'_> {
-        match self {
-            Self::Registered(inner) => inner.path(),
-            Self::Deregistered(inner) => inner.path(),
-        }
-    }
-    fn sender(&self) -> UniqueName<'_> {
-        match self {
-            Self::Registered(inner) => inner.sender(),
-            Self::Deregistered(inner) => inner.sender(),
-        }
+delegate_event_properties! {
+    EventListenerEvents {
+        Registered,
+        Deregistered,
     }
 }
 
