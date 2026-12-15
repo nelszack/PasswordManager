@@ -84,17 +84,8 @@ impl MobileSettings {
         }
         let bytes = crate::file::read_bounded_file(&path, 4096)
             .map_err(|_| "Could not read mobile settings")?;
-        let mut settings: Self =
+        let settings: Self =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid mobile settings")?;
-        // Older releases accepted shorter generator defaults; keep the rest of
-        // the settings readable and lift these into the shared ranges.
-        let (length, words) = (crate::password::LENGTH_RANGE, crate::password::WORDS_RANGE);
-        settings.generator_length = settings
-            .generator_length
-            .clamp(*length.start(), *length.end());
-        settings.passphrase_words = settings
-            .passphrase_words
-            .clamp(*words.start(), *words.end());
         settings.validate()?;
         Ok(settings)
     }

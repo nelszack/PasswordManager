@@ -492,6 +492,7 @@ mod tests {
         for invalid in [
             "not toml",
             "[genpass]\nlength = 256\n",
+            "[genpass]\nlength = 5\n",
             "[server]\nport = 0\n",
             "[unlock]\nvault_id = '../outside.enc'\n",
             "[unlock]\nvault_id = ''\n",
@@ -500,12 +501,6 @@ mod tests {
             assert!(reload_settings_at(&path).is_err(), "{invalid}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
         }
-        // Lengths older releases accepted reload within the shared range.
-        std::fs::write(&path, "[genpass]\nlength = 5\n").unwrap();
-        let Ok(Reply::Configuration(conf)) = reload_settings_at(&path) else {
-            panic!("a legacy generator length should reload");
-        };
-        assert_eq!(conf.genpass.length, 8);
     }
 
     #[test]

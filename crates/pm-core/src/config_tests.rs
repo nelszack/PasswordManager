@@ -253,14 +253,15 @@ fn invalid_config_is_reported_without_overwriting_the_file() {
 }
 
 #[test]
-fn legacy_short_generator_lengths_load_within_the_shared_range() {
-    for (stored, loaded) in [(0, 8), (5, 8), (8, 8), (200, 200)] {
+fn generator_lengths_outside_the_shared_range_are_rejected() {
+    for (stored, valid) in [(0, false), (7, false), (8, true), (200, true)] {
         let (_directory, config_path) = isolated_config();
         fs::write(&config_path, format!("[genpass]\nlength = {stored}\n")).unwrap();
-        assert_eq!(
-            try_read_config(&config_path).unwrap().genpass.length,
-            loaded
-        );
+        let loaded = try_read_config(&config_path);
+        assert_eq!(loaded.is_ok(), valid, "{stored}");
+        if valid {
+            assert_eq!(loaded.unwrap().genpass.length, stored);
+        }
     }
 }
 
