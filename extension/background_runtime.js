@@ -3319,14 +3319,17 @@ module.exports.create = function create({ chrome, security, protocol, detection,
         const items = vaultItems.list(response).filter(item => item.hasDuo);
         return items.map(({ id, name }) => ({ id, name, sessionId: protocol.sessionId(response) }));
     }
+    // A session whose login page went away is discarded.
+    async function stillCurrent(session) {
+        if (await current(session)) return;
+        discard(session);
+        throw new Error("Duo login page is no longer active");
+    }
     async function poll(session) {
         if (session.decision.phase === "failed") throw new Error(session.decision.error);
         if (session.polling) return session.polling;
         session.polling = (async () => {
-            if (!(await current(session))) {
-                discard(session);
-                throw new Error("Duo login page is no longer active");
-            }
+            await stillCurrent(session);
             const requests = [];
             for (const item of session.items) {
                 const response = await nativeRequest("duoRequests", {
@@ -3340,10 +3343,7 @@ module.exports.create = function create({ chrome, security, protocol, detection,
                         requests.push({ ...r, entryId: item.id, entryName: item.name, sessionId: item.sessionId });
                 }
             }
-            if (!(await current(session))) {
-                discard(session);
-                throw new Error("Duo login page is no longer active");
-            }
+            await stillCurrent(session);
             session.requests = requests;
             const pending = new Set(requests.map(requestKey));
             for (const key of session.dismissed) if (!pending.has(key)) session.dismissed.delete(key);
@@ -3682,13 +3682,15 @@ module.exports.create = function create({
         return decisions.get(record.token) === record;
     }
 
+    // The vault's passkeys for the request's site and options.
+    function passkeysFor(record) {
+        return nativeRequest("getPasskeys", { domain: record.origin, passkeyRequest: record.options });
+    }
+
     // Look up what the prompt shows, then open it.
     async function prepare(record) {
         if (record.kind === "get") {
-            const lookup = await nativeRequest("getPasskeys", {
-                domain: record.origin,
-                passkeyRequest: record.options,
-            });
+            const lookup = await passkeysFor(record);
             if (!live(record)) return;
             if (!lookup.success) {
                 if (!lockedError(lookup.error)) return finish(record.token, FALLBACK);
@@ -3753,10 +3755,7 @@ module.exports.create = function create({
     async function refreshLocked(record) {
         if (!record.locked) return;
         if (record.kind === "get") {
-            const lookup = await nativeRequest("getPasskeys", {
-                domain: record.origin,
-                passkeyRequest: record.options,
-            });
+            const lookup = await passkeysFor(record);
             if (!lookup.success || !live(record)) return;
             // As on first lookup: with no passkey for this site, the browser's own
             // passkey options take over instead of an empty prompt.
