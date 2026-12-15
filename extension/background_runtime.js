@@ -3995,8 +3995,28 @@ const PasswordManagerBackgroundPopup = {
         let found = null;
         let generation = 0;
 
-        function popupSender(sender) {
-            return security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL("popup.html"));
+        // Every popup action must come from this extension's own popup page.
+        const fromPopup =
+            action =>
+            async (request, sender) => {
+                if (!security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL("popup.html")))
+                    throw new Error("Invalid popup request");
+                return action(request, sender);
+            };
+
+        // The listing's tab must still show the listed origin.
+        async function checkListing() {
+            const tab = await chrome.tabs.get(listing.tabId).catch(() => null);
+            if (!tab || security.urlOrigin(tab.url) !== listing.origin) {
+                listing = null;
+                throw new Error("The page changed; reopen the popup");
+            }
+        }
+
+        // A desktop-service reply as the popup's answer.
+        function reply(response, fallback) {
+            if (!response.success) throw new Error(response.error || fallback);
+            return { success: true, data: response.data };
         }
 
         async function activeTab() {
@@ -4012,8 +4032,7 @@ const PasswordManagerBackgroundPopup = {
             return { origin, reason: null };
         }
 
-        async function logins(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
+        async function logins() {
             const epoch = generation;
             const tab = await activeTab();
             const site = siteOf(tab);
@@ -4036,11 +4055,10 @@ const PasswordManagerBackgroundPopup = {
         // unlocked, this tab's logins. The tab lookup and listing start with the
         // status request unless the vault is already known to be unavailable;
         // the listing still binds to the session that answered it.
-        async function open(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
+        async function open() {
             const known = knownStatus();
             const listingFor = () =>
-                logins(request, sender).catch(error => ({ success: false, error: error.message, items: [] }));
+                logins().catch(error => ({ success: false, error: error.message, items: [] }));
             let site = known && !vaultState.unlocked(known) ? null : listingFor();
             const status = await currentStatus().catch(error => ({
                 native: false,
@@ -4063,32 +4081,27 @@ const PasswordManagerBackgroundPopup = {
             if (!listing) throw new Error("Reopen the popup to see this site's logins");
             const item = listing.items.find(candidate => candidate.id === request?.id);
             if (!item) throw new Error("That login is no longer available");
-            const tab = await chrome.tabs.get(listing.tabId).catch(() => null);
-            if (!tab || security.urlOrigin(tab.url) !== listing.origin) {
-                listing = null;
-                throw new Error("The page changed; reopen the popup");
-            }
+            await checkListing();
             return { item, origin: listing.origin, tabId: listing.tabId, sessionId: listing.sessionId };
         }
 
-        async function copy(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
+        async function copy(request) {
             if (!FIELDS.has(request?.field)) throw new Error("Invalid copy request");
             const choice = await selected(request);
-            const response = await nativeRequest("copyLoginValue", {
-                domain: choice.origin,
-                entryId: choice.item.id,
-                field: request.field,
-                expectedRevision: choice.item.revision,
-                expectedSession: choice.sessionId,
-            });
-            if (!response.success) throw new Error(response.error || "Could not copy");
-            return { success: true, data: response.data };
+            return reply(
+                await nativeRequest("copyLoginValue", {
+                    domain: choice.origin,
+                    entryId: choice.item.id,
+                    field: request.field,
+                    expectedRevision: choice.item.revision,
+                    expectedSession: choice.sessionId,
+                }),
+                "Could not copy"
+            );
         }
 
         // Vault-wide search over names, usernames, and addresses; no secrets.
-        async function search(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
+        async function search(request) {
             const epoch = generation;
             const result = await vaultItems.search(nativeRequest, request?.query, { limit: 50 });
             if (epoch !== generation) throw new Error("The vault locked; try again");
@@ -4109,35 +4122,31 @@ const PasswordManagerBackgroundPopup = {
         }
 
         // Copy a search result's main secret through the desktop service.
-        async function copyItem(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
+        async function copyItem(request) {
             const item = found?.items.find(candidate => candidate.id === request?.id);
             if (!item) throw new Error("Search again to copy this item");
             const field = request?.field || "password";
             if (!FIELDS.has(field)) throw new Error("Invalid copy request");
-            const response = await nativeRequest("copyItem", {
-                entryId: item.id,
-                field,
-                expectedRevision: item.revision,
-                expectedSession: found.sessionId,
-            });
-            if (!response.success) throw new Error(response.error || "Could not copy");
-            return { success: true, data: response.data };
+            return reply(
+                await nativeRequest("copyItem", {
+                    entryId: item.id,
+                    field,
+                    expectedRevision: item.revision,
+                    expectedSession: found.sessionId,
+                }),
+                "Could not copy"
+            );
         }
 
-        async function copyGenerated(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
+        async function copyGenerated(request) {
             const value = request?.value;
             // The command contract bounds the value.
             if (typeof value !== "string" || !value) throw new Error("Invalid copy request");
-            const response = await nativeRequest("copyGenerated", { password: value });
-            if (!response.success) throw new Error(response.error || "Could not copy");
-            return { success: true, data: response.data };
+            return reply(await nativeRequest("copyGenerated", { password: value }), "Could not copy");
         }
 
         // Save a new login for the listed site with a password generated in the popup.
-        async function save(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
+        async function save(request) {
             const name = typeof request?.name === "string" ? request.name.trim() : "";
             const username = typeof request?.username === "string" ? request.username.trim() : "";
             const password = request?.password;
@@ -4147,24 +4156,20 @@ const PasswordManagerBackgroundPopup = {
             const problem = credentialFields.problem({ name, username, password });
             if (problem) throw new Error(problem);
             if (!listing) throw new Error("Reopen the popup to add a login for this site");
-            const tab = await chrome.tabs.get(listing.tabId).catch(() => null);
-            if (!tab || security.urlOrigin(tab.url) !== listing.origin) {
-                listing = null;
-                throw new Error("The page changed; reopen the popup");
-            }
-            const response = await nativeRequest("saveCredentials", {
-                domain: listing.origin,
-                name,
-                username,
-                password,
-                expectedSession: listing.sessionId,
-            });
-            if (!response.success) throw new Error(response.error || "Could not save");
-            return { success: true, data: response.data };
+            await checkListing();
+            return reply(
+                await nativeRequest("saveCredentials", {
+                    domain: listing.origin,
+                    name,
+                    username,
+                    password,
+                    expectedSession: listing.sessionId,
+                }),
+                "Could not save"
+            );
         }
 
-        async function fill(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
+        async function fill(request) {
             const choice = await selected(request);
             const token = crypto.randomUUID();
             const pending = { ...choice, expiresAt: Date.now() + FILL_LIFETIME, generation };
@@ -4241,7 +4246,18 @@ const PasswordManagerBackgroundPopup = {
             found = null;
         }
 
-        return { open, logins, search, copyItem, copy, copyGenerated, save, fill, claim, invalidate };
+        return {
+            open: fromPopup(open),
+            logins: fromPopup(logins),
+            search: fromPopup(search),
+            copyItem: fromPopup(copyItem),
+            copy: fromPopup(copy),
+            copyGenerated: fromPopup(copyGenerated),
+            save: fromPopup(save),
+            fill: fromPopup(fill),
+            claim,
+            invalidate,
+        };
     },
 };
 

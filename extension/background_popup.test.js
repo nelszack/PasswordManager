@@ -90,7 +90,7 @@ function environment({ url = "https://example.com/login", answer = { success: tr
 test("popup requests need the popup page as sender", async () => {
     const env = environment();
     const outsider = { id: EXTENSION, url: `chrome-extension://${EXTENSION}/picker.html` };
-    for (const method of ["open", "logins", "copy", "copyGenerated", "save", "fill"]) {
+    for (const method of ["open", "logins", "search", "copyItem", "copy", "copyGenerated", "save", "fill"]) {
         await assert.rejects(env.service[method]({ id: 4, field: "password" }, outsider), /Invalid popup request/);
     }
     assert.deepEqual(env.requests, []);
