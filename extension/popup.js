@@ -202,42 +202,37 @@ function flash(button, text = "Copied ✓") {
     }, 1500);
 }
 
-function loginRow(item) {
+// A list row: the item's name, an optional detail line, and its buttons.
+function itemRow(item, untitled, detail, buttons) {
     const row = document.createElement("li");
     const who = document.createElement("div");
     who.className = "who";
     const name = document.createElement("strong");
-    name.textContent = item.name || "Untitled login";
+    name.textContent = item.name || untitled;
     name.title = item.name || "";
     who.append(name);
-    if (item.username) {
-        const username = document.createElement("span");
-        username.textContent = item.username;
-        username.title = item.username;
-        who.append(username);
+    if (detail != null) {
+        const line = document.createElement("span");
+        line.textContent = detail;
+        line.title = detail;
+        who.append(line);
     }
-    const buttons = document.createElement("div");
-    buttons.className = "buttons";
-    buttons.append(actionButton("Fill", `Fill ${item.name} on this page`, () => fillLogin(item), true));
-    if (item.username)
-        buttons.append(
-            actionButton("Copy username", `Copy username for ${item.name}`, button =>
-                copyValue(item, "username", "Username", button)
-            )
-        );
-    buttons.append(
-        actionButton("Copy password", `Copy password for ${item.name}`, button =>
-            copyValue(item, "password", "Password", button)
-        )
-    );
-    if (item.hasTotp)
-        buttons.append(
-            actionButton("Copy code", `Copy one-time code for ${item.name}`, button =>
-                copyValue(item, "totp", "One-time code", button)
-            )
-        );
-    row.append(who, buttons);
+    const actions = document.createElement("div");
+    actions.className = "buttons";
+    // Absent actions are left out of the list as false.
+    actions.append(...buttons.filter(Boolean));
+    row.append(who, actions);
     return row;
+}
+
+function loginRow(item) {
+    const copy = (field, label) => button => copyValue(item, field, label, button);
+    return itemRow(item, "Untitled login", item.username || null, [
+        actionButton("Fill", `Fill ${item.name} on this page`, () => fillLogin(item), true),
+        item.username && actionButton("Copy username", `Copy username for ${item.name}`, copy("username", "Username")),
+        actionButton("Copy password", `Copy password for ${item.name}`, copy("password", "Password")),
+        item.hasTotp && actionButton("Copy code", `Copy one-time code for ${item.name}`, copy("totp", "One-time code")),
+    ]);
 }
 
 function renderSite() {
@@ -366,24 +361,13 @@ function resultRow(item) {
         owner: "Username",
         secret: "Password",
     };
-    const row = document.createElement("li");
-    const who = document.createElement("div");
-    who.className = "who";
-    const name = document.createElement("strong");
-    name.textContent = item.name || "Untitled item";
-    name.title = item.name || "";
-    const detail = document.createElement("span");
-    detail.textContent = [
+    const detail = [
         item.kind && item.kind !== "login" ? profile.title : "",
         item.username,
         State.hostOf(item.site) === "this site" ? "" : State.hostOf(item.site),
     ]
         .filter(Boolean)
         .join(" · ");
-    detail.title = detail.textContent;
-    who.append(name, detail);
-    const buttons = document.createElement("div");
-    buttons.className = "buttons";
     const copyResult = field => async button => {
         // Every value goes through the desktop app, which clears the clipboard later.
         const response = await sendMessage({ action: "popupCopyItem", id: item.id, field });
@@ -394,14 +378,12 @@ function resultRow(item) {
     };
     const owner = lowerFirst(profile.owner === "Username or email" ? "Username" : profile.owner);
     const secret = lowerFirst(profile.secret);
-    if (item.username)
-        buttons.append(actionButton(`Copy ${owner}`, `Copy ${owner} for ${item.name}`, copyResult("username")));
-    buttons.append(actionButton(`Copy ${secret}`, `Copy ${secret} for ${item.name}`, copyResult("password")));
-    if (item.hasTotp)
-        buttons.append(actionButton("Copy code", `Copy one-time code for ${item.name}`, copyResult("totp")));
-    buttons.append(actionButton("Open", `Open ${item.name} in the desktop app`, () => openInDesktop(item)));
-    row.append(who, buttons);
-    return row;
+    return itemRow(item, "Untitled item", detail, [
+        item.username && actionButton(`Copy ${owner}`, `Copy ${owner} for ${item.name}`, copyResult("username")),
+        actionButton(`Copy ${secret}`, `Copy ${secret} for ${item.name}`, copyResult("password")),
+        item.hasTotp && actionButton("Copy code", `Copy one-time code for ${item.name}`, copyResult("totp")),
+        actionButton("Open", `Open ${item.name} in the desktop app`, () => openInDesktop(item)),
+    ]);
 }
 
 /** Viewing, editing, and deleting happen in the desktop app, opened at this item. */
