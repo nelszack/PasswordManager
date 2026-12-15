@@ -888,28 +888,52 @@ pub struct Timeout {
     pub timeout: Option<u64>,
 }
 
-#[derive(Args, Debug, Default)]
-pub struct ConfigArgs {
-    /// Restore every setting to its built-in default.
-    #[arg(
-        long,
-        conflicts_with_all = [
-            "genpass_length",
-            "genpass_stats",
-            "genpass_copy",
-            "password_copy",
-            "clipboard_timeout",
-            "unlock_timeout",
-            "password_history_limit",
-            "trash_retention_days",
-            "server_port",
-            "default_vault",
-            "ssh_agent",
-            "sync_automatic",
-            "new_vault_storage"
-        ]
-    )]
-    pub reset: bool,
+// Keep update detection and domain conversion tied to the field definitions.
+// The reset conflict order stays explicit to preserve Clap's error output.
+macro_rules! config_args {
+    ($($(#[$meta:meta])* pub $field:ident: $ty:ty,)*) => {
+        #[derive(Args, Debug, Default)]
+        pub struct ConfigArgs {
+            /// Restore every setting to its built-in default.
+            #[arg(long, conflicts_with_all = [
+                "genpass_length",
+                "genpass_stats",
+                "genpass_copy",
+                "password_copy",
+                "clipboard_timeout",
+                "unlock_timeout",
+                "password_history_limit",
+                "trash_retention_days",
+                "server_port",
+                "default_vault",
+                "ssh_agent",
+                "sync_automatic",
+                "new_vault_storage"
+            ])]
+            pub reset: bool,
+            $($(#[$meta])* pub $field: $ty,)*
+        }
+
+        impl ConfigArgs {
+            pub fn has_updates(&self) -> bool {
+                self.reset $(|| self.$field.is_some())*
+            }
+        }
+
+        impl From<ConfigArgs> for crate::config::ConfigChanges {
+            fn from(args: ConfigArgs) -> Self {
+                Self {
+                    reset: args.reset,
+                    $($field: args.$field,)*
+                    clear_default_vault: false,
+                    ..Default::default()
+                }
+            }
+        }
+    };
+}
+
+config_args! {
     /// Default character-password length used by generation commands.
     #[arg(long = "length", value_parser = clap::value_parser!(u8).range(i64::from(*password::LENGTH_RANGE.start())..))]
     pub genpass_length: Option<u8>,
@@ -954,48 +978,6 @@ pub struct ConfigArgs {
     /// vaults keep their format (see `pm storage migrate`).
     #[arg(long, value_enum)]
     pub new_vault_storage: Option<crate::types::StorageFormat>,
-}
-
-impl ConfigArgs {
-    pub fn has_updates(&self) -> bool {
-        self.reset
-            || self.genpass_length.is_some()
-            || self.genpass_stats.is_some()
-            || self.genpass_copy.is_some()
-            || self.password_copy.is_some()
-            || self.clipboard_timeout.is_some()
-            || self.unlock_timeout.is_some()
-            || self.password_history_limit.is_some()
-            || self.trash_retention_days.is_some()
-            || self.server_port.is_some()
-            || self.default_vault.is_some()
-            || self.ssh_agent.is_some()
-            || self.sync_automatic.is_some()
-            || self.new_vault_storage.is_some()
-    }
-}
-
-impl From<ConfigArgs> for crate::config::ConfigChanges {
-    fn from(args: ConfigArgs) -> Self {
-        Self {
-            reset: args.reset,
-            genpass_length: args.genpass_length,
-            genpass_stats: args.genpass_stats,
-            genpass_copy: args.genpass_copy,
-            password_copy: args.password_copy,
-            clipboard_timeout: args.clipboard_timeout,
-            unlock_timeout: args.unlock_timeout,
-            password_history_limit: args.password_history_limit,
-            trash_retention_days: args.trash_retention_days,
-            server_port: args.server_port,
-            default_vault: args.default_vault,
-            ssh_agent: args.ssh_agent,
-            sync_automatic: args.sync_automatic,
-            new_vault_storage: args.new_vault_storage,
-            clear_default_vault: false,
-            ..Default::default()
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Args)]
