@@ -651,6 +651,13 @@ mod tests {
             calls: RefCell::new(vec![]),
         }
     }
+    /// The reviewed request for an accepted transaction.
+    fn reviewed(value: &Value) -> DuoPushRequest {
+        request(value, now(), REVIEW_KEY).unwrap().unwrap()
+    }
+    fn unsupported(value: &Value) -> bool {
+        reviewed(value).unsupported.is_some()
+    }
     #[test]
     fn canonical_form_is_sorted_and_signature_verifies() {
         use aws_lc_rs::signature::{KeyPair, RSA_PKCS1_2048_8192_SHA512, UnparsedPublicKey};
@@ -690,14 +697,8 @@ mod tests {
     fn review_tokens_are_keyed_and_bound_to_every_transaction_field() {
         let mut value = transaction();
         value["step_up_code_info"]["correct_answer"] = json!("123");
-        let first = request(&value, now(), REVIEW_KEY).unwrap().unwrap();
-        assert_eq!(
-            first.fingerprint,
-            request(&value, now(), REVIEW_KEY)
-                .unwrap()
-                .unwrap()
-                .fingerprint
-        );
+        let first = reviewed(&value);
+        assert_eq!(first.fingerprint, reviewed(&value).fingerprint);
         assert_ne!(
             first.fingerprint,
             request(&value, now(), &[8; 32])
@@ -706,13 +707,7 @@ mod tests {
                 .fingerprint
         );
         value["step_up_code_info"]["correct_answer"] = json!("124");
-        assert_ne!(
-            first.fingerprint,
-            request(&value, now(), REVIEW_KEY)
-                .unwrap()
-                .unwrap()
-                .fingerprint
-        );
+        assert_ne!(first.fingerprint, reviewed(&value).fingerprint);
         let public = serde_json::to_string(&first).unwrap();
         assert!(!public.contains("correct_answer"));
         assert!(!public.contains("step_up_code_info"));
@@ -724,13 +719,7 @@ mod tests {
         value["phone_notification_type"] = json!("visible_notification");
         value["is_proximity_push"] = json!(false);
         value["is_strict_proximity_push"] = json!(false);
-        assert!(
-            request(&value, now(), REVIEW_KEY)
-                .unwrap()
-                .unwrap()
-                .unsupported
-                .is_none()
-        );
+        assert!(!unsupported(&value));
         for field in ["push_type", "transaction_type"] {
             let mut unknown = value.clone();
             unknown[field] = json!("future_hardware_challenge");
@@ -768,7 +757,7 @@ mod tests {
     fn stale_changed_and_unsupported_requests_cannot_be_approved() {
         let c = DuoCredentials::default();
         let original = transaction();
-        let r = request(&original, now(), REVIEW_KEY).unwrap().unwrap();
+        let r = reviewed(&original);
         let mut changed = original.clone();
         changed["summary"] = json!("changed");
         let m = mock(changed);
@@ -801,7 +790,7 @@ mod tests {
         value["urgid"] = json!("test-id");
         value["summary"] = json!("a\u{1b}[31m\nsecret");
         value["step_up_code_info"]["code"] = json!("999");
-        let r = request(&value, now(), REVIEW_KEY).unwrap().unwrap();
+        let r = reviewed(&value);
         assert!(!r.summary.contains('\x1b'));
         assert!(!r.summary.contains('\n'));
         // Check the public schema and displayed metadata rather than searching
@@ -821,35 +810,17 @@ mod tests {
             })
         );
         value["step_up_code_info"]["num_digits"] = json!(10);
-        assert!(
-            request(&value, now(), REVIEW_KEY)
-                .unwrap()
-                .unwrap()
-                .unsupported
-                .is_some()
-        );
+        assert!(unsupported(&value));
     }
     #[test]
     fn plain_verified_and_unknown_challenges_are_distinguished() {
         let mut value = transaction();
         value.as_object_mut().unwrap().remove("step_up_code_info");
-        assert!(
-            request(&value, now(), REVIEW_KEY)
-                .unwrap()
-                .unwrap()
-                .unsupported
-                .is_some()
-        );
+        assert!(unsupported(&value));
         value["phone_notification_type"] = json!("visible_notification");
         value["is_proximity_push"] = json!(false);
         value["is_strict_proximity_push"] = json!(false);
-        assert!(
-            request(&value, now(), REVIEW_KEY)
-                .unwrap()
-                .unwrap()
-                .unsupported
-                .is_none()
-        );
+        assert!(!unsupported(&value));
         for flag in [
             "require_touch_id",
             "require_gps",
@@ -859,38 +830,13 @@ mod tests {
         ] {
             let mut restricted = value.clone();
             restricted[flag] = json!("true");
-            assert!(
-                request(&restricted, now(), REVIEW_KEY)
-                    .unwrap()
-                    .unwrap()
-                    .unsupported
-                    .is_some(),
-                "{flag}"
-            );
+            assert!(unsupported(&restricted), "{flag}");
         }
         value["verified_push"] = json!(true);
-        assert!(
-            request(&value, now(), REVIEW_KEY)
-                .unwrap()
-                .unwrap()
-                .unsupported
-                .is_some()
-        );
+        assert!(unsupported(&value));
         value["step_up_code_info"] = json!({"num_digits":3,"correct_answer":"999"});
-        assert!(
-            request(&value, now(), REVIEW_KEY)
-                .unwrap()
-                .unwrap()
-                .unsupported
-                .is_none()
-        );
+        assert!(!unsupported(&value));
         value["requires_code"] = json!(false);
-        assert!(
-            request(&value, now(), REVIEW_KEY)
-                .unwrap()
-                .unwrap()
-                .unsupported
-                .is_some()
-        );
+        assert!(unsupported(&value));
     }
 }
