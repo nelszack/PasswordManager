@@ -64,14 +64,19 @@ impl Config {
             "min_ns": samples[0], "sample_means_ns": sample_order,
             "optimized": !cfg!(debug_assertions),
         });
-        println!("BENCH {}", record);
-        if let Ok(path) = std::env::var("PM_BENCH_OUTPUT") {
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .expect("benchmark output");
-            writeln!(file, "{record}").expect("write benchmark output");
-        }
+        emit(&record);
+    }
+}
+
+/// Print one result and append it to `PM_BENCH_OUTPUT` when set.
+pub(crate) fn emit(record: &serde_json::Value) {
+    println!("BENCH {record}");
+    if let Ok(path) = std::env::var("PM_BENCH_OUTPUT") {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("benchmark output");
+        writeln!(file, "{record}").expect("write benchmark output");
     }
 }

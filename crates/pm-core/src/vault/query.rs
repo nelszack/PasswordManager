@@ -561,10 +561,6 @@ impl Vault {
     }
 }
 
-#[cfg(test)]
-#[path = "query_scalar_reference.rs"]
-mod scalar_reference;
-
 /// Search ASCII notes without allocating or retaining a normalized copy.
 /// The needle has already been lowercased when preparing the query finder.
 /// After eight candidate comparisons, fall back to the linear-time finder;

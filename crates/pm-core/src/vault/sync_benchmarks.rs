@@ -10,7 +10,7 @@ use crate::cloud::{
     engine::{self, Bind, Snapshot, SyncHost},
 };
 use crate::types::{EntryChanges, EntryUpdate, Target, TypedUpdate};
-use crate::vault::{Vault, VaultCredentials, VaultEntry, VaultError};
+use crate::vault::{Vault, VaultCredentials, VaultError};
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -71,22 +71,7 @@ impl SyncHost for Device {
 
 /// The core suite's fixture shape (crates/pm-core/src/vault/benchmarks.rs).
 fn fixture(size: usize) -> Vault {
-    let entries = (1..=size)
-        .map(|id| VaultEntry {
-            id,
-            name: format!("École account {id:06}"),
-            username: Some(format!("person-{id}@example.invalid")),
-            password: format!("synthetic-password-{id:06}").into(),
-            url: Some(format!(
-                "https://service-{}.example.invalid/login",
-                id % 100
-            )),
-            notes: Some(format!("Synthetic private note {id}: {}", "note ".repeat(40)).into()),
-            created: "2026-01-01T00:00:00Z".into(),
-            modified: "2026-01-01T00:00:00Z".into(),
-        })
-        .collect();
-    Vault::from_entries(entries, None)
+    Vault::from_entries(crate::vault::benchmarks::fixture_entries(size), None)
 }
 
 /// A `pm-sync` process on a private data directory, stopped on drop.
@@ -217,15 +202,7 @@ fn record(name: &str, size: usize, unit: &str, mut values: Vec<f64>) {
         "p95": values[(values.len() * 95).div_ceil(100).saturating_sub(1)],
         "optimized": !cfg!(debug_assertions),
     });
-    println!("BENCH {record}");
-    if let Ok(path) = std::env::var("PM_BENCH_OUTPUT") {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .expect("benchmark output");
-        writeln!(file, "{record}").expect("write benchmark output");
-    }
+    crate::benchmarks::emit(&record);
 }
 
 #[test]

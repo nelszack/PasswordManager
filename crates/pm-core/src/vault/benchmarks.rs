@@ -3,8 +3,10 @@ use super::*;
 use crate::benchmarks::Config;
 use std::hint::black_box;
 
-fn fixture(size: usize) -> Vault {
-    let entries = (1..=size)
+/// The core suite's synthetic logins, shared by every opt-in workload
+/// (storage, sync and profiling) so their numbers stay comparable.
+pub(in crate::vault) fn fixture_entries(size: usize) -> Vec<VaultEntry> {
+    (1..=size)
         .map(|id| VaultEntry {
             id,
             name: format!("École account {id:06}"),
@@ -18,8 +20,13 @@ fn fixture(size: usize) -> Vault {
             created: "2026-01-01T00:00:00Z".into(),
             modified: "2026-01-01T00:00:00Z".into(),
         })
-        .collect();
-    let mut vault = Vault::from_entries(entries, None);
+        .collect()
+}
+
+/// The core suite's fixture: [`fixture_entries`] with a fixed vault ID, an
+/// extra site and one public and one secret custom field per item.
+pub(in crate::vault) fn fixture(size: usize) -> Vault {
+    let mut vault = Vault::from_entries(fixture_entries(size), None);
     vault.data.vault_id = [7; 16];
     for item in vault.data.items.values_mut() {
         item.metadata.additional_urls = vec!["https://alternate.example.invalid".into()];
@@ -37,6 +44,29 @@ fn fixture(size: usize) -> Vault {
         ];
     }
     vault
+}
+/// A cached session key with minimal KDF parameters: no Argon2 is timed.
+pub(in crate::vault) fn session_key() -> VaultCredentials {
+    VaultCredentials::Session {
+        encryption_key: [42; 32],
+        salt: [7; 16],
+        kdf: 1,
+        memory_kib: 8192,
+        iterations: 1,
+        parallelism: 1,
+    }
+}
+/// `vault` written to a single file in a private temporary directory.
+fn durable_store(vault: &Vault, filename: &str) -> (tempfile::TempDir, Vault, VaultCredentials) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut value = vault.clone();
+    value.store = VaultStore::File {
+        directory: dir.path().into(),
+        filename: filename.into(),
+    };
+    let mut key = session_key();
+    write_vault(&value, &mut key).unwrap();
+    (dir, value, key)
 }
 fn filter() -> SearchFilter {
     SearchFilter {
@@ -153,14 +183,6 @@ fn performance_benchmarks() {
                     .unwrap()
             },
         );
-        let session_key = || VaultCredentials::Session {
-            encryption_key: [42; 32],
-            salt: [7; 16],
-            kdf: 1,
-            memory_kib: 8192,
-            iterations: 1,
-            parallelism: 1,
-        };
         let rename = || {
             TypedUpdate::from(EntryUpdate {
                 target: Target::Id(1),
@@ -248,24 +270,7 @@ fn performance_benchmarks() {
                 },
             );
         }
-        let durable = || {
-            let dir = tempfile::tempdir().unwrap();
-            let mut value = vault.clone();
-            value.store = VaultStore::File {
-                directory: dir.path().into(),
-                filename: "benchmark.enc".into(),
-            };
-            let mut key = VaultCredentials::Session {
-                encryption_key: [42; 32],
-                salt: [7; 16],
-                kdf: 1,
-                memory_kib: 8192,
-                iterations: 1,
-                parallelism: 1,
-            };
-            write_vault(&value, &mut key).unwrap();
-            (dir, value, key)
-        };
+        let durable = || durable_store(&vault, "benchmark.enc");
         let change = |id| {
             TypedUpdate::from(EntryUpdate {
                 target: Target::Id(id),
@@ -519,315 +524,6 @@ fn simd_search_benchmarks() {
     }
 }
 
-/// Check that search matches a test-only reference, then alternate the reference
-/// and the shipped search on the same allocations. No runtime benchmark switch
-/// is shipped in the application. The references are generic so both sides are
-/// direct calls, as they were when each benchmark had its own copy.
-fn paired_search_benchmarks<S, L>(
-    cases: &[(&str, SearchFilter)],
-    (reference_label, candidate_label): (&str, &str),
-    search_reference: S,
-    list_reference: L,
-) where
-    S: for<'a> Fn(&'a Vault, &SearchFilter) -> Vec<&'a Item>,
-    L: Fn(&Vault, SearchFilter) -> Result<ItemPage, VaultError>,
-{
-    let config = Config::read();
-    for &size in &config.sizes {
-        let vault = fixture(size);
-        for (name, query) in cases {
-            let expected = search_reference(&vault, query);
-            let actual = vault.search_items(query);
-            assert_eq!(
-                actual.iter().map(|i| i.entry.id).collect::<Vec<_>>(),
-                expected.iter().map(|i| i.entry.id).collect::<Vec<_>>()
-            );
-            assert_eq!(
-                serde_json::to_value(list_reference(&vault, query.clone()).unwrap()).unwrap(),
-                serde_json::to_value(vault.management_list(query.clone()).unwrap()).unwrap()
-            );
-            // ABBA order exposes drift; scan and whole-list operations each use
-            // identical warmed vault contents without allocation layout changes.
-            for (round, reference) in [(1, true), (1, false), (2, false), (2, true)] {
-                let label = format!(
-                    "{}/{name}/{round}",
-                    if reference {
-                        reference_label
-                    } else {
-                        candidate_label
-                    }
-                );
-                config.measure(
-                    "paired-search",
-                    &label,
-                    size,
-                    || (),
-                    |_| {
-                        if reference {
-                            search_reference(&vault, black_box(query))
-                        } else {
-                            vault.search_items(black_box(query))
-                        }
-                    },
-                );
-                config.measure(
-                    "paired-management",
-                    &label,
-                    size,
-                    || (),
-                    |_| {
-                        if reference {
-                            list_reference(&vault, black_box(query.clone())).unwrap()
-                        } else {
-                            vault.management_list(black_box(query.clone())).unwrap()
-                        }
-                    },
-                );
-            }
-        }
-    }
-}
-
-#[test]
-#[ignore = "opt-in paired SIMD experiment; see docs/development.md#performance-benchmarks"]
-fn simd_search_paired_benchmarks() {
-    paired_search_benchmarks(
-        &search_cases(),
-        ("std", "finder"),
-        Vault::search_items_scalar,
-        Vault::management_list_scalar,
-    );
-}
-
-/// Compare against SIMD search from 001c0eb.
-#[test]
-#[ignore = "opt-in paired SIMD experiment; see docs/development.md#performance-benchmarks"]
-fn notes_search_paired_benchmarks() {
-    let mut cases = Vec::from(search_cases());
-    cases.extend([
-        (
-            "public_field",
-            SearchFilter {
-                query: Some("production synthetic".into()),
-                ..Default::default()
-            },
-        ),
-        (
-            "combined",
-            SearchFilter {
-                query: Some("missing-account".into()),
-                name: Some("account 000099".into()),
-                ..Default::default()
-            },
-        ),
-    ]);
-    paired_search_benchmarks(
-        &cases,
-        ("previous", "notes-fast"),
-        Vault::search_items_finder_reference,
-        Vault::management_list_finder_reference,
-    );
-}
-
-#[test]
-#[ignore = "opt-in list optimization comparison"]
-fn list_pipeline_benchmarks() {
-    let config = Config::read();
-    for &size in &config.sizes {
-        let mut vault = fixture(size);
-        for (id, item) in &mut vault.data.items {
-            item.entry.name = format!("École account {:06}", id.0 * 7919 % size as u64);
-            item.metadata.kind = if id.0 % 10 == 0 {
-                ItemKind::SecureNote
-            } else {
-                ItemKind::Login
-            };
-            item.metadata.favorite = id.0 % 10 == 0;
-            item.metadata.tags = vec![if id.0 % 10 == 0 { "Work" } else { "Home" }.into()];
-        }
-        let cases = [
-            ("unfiltered_id", SearchFilter::default()),
-            (
-                "kind_query",
-                SearchFilter {
-                    query: Some("missing-account".into()),
-                    list: ListOptions {
-                        kind: Some(ItemKind::SecureNote),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            ),
-            (
-                "tag_query",
-                SearchFilter {
-                    query: Some("missing-account".into()),
-                    list: ListOptions {
-                        tags: vec!["work".into()],
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            ),
-            (
-                "favorite_query",
-                SearchFilter {
-                    query: Some("missing-account".into()),
-                    list: ListOptions {
-                        favorite: Some(true),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            ),
-            (
-                "name_order",
-                SearchFilter {
-                    list: ListOptions {
-                        sort: SortField::Name,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            ),
-            (
-                "name_page",
-                SearchFilter {
-                    list: ListOptions {
-                        sort: SortField::Name,
-                        limit: Some(50),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            ),
-        ];
-        let mut cases = Vec::from(cases);
-        cases.push((
-            "name_page_facets",
-            SearchFilter {
-                list: ListOptions {
-                    sort: SortField::Name,
-                    limit: Some(50),
-                    include_facets: true,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        ));
-        for (name, filter) in cases {
-            let before = vault
-                .management_list_list_reference(filter.clone())
-                .unwrap();
-            let after = vault.management_list(filter.clone()).unwrap();
-            assert_eq!(before.total, after.total);
-            let expected: Vec<_> = before
-                .items
-                .iter()
-                .take(filter.list.limit.unwrap_or(usize::MAX))
-                .map(|i| i.id)
-                .collect();
-            assert_eq!(
-                expected,
-                after.items.iter().map(|i| i.id).collect::<Vec<_>>()
-            );
-            for (round, previous) in [(1, true), (1, false), (2, false), (2, true)] {
-                let label = format!(
-                    "{}/{name}/{round}",
-                    if previous { "previous" } else { "current" }
-                );
-                if previous {
-                    config.measure(
-                        "list",
-                        &label,
-                        size,
-                        || (),
-                        |_| {
-                            vault
-                                .management_list_list_reference(black_box(filter.clone()))
-                                .unwrap()
-                        },
-                    );
-                    config.measure(
-                        "wire",
-                        &label,
-                        size,
-                        || (),
-                        |_| {
-                            serde_json::to_vec(
-                                &vault
-                                    .management_list_list_reference(black_box(filter.clone()))
-                                    .unwrap(),
-                            )
-                            .unwrap()
-                        },
-                    );
-                } else {
-                    config.measure(
-                        "list",
-                        &label,
-                        size,
-                        || (),
-                        |_| vault.management_list(black_box(filter.clone())).unwrap(),
-                    );
-                    config.measure(
-                        "wire",
-                        &label,
-                        size,
-                        || (),
-                        |_| {
-                            serde_json::to_vec(
-                                &vault.management_list(black_box(filter.clone())).unwrap(),
-                            )
-                            .unwrap()
-                        },
-                    );
-                }
-            }
-            if name == "name_page" || name == "name_page_facets" {
-                println!(
-                    "PAYLOAD {}",
-                    serde_json::json!({ "size": size, "case": name, "previous_bytes": serde_json::to_vec(&before).unwrap().len(), "current_bytes": serde_json::to_vec(&after).unwrap().len() })
-                );
-            }
-        }
-        let filter = SearchFilter {
-            list: ListOptions {
-                sort: SortField::Name,
-                limit: Some(50),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        for (round, previous) in [(1, true), (1, false), (2, false), (2, true)] {
-            let label = format!(
-                "{}/cold_name_page/{round}",
-                if previous { "previous" } else { "current" }
-            );
-            if previous {
-                config.measure(
-                    "list",
-                    &label,
-                    size,
-                    || vault.clone(),
-                    |v| {
-                        v.management_list_list_reference(black_box(filter.clone()))
-                            .unwrap()
-                    },
-                );
-            } else {
-                config.measure(
-                    "list",
-                    &label,
-                    size,
-                    || vault.clone(),
-                    |v| v.management_list(black_box(filter.clone())).unwrap(),
-                );
-            }
-        }
-    }
-}
-
 #[test]
 #[ignore = "opt-in cursor, incremental refresh and durable bulk comparison"]
 fn cursor_bulk_benchmarks() {
@@ -937,24 +633,7 @@ fn cursor_bulk_benchmarks() {
             );
         }
         let selected: Vec<_> = (1..=size.min(20)).collect();
-        let durable = || {
-            let dir = tempfile::tempdir().unwrap();
-            let mut value = vault.clone();
-            value.store = VaultStore::File {
-                directory: dir.path().into(),
-                filename: "cursor-bulk-benchmark.enc".into(),
-            };
-            let mut key = VaultCredentials::Session {
-                encryption_key: [42; 32],
-                salt: [7; 16],
-                kdf: 1,
-                memory_kib: 8192,
-                iterations: 1,
-                parallelism: 1,
-            };
-            write_vault(&value, &mut key).unwrap();
-            (dir, value, key)
-        };
+        let durable = || durable_store(&vault, "cursor-bulk-benchmark.enc");
         for action in ["tags", "trash"] {
             for (round, bulk) in [(1, false), (1, true), (2, true), (2, false)] {
                 config.measure(
@@ -1051,272 +730,6 @@ fn cursor_setup_benchmarks() {
                     .unwrap()
                 },
             );
-        }
-    }
-}
-
-/// Original search plus original sorting; later references otherwise share modern sorting.
-fn cumulative_original(vault: &Vault, filter: SearchFilter) -> ItemPage {
-    let items =
-        vault.apply_list_options_list_reference(vault.search_items_scalar(&filter), &filter.list);
-    ItemPage {
-        cursor: None,
-        revision: vault.vault_revision(),
-        total: items.len(),
-        items: items.into_iter().map(|i| vault.summary(i)).collect(),
-        facets: None,
-    }
-}
-
-#[test]
-#[ignore = "opt-in cumulative comparison against pre-optimization search and ordering"]
-fn cumulative_benchmarks() {
-    let config = Config::read();
-    for &size in &config.sizes {
-        let mut vault = fixture(size);
-        for (id, item) in &mut vault.data.items {
-            item.entry.name = format!("École account {:06}", id.0 * 7919 % size as u64);
-            item.metadata.kind = if id.0 % 10 == 0 {
-                ItemKind::SecureNote
-            } else {
-                ItemKind::Login
-            };
-            item.metadata.favorite = id.0 % 10 == 0;
-            item.metadata.tags = vec![if id.0 % 10 == 0 { "Work" } else { "Home" }.into()];
-        }
-        let mut cases = Vec::from(search_cases());
-        cases.push((
-            "public_field",
-            SearchFilter {
-                query: Some("production".into()),
-                ..Default::default()
-            },
-        ));
-        cases.push((
-            "combined",
-            SearchFilter {
-                name: Some("account 000099".into()),
-                query: Some("missing-account".into()),
-                ..Default::default()
-            },
-        ));
-        for (label, options) in [
-            (
-                "kind_query",
-                ListOptions {
-                    kind: Some(ItemKind::SecureNote),
-                    ..Default::default()
-                },
-            ),
-            (
-                "tag_query",
-                ListOptions {
-                    tags: vec!["work".into()],
-                    ..Default::default()
-                },
-            ),
-            (
-                "favorite_query",
-                ListOptions {
-                    favorite: Some(true),
-                    ..Default::default()
-                },
-            ),
-        ] {
-            cases.push((
-                label,
-                SearchFilter {
-                    query: Some("missing-account".into()),
-                    list: options,
-                    ..Default::default()
-                },
-            ));
-        }
-        cases.push(("id_all", SearchFilter::default()));
-        cases.push((
-            "name_all",
-            SearchFilter {
-                list: ListOptions {
-                    sort: SortField::Name,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        ));
-        cases.push((
-            "first_page",
-            SearchFilter {
-                list: ListOptions {
-                    sort: SortField::Name,
-                    limit: Some(50),
-                    include_facets: true,
-                    cache_results: true,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        ));
-        for (name, filter) in cases {
-            let before = cumulative_original(&vault, filter.clone());
-            let after = vault.management_list(filter.clone()).unwrap();
-            assert_eq!(before.total, after.total);
-            assert_eq!(
-                before
-                    .items
-                    .iter()
-                    .take(filter.list.limit.unwrap_or(usize::MAX))
-                    .map(|i| i.id)
-                    .collect::<Vec<_>>(),
-                after.items.iter().map(|i| i.id).collect::<Vec<_>>()
-            );
-            if filter.list.limit.is_none() {
-                assert_eq!(
-                    serde_json::to_value(&before).unwrap(),
-                    serde_json::to_value(&after).unwrap()
-                );
-            } else {
-                println!(
-                    "CUMULATIVE_PAYLOAD {}",
-                    serde_json::json!({"size":size,"before_bytes":serde_json::to_vec(&before).unwrap().len(),"after_bytes":serde_json::to_vec(&after).unwrap().len()})
-                );
-            }
-            for (round, old) in [(1, true), (1, false), (2, false), (2, true)] {
-                config.measure(
-                    "cumulative",
-                    &format!(
-                        "{}/{name}/{round}",
-                        if old { "original" } else { "current" }
-                    ),
-                    size,
-                    || (),
-                    |_| {
-                        let page = if old {
-                            cumulative_original(&vault, black_box(filter.clone()))
-                        } else {
-                            vault.management_list(black_box(filter.clone())).unwrap()
-                        };
-                        serde_json::to_vec(&page).unwrap()
-                    },
-                );
-            }
-        }
-        // Same edit, old complete refresh versus the current already-loaded prefix delta.
-        for (round, old) in [(1, true), (1, false), (2, false), (2, true)] {
-            config.measure(
-                "cumulative",
-                &format!(
-                    "{}/refresh/{round}",
-                    if old { "original" } else { "current" }
-                ),
-                size,
-                || {
-                    let mut value = vault.clone();
-                    let token = value
-                        .management_list(SearchFilter {
-                            list: ListOptions {
-                                sort: SortField::Name,
-                                limit: Some(size.min(1000)),
-                                cache_results: true,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        })
-                        .unwrap()
-                        .cursor
-                        .unwrap();
-                    let mut edit = TypedUpdate::from(EntryUpdate {
-                        target: Target::Id(1),
-                        update: EntryChanges::default(),
-                        password: None,
-                    });
-                    edit.entry.update.name = Some("A renamed synthetic account".into());
-                    value
-                        .update_typed_entry_with_limit(edit, &mut VaultCredentials::default(), 0)
-                        .unwrap();
-                    (value, token)
-                },
-                |(value, token)| {
-                    if old {
-                        serde_json::to_vec(&cumulative_original(
-                            value,
-                            SearchFilter {
-                                list: ListOptions {
-                                    sort: SortField::Name,
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            },
-                        ))
-                        .unwrap()
-                    } else {
-                        serde_json::to_vec(
-                            &value.refresh_list(token, size.min(1000)).unwrap().unwrap(),
-                        )
-                        .unwrap()
-                    }
-                },
-            );
-        }
-    }
-}
-
-#[test]
-#[ignore = "opt-in search dispatch regression comparison"]
-fn dispatch_benchmarks() {
-    let config = Config::read();
-    for &size in &config.sizes {
-        let vault = fixture(size);
-        let mut cases = Vec::from(search_cases());
-        cases.push(("id_all", SearchFilter::default()));
-        cases.push((
-            "first_page",
-            SearchFilter {
-                list: ListOptions {
-                    sort: SortField::Name,
-                    limit: Some(50),
-                    include_facets: true,
-                    cache_results: true,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        ));
-        cases.push((
-            "kind_query",
-            SearchFilter {
-                query: Some("missing-account".into()),
-                list: ListOptions {
-                    kind: Some(ItemKind::SecureNote),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        ));
-        for (name, filter) in cases {
-            let a = vault.search_items_before_dispatch(&filter);
-            let b = vault.search_items(&filter);
-            assert_eq!(
-                a.iter().map(|x| x.entry.id).collect::<Vec<_>>(),
-                b.iter().map(|x| x.entry.id).collect::<Vec<_>>()
-            );
-            for (round, old) in [(1, true), (1, false), (2, false), (2, true)] {
-                config.measure(
-                    "dispatch",
-                    &format!("{}/{name}/{round}", if old { "before" } else { "after" }),
-                    size,
-                    || (),
-                    |_| {
-                        let page = if old {
-                            vault
-                                .management_list_before_dispatch(black_box(filter.clone()))
-                                .unwrap()
-                        } else {
-                            vault.management_list(black_box(filter.clone())).unwrap()
-                        };
-                        serde_json::to_vec(&page).unwrap()
-                    },
-                );
-            }
         }
     }
 }

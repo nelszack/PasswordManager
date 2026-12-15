@@ -1218,7 +1218,7 @@ workload for `PM_PROFILE_SECS` seconds (default 10) on a vault of
 `export`, `import_portable` or `clone`.
 
 Ignored Rust tests in `crates/pm-core/src/vault/benchmarks.rs` hold narrower opt-in comparisons
-(search strategies, list pipelines, cursors and bulk edits). Run one by name with
+(search strategies, cursors and bulk edits). Run one by name with
 release optimizations; `PM_BENCH_OUTPUT` appends JSON lines, so use a fresh file:
 
 ```bash
