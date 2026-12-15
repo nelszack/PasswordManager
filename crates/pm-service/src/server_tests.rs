@@ -5,6 +5,17 @@ use crate::protocol::{
 };
 use crate::vault::{Vault, VaultCredentials, VaultEntry};
 
+// Extract typed records with a useful failure message, without repeating the
+// same match in every protocol test. Borrowed expressions stay borrowed.
+macro_rules! payload {
+    ($payload:expr, $variant:ident) => {
+        match $payload {
+            ResponsePayload::$variant(value) => value,
+            other => panic!("expected {}, got {other:?}", stringify!($variant)),
+        }
+    };
+}
+
 async fn tcp_pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap())
@@ -113,6 +124,18 @@ async fn serve_authenticated_clients(
     std::fs::write(&client.token_path, state.token.as_str()).unwrap();
     (client, root, accepted)
 }
+/// Execute an ordinary command directly on the owner; reviewed envelopes stay
+/// explicit at their call sites, and TCP tests use `request_over_tcp` instead.
+async fn execute(
+    worker: &VaultWorker,
+    state: &ConnectionState,
+    command: ServerCommand,
+) -> outcome::CommandOutcome {
+    worker
+        .execute(state.clone(), RequestEnvelope::new(command))
+        .await
+}
+
 async fn dispatch(vault: Vault, command: ServerCommand, locked: bool) -> RpcResponse {
     let state = test_connection_state();
     let worker = test_worker(
@@ -156,6 +179,44 @@ fn sample_vault() -> Vault {
         }],
         None,
     )
+}
+
+fn duo_vault() -> Vault {
+    let private = crate::duo::crypto::new_key().unwrap();
+    let mut vault = sample_vault();
+    vault.set_test_duo(
+        1,
+        DuoCredentials {
+            host: "api-test.duosecurity.com".into(),
+            akey: "synthetic".into(),
+            pkey: "synthetic".into(),
+            private_key: crate::duo::crypto::private_pem(&private)
+                .unwrap()
+                .to_string()
+                .into(),
+        },
+    );
+    vault
+}
+
+/// Hold the owner until released, with a barrier proving it has entered the job.
+async fn hold_worker(
+    worker: &VaultWorker,
+) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (release, held) = std::sync::mpsc::channel();
+    let (entered, holding) = tokio::sync::oneshot::channel();
+    let worker = worker.clone();
+    let holder = tokio::spawn(async move {
+        worker
+            .with_session(move |_| {
+                entered.send(()).unwrap();
+                held.recv().unwrap();
+            })
+            .await
+            .unwrap();
+    });
+    holding.await.unwrap();
+    (release, holder)
 }
 
 #[tokio::test]
@@ -214,17 +275,10 @@ async fn displayed_trash_ids_select_the_same_items_for_restore_and_purge() {
     );
     let worker = test_worker(session(vault), &state);
     for id in [17, 42] {
-        let result = worker
-            .execute(
-                state.clone(),
-                RequestEnvelope::new(ServerCommand::Delete(Target::Id(id))),
-            )
-            .await;
+        let result = execute(&worker, &state, ServerCommand::Delete(Target::Id(id))).await;
         assert_eq!(result.response().code, 0);
     }
-    let result = worker
-        .execute(state.clone(), RequestEnvelope::new(ServerCommand::Trash))
-        .await;
+    let result = execute(&worker, &state, ServerCommand::Trash).await;
     let listing = crate::client::render_response(Default::default(), &result.response().payload);
     let ids: Vec<usize> = listing
         .lines()
@@ -238,9 +292,7 @@ async fn displayed_trash_ids_select_the_same_items_for_restore_and_purge() {
         ServerCommand::RestoreTrash(ids[0]),
         ServerCommand::PurgeTrash(Some(ids[1])),
     ] {
-        let result = worker
-            .execute(state.clone(), RequestEnvelope::new(command))
-            .await;
+        let result = execute(&worker, &state, command).await;
         assert_eq!(result.response().code, 0);
     }
     worker
@@ -267,9 +319,7 @@ async fn shutdown_rejects_already_authenticated_connections() {
     let mut hello = [0; SECURE_HELLO_LEN];
     delayed.read_exact(&mut hello).await.unwrap();
     let keys = verify_server_hello(&state.token, &hello).unwrap();
-    let result = worker
-        .execute(state.clone(), RequestEnvelope::new(ServerCommand::Kill))
-        .await;
+    let result = execute(&worker, &state, ServerCommand::Kill).await;
     assert!(matches!(result.effect, CommandEffect::StopServer));
     let directory = tempfile::tempdir().unwrap();
     let key_path = directory.path().join("must-not-create.key");
@@ -450,9 +500,7 @@ fn typed_authenticators_preserve_hotp_consumption_and_totp_read_semantics() {
         }),
         &mut live,
     );
-    let ResponsePayload::Authenticator(data) = &result.response().payload else {
-        panic!("expected structured code")
-    };
+    let data = payload!(&result.response().payload, Authenticator);
     assert!(data.valid());
     assert_eq!(data.mode, "totp");
     assert!(data.expires_in.unwrap() <= 30);
@@ -610,9 +658,7 @@ async fn status_and_error_classification_are_typed_and_correlated() {
     let id = request.request_id.clone();
     let response = request_over_tcp(&state, worker, request).await;
     assert_eq!(response.request_id, Some(id));
-    let ResponsePayload::Status(status) = response.payload else {
-        panic!("expected status")
-    };
+    let status = payload!(response.payload, Status);
     assert!(status.locked);
     assert_eq!(status.warning.as_deref(), Some("cleanup warning"));
     let (mut client, mut server) = tcp_pair().await;
@@ -659,21 +705,17 @@ async fn mutation_ids_deduplicate_and_conflicting_arguments_fail() {
     let repeated = worker.execute(state.clone(), request()).await;
     assert_eq!(repeated.response().code, 0);
     for response in [&first.response(), &repeated.response()] {
-        let ResponsePayload::Authenticator(code) = &response.payload else {
-            panic!("expected exact authenticator response")
-        };
+        let code = payload!(&response.payload, Authenticator);
         assert_eq!(code.counter, Some(0));
         assert_eq!(code.code, "755224");
     }
-    let next = worker
-        .execute(
-            state.clone(),
-            RequestEnvelope::new(ServerCommand::AuthenticatorData(Target::Id(1))),
-        )
-        .await;
-    let ResponsePayload::Authenticator(code) = &next.response().payload else {
-        panic!("expected next code")
-    };
+    let next = execute(
+        &worker,
+        &state,
+        ServerCommand::AuthenticatorData(Target::Id(1)),
+    )
+    .await;
+    let code = payload!(&next.response().payload, Authenticator);
     assert_eq!(
         code.counter,
         Some(1),
@@ -689,15 +731,13 @@ async fn mutation_ids_deduplicate_and_conflicting_arguments_fail() {
             .code,
         ResponseCode::Conflict as i32
     );
-    let result = worker
-        .execute(
-            state,
-            RequestEnvelope::new(ServerCommand::OperationStatus("same-operation".into())),
-        )
-        .await;
-    let ResponsePayload::Operation(receipt) = &result.response().payload else {
-        panic!("expected receipt")
-    };
+    let result = execute(
+        &worker,
+        &state,
+        ServerCommand::OperationStatus("same-operation".into()),
+    )
+    .await;
+    let receipt = payload!(&result.response().payload, Operation);
     assert_eq!(receipt.state, OperationState::Committed);
 }
 
@@ -730,15 +770,13 @@ async fn expected_revisions_prevent_overlapping_editor_writes() {
     // The session did not change, so editors keep their unsaved edits for review.
     assert!(worker.session_id().is_some());
     assert_eq!(conflict.response().session_id, worker.session_id());
-    let rejected = worker
-        .execute(
-            state,
-            RequestEnvelope::new(ServerCommand::OperationStatus("editor-two".into())),
-        )
-        .await;
-    let ResponsePayload::Operation(receipt) = &rejected.response().payload else {
-        panic!("expected rejected operation receipt")
-    };
+    let rejected = execute(
+        &worker,
+        &state,
+        ServerCommand::OperationStatus("editor-two".into()),
+    )
+    .await;
+    let receipt = payload!(&rejected.response().payload, Operation);
     assert_eq!(receipt.state, OperationState::Failed);
     assert_eq!(
         worker
@@ -753,17 +791,13 @@ async fn expected_revisions_prevent_overlapping_editor_writes() {
 async fn operation_outcomes_are_explicitly_unknown_after_worker_restart() {
     let state = test_connection_state();
     let worker = test_worker(VaultSession::Locked, &state);
-    let result = worker
-        .execute(
-            state,
-            RequestEnvelope::new(ServerCommand::OperationStatus(
-                "previous-daemon-operation".into(),
-            )),
-        )
-        .await;
-    let ResponsePayload::Operation(receipt) = &result.response().payload else {
-        panic!("expected receipt")
-    };
+    let result = execute(
+        &worker,
+        &state,
+        ServerCommand::OperationStatus("previous-daemon-operation".into()),
+    )
+    .await;
+    let receipt = payload!(&result.response().payload, Operation);
     assert_eq!(receipt.state, OperationState::Unknown);
 }
 
@@ -1039,20 +1073,7 @@ async fn duo_poll_preserves_session_through_async_completion_and_encrypted_deliv
             .unwrap();
         stream.write_all(&body).await.unwrap();
     });
-    let private = crate::duo::crypto::new_key().unwrap();
-    let mut vault = sample_vault();
-    vault.set_test_duo(
-        1,
-        DuoCredentials {
-            host: "api-test.duosecurity.com".into(),
-            akey: "synthetic".into(),
-            pkey: "synthetic".into(),
-            private_key: crate::duo::crypto::private_pem(&private)
-                .unwrap()
-                .to_string()
-                .into(),
-        },
-    );
+    let vault = duo_vault();
     let state = test_connection_state();
     let worker = test_worker(session(vault), &state);
     let expected_session = worker.session_id();
@@ -1087,9 +1108,7 @@ async fn duo_poll_preserves_session_through_async_completion_and_encrypted_deliv
     let response = decode_responses(&plaintext).unwrap();
     assert_eq!(response.code, ResponseCode::Success as i32);
     assert_eq!(response.session_id, expected_session);
-    let ResponsePayload::DuoRequests(requests) = response.payload else {
-        panic!("expected pending Duo request");
-    };
+    let requests = payload!(response.payload, DuoRequests);
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].id, "synthetic-request");
     assert!(!requests[0].fingerprint.is_empty());
@@ -1101,12 +1120,7 @@ async fn asynchronous_results_cannot_survive_a_lock_or_be_relabelled_with_a_new_
         let state = test_connection_state();
         let worker = test_worker(session(sample_vault()), &state);
         let original_session = worker.session_id();
-        let result = worker
-            .execute(
-                state,
-                RequestEnvelope::new(ServerCommand::Audit(Default::default())),
-            )
-            .await;
+        let result = execute(&worker, &state, ServerCommand::Audit(Default::default())).await;
         assert!(matches!(
             result.effect,
             CommandEffect::Deferred(crate::operations::Deferred::Audit(..))
@@ -1174,9 +1188,7 @@ async fn weak_lists_score_outside_the_vault_queue_and_reuse_cached_scores() {
     };
     let state = test_connection_state();
     let worker = test_worker(session(vault), &state);
-    let result = worker
-        .execute(state.clone(), RequestEnvelope::new(weak()))
-        .await;
+    let result = execute(&worker, &state, weak()).await;
     assert!(matches!(
         result.effect,
         CommandEffect::Deferred(crate::operations::Deferred::WeakList(..))
@@ -1186,15 +1198,13 @@ async fn weak_lists_score_outside_the_vault_queue_and_reuse_cached_scores() {
     assert_eq!(ids(&result), vec![1, 3]);
 
     // Scores are cached for the session, so the next list answers on the queue.
-    let cached = worker
-        .execute(state.clone(), RequestEnvelope::new(weak()))
-        .await;
+    let cached = execute(&worker, &state, weak()).await;
     assert!(matches!(cached.effect, CommandEffect::None));
     assert_eq!(ids(&cached), vec![1, 3]);
 
     // A lock while scoring discards the work instead of answering for a new session.
     let fresh = test_worker(session(sample_vault()), &state);
-    let result = fresh.execute(state, RequestEnvelope::new(weak())).await;
+    let result = execute(&fresh, &state, weak()).await;
     fresh.with_session(|live| live.lock()).await.unwrap();
     let result = finish_external_effect(result, fresh, Arc::default(), None).await;
     assert!(result.reply.is_some());
@@ -1226,20 +1236,7 @@ async fn slow_duo_network_job_allows_lock_and_cannot_return_stale_review() {
             .unwrap();
         stream.write_all(body).await.unwrap();
     });
-    let private = crate::duo::crypto::new_key().unwrap();
-    let mut vault = sample_vault();
-    vault.set_test_duo(
-        1,
-        DuoCredentials {
-            host: "api-test.duosecurity.com".into(),
-            akey: "synthetic".into(),
-            pkey: "synthetic".into(),
-            private_key: crate::duo::crypto::private_pem(&private)
-                .unwrap()
-                .to_string()
-                .into(),
-        },
-    );
+    let vault = duo_vault();
     let state = test_connection_state();
     let worker = test_worker(session(vault), &state);
     let mut prepared = worker
@@ -1290,30 +1287,17 @@ async fn slow_duo_network_job_allows_lock_and_cannot_return_stale_review() {
 async fn published_status_remains_responsive_while_owner_is_busy() {
     let state = test_connection_state();
     let worker = test_worker(session(sample_vault()), &state);
-    let (started, ready) = tokio::sync::oneshot::channel();
-    let (release, wait) = std::sync::mpsc::channel();
-    let handle = worker.clone();
-    let busy = tokio::spawn(async move {
-        handle
-            .with_session(move |_| {
-                started.send(()).unwrap();
-                wait.recv().unwrap();
-            })
-            .await
-    });
-    ready.await.unwrap();
+    let (release, busy) = hold_worker(&worker).await;
     let response = tokio::time::timeout(
         Duration::from_millis(250),
         request_over_tcp(&state, worker, RequestEnvelope::new(ServerCommand::Status)),
     )
     .await
     .expect("status must use nonsecret published state");
-    let ResponsePayload::Status(status) = response.payload else {
-        panic!("expected status")
-    };
+    let status = payload!(response.payload, Status);
     assert!(!status.locked);
     release.send(()).unwrap();
-    busy.await.unwrap().unwrap();
+    busy.await.unwrap();
 }
 
 #[tokio::test]
@@ -1326,16 +1310,14 @@ async fn browser_selections_reject_stale_sessions_revisions_and_unmatched_otp_or
     );
     let original = vault.clone();
     let worker = test_worker(session(vault), &state);
-    let lookup = worker
-        .execute(
-            state.clone(),
-            RequestEnvelope::new(ServerCommand::BrowserLogins("https://example.com".into())),
-        )
-        .await;
+    let lookup = execute(
+        &worker,
+        &state,
+        ServerCommand::BrowserLogins("https://example.com".into()),
+    )
+    .await;
     let session_id = lookup.response().session_id.clone().unwrap();
-    let ResponsePayload::Summaries(items) = &lookup.response().payload else {
-        panic!("expected summaries")
-    };
+    let items = payload!(&lookup.response().payload, Summaries);
     let revision = items[0].revision;
     let scoped = |command| {
         let mut request = RequestEnvelope::new(command);
@@ -1356,9 +1338,7 @@ async fn browser_selections_reject_stale_sessions_revisions_and_unmatched_otp_or
         otp("https://example.com"),
         ServerCommand::BrowserAutofillItem(1),
     ] {
-        let invalid = worker
-            .execute(state.clone(), RequestEnvelope::new(command))
-            .await;
+        let invalid = execute(&worker, &state, command).await;
         assert_eq!(invalid.response().code, ResponseCode::InvalidInput as i32);
     }
     assert_eq!(
@@ -1376,9 +1356,7 @@ async fn browser_selections_reject_stale_sessions_revisions_and_unmatched_otp_or
     let allowed = worker
         .execute(state.clone(), scoped(otp("https://example.com")))
         .await;
-    let ResponsePayload::Authenticator(code) = &allowed.response().payload else {
-        panic!("expected OTP")
-    };
+    let code = payload!(&allowed.response().payload, Authenticator);
     assert_eq!(
         code.counter,
         Some(0),
@@ -1434,12 +1412,7 @@ async fn automatic_browser_lookups_do_not_extend_inactivity() {
     let state = test_connection_state();
     state.inactivity_timeout.store(1, Ordering::Release);
     let worker = test_worker(session(sample_vault()), &state);
-    worker
-        .execute(
-            state.clone(),
-            RequestEnvelope::new(ServerCommand::GetSecret(Target::Id(1))),
-        )
-        .await;
+    execute(&worker, &state, ServerCommand::GetSecret(Target::Id(1))).await;
     for _ in 0..4 {
         tokio::time::sleep(Duration::from_millis(350)).await;
         for command in [
@@ -1448,9 +1421,7 @@ async fn automatic_browser_lookups_do_not_extend_inactivity() {
             ServerCommand::BrowserDuoItems("https://api-test.duosecurity.com".into()),
         ] {
             assert!(!command.extends_unlock());
-            worker
-                .execute(state.clone(), RequestEnvelope::new(command))
-                .await;
+            execute(&worker, &state, command).await;
         }
     }
     assert!(
@@ -1536,9 +1507,7 @@ async fn status_subscribers_receive_warning_changes_without_polling() {
     let reader = tokio::task::spawn_blocking(move || {
         let mut events = client.status_events().unwrap();
         for _ in 0..3 {
-            let ResponsePayload::Status(status) = events.recv().unwrap().payload else {
-                panic!("expected status");
-            };
+            let status = payload!(events.recv().unwrap().payload, Status);
             if records_tx.send(status).is_err() {
                 return;
             }
@@ -1789,9 +1758,7 @@ async fn passkey_proof_waits_for_a_desktop_confirmation_with_the_pin() {
         "{}",
         confirmed.error_message()
     );
-    let ResponsePayload::Message(token) = waiting.await.unwrap().payload else {
-        panic!("expected a verification token");
-    };
+    let token = payload!(waiting.await.unwrap().payload, Message);
     assert!(status().await.passkey_requests.is_empty());
 
     let registration = |user: &[u8]| {
@@ -1884,74 +1851,73 @@ async fn reads_preserve_incremental_list_changes_without_replaying_mutation_delt
         None,
     );
     let worker = test_worker(session(vault), &state);
-    let page = worker
-        .execute(
-            state.clone(),
-            RequestEnvelope::new(ServerCommand::List(SearchFilter {
-                list: ListOptions {
-                    limit: Some(50),
-                    cache_results: true,
-                    ..Default::default()
-                },
+    let page = execute(
+        &worker,
+        &state,
+        ServerCommand::List(SearchFilter {
+            list: ListOptions {
+                limit: Some(50),
+                cache_results: true,
                 ..Default::default()
-            })),
-        )
-        .await
-        .reply
-        .unwrap();
+            },
+            ..Default::default()
+        }),
+    )
+    .await
+    .reply
+    .unwrap();
     let ResponsePayload::ItemPage(page) = page.payload else {
         panic!("expected list")
     };
-    let response = worker
-        .execute(
-            state.clone(),
-            RequestEnvelope::new(ServerCommand::Bulk {
-                ids: vec![1],
-                base_revision: page.revision,
-                action: BulkAction::AddTags {
-                    tags: vec!["Synthetic".into()],
-                },
-            }),
-        )
-        .await
-        .reply
-        .unwrap();
+    let response = execute(
+        &worker,
+        &state,
+        ServerCommand::Bulk {
+            ids: vec![1],
+            base_revision: page.revision,
+            action: BulkAction::AddTags {
+                tags: vec!["Synthetic".into()],
+            },
+        },
+    )
+    .await
+    .reply
+    .unwrap();
     assert_eq!(response.code, ResponseCode::Success as i32);
     assert!(response.changes.is_some());
-    let response = worker
-        .execute(
-            state.clone(),
-            RequestEnvelope::new(ServerCommand::ManagementItem {
-                id: 1,
-                reveal: false,
-            }),
-        )
-        .await
-        .reply
-        .unwrap();
+    let response = execute(
+        &worker,
+        &state,
+        ServerCommand::ManagementItem {
+            id: 1,
+            reveal: false,
+        },
+    )
+    .await
+    .reply
+    .unwrap();
     assert!(
         response.changes.is_none(),
         "reads must not replay the previous mutation"
     );
     // Status is answered from published state, never by the worker.
-    let status = worker
-        .execute(state.clone(), RequestEnvelope::new(ServerCommand::Status))
+    let status = execute(&worker, &state, ServerCommand::Status)
         .await
         .reply
         .unwrap();
     assert_eq!(status.code, ResponseCode::Failure as i32);
     assert!(status.changes.is_none());
-    let response = worker
-        .execute(
-            state,
-            RequestEnvelope::new(ServerCommand::RefreshList {
-                cursor: page.cursor.unwrap(),
-                loaded: 50,
-            }),
-        )
-        .await
-        .reply
-        .unwrap();
+    let response = execute(
+        &worker,
+        &state,
+        ServerCommand::RefreshList {
+            cursor: page.cursor.unwrap(),
+            loaded: 50,
+        },
+    )
+    .await
+    .reply
+    .unwrap();
     let ResponsePayload::ListRefresh(Some(delta)) = response.payload else {
         panic!("expected list delta")
     };
@@ -1969,9 +1935,7 @@ async fn selection_command_is_read_only_and_reports_only_active_ids() {
     let response = worker.execute(state, request).await.reply.unwrap();
     assert_eq!(response.code, ResponseCode::Success as i32);
     assert!(response.changes.is_none());
-    let ResponsePayload::Selection(selection) = response.payload else {
-        panic!("expected selection snapshot")
-    };
+    let selection = payload!(response.payload, Selection);
     assert_eq!(selection.ids, [1]);
     assert_eq!(selection.revision, 0);
     let response = dispatch(
@@ -2000,9 +1964,7 @@ async fn create_and_open_matches_creating_then_unlocking() {
     )
     .await;
     assert_eq!(created.code, ResponseCode::Success as i32);
-    let ResponsePayload::CreatedVault(outcome) = created.payload else {
-        panic!("expected a created vault");
-    };
+    let outcome = payload!(created.payload, CreatedVault);
     assert_eq!(outcome.open_error, None);
     assert!(outcome.session_id.is_some());
     assert_eq!(outcome.session_id, worker.session_id());
@@ -2070,9 +2032,7 @@ async fn storage_commands_reverify_the_person_and_report_the_format() {
         }),
     )
     .await;
-    let ResponsePayload::CreatedVault(created) = created.payload else {
-        panic!("expected a created vault");
-    };
+    let created = payload!(created.payload, CreatedVault);
     let send = |command: StorageCommand| {
         in_session(
             state.clone(),
@@ -2316,12 +2276,7 @@ async fn channels_refuse_session_commands_and_bound_requests_in_flight() {
     assert!(worker.session_id().is_some(), "the lock never ran");
 
     // Hold the vault owner so requests stay in flight.
-    let (release, held) = std::sync::mpsc::channel::<()>();
-    let holder = {
-        let worker = worker.clone();
-        tokio::spawn(async move { worker.with_session(move |_| held.recv()).await })
-    };
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (release, holder) = hold_worker(&worker).await;
     let mut records = Vec::new();
     for sequence in 1..=crate::protocol::channel::MAX_CHANNEL_IN_FLIGHT as u64 + 1 {
         let request = RequestEnvelope::new(ServerCommand::List(SearchFilter::default()));
@@ -2336,7 +2291,7 @@ async fn channels_refuse_session_commands_and_bound_requests_in_flight() {
     );
     assert!(response_text(&busy).contains("busy"));
     release.send(()).unwrap();
-    holder.await.unwrap().unwrap().unwrap();
+    holder.await.unwrap();
     for _ in 0..crate::protocol::channel::MAX_CHANNEL_IN_FLIGHT {
         assert_eq!(channel.response().await.code, 0);
     }
@@ -2353,20 +2308,7 @@ async fn a_lock_closes_open_channels_and_drops_replies_still_in_flight() {
     assert_eq!(channel.response().await.code, 0);
 
     // A request queued behind the lock: accepted, but its reply never arrives.
-    let (release, held) = std::sync::mpsc::channel::<()>();
-    let (entered, holding) = tokio::sync::oneshot::channel();
-    let holder = {
-        let worker = worker.clone();
-        tokio::spawn(async move {
-            worker
-                .with_session(move |_| {
-                    let _ = entered.send(());
-                    held.recv()
-                })
-                .await
-        })
-    };
-    holding.await.unwrap();
+    let (release, holder) = hold_worker(&worker).await;
     let queued = RequestEnvelope::new(ServerCommand::GetSecret(Target::Id(1)));
     channel.send(&channel.record(1, &queued)).await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -2392,7 +2334,7 @@ async fn a_lock_closes_open_channels_and_drops_replies_still_in_flight() {
     })
     .await;
     release.send(()).unwrap();
-    holder.await.unwrap().unwrap().unwrap();
+    holder.await.unwrap();
     assert_eq!(
         locking.await.reply.unwrap().code,
         ResponseCode::Success as i32
