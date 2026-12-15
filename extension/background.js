@@ -3,7 +3,6 @@
 // dependencies into background_runtime.js, which both browsers load.
 const PasswordManagerCommandContract = require("./command_contract.js");
 const PasswordManagerSecurity = require("./background_security.js");
-const PasswordManagerBackgroundState = require("./background_state.js");
 const PasswordManagerCredentialPrompt = require("./credential_prompt_state.js");
 const PasswordManagerNativeProtocol = require("./native_protocol.js");
 const PasswordManagerPendingCredentials = require("./pending_credentials.js");
@@ -104,7 +103,6 @@ const status = PasswordManagerBackgroundStatus.create({
     chrome,
     nativeRequest: native.request,
     subscribeStatus: native.subscribeStatus,
-    state: PasswordManagerBackgroundState,
     version: manifest.version_name || manifest.version,
     protocolVersion: PasswordManagerCommandContract.protocolVersion,
     setInterval,

@@ -256,8 +256,9 @@ module.exports = PasswordManagerUiTransport;
 "background_state.js": (module, exports, require) => {
 // One classification of the worker's status record, shared by the worker
 // (badge, invalidation, Duo, passkeys) and every extension page (popup,
-// decision windows). The record keeps its version fields and `error` as data;
-// what to show and allow follows `state`:
+// decision windows); parsing, the badge and change detection stay in the
+// worker (background_status.js). The record keeps its version fields and
+// `error` as data; what to show and allow follows `state`:
 //   missing       no native messaging host (not installed or not reachable)
 //   incompatible  a host of another native protocol answered
 //   stopped       the host answered but the desktop service did not
@@ -268,28 +269,6 @@ module.exports = PasswordManagerUiTransport;
 var PasswordManagerBackgroundState = (() => {
     const STATES = Object.freeze(["missing", "incompatible", "stopped", "attention", "locked", "unlocked"]);
     const INCOMPATIBLE = "Incompatible native protocol. Update the native host and extension together.";
-
-    function parseServerStatus(value) {
-        if (value && typeof value === "object" && !Array.isArray(value)) {
-            if (
-                typeof value.locked !== "boolean" ||
-                typeof value.version !== "string" ||
-                !value.version ||
-                (value.warning != null && typeof value.warning !== "string")
-            ) {
-                throw new Error("Invalid server status");
-            }
-            return {
-                locked: value.locked,
-                serverVersion: value.version,
-                // The unlocked vault can confirm a passkey request in the desktop
-                // app (master password or passkey PIN). Always false while locked.
-                passkeyVerification: value.passkey_verification === true,
-                ...(value.warning ? { error: value.warning } : {}),
-            };
-        }
-        throw new Error("Invalid server status");
-    }
 
     // The state of a record without one. A protocol mismatch is only known where
     // it was caught (background_status.js), which sets "incompatible" itself.
@@ -326,51 +305,15 @@ var PasswordManagerBackgroundState = (() => {
         return serving(status) && Boolean(status.locked);
     }
 
-    function badge(status) {
-        switch (stateOf(status)) {
-            case "missing":
-                return { text: "?", color: "#f59e0b", title: "Password Manager: native messaging host not installed" };
-            case "incompatible":
-                return { text: "!", color: "#f59e0b", title: `Password Manager: ${INCOMPATIBLE}` };
-            case "stopped":
-                return { text: "N", color: "#6b7280", title: "Password Manager: server not running" };
-            case "attention":
-                return { text: "!", color: "#f59e0b", title: `Password Manager: ${status.error}` };
-            case "locked":
-                return { text: "L", color: "#ef4444", title: "Password Manager: vault locked" };
-            default:
-                return { text: "U", color: "#22c55e", title: "Password Manager: vault unlocked" };
-        }
-    }
-
-    function equal(left, right) {
-        return (
-            stateOf(left) === stateOf(right) &&
-            left?.native === right?.native &&
-            left?.running === right?.running &&
-            left?.locked === right?.locked &&
-            left?.sessionId === right?.sessionId &&
-            left?.error === right?.error &&
-            left?.passkeyVerification === right?.passkeyVerification &&
-            left?.extensionVersion === right?.extensionVersion &&
-            left?.nativeVersion === right?.nativeVersion &&
-            left?.protocolVersion === right?.protocolVersion &&
-            left?.serverVersion === right?.serverVersion
-        );
-    }
-
     return {
         STATES,
         INCOMPATIBLE,
-        parseServerStatus,
         classify,
         withState,
         stateOf,
         serving,
         unlocked,
         locked,
-        badge,
-        equal,
     };
 })();
 

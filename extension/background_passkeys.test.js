@@ -54,7 +54,7 @@ function environment(options = {}) {
                   native: true,
                   running: true,
                   sessionId: reply.sessionId || null,
-                  ...state.parseServerStatus({ version: "0.1.0", ...reply.data }),
+                  ...require("./background_status.js").parseServerStatus({ version: "0.1.0", ...reply.data }),
               })
             : state.withState({ native: true, running: false, locked: false, error: reply.error });
     };

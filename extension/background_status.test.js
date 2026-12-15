@@ -1,7 +1,52 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const status = require("./background_status.js");
-const state = require("./background_state.js");
+const { INCOMPATIBLE } = require("./background_state.js");
+const { badge, equal, parseServerStatus } = status;
+
+test("structured server status preserves explicit lock state and warnings", () => {
+    // structured status uses explicit fields even when warning text mentions locks
+    assert.deepEqual(parseServerStatus({ locked: false, version: "0.1.0", warning: "Previous lock failed" }),
+        { locked: false, serverVersion: "0.1.0", passkeyVerification: false, error: "Previous lock failed" });
+    assert.deepEqual(parseServerStatus({ locked: true, version: "0.1.0", warning: null }),
+        { locked: true, serverVersion: "0.1.0", passkeyVerification: false });
+    assert.deepEqual(parseServerStatus({ locked: true, version: "0.1.0", warning: "" }),
+        { locked: true, serverVersion: "0.1.0", passkeyVerification: false });
+    // Whether the desktop app can confirm a passkey request travels with status.
+    assert.equal(parseServerStatus({ locked: false, version: "0.1.0", passkey_verification: true }).passkeyVerification, true);
+    assert.equal(parseServerStatus({ locked: false, version: "0.1.0", passkey_verification: "yes" }).passkeyVerification, false);
+    for (const value of [null, [], 1, {}, { locked: "false", version: "0.1.0" },
+        { locked: false, version: "" }, { locked: false, version: 1 },
+        { locked: false, version: "0.1.0", warning: 1 }, "unlocked", "Status: Locked\nVersion: 0.1.0"]) {
+        assert.throws(() => parseServerStatus(value), /Invalid server status/);
+    }
+});
+
+test("every server state has stable badge semantics", () => {
+    assert.deepEqual(badge({ native: false }), {
+        text: "?", color: "#f59e0b", title: "Password Manager: native messaging host not installed"
+    });
+    assert.equal(badge({ native: true, running: false }).text, "N");
+    assert.equal(badge({ native: true, running: true, locked: true }).text, "L");
+    assert.equal(badge({ native: true, running: true, locked: false }).text, "U");
+    assert.deepEqual(
+        badge({ native: true, running: true, locked: false, error: "Automatic lock failed" }),
+        { text: "!", color: "#f59e0b", title: "Password Manager: Automatic lock failed" }
+    );
+    assert.deepEqual(badge({ native: true, running: false, state: "incompatible" }), {
+        text: "!", color: "#f59e0b", title: `Password Manager: ${INCOMPATIBLE}`
+    });
+});
+
+test("status equality includes user-visible errors, the state and passkey confirmation", () => {
+    const status = { native: true, running: false, locked: false, error: "offline" };
+    assert.equal(equal(status, { ...status }), true);
+    assert.equal(equal(status, { ...status, error: "missing host" }), false);
+    assert.equal(equal(status, { ...status, state: "incompatible" }), false);
+    const unlocked = { native: true, running: true, locked: false, passkeyVerification: false };
+    assert.equal(equal(unlocked, { ...unlocked, passkeyVerification: true }), false);
+    assert.equal(equal(null, null), true);
+});
 
 test("idle browsers use alarms; overlapping extension views share a live monitor and release it", async () => {
     let onConnect, onAlarm, refreshes = 0, closes = 0, cleanups = 0;
@@ -12,7 +57,7 @@ test("idle browsers use alarms; overlapping extension views share a live monitor
         alarms: { create() {}, onAlarm: event(fn => onAlarm = fn) },
         action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} }, storage: { local: { set() {} } }
     }, nativeRequest: async () => { refreshes++; return { success: true, nativeVersion: "0.1.0", protocolVersion: 1, data: { locked: true, version: "0.1.0", warning: null } }; },
-        state, version: "0.1.0", protocolVersion: 1, invalidate() {}, cleanupExpired() { cleanups++; }, closeIdle() { closes++; },
+        version: "0.1.0", protocolVersion: 1, invalidate() {}, cleanupExpired() { cleanups++; }, closeIdle() { closes++; },
         setInterval(fn, ms) { assert.equal(ms, 2000); intervals.set(1, fn); return 1; }, clearInterval(id) { intervals.delete(id); },
         setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; }, clearTimeout(id) { if (timers[id - 1]) timers[id - 1].fn = () => {}; }
     });
@@ -44,7 +89,7 @@ test("an unlocked-to-unlocked session change invalidates old decisions and publi
         alarms: { create() {}, onAlarm: event },
         action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} }, storage: { local: { set() {} } }
     }, nativeRequest: async () => ({ success: true, sessionId, nativeVersion: "0.1.0", protocolVersion: 2, data: { locked: false, version: "0.1.0", warning: null } }),
-        state, version: "0.1.0", protocolVersion: 2, invalidate() { invalidations++; }, cleanupExpired() {}, setInterval() {} });
+        version: "0.1.0", protocolVersion: 2, invalidate() { invalidations++; }, cleanupExpired() {}, setInterval() {} });
     await service.refresh();
     assert.equal(invalidations, 0);
     sessionId = "b".repeat(64);
@@ -93,7 +138,6 @@ function statusService({ alarm = null, responses, now = () => 0 } = {}) {
             if (response instanceof Error) throw response;
             return response;
         },
-        state,
         version: "0.1.0",
         protocolVersion: 2,
         invalidate() {
@@ -164,8 +208,8 @@ test("a host of another protocol version is reported as needing an update, not a
     assert.equal(status.running, false);
     assert.equal(status.nativeVersion, "0.0.9");
     assert.equal(status.state, "incompatible");
-    assert.equal(state.badge(status).text, "!");
-    assert.match(state.badge(status).title, /Update the native host/);
+    assert.equal(badge(status).text, "!");
+    assert.match(badge(status).title, /Update the native host/);
     const popup = require("./popup_state.js");
     assert.equal(popup.presentation(status).text, "Update needed");
     assert.match(popup.hint(status), /versions match/);
@@ -209,7 +253,7 @@ test("open views follow pushed status, fall back to polling, and retry a failed 
         action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} }, storage: { local: { set() {} } }
     }, nativeRequest: async () => { polled++; return { success: true, nativeVersion: "0.1.0", protocolVersion: 1, data: { locked, version: "0.1.0", warning: null } }; },
         subscribeStatus(handlers) { const s = { ...handlers, closed: false, close() { s.closed = true; } }; subscriptions.push(s); return s; },
-        state, version: "0.1.0", protocolVersion: 1, now: () => clock, invalidate() {}, cleanupExpired() {},
+        version: "0.1.0", protocolVersion: 1, now: () => clock, invalidate() {}, cleanupExpired() {},
         setInterval(fn) { intervals.set(1, fn); return 1; }, clearInterval(id) { intervals.delete(id); },
         setTimeout(fn) { grace = fn; return 1; }, clearTimeout() {}
     });
@@ -260,7 +304,7 @@ test("a live subscription answers status and alarms without asking the service a
     }, nativeRequest: async () => { requests++; return response(true); },
         subscribeStatus(handlers) { const s = { ...handlers, close() {} }; subscriptions.push(s); return s; },
         pendingOperations: () => operations,
-        state, version: "0.1.0", protocolVersion: 1, invalidate() {}, cleanupExpired() { cleanups++; },
+        version: "0.1.0", protocolVersion: 1, invalidate() {}, cleanupExpired() { cleanups++; },
         setInterval() { return 1; }, clearInterval() {},
         setTimeout(fn) { timers.push(fn); return timers.length; }, clearTimeout() {}
     });
@@ -333,7 +377,7 @@ test("operation changes before any status are not broadcast", () => {
         runtime: { onInstalled: event, onStartup: event, onConnect: event, sendMessage(m) { messages.push(m); } },
         alarms: { create() {}, onAlarm: event },
         action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} }, storage: { local: { set() {} } }
-    }, nativeRequest: async () => ({ success: false, error: "x" }), state, version: "0.1.0", protocolVersion: 1,
+    }, nativeRequest: async () => ({ success: false, error: "x" }), version: "0.1.0", protocolVersion: 1,
         invalidate() {}, cleanupExpired() {}, setInterval() {} });
     service.operationsChanged();
     assert.equal(messages.length, 0);

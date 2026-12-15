@@ -8,7 +8,6 @@ const modules = {
 // dependencies into background_runtime.js, which both browsers load.
 const PasswordManagerCommandContract = require("command_contract.js");
 const PasswordManagerSecurity = require("background_security.js");
-const PasswordManagerBackgroundState = require("background_state.js");
 const PasswordManagerCredentialPrompt = require("credential_prompt_state.js");
 const PasswordManagerNativeProtocol = require("native_protocol.js");
 const PasswordManagerPendingCredentials = require("pending_credentials.js");
@@ -109,7 +108,6 @@ const status = PasswordManagerBackgroundStatus.create({
     chrome,
     nativeRequest: native.request,
     subscribeStatus: native.subscribeStatus,
-    state: PasswordManagerBackgroundState,
     version: manifest.version_name || manifest.version,
     protocolVersion: PasswordManagerCommandContract.protocolVersion,
     setInterval,
@@ -779,130 +777,6 @@ const PasswordManagerSecurity = (() => {
 })();
 
 module.exports = PasswordManagerSecurity;
-
-},
-"background_state.js": (module, exports, require) => {
-// One classification of the worker's status record, shared by the worker
-// (badge, invalidation, Duo, passkeys) and every extension page (popup,
-// decision windows). The record keeps its version fields and `error` as data;
-// what to show and allow follows `state`:
-//   missing       no native messaging host (not installed or not reachable)
-//   incompatible  a host of another native protocol answered
-//   stopped       the host answered but the desktop service did not
-//   attention     the service runs and reports a warning (`error`); the vault
-//                 may be locked or unlocked (`locked`)
-//   locked        the service runs with the vault locked
-//   unlocked      the service runs with the vault unlocked
-var PasswordManagerBackgroundState = (() => {
-    const STATES = Object.freeze(["missing", "incompatible", "stopped", "attention", "locked", "unlocked"]);
-    const INCOMPATIBLE = "Incompatible native protocol. Update the native host and extension together.";
-
-    function parseServerStatus(value) {
-        if (value && typeof value === "object" && !Array.isArray(value)) {
-            if (
-                typeof value.locked !== "boolean" ||
-                typeof value.version !== "string" ||
-                !value.version ||
-                (value.warning != null && typeof value.warning !== "string")
-            ) {
-                throw new Error("Invalid server status");
-            }
-            return {
-                locked: value.locked,
-                serverVersion: value.version,
-                // The unlocked vault can confirm a passkey request in the desktop
-                // app (master password or passkey PIN). Always false while locked.
-                passkeyVerification: value.passkey_verification === true,
-                ...(value.warning ? { error: value.warning } : {}),
-            };
-        }
-        throw new Error("Invalid server status");
-    }
-
-    // The state of a record without one. A protocol mismatch is only known where
-    // it was caught (background_status.js), which sets "incompatible" itself.
-    function classify(status = {}) {
-        if (!status?.native) return "missing";
-        if (!status.running) return "stopped";
-        if (status.error) return "attention";
-        return status.locked ? "locked" : "unlocked";
-    }
-
-    // The record with its state.
-    function withState(status) {
-        return { ...status, state: classify(status) };
-    }
-
-    // The record's state; records from older versions, or built by hand, are classified.
-    function stateOf(status) {
-        return STATES.includes(status?.state) ? status.state : classify(status || {});
-    }
-
-    // The service answers requests (with or without a warning).
-    function serving(status) {
-        return ["attention", "locked", "unlocked"].includes(stateOf(status));
-    }
-
-    // Vault actions are possible: unlocked, or unlocked with a warning.
-    function unlocked(status) {
-        const current = stateOf(status);
-        return current === "unlocked" || (current === "attention" && !status.locked);
-    }
-
-    // Locked, with or without a warning: unlocking in the desktop app is the next step.
-    function locked(status) {
-        return serving(status) && Boolean(status.locked);
-    }
-
-    function badge(status) {
-        switch (stateOf(status)) {
-            case "missing":
-                return { text: "?", color: "#f59e0b", title: "Password Manager: native messaging host not installed" };
-            case "incompatible":
-                return { text: "!", color: "#f59e0b", title: `Password Manager: ${INCOMPATIBLE}` };
-            case "stopped":
-                return { text: "N", color: "#6b7280", title: "Password Manager: server not running" };
-            case "attention":
-                return { text: "!", color: "#f59e0b", title: `Password Manager: ${status.error}` };
-            case "locked":
-                return { text: "L", color: "#ef4444", title: "Password Manager: vault locked" };
-            default:
-                return { text: "U", color: "#22c55e", title: "Password Manager: vault unlocked" };
-        }
-    }
-
-    function equal(left, right) {
-        return (
-            stateOf(left) === stateOf(right) &&
-            left?.native === right?.native &&
-            left?.running === right?.running &&
-            left?.locked === right?.locked &&
-            left?.sessionId === right?.sessionId &&
-            left?.error === right?.error &&
-            left?.passkeyVerification === right?.passkeyVerification &&
-            left?.extensionVersion === right?.extensionVersion &&
-            left?.nativeVersion === right?.nativeVersion &&
-            left?.protocolVersion === right?.protocolVersion &&
-            left?.serverVersion === right?.serverVersion
-        );
-    }
-
-    return {
-        STATES,
-        INCOMPATIBLE,
-        parseServerStatus,
-        classify,
-        withState,
-        stateOf,
-        serving,
-        unlocked,
-        locked,
-        badge,
-        equal,
-    };
-})();
-
-module.exports = PasswordManagerBackgroundState;
 
 },
 "credential_prompt_state.js": (module, exports, require) => {
@@ -1736,13 +1610,73 @@ module.exports = { STATES, settled, committed, needsReview, awaitsAcknowledgemen
 },
 "background_status.js": (module, exports, require) => {
 // Own state per worker instance; browser services are supplied by background.js.
+const vaultState = require("background_state.js");
+
+// The service's status reply as the fields of a status record.
+function parseServerStatus(value) {
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+        if (
+            typeof value.locked !== "boolean" ||
+            typeof value.version !== "string" ||
+            !value.version ||
+            (value.warning != null && typeof value.warning !== "string")
+        ) {
+            throw new Error("Invalid server status");
+        }
+        return {
+            locked: value.locked,
+            serverVersion: value.version,
+            // The unlocked vault can confirm a passkey request in the desktop
+            // app (master password or passkey PIN). Always false while locked.
+            passkeyVerification: value.passkey_verification === true,
+            ...(value.warning ? { error: value.warning } : {}),
+        };
+    }
+    throw new Error("Invalid server status");
+}
+
+function badge(status) {
+    switch (vaultState.stateOf(status)) {
+        case "missing":
+            return { text: "?", color: "#f59e0b", title: "Password Manager: native messaging host not installed" };
+        case "incompatible":
+            return { text: "!", color: "#f59e0b", title: `Password Manager: ${vaultState.INCOMPATIBLE}` };
+        case "stopped":
+            return { text: "N", color: "#6b7280", title: "Password Manager: server not running" };
+        case "attention":
+            return { text: "!", color: "#f59e0b", title: `Password Manager: ${status.error}` };
+        case "locked":
+            return { text: "L", color: "#ef4444", title: "Password Manager: vault locked" };
+        default:
+            return { text: "U", color: "#22c55e", title: "Password Manager: vault unlocked" };
+    }
+}
+
+function equal(left, right) {
+    return (
+        vaultState.stateOf(left) === vaultState.stateOf(right) &&
+        left?.native === right?.native &&
+        left?.running === right?.running &&
+        left?.locked === right?.locked &&
+        left?.sessionId === right?.sessionId &&
+        left?.error === right?.error &&
+        left?.passkeyVerification === right?.passkeyVerification &&
+        left?.extensionVersion === right?.extensionVersion &&
+        left?.nativeVersion === right?.nativeVersion &&
+        left?.protocolVersion === right?.protocolVersion &&
+        left?.serverVersion === right?.serverVersion
+    );
+}
+
 const PasswordManagerBackgroundStatus = {
+    parseServerStatus,
+    badge,
+    equal,
     create({
         chrome,
         nativeRequest,
         // Pushed status while extension views are open; polling is the fallback.
         subscribeStatus = null,
-        state,
         version,
         invalidate,
         cleanupExpired,
@@ -1859,7 +1793,7 @@ const PasswordManagerBackgroundStatus = {
                     if (!views.size) return;
                     // The server may have stopped: show that now, then poll until it returns.
                     // Only a later not-running to running change resets the retry delay.
-                    pollSawRunning = state.serving(lastStatus);
+                    pollSawRunning = vaultState.serving(lastStatus);
                     refreshStatus();
                     startPolling();
                 },
@@ -1868,7 +1802,7 @@ const PasswordManagerBackgroundStatus = {
 
         function poll() {
             refreshStatus().then(status => {
-                if (!state.serving(status)) {
+                if (!vaultState.serving(status)) {
                     pollSawRunning = false;
                     return;
                 }
@@ -1908,17 +1842,13 @@ const PasswordManagerBackgroundStatus = {
         });
 
         function setBadge(status) {
-            const { text, color, title } = state.badge(status);
+            const { text, color, title } = badge(status);
             chrome.action.setBadgeText({ text });
             chrome.action.setBadgeBackgroundColor({ color });
             chrome.action.setTitle({ title });
         }
 
-        function sameStatus(left, right) {
-            return state.equal(left, right);
-        }
-
-        const available = status => state.unlocked(status);
+        const available = status => vaultState.unlocked(status);
 
         function broadcast(status) {
             chrome.runtime.sendMessage(
@@ -1940,7 +1870,7 @@ const PasswordManagerBackgroundStatus = {
             ) {
                 invalidate();
             }
-            if (sameStatus(previous, status)) return;
+            if (equal(previous, status)) return;
 
             cachedStatus = status;
             setBadge(status);
@@ -1954,54 +1884,45 @@ const PasswordManagerBackgroundStatus = {
             if (cachedStatus) broadcast(cachedStatus);
         }
 
+        // The versions a status record reports, from a response or protocol error.
+        const versions = source => ({
+            extensionVersion: version,
+            nativeVersion: source.nativeVersion,
+            protocolVersion: source.protocolVersion,
+            extensionProtocolVersion: protocolVersion,
+        });
+
         // A successful status response, polled or pushed.
         function statusFrom(response) {
-            const status = {
+            return vaultState.withState({
                 native: true,
                 running: true,
                 sessionId: response.sessionId || null,
-                extensionVersion: version,
-                nativeVersion: response.nativeVersion,
-                protocolVersion: response.protocolVersion,
-                extensionProtocolVersion: protocolVersion,
-                ...state.parseServerStatus(response.data),
-            };
-            return state.withState(status);
+                ...versions(response),
+                ...parseServerStatus(response.data),
+            });
         }
 
         async function serverStatus() {
             try {
                 const response = await nativeRequest("status");
                 if (!response.success) {
-                    const status = {
+                    return vaultState.withState({
                         native: true,
                         running: false,
                         locked: false,
                         error: response.error,
-                        extensionVersion: version,
-                        nativeVersion: response.nativeVersion,
-                        protocolVersion: response.protocolVersion,
-                        extensionProtocolVersion: protocolVersion,
-                    };
-                    return state.withState(status);
+                        ...versions(response),
+                    });
                 }
                 return statusFrom(response);
             } catch (error) {
                 // The host answered with another protocol version: it is installed
                 // and reachable but unusable until both sides are updated.
                 if (error.code === "protocol_mismatch") {
-                    return {
-                        native: true,
-                        running: false,
-                        locked: false,
-                        state: "incompatible",
-                        extensionVersion: version,
-                        nativeVersion: error.nativeVersion,
-                        protocolVersion: error.protocolVersion,
-                        extensionProtocolVersion: protocolVersion,
-                    };
+                    return { native: true, running: false, locked: false, state: "incompatible", ...versions(error) };
                 }
-                return state.withState({
+                return vaultState.withState({
                     native: false,
                     running: false,
                     locked: false,
@@ -2072,6 +1993,73 @@ const PasswordManagerBackgroundStatus = {
 };
 
 module.exports = PasswordManagerBackgroundStatus;
+
+},
+"background_state.js": (module, exports, require) => {
+// One classification of the worker's status record, shared by the worker
+// (badge, invalidation, Duo, passkeys) and every extension page (popup,
+// decision windows); parsing, the badge and change detection stay in the
+// worker (background_status.js). The record keeps its version fields and
+// `error` as data; what to show and allow follows `state`:
+//   missing       no native messaging host (not installed or not reachable)
+//   incompatible  a host of another native protocol answered
+//   stopped       the host answered but the desktop service did not
+//   attention     the service runs and reports a warning (`error`); the vault
+//                 may be locked or unlocked (`locked`)
+//   locked        the service runs with the vault locked
+//   unlocked      the service runs with the vault unlocked
+var PasswordManagerBackgroundState = (() => {
+    const STATES = Object.freeze(["missing", "incompatible", "stopped", "attention", "locked", "unlocked"]);
+    const INCOMPATIBLE = "Incompatible native protocol. Update the native host and extension together.";
+
+    // The state of a record without one. A protocol mismatch is only known where
+    // it was caught (background_status.js), which sets "incompatible" itself.
+    function classify(status = {}) {
+        if (!status?.native) return "missing";
+        if (!status.running) return "stopped";
+        if (status.error) return "attention";
+        return status.locked ? "locked" : "unlocked";
+    }
+
+    // The record with its state.
+    function withState(status) {
+        return { ...status, state: classify(status) };
+    }
+
+    // The record's state; records from older versions, or built by hand, are classified.
+    function stateOf(status) {
+        return STATES.includes(status?.state) ? status.state : classify(status || {});
+    }
+
+    // The service answers requests (with or without a warning).
+    function serving(status) {
+        return ["attention", "locked", "unlocked"].includes(stateOf(status));
+    }
+
+    // Vault actions are possible: unlocked, or unlocked with a warning.
+    function unlocked(status) {
+        const current = stateOf(status);
+        return current === "unlocked" || (current === "attention" && !status.locked);
+    }
+
+    // Locked, with or without a warning: unlocking in the desktop app is the next step.
+    function locked(status) {
+        return serving(status) && Boolean(status.locked);
+    }
+
+    return {
+        STATES,
+        INCOMPATIBLE,
+        classify,
+        withState,
+        stateOf,
+        serving,
+        unlocked,
+        locked,
+    };
+})();
+
+module.exports = PasswordManagerBackgroundState;
 
 },
 "background_pending.js": (module, exports, require) => {
