@@ -327,10 +327,6 @@ pub enum CliCommands {
         /// Use this exact symbol set instead of the built-in set.
         #[arg(long, conflicts_with = "no_symbols")]
         symbols: Option<String>,
-        /// Exclude visually ambiguous characters such as 0, O, 1, and l (the
-        /// default in every app; accepted for compatibility).
-        #[arg(long, conflicts_with = "include_ambiguous")]
-        exclude_ambiguous: bool,
         /// Allow visually ambiguous characters such as 0, O, 1, and l.
         #[arg(long)]
         include_ambiguous: bool,
@@ -344,7 +340,6 @@ pub enum CliCommands {
                 "no_digits",
                 "no_symbols",
                 "symbols",
-                "exclude_ambiguous",
                 "include_ambiguous"
             ]
         )]

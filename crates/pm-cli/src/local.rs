@@ -117,7 +117,6 @@ pub(super) async fn run(
             no_digits,
             no_symbols,
             symbols,
-            exclude_ambiguous: _,
             include_ambiguous,
             passphrase,
             words,
