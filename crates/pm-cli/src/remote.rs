@@ -633,18 +633,10 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
             copy,
         } => {
             if let Some(name) = field {
-                if copy {
-                    ServerCommand::GetField {
-                        target: target_type(target),
-                        name,
-                        copy_timeout: Some(conf.clipboard.timeout),
-                    }
-                } else {
-                    ServerCommand::GetField {
-                        copy_timeout: None,
-                        target: target_type(target),
-                        name,
-                    }
+                ServerCommand::GetField {
+                    target: target_type(target),
+                    name,
+                    copy_timeout: copy.then_some(conf.clipboard.timeout),
                 }
             } else if password_only {
                 ServerCommand::GetSecret(target_type(target))
