@@ -20,6 +20,24 @@ const PasswordManagerSecurity = (() => {
         return urlOrigin(origin);
     }
 
+    // The document a content-script message came from: its origin, tab, frame and
+    // browser document ID, or null unless all four are present and well formed.
+    function senderDocument(sender) {
+        const origin = senderOrigin(sender);
+        const tabId = sender?.tab?.id;
+        const frameId = sender?.frameId;
+        const documentId = sender?.documentId;
+        if (
+            !origin ||
+            !Number.isInteger(tabId) ||
+            !Number.isInteger(frameId) ||
+            typeof documentId !== "string" ||
+            !documentId
+        )
+            return null;
+        return { origin, tabId, frameId, documentId };
+    }
+
     // Session-storage key prefix for a tab's remembered username step.
     const PENDING_PREFIX = "pmPopupPending:";
     function pendingStorageKey(sender) {
@@ -44,7 +62,7 @@ const PasswordManagerSecurity = (() => {
         }
     }
 
-    return { senderOrigin, urlOrigin, PENDING_PREFIX, pendingStorageKey, extensionPageSender };
+    return { senderOrigin, senderDocument, urlOrigin, PENDING_PREFIX, pendingStorageKey, extensionPageSender };
 })();
 
 module.exports = PasswordManagerSecurity;

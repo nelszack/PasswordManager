@@ -134,21 +134,12 @@ const PasswordManagerBackgroundPickers = {
 
         async function openSecurePicker(request, sender) {
             const epoch = generation;
-            const domain = security.senderOrigin(sender);
-            const tabId = sender?.tab?.id;
-            const frameId = sender?.frameId;
+            const source = security.senderDocument(sender);
             const kind = request?.kind;
-            const documentId = sender?.documentId;
-            if (
-                !domain ||
-                !Number.isInteger(tabId) ||
-                !Number.isInteger(frameId) ||
-                typeof documentId !== "string" ||
-                !documentId ||
-                !["login", "totp", "payment-card", "identity"].includes(kind)
-            ) {
+            if (!source || !["login", "totp", "payment-card", "identity"].includes(kind)) {
                 throw new Error("Invalid secure picker request");
             }
+            const { origin: domain, tabId, frameId, documentId } = source;
             const tab = await chrome.tabs.get(tabId);
             if (epoch !== generation) throw new Error("Secure picker expired");
             const topOrigin = security.urlOrigin(tab.url);

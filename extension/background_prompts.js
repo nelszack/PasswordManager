@@ -81,18 +81,11 @@ const PasswordManagerBackgroundPrompts = {
 
         async function openCredentialPrompt(request, sender) {
             const epoch = generation;
-            const domain = security.senderOrigin(sender);
-            const tabId = sender?.tab?.id;
-            const frameId = sender?.frameId;
-            const documentId = sender?.documentId;
+            const source = security.senderDocument(sender);
             let username = request?.username;
             const password = request?.password;
             if (
-                !domain ||
-                !Number.isInteger(tabId) ||
-                !Number.isInteger(frameId) ||
-                typeof documentId !== "string" ||
-                !documentId ||
+                !source ||
                 typeof username !== "string" ||
                 typeof password !== "string" ||
                 !password ||
@@ -101,6 +94,7 @@ const PasswordManagerBackgroundPrompts = {
             ) {
                 throw new Error("Invalid credential prompt request");
             }
+            const { origin: domain, tabId, frameId, documentId } = source;
             if ((await neverSaveSites()).includes(domain)) return { success: true, skipped: true };
             // Only a record for this origin within pending_credentials.js's age
             // limit is returned.

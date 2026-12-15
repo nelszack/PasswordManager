@@ -76,14 +76,10 @@ const PasswordManagerBackgroundPasskeys = {
         }
 
         async function request(message, sender) {
-            const origin = security.senderOrigin(sender);
-            const tabId = sender?.tab?.id;
+            const { origin, tabId, frameId } = security.senderDocument(sender) || {};
             if (
                 !origin?.startsWith("https://") ||
-                sender?.frameId !== 0 ||
-                !Number.isInteger(tabId) ||
-                typeof sender?.documentId !== "string" ||
-                !sender.documentId ||
+                frameId !== 0 ||
                 !["create", "get"].includes(message?.kind) ||
                 typeof message.requestId !== "string" ||
                 message.requestId.length > 64 ||

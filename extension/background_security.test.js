@@ -30,6 +30,16 @@ test("sender origins use the browser-computed HTTP(S) origin without unsafe fall
     assert.equal(security.urlOrigin(undefined), null);
 });
 
+test("sender documents need an origin, tab, frame, and document ID", () => {
+    const sender = { origin: "https://login.example", tab: { id: 4 }, frameId: 0, documentId: "doc" };
+    assert.deepEqual(security.senderDocument(sender), { origin: "https://login.example", tabId: 4, frameId: 0, documentId: "doc" });
+    for (const change of [{ origin: "null" }, { tab: undefined }, { tab: { id: "4" } }, { frameId: undefined },
+        { frameId: 1.5 }, { documentId: "" }, { documentId: 7 }]) {
+        assert.equal(security.senderDocument({ ...sender, ...change }), null, JSON.stringify(change));
+    }
+    assert.equal(security.senderDocument(undefined), null);
+});
+
 test("pending credentials are isolated by browser tab", () => {
     assert.equal(security.pendingStorageKey({ tab: { id: 42 } }), "pmPopupPending:42");
     assert.equal(security.pendingStorageKey({ tab: { id: 0 } }), "pmPopupPending:0");

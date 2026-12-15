@@ -124,15 +124,8 @@ const PasswordManagerBackgroundDuo = {
             return session.polling;
         }
         async function beginObserve(_request, sender) {
-            const origin = security.senderOrigin(sender);
-            if (
-                !origin ||
-                !Number.isInteger(sender?.tab?.id) ||
-                !Number.isInteger(sender?.frameId) ||
-                typeof sender.documentId !== "string" ||
-                !sender.documentId
-            )
-                throw new Error("Invalid Duo page request");
+            const origin = security.senderDocument(sender)?.origin;
+            if (!origin) throw new Error("Invalid Duo page request");
             const key = keyFor(sender);
             const existing = sessions.get(key);
             // While a Duo window is open it polls for itself; a failed decision

@@ -733,6 +733,24 @@ const PasswordManagerSecurity = (() => {
         return urlOrigin(origin);
     }
 
+    // The document a content-script message came from: its origin, tab, frame and
+    // browser document ID, or null unless all four are present and well formed.
+    function senderDocument(sender) {
+        const origin = senderOrigin(sender);
+        const tabId = sender?.tab?.id;
+        const frameId = sender?.frameId;
+        const documentId = sender?.documentId;
+        if (
+            !origin ||
+            !Number.isInteger(tabId) ||
+            !Number.isInteger(frameId) ||
+            typeof documentId !== "string" ||
+            !documentId
+        )
+            return null;
+        return { origin, tabId, frameId, documentId };
+    }
+
     // Session-storage key prefix for a tab's remembered username step.
     const PENDING_PREFIX = "pmPopupPending:";
     function pendingStorageKey(sender) {
@@ -757,7 +775,7 @@ const PasswordManagerSecurity = (() => {
         }
     }
 
-    return { senderOrigin, urlOrigin, PENDING_PREFIX, pendingStorageKey, extensionPageSender };
+    return { senderOrigin, senderDocument, urlOrigin, PENDING_PREFIX, pendingStorageKey, extensionPageSender };
 })();
 
 module.exports = PasswordManagerSecurity;
@@ -2309,21 +2327,12 @@ const PasswordManagerBackgroundPickers = {
 
         async function openSecurePicker(request, sender) {
             const epoch = generation;
-            const domain = security.senderOrigin(sender);
-            const tabId = sender?.tab?.id;
-            const frameId = sender?.frameId;
+            const source = security.senderDocument(sender);
             const kind = request?.kind;
-            const documentId = sender?.documentId;
-            if (
-                !domain ||
-                !Number.isInteger(tabId) ||
-                !Number.isInteger(frameId) ||
-                typeof documentId !== "string" ||
-                !documentId ||
-                !["login", "totp", "payment-card", "identity"].includes(kind)
-            ) {
+            if (!source || !["login", "totp", "payment-card", "identity"].includes(kind)) {
                 throw new Error("Invalid secure picker request");
             }
+            const { origin: domain, tabId, frameId, documentId } = source;
             const tab = await chrome.tabs.get(tabId);
             if (epoch !== generation) throw new Error("Secure picker expired");
             const topOrigin = security.urlOrigin(tab.url);
@@ -2777,18 +2786,11 @@ const PasswordManagerBackgroundPrompts = {
 
         async function openCredentialPrompt(request, sender) {
             const epoch = generation;
-            const domain = security.senderOrigin(sender);
-            const tabId = sender?.tab?.id;
-            const frameId = sender?.frameId;
-            const documentId = sender?.documentId;
+            const source = security.senderDocument(sender);
             let username = request?.username;
             const password = request?.password;
             if (
-                !domain ||
-                !Number.isInteger(tabId) ||
-                !Number.isInteger(frameId) ||
-                typeof documentId !== "string" ||
-                !documentId ||
+                !source ||
                 typeof username !== "string" ||
                 typeof password !== "string" ||
                 !password ||
@@ -2797,6 +2799,7 @@ const PasswordManagerBackgroundPrompts = {
             ) {
                 throw new Error("Invalid credential prompt request");
             }
+            const { origin: domain, tabId, frameId, documentId } = source;
             if ((await neverSaveSites()).includes(domain)) return { success: true, skipped: true };
             // Only a record for this origin within pending_credentials.js's age
             // limit is returned.
@@ -3406,15 +3409,8 @@ const PasswordManagerBackgroundDuo = {
             return session.polling;
         }
         async function beginObserve(_request, sender) {
-            const origin = security.senderOrigin(sender);
-            if (
-                !origin ||
-                !Number.isInteger(sender?.tab?.id) ||
-                !Number.isInteger(sender?.frameId) ||
-                typeof sender.documentId !== "string" ||
-                !sender.documentId
-            )
-                throw new Error("Invalid Duo page request");
+            const origin = security.senderDocument(sender)?.origin;
+            if (!origin) throw new Error("Invalid Duo page request");
             const key = keyFor(sender);
             const existing = sessions.get(key);
             // While a Duo window is open it polls for itself; a failed decision
@@ -3685,14 +3681,10 @@ const PasswordManagerBackgroundPasskeys = {
         }
 
         async function request(message, sender) {
-            const origin = security.senderOrigin(sender);
-            const tabId = sender?.tab?.id;
+            const { origin, tabId, frameId } = security.senderDocument(sender) || {};
             if (
                 !origin?.startsWith("https://") ||
-                sender?.frameId !== 0 ||
-                !Number.isInteger(tabId) ||
-                typeof sender?.documentId !== "string" ||
-                !sender.documentId ||
+                frameId !== 0 ||
                 !["create", "get"].includes(message?.kind) ||
                 typeof message.requestId !== "string" ||
                 message.requestId.length > 64 ||
