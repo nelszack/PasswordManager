@@ -516,29 +516,17 @@ mod tests {
 
     fn item() -> ItemDetail {
         ItemDetail {
-            attachments: vec![],
-            tags: vec![],
-            favorite: false,
             id: 42,
             revision: 7,
-            name: "Example".into(),
-            username: Some("alice".into()),
-            kind: ItemKind::Login,
             urls: vec!["https://a.test".into(), "https://b.test".into()],
             notes: Some("a\r\nb\r".into()),
             password: None,
-            has_secret: true,
             fields: vec![pm_service::vault::ItemField {
                 name: "token".into(),
                 secret: true,
                 value: None,
             }],
-            has_totp: false,
-            has_duo: false,
-            otp_mode: None,
-            is_passkey: false,
-            created: String::new(),
-            modified: String::new(),
+            ..crate::gui::tests::item()
         }
     }
 

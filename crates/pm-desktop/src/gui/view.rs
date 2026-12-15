@@ -1032,17 +1032,6 @@ fn item_sidebar(app: &App) -> Column<'_, Message> {
     let count = app.matching_items().len();
     let window = presentation::Page::items(app.vault.item_page, count);
     let (pages, page) = (window.pages, window.index);
-    let mut kinds = vec!["All types".to_owned()];
-    kinds.extend(
-        model::KINDS
-            .iter()
-            .map(|kind| model::profile(*kind).title.to_owned()),
-    );
-    let selected_kind = app
-        .vault
-        .kind
-        .map(|kind| model::profile(kind).title.to_owned())
-        .unwrap_or_else(|| "All types".into());
     let mut sidebar = column![
         row![
             text("Your items").size(22).width(Fill),
@@ -1064,15 +1053,7 @@ fn item_sidebar(app: &App) -> Column<'_, Message> {
                 .padding(10)
                 .width(Fill)
                 .on_input(Message::Search),
-            pick_list(kinds, Some(selected_kind), |selected| Message::FilterKind(
-                model::KINDS
-                    .iter()
-                    .find(|kind| model::profile(**kind).title == selected)
-                    .copied()
-            ))
-            .placeholder("Filter item type")
-            .width(135)
-            .padding(10),
+            widgets::kind_filter(app.vault.kind, Message::FilterKind).width(135),
         ]
         .spacing(8),
         tag_filters(app),
@@ -2420,6 +2401,14 @@ fn editor_secret<'a>(
 
 fn generator(app: &App) -> Element<'_, Message> {
     use super::generator::{Event, Policy, Toggle};
+    // Expand the variant into each callback so its closure stays capture-free.
+    macro_rules! toggle {
+        ($label:literal, $value:expr, $key:path $(,)?) => {
+            checkbox($value)
+                .label($label)
+                .on_toggle(|value| Message::Generator(Event::Toggle($key, value)))
+        };
+    }
     let mut form = column![
         checkbox(app.generation.passphrase)
             .label("Generate a memorable passphrase")
@@ -2462,39 +2451,19 @@ fn generator(app: &App) -> Element<'_, Message> {
         form = form
             .push(
                 row![
-                    checkbox(app.generation.options.uppercase)
-                        .label("A–Z")
-                        .on_toggle(|value| Message::Generator(Event::Toggle(
-                            Toggle::Uppercase,
-                            value
-                        ))),
-                    checkbox(app.generation.options.lowercase)
-                        .label("a–z")
-                        .on_toggle(|value| Message::Generator(Event::Toggle(
-                            Toggle::Lowercase,
-                            value
-                        ))),
-                    checkbox(app.generation.options.digits)
-                        .label("0–9")
-                        .on_toggle(|value| Message::Generator(Event::Toggle(
-                            Toggle::Digits,
-                            value
-                        ))),
-                    checkbox(app.generation.options.symbols)
-                        .label("Symbols")
-                        .on_toggle(|value| Message::Generator(Event::Toggle(
-                            Toggle::Symbols,
-                            value
-                        ))),
+                    toggle!("A–Z", app.generation.options.uppercase, Toggle::Uppercase),
+                    toggle!("a–z", app.generation.options.lowercase, Toggle::Lowercase),
+                    toggle!("0–9", app.generation.options.digits, Toggle::Digits),
+                    toggle!("Symbols", app.generation.options.symbols, Toggle::Symbols),
                 ]
                 .spacing(18)
                 .wrap(),
             )
-            .push(
-                checkbox(app.generation.options.ambiguous)
-                    .label("Exclude look-alike characters (0, O, 1, l)")
-                    .on_toggle(|value| Message::Generator(Event::Toggle(Toggle::Ambiguous, value))),
-            );
+            .push(toggle!(
+                "Exclude look-alike characters (0, O, 1, l)",
+                app.generation.options.ambiguous,
+                Toggle::Ambiguous,
+            ));
     }
     if let Some(message) = app.generation.options.input_error(
         app.generation.passphrase,

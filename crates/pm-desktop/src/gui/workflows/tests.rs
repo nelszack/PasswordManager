@@ -7,16 +7,12 @@ fn app() -> App {
     app.connection.running = true;
     app.connection.session = Some("a".repeat(64));
     app.vault.items.push(ItemSummary {
-        tags: vec![],
-        favorite: false,
-        id: 7,
         revision: 11,
         name: "Work".into(),
         username: Some("alice".into()),
-        kind: ItemKind::Login,
-        urls: vec![],
         has_totp: true,
         has_duo: true,
+        ..crate::gui::tests::summary(7)
     });
     app.workspace.selected = Some(Choice {
         id: 7,
@@ -100,11 +96,7 @@ fn history_page() -> ResponsePayload {
 fn load_history(app: &mut App) {
     let _ = app.workflow(Event::Run(Action::History));
     let reply = workflow_reply(app, history_page());
-    let _ = app.update(super::super::Message::Finished(
-        app.serial,
-        Job::Workflow(Action::History),
-        Arc::new(Ok(reply)),
-    ));
+    app.finish_task(app.serial, Job::Workflow(Action::History), Ok(reply));
 }
 
 fn add_other_account(app: &mut App) {
@@ -195,32 +187,17 @@ fn history_does_not_follow_an_account_selected_on_the_vault_tab() {
     let reply = workflow_reply(
         &app,
         ResponsePayload::Item(ItemDetail {
-            attachments: vec![],
-            tags: vec![],
-            favorite: false,
             id: 8,
             revision: 11,
             name: "Other".into(),
-            username: Some("alice".into()),
-            kind: ItemKind::Login,
             urls: vec![],
             notes: None,
             password: None,
-            has_secret: true,
-            fields: vec![],
             has_totp: true,
-            has_duo: false,
-            otp_mode: None,
-            is_passkey: false,
-            created: String::new(),
-            modified: String::new(),
+            ..crate::gui::tests::item()
         }),
     );
-    let _ = app.update(super::super::Message::Finished(
-        app.serial,
-        Job::Item,
-        Arc::new(Ok(reply)),
-    ));
+    app.finish_task(app.serial, Job::Item, Ok(reply));
     let _ = app.update(super::super::Message::Tab(Tab::Tools));
 
     assert_eq!(app.workspace.selected.as_ref().unwrap().id, 8);
@@ -354,11 +331,11 @@ fn failed_history_reload_cannot_relabel_an_older_page() {
 
     let mut response = RpcResponse::message(ResponseCode::Failure, "synthetic history failure");
     response.session_id = app.connection.session.clone();
-    let _ = app.update(super::super::Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Workflow(Action::History),
-        Arc::new(Ok(server_reply(response))),
-    ));
+        Ok(server_reply(response)),
+    );
     assert!(app.workspace.result.is_none());
     assert!(app.workspace.history_for(&app).is_none());
     assert!(
@@ -826,11 +803,11 @@ fn duo_polling_pauses_during_review_and_refreshes_after_a_decision() {
         "one click answers the request"
     );
     let reply = workflow_reply(&app, ResponsePayload::Message("Denied".into()));
-    let _ = app.update(super::super::Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Workflow(Action::Respond(0, false)),
-        Arc::new(Ok(reply)),
-    ));
+        Ok(reply),
+    );
     assert!(app.polling() && !app.busy());
     assert!(app.workspace.duo.result.is_none());
     assert!(app.workspace.prepared.is_none());
@@ -1184,11 +1161,11 @@ fn automatic_copy_reloads_defaults_and_honors_external_disable() {
     let serial = app.serial;
     let mut conf = app.conf.clone();
     conf.clipboard.timeout = 0;
-    let _ = app.update(super::super::Message::Finished(
+    app.finish_task(
         serial,
         Job::Reload(Then::CopyWatchedOtp(app.workspace.secret_epoch)),
-        Arc::new(Ok(Reply::Configuration(conf))),
-    ));
+        Ok(Reply::Configuration(conf)),
+    );
     assert_eq!(
         app.serial, serial,
         "a disabled copy must never launch a mutation"
@@ -1208,11 +1185,11 @@ fn automatic_copy_uses_reloaded_timeout_and_cannot_survive_focus_loss() {
     let _ = complete_otp(&mut app, Action::WatchOtp, totp("123456"));
     let mut conf = app.conf.clone();
     conf.clipboard.timeout = 44;
-    let _ = app.update(super::super::Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Reload(Then::CopyWatchedOtp(app.workspace.secret_epoch)),
-        Arc::new(Ok(Reply::Configuration(conf.clone()))),
-    ));
+        Ok(Reply::Configuration(conf.clone())),
+    );
     assert!(app.busy() && !app.polling());
     let prepared = app.workspace.prepare(Action::CopyWatchedOtp, &app).unwrap();
     assert!(matches!(
@@ -1229,11 +1206,11 @@ fn automatic_copy_uses_reloaded_timeout_and_cannot_survive_focus_loss() {
     let _ = complete_otp(&mut app, Action::WatchOtp, totp("654321"));
     let serial = app.serial;
     let _ = app.update(super::super::Message::HideSecrets);
-    let _ = app.update(super::super::Message::Finished(
+    app.finish_task(
         serial,
         Job::Reload(Then::CopyWatchedOtp(app.workspace.secret_epoch)),
-        Arc::new(Ok(Reply::Configuration(conf))),
-    ));
+        Ok(Reply::Configuration(conf)),
+    );
     assert_eq!(app.serial, serial);
     assert!(!app.busy() && !app.polling() && app.workspace.watch.otp_target().is_none());
     assert!(app.workspace.result.is_none());
@@ -1246,11 +1223,11 @@ fn duo_revision_conflict_stops_background_watch_and_discards_requests() {
     receive_duo(&mut app, vec![duo_request()]);
     let mut response = RpcResponse::message(ResponseCode::Conflict, "item revision changed");
     response.session_id = app.connection.session.clone();
-    let _ = app.update(super::super::Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Workflow(Action::Requests),
-        Arc::new(Ok(server_reply(response))),
-    ));
+        Ok(server_reply(response)),
+    );
     assert!(app.workspace.watch.duo_target().is_none());
     assert!(app.workspace.duo.result.is_none());
     assert!(app.workspace.prepared.is_none());
@@ -1271,11 +1248,7 @@ fn pending_duo_request_stays_reviewable_across_refresh_ticks_and_status_checks()
     let mut app = app();
     let _ = app.workflow(Event::Toggle(Toggle::WatchDuo, true));
     let reply = workflow_reply(&app, ResponsePayload::DuoRequests(vec![duo_request()]));
-    let _ = app.update(super::super::Message::Finished(
-        app.serial,
-        Job::Workflow(Action::Requests),
-        Arc::new(Ok(reply)),
-    ));
+    app.finish_task(app.serial, Job::Workflow(Action::Requests), Ok(reply));
     app.workspace.authenticator.code = "123".into();
     let serial = app.serial;
     let now = Instant::now();
@@ -1305,11 +1278,7 @@ fn pending_duo_request_stays_reviewable_across_refresh_ticks_and_status_checks()
         &app,
         ResponsePayload::Status(pm_service::protocol::ServerStatus::new(false, None)),
     );
-    let _ = app.update(super::super::Message::Finished(
-        app.serial,
-        Job::Status,
-        Arc::new(Ok(reply)),
-    ));
+    app.finish_task(app.serial, Job::Status, Ok(reply));
     let reviewed = app
         .workspace
         .prepare(Action::Respond(0, true), &app)
@@ -1330,11 +1299,7 @@ fn manual_duo_refresh_still_replaces_a_paused_review_and_resumes_monitoring() {
     let _ = app.workflow(Event::Run(Action::Requests));
     assert!(app.polling() && !app.busy());
     let reply = workflow_reply(&app, ResponsePayload::DuoRequests(vec![]));
-    let _ = app.update(super::super::Message::Finished(
-        app.serial,
-        Job::Workflow(Action::Requests),
-        Arc::new(Ok(reply)),
-    ));
+    app.finish_task(app.serial, Job::Workflow(Action::Requests), Ok(reply));
     assert!(!app.workspace.duo_review_pending(&app));
     assert!(app.workspace.duo_requests_for(&app).unwrap().is_empty());
     let now = Instant::now();
@@ -1649,14 +1614,14 @@ fn a_reply_applies_only_to_the_request_context_it_was_sent_with() {
     assert!(app.workspace.inflight.is_some());
     app.workspace.reset_duo();
     assert!(app.workspace.inflight.is_none());
-    let _ = app.update(super::super::Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Workflow(Action::Requests),
-        Arc::new(Ok(workflow_reply(
+        Ok(workflow_reply(
             &app,
             ResponsePayload::DuoRequests(vec![duo_request()]),
-        ))),
-    ));
+        )),
+    );
     assert!(
         app.workspace.duo.result.is_none(),
         "a reply without its context is never shown"
@@ -1769,11 +1734,11 @@ fn storage_changes_reverify_the_vault_credentials_and_explain_the_change() {
 
 /// Deliver `response` to the request in flight the way the event loop does.
 fn finish(app: &mut App, action: Action, response: RpcResponse) {
-    let _ = app.update(super::super::Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Workflow(action),
-        Arc::new(Ok(server_reply(response))),
-    ));
+        Ok(server_reply(response)),
+    );
 }
 
 #[test]

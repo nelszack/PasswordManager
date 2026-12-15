@@ -16,72 +16,61 @@ use pm_service::{
     },
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Section {
-    Overview,
-    Audit,
-    Trash,
-    Recovery,
-    Files,
-    Security,
-    Search,
-    Browser,
-    Utilities,
+// Keep each picker variant beside its visible label. Expansion is an ordinary
+// enum and Display match, with no lookup table or allocation at runtime.
+macro_rules! choices {
+    ($(pub enum $name:ident { $($variant:ident => $label:literal),+ $(,)? })+) => {
+        $(
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum $name { $($variant),+ }
+            impl std::fmt::Display for $name {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str(match self { $(Self::$variant => $label),+ })
+                }
+            }
+        )+
+    };
 }
-impl std::fmt::Display for Section {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Overview => "All tools",
-            Self::Audit => "Vault health",
-            Self::Trash => "Deleted items",
-            Self::Recovery => "Password history",
-            Self::Files => "Import, export & backups",
-            Self::Security => "Vault security",
-            Self::Search => "Advanced search",
-            Self::Browser => "Browser integration",
-            Self::Utilities => "CLI utilities",
-        })
+choices! {
+    pub enum Section {
+        Overview => "All tools",
+        Audit => "Vault health",
+        Trash => "Deleted items",
+        Recovery => "Password history",
+        Files => "Import, export & backups",
+        Security => "Vault security",
+        Search => "Advanced search",
+        Browser => "Browser integration",
+        Utilities => "CLI utilities",
     }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileOperation {
-    Backup,
-    Restore,
-    Import,
-    Export,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VaultOperation {
-    Rekey,
-    Create,
-    Delete,
-    Storage,
-}
-impl std::fmt::Display for VaultOperation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Rekey => "Change vault credentials",
-            Self::Create => "Create vault",
-            Self::Delete => "Delete selected vault",
-            Self::Storage => "Storage format",
-        })
+    pub enum FileOperation {
+        Backup => "Create encrypted backup",
+        Restore => "Restore encrypted backup",
+        Import => "Import items",
+        Export => "Export plaintext items",
     }
-}
-impl std::fmt::Display for FileOperation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Backup => "Create encrypted backup",
-            Self::Restore => "Restore encrypted backup",
-            Self::Import => "Import items",
-            Self::Export => "Export plaintext items",
-        })
+    pub enum VaultOperation {
+        Rekey => "Change vault credentials",
+        Create => "Create vault",
+        Delete => "Delete selected vault",
+        Storage => "Storage format",
     }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Policy {
-    Skip,
-    Replace,
-    KeepBoth,
+    pub enum Policy {
+        Skip => "Skip duplicates",
+        Replace => "Replace duplicates",
+        KeepBoth => "Keep both",
+    }
+    pub enum Browser {
+        Chrome => "Chrome",
+        Chromium => "Chromium",
+        Helium => "Helium",
+        Firefox => "Firefox",
+    }
+    pub enum Mode {
+        Automatic => "Duo default",
+        Hotp => "HOTP (counter based)",
+        Totp => "TOTP (time based)",
+    }
 }
 impl From<Policy> for ConflictPolicy {
     fn from(value: Policy) -> Self {
@@ -90,42 +79,6 @@ impl From<Policy> for ConflictPolicy {
             Policy::Replace => Self::Replace,
             Policy::KeepBoth => Self::KeepBoth,
         }
-    }
-}
-impl std::fmt::Display for Policy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Skip => "Skip duplicates",
-            Self::Replace => "Replace duplicates",
-            Self::KeepBoth => "Keep both",
-        })
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Browser {
-    Chrome,
-    Chromium,
-    Helium,
-    Firefox,
-}
-impl std::fmt::Display for Browser {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Automatic,
-    Hotp,
-    Totp,
-}
-impl std::fmt::Display for Mode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Automatic => "Duo default",
-            Self::Hotp => "HOTP (counter based)",
-            Self::Totp => "TOTP (time based)",
-        })
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]

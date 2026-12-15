@@ -12,6 +12,32 @@ use iced::{
 };
 use std::{borrow::Borrow, rc::Rc};
 
+/// Shared item-type filter; titles are borrowed from the static item profiles.
+pub(super) fn kind_filter<'a>(
+    selected: Option<pm_service::types::ItemKind>,
+    on_selected: impl Fn(Option<pm_service::types::ItemKind>) -> Message + 'a,
+) -> PickList<'a, &'static str> {
+    use super::model::{KINDS, profile};
+    let mut choices = ["All types"; KINDS.len() + 1];
+    for (choice, kind) in choices[1..].iter_mut().zip(KINDS) {
+        *choice = profile(kind).title;
+    }
+    pick_list(
+        choices,
+        Some(selected.map_or("All types", |kind| profile(kind).title)),
+        move |title| {
+            on_selected(
+                KINDS
+                    .iter()
+                    .find(|kind| profile(**kind).title == title)
+                    .copied(),
+            )
+        },
+    )
+    .placeholder("Filter item type")
+    .padding(10)
+}
+
 pub(super) fn text_input<'a>(
     placeholder: &str,
     value: &str,
@@ -503,7 +529,7 @@ impl<'a> From<Checkbox<'a>> for Element<'a, Message> {
 }
 
 pub(super) struct PickList<'a, T: ToString + PartialEq + Clone + 'a> {
-    inner: iced::widget::PickList<'a, T, Vec<T>, T, Message>,
+    inner: iced::widget::PickList<'a, T, Rc<[T]>, T, Message>,
     on_key: KeyHandler<'a>,
 }
 pub(super) fn pick_list<'a, T: ToString + PartialEq + Clone + 'a>(
@@ -511,7 +537,8 @@ pub(super) fn pick_list<'a, T: ToString + PartialEq + Clone + 'a>(
     selected: Option<impl Borrow<T>>,
     on_selected: impl Fn(T) -> Message + 'a,
 ) -> PickList<'a, T> {
-    let options = options.as_ref().to_vec();
+    // The native menu and keyboard handler read the same immutable choices.
+    let options: Rc<[T]> = options.as_ref().into();
     let selected = selected.map(|value| value.borrow().clone());
     let current = selected
         .as_ref()
@@ -755,37 +782,27 @@ mod tests {
     fn keyboard_activation_requires_focus_enabled_control_and_no_shortcut_modifiers() {
         let mut control: Element<'_, Message> =
             button("Save").on_press_maybe(Some(Message::Save)).into();
-        assert!(
-            press(
+        for (focused, repeat, activated) in [
+            (false, false, false),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let messages = press(
                 &mut control,
-                false,
+                focused,
                 Key::Named(Named::Enter),
-                false,
-                keyboard::Modifiers::empty()
-            )
-            .is_empty()
-        );
-        assert!(matches!(
-            press(
-                &mut control,
-                true,
-                Key::Named(Named::Enter),
-                false,
-                keyboard::Modifiers::empty()
-            )
-            .as_slice(),
-            [Message::Save]
-        ));
-        assert!(
-            press(
-                &mut control,
-                true,
-                Key::Named(Named::Enter),
-                true,
-                keyboard::Modifiers::empty()
-            )
-            .is_empty()
-        );
+                repeat,
+                keyboard::Modifiers::empty(),
+            );
+            assert_eq!(
+                matches!(messages.as_slice(), [Message::Save]),
+                activated,
+                "focused={focused}, repeat={repeat}"
+            );
+            if !activated {
+                assert!(messages.is_empty());
+            }
+        }
         for modifiers in [
             keyboard::Modifiers::CTRL,
             keyboard::Modifiers::LOGO,
@@ -873,33 +890,20 @@ mod tests {
 
     #[test]
     fn keyboard_selection_stays_in_bounds_and_handles_empty_lists() {
-        assert_eq!(
-            selection_index(&Key::Named(Named::ArrowDown), None, 0),
-            None
-        );
-        assert_eq!(
-            selection_index(&Key::Named(Named::ArrowDown), None, 3),
-            Some(0)
-        );
-        assert_eq!(
-            selection_index(&Key::Named(Named::ArrowUp), None, 3),
-            Some(2)
-        );
-        assert_eq!(
-            selection_index(&Key::Named(Named::ArrowDown), Some(2), 3),
-            Some(2)
-        );
-        assert_eq!(
-            selection_index(&Key::Named(Named::ArrowUp), Some(0), 3),
-            Some(0)
-        );
-        assert_eq!(
-            selection_index(&Key::Named(Named::Home), Some(2), 3),
-            Some(0)
-        );
-        assert_eq!(
-            selection_index(&Key::Named(Named::End), Some(0), 3),
-            Some(2)
-        );
+        for (key, current, count, expected) in [
+            (Named::ArrowDown, None, 0, None),
+            (Named::ArrowDown, None, 3, Some(0)),
+            (Named::ArrowUp, None, 3, Some(2)),
+            (Named::ArrowDown, Some(2), 3, Some(2)),
+            (Named::ArrowUp, Some(0), 3, Some(0)),
+            (Named::Home, Some(2), 3, Some(0)),
+            (Named::End, Some(0), 3, Some(2)),
+        ] {
+            assert_eq!(
+                selection_index(&Key::Named(key), current, count),
+                expected,
+                "{key:?}, current={current:?}, count={count}"
+            );
+        }
     }
 }
