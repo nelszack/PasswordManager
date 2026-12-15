@@ -58,8 +58,8 @@ This installs `com.passwordmanager.Pm.desktop` under your XDG user applications
 directory, using the exact executable path, the lock icon shared with the
 browser extension, and `Terminal=false`. Find **Password Manager** in the application menu
 and pin it to your dock. Desktop environments that support desktop icons can
-also use a copy of that file. Install again after moving the executable. On
-Windows, make a shortcut to `pm.exe`, then select **Properties → Change Icon →
+also use a copy of that file. Install again after moving the executable or upgrading
+to refresh its icon. On Windows, make a shortcut to `pm.exe`, then select **Properties → Change Icon →
 Browse** and choose `assets/password-manager.ico` from the source checkout or
 `password-manager.ico` beside `pm.exe` in a release archive. Keep the icon file
 at that location. On macOS, run the executable from your
@@ -395,6 +395,7 @@ your sync server, import an encrypted `.enc` file, create a vault, restore an
 encrypted backup, or use an external key file. Choose **Open a local vault** to
 select another vault already stored on this device. Unlock an existing vault
 with its original password or key file; your server credential is separate.
+Key-file contents are passed transiently to Rust and are not saved.
 
 For cloud setup, open **Settings → Cloud sync settings / download vault**. Enter
 the full HTTPS server URL, including its port, and the credential issued for
@@ -438,7 +439,55 @@ history and authenticator/Duo controls are on the item's details screen. File
 operations use Android's document picker with a 16 MiB transfer limit. Returning
 from the picker requires unlocking again for vault exports. Restore a complete
 encrypted backup for history/trash/authenticator/passkey preservation; plaintext
-CSV has fewer fields and cannot export vaults containing passkeys.
+CSV has fewer fields and cannot export vaults containing passkeys. Imports use
+preview and duplicate policies; approval binds the file digest, policy and local
+revision and expires on leaving/locking the session. Plaintext exports need
+explicit consent. The standalone generator also works while locked.
+
+The vault list's **Duo Push requests** screen gathers all enrolled accounts and
+offers reviewed approve/deny and Verified Push controls. An unknown decision
+outcome must be checked at the login before retrying; live acceptance needs a
+dedicated test account. Use one device at a time for HOTP; counter conflicts need
+explicit sync reconciliation.
+
+**External-key vault tools** on the home screen first saves a new random key file,
+then asks you to choose that saved file to create a vault. **Vault credentials**
+requires an original password/key-file unlock for rekeying or local vault deletion.
+Rekeying preserves a private encrypted recovery snapshot before atomic replacement,
+then locks the vault. Biometric enrollment is disabled and must be set up again.
+Sync is opt-in for every vault, including recovery and comparison copies: turn
+it on under **Tools → Sync controls**. Old encrypted recovery copies still need
+their original credentials.
+
+**Tools → Sync controls** displays checkpoints, checks the server without applying
+changes, and enables/disables sync per vault. Enabling connects and synchronizes
+immediately; opening/saving never contacts the server until enabled. Downloaded
+vaults stay connected; Cloud download can instead create a comparison copy with
+sync off.
+
+File destinations are selected before export contents are generated, with no
+plaintext staging files in app storage. A cancelled picker leaves the vault
+unchanged; an interrupted write can leave a partial document, not a valid backup.
+Returning home from a management tool locks the vault.
+
+Changes save locally first. The sync action uses the existing HTTPS protocol and
+optimistic version checks. If both local and remote have changed, both encrypted
+copies are preserved and a comparison `.enc` is saved beside the local vault;
+the app does not silently choose a winner. Use **Review sync conflicts** to choose
+local/cloud values per field, or use the desktop conflict review workflow. Reviews
+are bound to the local revision and remote version; stale reviews are rejected.
+Both original snapshots are saved before applying a merge. The server token is encrypted using a separate Android Keystore
+key. Android backup/device-transfer of this app's files is disabled.
+
+Saving a connection clears the credential field before testing the server. New
+credentials are saved only after a successful test; paste them again after a
+failed first connection. A blank field reuses a previously saved credential.
+Connection errors include the underlying network/certificate cause.
+
+Import Google CSV on the desktop using import preview, review other password
+managers (including phone-vendor apps) for unique items, then sync the result.
+Direct Google credential exchange is not implemented; CSV does not include
+Google passkeys.
 
 ### Fingerprint unlock and autofill
 
@@ -453,14 +502,27 @@ Android's settings. Chrome may also need its autofill preference changed to use
 other providers. On Android 14+, use **Enable password and passkey provider**
 for Credential Manager. These are separate system settings.
 
-Tap a site's username/password field and choose the Password Manager suggestion.
-The compact unlock sheet offers configured biometrics automatically. After a
-completed fill, another explicit account selection on the same site can reuse
-that unlock for up to five minutes; the configured inactivity timeout can end
-it sooner. Changing sites/callers, cancelling, opening management, locking,
-screen-off, or restarting the process revokes that grant. Website-matched TOTP
-entries can fill recognized verification-code fields or offer **Copy verification
-code and return**. The vault must already contain that site's authenticator.
+On Android 11+, supported keyboards receive inline suggestions, with Android's
+dropdown as fallback. A locked vault exposes only an **Unlock** chip. It opens
+a secure, height-limited bottom sheet and automatically offers the selected
+vault's configured biometrics; password/key-file fallback stays in the sheet.
+After unlocking, account choice is explicit. During the same-site session,
+named account chips fill directly on tap without reopening the account picker.
+Large account lists include **More accounts**. Saved nonstandard ports appear
+at the beginning of chip subtitles. Account metadata, vault selection, and the
+site are revalidated after tapping; stale suggestions return to the chooser.
+Suggestions contain authentication actions and null field values until tapped,
+never passwords or verification codes. The keyboard ultimately decides whether
+to render inline suggestions.
+
+After a completed fill/copy handoff, another explicit choice on the same caller/site
+can reuse the unlock for up to five minutes, bounded by the vault inactivity
+timeout. Changing sites/callers, cancelling, backgrounding before completion,
+opening management, locking, screen-off, or process restart revokes the grant.
+Website-matched TOTP entries can fill explicit verification-code hints (including
+Google's `totpPin`) or offer **Copy verification code and return**. Issuer names
+alone do not authorize filling. The vault must already contain the site's
+authenticator; automatic filling never advances HOTP counters.
 
 When Android offers to save a login, the sheet first checks the vault: a login
 that already holds the same username (ignoring case) and password is left
@@ -473,8 +535,8 @@ kept.
 On Android's legacy Chrome autofill API, the page port may be unavailable. The
 exact-hostname picker then requires explicit login/address selection and shows
 saved nonstandard ports; it cannot verify the current page port. See the
-[origin and browser restrictions](../android/README.md#setup). Native-app matching
-uses the app's package and signing certificate.
+[origin and browser restrictions](../SECURITY.md#android-client), including
+trusted release browser signers and native-app package/certificate binding.
 
 Login, new-password and one-time-code fields use the same hint rules as the
 browser extension. Explicit card codes (CVV/CVC or card security code) are never
@@ -504,7 +566,8 @@ not filled.
 ### Android preferences
 
 Open **Settings → Mobile settings**. Tap a preference for its explanation, units,
-default, supported range, and validated edit dialog. Save applies that preference;
+default, supported range, and validated edit dialog with common auto-lock presets.
+Save applies that preference;
 Cancel keeps its previous value. Light/dark appearance follows Android, and the
 screens support larger system text.
 
@@ -527,6 +590,11 @@ the installed Android app.
 See the [mobile acceptance checklist](mobile-implementation.md) for measured
 coverage and remaining interactive/device checks. Successful synthetic tests do
 not establish live Google MFA, Duo, or Android 14+ passkey-provider acceptance.
+
+For passkey storage, supported algorithms and authenticator limitations, see
+[Android security](../SECURITY.md#android-client). Biometric, autofill, passkey,
+checkout and two-device behavior still need the physical-device checks in the
+[acceptance checklist](mobile-implementation.md#remaining-device-acceptance-sequence).
 
 ## Usage
 

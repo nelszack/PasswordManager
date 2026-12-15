@@ -186,9 +186,8 @@ Linux shortcuts are platform-specific and do not need mobile equivalents.
 
 Source comparison: `crates/pm-service/src/cli.rs`, `crates/pm-desktop/src/gui/model.rs`, `crates/pm-desktop/src/gui/workflows/`,
 `crates/pm-desktop/src/gui/generator.rs`, `crates/pm-core/src/vault/mobile.rs`, and Android `MainActivity.kt`.
-"Available" below describes implementation, not complete
-hardware acceptance. Missing features are now part of the requested parity
-target; they are not completed by preserving their data in the encrypted vault.
+The matrix consolidates the implementation/acceptance distinction for each
+capability; preserving data alone does not complete a native workflow.
 
 | Capability | Android implementation | Acceptance still required |
 | --- | --- | --- |
@@ -214,20 +213,6 @@ These native workflows expose shared Rust operations through the mobile API. Reu
 audit, and conflict policies. Android file operations must use the system picker
 and bounded byte/stream interfaces rather than assume desktop filesystem paths.
 Do not run the CLI or desktop daemon inside the phone app.
-
-Implementation order; remaining acceptance stays separate:
-
-1. Current autofill/TOTP, biometric fallback, sync and recovery flows are implemented;
-   complete the interactive/browser/two-device acceptance below.
-2. History/trash/restore, complete backup recovery, credential changes and
-   external-key creation are implemented; retain interrupted-operation and recovery checks.
-3. Typed-item/custom-field/multiple-website editing and authenticator setup,
-   including explicit HOTP advancement, are implemented.
-4. Generator/passphrases, advanced search, health reports, settings, portable
-   imports/exports and sync controls are implemented.
-5. Duo management screens are implemented; live provider acceptance and Android
-   14+ passkey-provider acceptance remain pending. iPhone remains a later platform
-   phase, using the same shared operations.
 
 For each capability, track implementation, shared/mobile tests, and phone
 acceptance separately. Completion requires a native UI, an accessible error and

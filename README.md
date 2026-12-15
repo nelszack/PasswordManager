@@ -28,14 +28,10 @@ XChaCha20-Poly1305 encryption.
 [Contributor guide](docs/development.md) · [Security policy](SECURITY.md) ·
 [All documentation](docs/README.md)
 
-Android: [build and setup](android/README.md) ·
+Android: [build and install](android/README.md) · [daily use](docs/user-guide.md#android-app) ·
 [implementation status and device checks](docs/mobile-implementation.md).
-The app supports 64-bit Android 9+ with Vault/Tools/Settings navigation, live
-search, typed editing, recovery tools, encrypted sync, optional fingerprint
-unlock, native password/TOTP/card/identity autofill, and strong-password
-suggestions on sign-up forms. Its passkey provider requires Android 14+. You
-build the APK yourself and install it by USB/ADB or the package installer; it is
-not published to an app store. iPhone support is planned.
+Build your own APK for 64-bit Android 9+ (credential provider: Android 14+);
+iPhone support is planned. There is no app-store publication.
 
 ## Installation
 
@@ -64,44 +60,15 @@ and [shell completions](docs/user-guide.md#shell-completions).
 
 ## Quick start
 
-Run `pm` with no arguments to open the desktop vault manager. It starts or connects
-to the background server automatically. Create or unlock a vault, search items,
-add/edit entries, copy or briefly reveal secrets, and generate passwords or
-passphrases. Closing the window leaves the server running for the CLI and extension;
-the vault still locks on inactivity and system-lock events.
-The Settings tab exposes all `pm config` preferences and reset, sharing the same
-configuration with the CLI.
-The Tools tab covers history/trash recovery, audits, import/export and encrypted
-backups, vault credential changes, advanced search, and browser registration.
-Select an account for OTP codes, Duo Push requests, and custom fields; edit it to
-manage authenticator and Duo enrollment or multiline secrets.
+Run `pm` with no arguments to open the desktop vault manager. It starts or
+connects to the background server; closing the window leaves the server running,
+with inactivity and system-event locking still active. The
+[desktop guide](docs/user-guide.md#desktop-interface) covers vault editing,
+Tools/Settings, platform shortcuts and icons. Use `pm gui` to open it explicitly,
+`pm --help` for CLI usage, or
+`cargo build --release --locked --no-default-features` for a CLI-only build.
 
-On Linux, install an application-menu icon after putting `pm` at a stable path:
-
-```bash
-pm gui --install-shortcut
-```
-
-The shortcut installs the lock icon shared with the browser extension and runs
-the same executable without opening a terminal. Rerun the command after upgrading
-to refresh the installed icon. Pin it to your dock or copy the installed
-`.desktop` file to your desktop if your environment
-supports desktop icons. Rerun installation if you move the executable. `pm gui`
-also opens the GUI explicitly; `pm --help` shows CLI usage. A GUI build requires
-a desktop display only when opening the GUI. For a CLI-only build, use
-`cargo build --release --locked --no-default-features`.
-
-On Windows, create a shortcut to `pm.exe`, then open the shortcut's
-**Properties → Change Icon → Browse** and select `assets/password-manager.ico`
-from the source checkout, or `password-manager.ico` beside `pm.exe` in a release
-archive. Keep the icon file at that location so the shortcut can find it.
-
-The desktop editor supports all item types, public and secret custom fields,
-URLs, multiline secrets, and notes. The Tools tab adds the recovery, security,
-file, and integration workflows described in the
-[desktop guide](docs/user-guide.md#desktop-interface).
-
-For the terminal workflow, existing commands work as before:
+For the terminal workflow:
 
 ```bash
 pm new --name Personal
@@ -204,38 +171,14 @@ pm config --length 24 --clipboard-timeout 30 --unlock-timeout 15m
 pm config --password-history-limit 20 --trash-retention-days 30
 ```
 
-Defaults include a 20-character generated password, 15-second clipboard cleanup,
-15-minute inactivity lock, ten password revisions, no trash expiration, and
-loopback server port `7878`. Restart the server after changing recovery settings (the desktop app offers **Restart service now** under Settings).
-Use `pm config --reset` to restore defaults.
-
-On Linux, configuration lives in `~/.config/password_manager` and data in
-`~/.local/share/password_manager`, respecting XDG overrides. macOS and Windows
-use platform directories. `PM_CONFIG_DIR` and `PM_DATA_DIR` override these paths;
-use consistent absolute paths for the CLI, server, and browser native host.
-See [configuration details](docs/user-guide.md#configure-settings) and
-[data locations](docs/user-guide.md#configuration-and-data-locations).
+See [configuration defaults and recovery settings](docs/user-guide.md#configure-settings),
+[data locations and environment overrides](docs/user-guide.md#configuration-and-data-locations).
+Use consistent absolute overrides for the CLI, server and native host.
 
 ## Security
 
 See [SECURITY.md](SECURITY.md) for the threat model, security limits, and private
 vulnerability-reporting process.
-
-- Master passwords derived using Argon2id with a random salt when a new
-  password-encryption key is created
-- Vault files use random, password-independent names
-- Vaults encrypted and authenticated with XChaCha20-Poly1305
-- A versioned, authenticated vault header records the format and exact KDF
-  parameters used to derive its cached session key
-- Keys derived with BLAKE3
-- Zeroize for secure memory cleanup
-- Configurable inactivity-based auto-lock timeout; locking clears in-memory
-  secrets without depending on disk writes
-- Key files must be stored outside application data
-- The local server rotates its random session token on every process start and
-  requires it for every encrypted local connection; vault, key, and token files use
-  owner-only `0600` permissions on Linux/macOS and explicit current-user-only
-  ACLs on Windows
 
 Clipboard history can retain secrets, and CLI-generated copies have independent
 cleanup timers that server locking does not cancel. See
