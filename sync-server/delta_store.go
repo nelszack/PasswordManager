@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // Delta sync (docs/sync-deltas.md). A vault's cloud copy is a chain: one full
@@ -25,30 +24,22 @@ import (
 // || seq || total || length)[:16] || prev || anchor || be32 seq || be64 total
 // || client bytes, where total is the size of every delta in the chain up to
 // and including this one. head.json links to the newest record (.vault or
-// .delta). Older binaries read binary data through the link and refuse the
-// vault; they never misread it.
+// .delta).
 const deltaHeaderSize = 64
 
 var deltaMagic = []byte("PMD1")
 
 const (
-	// chainFeature is the capability a client requests with chainAccept and
-	// a server advertises in featuresHeader and /v1/health.
-	chainFeature   = "chain-v1"
-	chainAccept    = "PM-Sync-Accept"
-	featuresHeader = "PM-Sync-Features"
-	formatHeader   = "PM-Sync-Format"
-	wantedHeader   = "PM-Sync-Snapshot"
+	// chainFeature is the download format a client requests with chainAccept;
+	// /v1/health reports it.
+	chainFeature = "chain-v1"
+	chainAccept  = "PM-Sync-Accept"
+	formatHeader = "PM-Sync-Format"
 	// maxChain bounds the deltas after one anchor; a client compacts earlier.
 	maxChain = 64
 	// maxDelta bounds one delta body; the chain is also bounded by its anchor.
 	maxDelta = 16 << 20
-	// legacyMarker records the last read by a client without chain support.
-	// While it is fresh, deltas are refused so that client keeps working.
-	legacyMarker = "legacy-reader"
 )
-
-var legacyWindow = 7 * 24 * time.Hour
 
 func deltaHeader(version, prev, anchor string, seq uint32, total uint64, size int64) []byte {
 	v, _ := hex.DecodeString(version)
@@ -155,29 +146,6 @@ func acceptsChain(r *http.Request) bool {
 	return false
 }
 
-// markLegacyReader notes a read by a client without chain support. Best
-// effort: the marker only steers new clients toward full snapshots.
-func markLegacyReader(dir string) {
-	path := filepath.Join(dir, legacyMarker)
-	now := time.Now()
-	if os.Chtimes(path, now, now) != nil {
-		if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0600); err == nil {
-			f.Close()
-		}
-	}
-}
-
-func legacyReaderActive(dir string) bool {
-	info, err := os.Stat(filepath.Join(dir, legacyMarker))
-	return err == nil && time.Since(info.ModTime()) < legacyWindow
-}
-
-// snapshotWanted asks new clients to publish a full snapshot: an older client
-// is reading this vault and cannot read its current delta.
-func snapshotWanted(dir string, h snapshot) bool {
-	return h.delta && legacyReaderActive(dir)
-}
-
 // anchorSize is the ciphertext size of a head's anchor snapshot.
 func (s *server) anchorSize(dir string, h snapshot) (int64, error) {
 	if !h.delta {
@@ -190,13 +158,8 @@ func (s *server) anchorSize(dir string, h snapshot) (int64, error) {
 // deltaRefusal explains why a delta cannot follow head h (empty if it can).
 // size < 0 checks everything except the body size.
 func (s *server) deltaRefusal(dir string, h snapshot, size int64) (string, error) {
-	switch {
-	case !h.record && !h.delta:
-		return "a full snapshot is required (legacy snapshot)", nil
-	case h.seq+1 > maxChain:
+	if h.seq+1 > maxChain {
 		return "a full snapshot is required (chain is full)", nil
-	case legacyReaderActive(dir):
-		return "a full snapshot is required (an older client uses this vault)", nil
 	}
 	if size >= 0 {
 		anchor, err := s.anchorSize(dir, h)
@@ -245,9 +208,6 @@ func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequ
 	dir := filepath.Join(s.root, "vaults", v.id)
 	h := v.head
 	w.Header().Set("ETag", `"`+h.Version+`"`)
-	if snapshotWanted(dir, h) {
-		w.Header().Set(wantedHeader, "wanted")
-	}
 	since := strings.TrimSuffix(strings.TrimPrefix(r.Header.Get("If-None-Match"), `"`), `"`)
 	if since == h.Version {
 		w.WriteHeader(http.StatusNotModified)
@@ -285,8 +245,6 @@ func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequ
 		name := record.Version + ".vault"
 		if record.delta {
 			p.kind, p.offset, name = 2, deltaHeaderSize, record.Version+".delta"
-		} else if !record.record {
-			p.offset = 0 // A legacy head: bare ciphertext.
 		}
 		f, err := os.Open(filepath.Join(dir, name))
 		if err != nil {

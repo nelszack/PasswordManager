@@ -567,9 +567,8 @@ pub(crate) fn run_with_io(
 /// Forward the server's pushed status records as `status` responses with the
 /// subscription's request ID. Records arrive at least every 20 seconds, so
 /// once the browser closes the port a write fails and the host exits; it
-/// needs no second thread watching stdin. Older servers, or one at its
-/// subscriber limit, end the stream with an error the extension answers by
-/// polling instead.
+/// needs no second thread watching stdin. A server at its subscriber limit
+/// ends the stream with an error the extension answers by polling instead.
 fn stream_status(
     client: &AuthenticatedClient,
     request: &NativeRequest,

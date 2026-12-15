@@ -65,38 +65,26 @@ no item revision moves backward, and the summary matches.
 
 ## Protocol (capability `chain-v1`)
 
-| Request | Server with chain-v1 | Older server |
-|---|---|---|
-| `GET /v1/vaults/{id}` + `PM-Sync-Accept: chain-v1` + `If-None-Match: "v"` | `304` if `v` is current; otherwise a chain body (`PM-Sync-Format: chain-v1`): only the records after `v` when `v` is in the current chain, else the anchor and every delta | Ignores the header: `304` or the full snapshot |
-| `PUT /v1/vaults/{id}/delta` + `If-Match: "v"` | Appends one record after `v` (compare-and-swap) or `412`; `409` when a full snapshot is required | `404` (unknown path): the client uploads a full snapshot |
-| `PUT /v1/vaults/{id}` (full snapshot) | Starts a new chain | Unchanged |
-| `GET /v1/health` | `"features": "chain-v1"` | No features |
+| Request | Response |
+|---|---|
+| `GET /v1/vaults/{id}` + `PM-Sync-Accept: chain-v1` + `If-None-Match: "v"` | `304` if `v` is current; otherwise a chain body (`PM-Sync-Format: chain-v1`): only the records after `v` when `v` is in the current chain, else the anchor and every delta. Without `PM-Sync-Accept`, `400` |
+| `HEAD /v1/vaults/{id}` | The current version (`ETag`) and its anchor snapshot's size |
+| `PUT /v1/vaults/{id}/delta` + `If-Match: "v"` | Appends one record after `v` (compare-and-swap) or `412`; `409` when a full snapshot is required |
+| `PUT /v1/vaults/{id}` (full snapshot) | Starts a new chain |
+| `GET /v1/health` | `"features": "chain-v1"` |
 
 Chain body: `"PMC1"`, then per record `kind (1 snapshot, 2 delta) ‖ version[16] ‖
-length: u64 BE ‖ bytes`, anchor first. The client checks the response's
-format header before parsing, so a body from an older server is always read as
-a plain snapshot and a delta is never parsed as one (its magic also fails the
-vault-file header check).
+length: u64 BE ‖ bytes`, anchor first. A snapshot record must pass the
+vault-file header check and a delta record the delta check, so neither can be
+read as the other.
 
 Clients choose a full snapshot instead of a delta when they have no valid sync
 base, when the delta would exceed a quarter of the snapshot, when the chain
 already has 32 records or its deltas exceed half of the anchor, or when the
-server answers `409`. The server refuses a delta (`409`) past 64 records, when
-the chain's deltas would exceed the anchor's size, or while an older client is
-using the vault (below). Every full snapshot starts a new chain, so chains
-stay short and a new device downloads at most twice the snapshot size.
-
-## Older clients
-
-Older clients never send `PM-Sync-Accept`, so the server never sends them a
-chain. When an older client reads a vault (`GET`), the server marks the vault
-(`legacy-reader`, refreshed on each such read) and for the next 7 days refuses
-deltas for it, so new clients upload full snapshots that the old client reads
-as today. If a delta was already the current version, the old client receives
-`503` with `Retry-After` (never a delta), and new clients see
-`PM-Sync-Snapshot: wanted` and publish a full snapshot of the current state on
-their next sync. Old clients can still upload full snapshots onto any version
-they know (compare-and-swap as today).
+server answers `409`. The server refuses a delta (`409`) past 64 records or
+when the chain's deltas would exceed the anchor's size. Every full snapshot
+starts a new chain, so chains stay short and a new device downloads at most
+twice the snapshot size.
 
 ## Downloads, gaps and conflicts
 
@@ -124,13 +112,6 @@ links (at most 64) to the anchor. A delta commit stages and fsyncs the record,
 renames it into the vault directory, replaces the head link and fsyncs the
 directory before acknowledging, exactly as #73 commits snapshots. Retention
 keeps `--keep` snapshots; deltas whose anchor was pruned are removed with it.
-
-Older server binaries read `head.json` through the link, find binary data
-instead of JSON, and refuse the vault; they never misread it.
-`pm-sync --rollback-storage` refuses to convert a vault whose current version
-is a delta (and marks it so the next new client publishes a full snapshot);
-rerun it after that vault has synced once. It removes delta records of vaults
-whose current version is a snapshot.
 
 ## Security analysis
 

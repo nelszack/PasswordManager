@@ -1,6 +1,16 @@
 use super::*;
 use clap::{Command, CommandFactory, Parser};
 
+// Share parser/assertion plumbing while keeping each argv and match visible.
+macro_rules! assert_command {
+    ($args:expr, $pattern:pat $(if $guard:expr)? $(,)?) => {
+        assert!(matches!(
+            Cli::try_parse_from($args).unwrap().command,
+            Some($pattern) $(if $guard)?
+        ));
+    };
+}
+
 fn assert_complete_help(command: &Command, path: &str) {
     for argument in command.get_arguments() {
         let id = argument.get_id().as_str();
@@ -100,22 +110,20 @@ fn test_delete_by_name_parses_and_requires_a_target() {
 
 #[test]
 fn test_delete_vault_keep_key_requires_a_key_file() {
-    let cli = Cli::try_parse_from([
-        "pm",
-        "vaults",
-        "delete",
-        "--key",
-        "./shared.key",
-        "--keep-key",
-    ])
-    .unwrap();
-    assert!(matches!(
-        cli.command,
-        Some(CliCommands::Vaults {
+    assert_command!(
+        [
+            "pm",
+            "vaults",
+            "delete",
+            "--key",
+            "./shared.key",
+            "--keep-key",
+        ],
+        CliCommands::Vaults {
             command: Some(VaultsCommand::Delete { keep_key: true, .. }),
             ..
-        })
-    ));
+        }
+    );
     assert!(Cli::try_parse_from(["pm", "vaults", "delete", "--keep-key"]).is_err());
 }
 
@@ -238,64 +246,58 @@ fn test_completions_parses() {
 
 #[test]
 fn test_native_host_install_parses() {
-    let cli = Cli::try_parse_from([
-        "pm",
-        "native-host",
-        "install",
-        "--extension-id",
-        "abcdefghijklmnopabcdefghijklmnop",
-        "--browser",
-        "chromium",
-    ])
-    .unwrap();
-    assert!(matches!(
-        cli.command,
-        Some(CliCommands::NativeHost {
+    assert_command!(
+        [
+            "pm",
+            "native-host",
+            "install",
+            "--extension-id",
+            "abcdefghijklmnopabcdefghijklmnop",
+            "--browser",
+            "chromium",
+        ],
+        CliCommands::NativeHost {
             command: NativeHostCommands::Install {
                 browser: NativeBrowser::Chromium,
                 ..
             }
-        })
-    ));
+        }
+    );
 }
 
 #[test]
 fn test_encrypted_backup_commands_parse() {
-    let create = Cli::try_parse_from([
-        "pm",
-        "backup",
-        "create",
-        "--path",
-        "vault.pmbackup",
-        "--force",
-    ])
-    .unwrap();
-    assert!(matches!(
-        create.command,
-        Some(CliCommands::Backup {
+    assert_command!(
+        [
+            "pm",
+            "backup",
+            "create",
+            "--path",
+            "vault.pmbackup",
+            "--force",
+        ],
+        CliCommands::Backup {
             command: BackupCommands::Create { force: true, .. }
-        })
-    ));
+        }
+    );
 
-    let restore = Cli::try_parse_from([
-        "pm",
-        "backup",
-        "restore",
-        "--path",
-        "vault.pmbackup",
-        "--key",
-        "backup.key",
-    ])
-    .unwrap();
-    assert!(matches!(
-        restore.command,
-        Some(CliCommands::Backup {
+    assert_command!(
+        [
+            "pm",
+            "backup",
+            "restore",
+            "--path",
+            "vault.pmbackup",
+            "--key",
+            "backup.key",
+        ],
+        CliCommands::Backup {
             command: BackupCommands::Restore {
                 key_path: Some(_),
                 ..
             }
-        })
-    ));
+        }
+    );
 }
 
 #[test]
@@ -325,28 +327,26 @@ fn test_search_query_and_filters_parse() {
 
 #[test]
 fn security_health_options_parse() {
-    let cli = Cli::try_parse_from([
-        "pm",
-        "audit",
-        "--stale-days",
-        "365",
-        "--breaches",
-        "--require-totp",
-    ])
-    .unwrap();
-    assert!(matches!(
-        cli.command,
-        Some(CliCommands::Audit {
+    assert_command!(
+        [
+            "pm",
+            "audit",
+            "--stale-days",
+            "365",
+            "--breaches",
+            "--require-totp",
+        ],
+        CliCommands::Audit {
             stale_days: Some(365),
             breaches: true,
             require_totp: true,
-        })
-    ));
+        }
+    );
 }
 
 #[test]
 fn typed_items_multiple_urls_and_list_options_parse() {
-    let add = Cli::try_parse_from([
+    assert_command!([
         "pm",
         "add",
         "--name",
@@ -357,69 +357,56 @@ fn typed_items_multiple_urls_and_list_options_parse() {
         "https://router.example",
         "--url",
         "https://backup-router.example",
-    ])
-    .unwrap();
-    assert!(matches!(
-        add.command,
-        Some(CliCommands::Add {
+    ], CliCommands::Add {
             kind: ItemKind::Wifi,
             url,
             ..
-        }) if url.len() == 2
-    ));
+        } if url.len() == 2);
 
-    let view = Cli::try_parse_from([
-        "pm",
-        "view",
-        "--type",
-        "payment-card",
-        "--sort",
-        "modified",
-        "--descending",
-    ])
-    .unwrap();
-    assert!(matches!(
-        view.command,
-        Some(CliCommands::View(ListArgs {
+    assert_command!(
+        [
+            "pm",
+            "view",
+            "--type",
+            "payment-card",
+            "--sort",
+            "modified",
+            "--descending",
+        ],
+        CliCommands::View(ListArgs {
             kind: Some(ItemKind::PaymentCard),
             sort: SortField::Modified,
             descending: true,
             ..
-        }))
-    ));
+        })
+    );
 
     assert!(Cli::try_parse_from(["pm", "search", "--type", "secure-note"]).is_ok());
     assert!(
         Cli::try_parse_from(["pm", "update", "--id", "1", "--url", "a", "--clear-urls"]).is_err()
     );
 
-    let import = Cli::try_parse_from([
-        "pm",
-        "import",
-        "--path",
-        "vault.csv",
-        "--preview",
-        "--conflicts",
-        "replace",
-    ])
-    .unwrap();
-    assert!(matches!(
-        import.command,
-        Some(CliCommands::Import {
+    assert_command!(
+        [
+            "pm",
+            "import",
+            "--path",
+            "vault.csv",
+            "--preview",
+            "--conflicts",
+            "replace",
+        ],
+        CliCommands::Import {
             preview: true,
             conflicts: crate::types::ConflictPolicy::Replace,
             ..
-        })
-    ));
+        }
+    );
     assert!(
         Cli::try_parse_from(["pm", "import", "--path", "vault.csv", "--key", "key.bin"]).is_err()
     );
 
-    let export = Cli::try_parse_from(["pm", "export", "--path", "vault.json", "--force"]).unwrap();
-    assert!(matches!(
-        export.command,
-        Some(CliCommands::Export { path, force, .. }) if path == "vault.json" && force
-    ));
+    assert_command!(["pm", "export", "--path", "vault.json", "--force"], CliCommands::Export { path, force, .. } if path == "vault.json" && force);
 
     assert!(
         Cli::try_parse_from([
@@ -438,81 +425,73 @@ fn typed_items_multiple_urls_and_list_options_parse() {
 
 #[test]
 fn test_totp_commands_parse() {
-    let set = Cli::try_parse_from(["pm", "totp", "set", "--id", "7"]).unwrap();
-    assert!(matches!(
-        set.command,
-        Some(CliCommands::Totp {
+    assert_command!(
+        ["pm", "totp", "set", "--id", "7"],
+        CliCommands::Totp {
             command: TotpCommands::Set { .. }
-        })
-    ));
+        }
+    );
 
-    let show = Cli::try_parse_from([
-        "pm",
-        "totp",
-        "show",
-        "github",
-        "--copy",
-        "--copy-time",
-        "20",
-    ])
-    .unwrap();
-    assert!(matches!(
-        show.command,
-        Some(CliCommands::Totp {
+    assert_command!(
+        [
+            "pm",
+            "totp",
+            "show",
+            "github",
+            "--copy",
+            "--copy-time",
+            "20",
+        ],
+        CliCommands::Totp {
             command: TotpCommands::Show {
                 copy: true,
                 copy_time: Some(20),
                 ..
             }
-        })
-    ));
+        }
+    );
 
     assert!(Cli::try_parse_from(["pm", "totp", "show", "--id", "7", "--copy-time", "20"]).is_err());
     for selector in [vec!["--id", "7"], vec!["work"]] {
-        let watch =
-            Cli::try_parse_from(["pm", "totp", "show"].into_iter().chain(selector).chain([
+        assert_command!(
+            ["pm", "totp", "show"].into_iter().chain(selector).chain([
                 "--watch",
                 "--copy",
                 "--copy-time",
                 "20",
-            ]))
-            .unwrap();
-        assert!(matches!(
-            watch.command,
-            Some(CliCommands::Totp {
+            ]),
+            CliCommands::Totp {
                 command: TotpCommands::Show {
                     watch: true,
                     copy: true,
                     copy_time: Some(20),
                     ..
                 }
-            })
-        ));
+            }
+        );
     }
 }
 
 #[test]
 fn duo_enrollment_defaults_to_hotp_and_accepts_explicit_totp() {
-    let default = Cli::try_parse_from(["pm", "totp", "duo", "--id", "7"]).unwrap();
-    assert!(matches!(
-        default.command,
-        Some(CliCommands::Totp {
+    assert_command!(
+        ["pm", "totp", "duo", "--id", "7"],
+        CliCommands::Totp {
             command: TotpCommands::Duo {
                 mode: crate::types::OtpMode::Hotp,
                 ..
             }
-        })
-    ));
-    let totp = Cli::try_parse_from(["pm", "totp", "duo", "work", "--mode", "totp"]).unwrap();
-    assert!(matches!(
-        totp.command,
-        Some(CliCommands::Totp {
+        }
+    );
+    assert_command!(
+        ["pm", "totp", "duo", "work", "--mode", "totp"],
+        CliCommands::Totp {
             command: TotpCommands::Duo {
                 mode: crate::types::OtpMode::Totp,
                 ..
             }
-        })
-    ));
+        }
+    );
     assert!(Cli::try_parse_from(["pm", "totp", "duo", "--id", "7", "--mode", "push"]).is_err());
     assert!(Cli::try_parse_from(["pm", "totp", "duo"]).is_err());
 }
@@ -530,18 +509,17 @@ fn get_output_options_require_explicit_secret_disclosure() {
         })
     ));
 
-    let cli = Cli::try_parse_from(["pm", "get", "--id", "1"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Some(CliCommands::Get {
+    assert_command!(
+        ["pm", "get", "--id", "1"],
+        CliCommands::Get {
             reveal_secrets: false,
             field: None,
             copy: false,
             ..
-        })
-    ));
+        }
+    );
     assert!(Cli::try_parse_from(["pm", "get", "--id", "1", "--reveal-secrets"]).is_ok());
-    let cli = Cli::try_parse_from([
+    assert_command!([
         "pm",
         "get",
         "--id",
@@ -549,11 +527,7 @@ fn get_output_options_require_explicit_secret_disclosure() {
         "--field",
         "recovery-code",
         "--copy",
-    ])
-    .unwrap();
-    assert!(
-        matches!(cli.command, Some(CliCommands::Get { field: Some(ref name), copy: true, .. }) if name == "recovery-code")
-    );
+    ], CliCommands::Get { field: Some(ref name), copy: true, .. } if name == "recovery-code");
     // --copy alone now copies the primary secret explicitly.
     assert!(Cli::try_parse_from(["pm", "get", "--id", "1", "--copy"]).is_ok());
     for flags in [
@@ -574,17 +548,16 @@ fn get_output_options_require_explicit_secret_disclosure() {
 #[test]
 fn push_cli_requires_selected_entry_and_bounded_polling() {
     use crate::cli::DuoCommands;
-    let cli = Cli::try_parse_from(["pm", "duo", "enroll", "--id", "1", "--replace"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Some(CliCommands::Duo {
+    assert_command!(
+        ["pm", "duo", "enroll", "--id", "1", "--replace"],
+        CliCommands::Duo {
             command: DuoCommands::Enroll {
                 replace: true,
                 mode: None,
                 ..
             }
-        })
-    ));
+        }
+    );
     for args in [
         vec!["pm", "duo", "requests"],
         vec!["pm", "duo", "approve"],
@@ -606,40 +579,35 @@ fn push_cli_requires_selected_entry_and_bounded_polling() {
         assert!(Cli::try_parse_from(args).is_err());
     }
     assert!(Cli::try_parse_from(["pm", "duo", "watch", "work", "--notify"]).is_ok());
-    let cli = Cli::try_parse_from([
-        "pm",
-        "duo",
-        "watch",
-        "--id",
-        "1",
-        "--interactive",
-        "--notify",
-    ])
-    .unwrap();
-    assert!(matches!(
-        cli.command,
-        Some(CliCommands::Duo {
+    assert_command!(
+        [
+            "pm",
+            "duo",
+            "watch",
+            "--id",
+            "1",
+            "--interactive",
+            "--notify",
+        ],
+        CliCommands::Duo {
             command: DuoCommands::Watch {
                 interactive: true,
                 notify: true,
                 ..
             }
-        })
-    ));
+        }
+    );
     for action in ["approve", "deny"] {
-        let cli = Cli::try_parse_from(["pm", "duo", action, "--id", "1"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(CliCommands::Duo {
+        assert_command!(
+            ["pm", "duo", action, "--id", "1"],
+            CliCommands::Duo {
                 command: DuoCommands::Approve { request: None, .. }
                     | DuoCommands::Deny { request: None, .. }
-            })
-        ));
-        let cli =
-            Cli::try_parse_from(["pm", "duo", action, "--id", "1", "--request", "chosen"]).unwrap();
-        assert!(matches!(cli.command, Some(CliCommands::Duo {
+            }
+        );
+        assert_command!(["pm", "duo", action, "--id", "1", "--request", "chosen"], CliCommands::Duo {
             command: DuoCommands::Approve { request: Some(id), .. } | DuoCommands::Deny { request: Some(id), .. }
-        }) if id == "chosen"));
+        } if id == "chosen");
     }
 }
 
@@ -663,39 +631,38 @@ fn sync_connect_requires_a_url() {
 
 #[test]
 fn config_arguments_map_to_the_same_config_changes() {
-    let Some(CliCommands::Config(args)) = Cli::try_parse_from([
-        "pm",
-        "config",
-        "--length",
-        "24",
-        "--stats",
-        "true",
-        "--copy",
-        "false",
-        "--password-copy",
-        "true",
-        "--clipboard-timeout",
-        "9",
-        "--unlock-timeout",
-        "15m",
-        "--password-history-limit",
-        "3",
-        "--trash-retention-days",
-        "7",
-        "--server-port",
-        "4242",
-        "--ssh-agent",
-        "true",
-        "--sync-automatic",
-        "false",
-        "--default-vault",
-        "work.enc",
-        "--new-vault-storage",
-        "transaction",
-    ])
-    .unwrap()
-    .command
-    else {
+    let settings = [
+        ("--length", "24"),
+        ("--stats", "true"),
+        ("--copy", "false"),
+        ("--password-copy", "true"),
+        ("--clipboard-timeout", "9"),
+        ("--unlock-timeout", "15m"),
+        ("--password-history-limit", "3"),
+        ("--trash-retention-days", "7"),
+        ("--server-port", "4242"),
+        ("--ssh-agent", "true"),
+        ("--sync-automatic", "false"),
+        ("--default-vault", "work.enc"),
+        ("--new-vault-storage", "transaction"),
+    ];
+    for (flag, value) in settings {
+        let Some(CliCommands::Config(args)) = Cli::try_parse_from(["pm", "config", flag, value])
+            .unwrap()
+            .command
+        else {
+            panic!("expected config for {flag}");
+        };
+        assert!(args.has_updates(), "{flag}");
+        assert!(
+            Cli::try_parse_from(["pm", "config", "--reset", flag, value]).is_err(),
+            "{flag}"
+        );
+    }
+    let argv = ["pm", "config"]
+        .into_iter()
+        .chain(settings.into_iter().flat_map(|(flag, value)| [flag, value]));
+    let Some(CliCommands::Config(args)) = Cli::try_parse_from(argv).unwrap().command else {
         panic!("expected the config command");
     };
     let changes = crate::config::ConfigChanges::from(args);

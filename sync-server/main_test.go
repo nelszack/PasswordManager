@@ -177,7 +177,7 @@ func TestDownloadSurvivesPruningWithoutBlockingAnotherCommit(t *testing.T) {
 	await(t, finished)
 	w.release <- struct{}{}
 	await(t, done)
-	if w.Body.String() != "original" {
+	if snapshotBody(w.Body.Bytes()) != "original" {
 		t.Fatalf("download changed: %q", w.Body.String())
 	}
 }
@@ -207,11 +207,20 @@ func requestHeaders(req *http.Request, token, base string) {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	req.Header.Set(chainAccept, chainFeature)
 	if base == "*" {
 		req.Header.Set("If-None-Match", "*")
 	} else if base != "" {
 		req.Header.Set("If-Match", base)
 	}
+}
+
+// snapshotBody is the ciphertext of a one-snapshot chain download.
+func snapshotBody(body []byte) string {
+	if len(body) < 29 || string(body[:5]) != "PMC1\x01" {
+		return "<not a snapshot chain>"
+	}
+	return string(body[29:])
 }
 
 func request(t *testing.T, h *httptest.Server, token, method, path, base, body string) *http.Response {
@@ -257,7 +266,7 @@ func TestConditionalUploadsAndRetention(t *testing.T) {
 	}
 	current := request(t, h, token, "GET", path, "", "")
 	data, _ := io.ReadAll(current.Body)
-	if string(data) != "encrypted-next" {
+	if snapshotBody(data) != "encrypted-next" {
 		t.Fatal(string(data))
 	}
 	files, e := filepath.Glob(filepath.Join(s.root, "vaults", strings.Repeat("b", 32), "*.vault"))
@@ -617,7 +626,7 @@ func TestConditionalDownloadReturnsNotModified(t *testing.T) {
 	}
 	res := get(`"` + strings.Repeat("0", 32) + `"`)
 	body, _ := io.ReadAll(res.Body)
-	if res.StatusCode != 200 || string(body) != "encrypted" || res.Header.Get("ETag") != version {
+	if res.StatusCode != 200 || snapshotBody(body) != "encrypted" || res.Header.Get("ETag") != version {
 		t.Fatalf("changed version: %s %q", res.Status, body)
 	}
 }
@@ -722,7 +731,7 @@ func TestRetainedHistoryYieldsToANewUploadButCurrentNeverDoes(t *testing.T) {
 		t.Fatalf("current snapshot reclaimed: %s", res.Status)
 	}
 	current := request(t, h, token, "GET", path, "", "")
-	if data, _ := io.ReadAll(current.Body); current.StatusCode != 200 || string(data) != body {
+	if data, _ := io.ReadAll(current.Body); current.StatusCode != 200 || snapshotBody(data) != body {
 		t.Fatal("current snapshot damaged")
 	}
 }
@@ -786,7 +795,7 @@ func TestVisibleButUnflushedHeadStillNotifiesListeners(t *testing.T) {
 	}
 	syncDirectory = flush
 	current := request(t, h, token, "GET", path, "", "")
-	if data, _ := io.ReadAll(current.Body); string(data) != "encrypted-two" {
+	if data, _ := io.ReadAll(current.Body); snapshotBody(data) != "encrypted-two" {
 		t.Fatalf("head not replaced: %q", data)
 	}
 	events := request(t, h, token, "GET", "/v1/events?since="+generation, "", "")

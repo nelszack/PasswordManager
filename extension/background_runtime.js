@@ -8,7 +8,6 @@ const modules = {
 // dependencies into background_runtime.js, which both browsers load.
 const PasswordManagerCommandContract = require("command_contract.js");
 const PasswordManagerSecurity = require("background_security.js");
-const PasswordManagerBackgroundState = require("background_state.js");
 const PasswordManagerCredentialPrompt = require("credential_prompt_state.js");
 const PasswordManagerNativeProtocol = require("native_protocol.js");
 const PasswordManagerPendingCredentials = require("pending_credentials.js");
@@ -109,7 +108,6 @@ const status = PasswordManagerBackgroundStatus.create({
     chrome,
     nativeRequest: native.request,
     subscribeStatus: native.subscribeStatus,
-    state: PasswordManagerBackgroundState,
     version: manifest.version_name || manifest.version,
     protocolVersion: PasswordManagerCommandContract.protocolVersion,
     setInterval,
@@ -168,11 +166,6 @@ chrome.windows.onRemoved.addListener(windowId => {
     [duo, prompts, passkeys, pickers].some(service => service.windowRemoved(windowId));
 });
 status.start();
-// Per-site generator settings were retired; every site uses pmGenerator. Remove
-// the stale key once, when an older version is updated.
-chrome.runtime.onInstalled.addListener(details => {
-    if (details?.reason === "update") chrome.storage.local.remove?.("pmGeneratorsByOrigin");
-});
 
 // Browser tests reach these services from the worker console, as they did when
 // the worker ran as separate scripts. Only extension code shares this global.
@@ -711,351 +704,238 @@ module.exports = (function () {
 
 },
 "background_security.js": (module, exports, require) => {
-const PasswordManagerSecurity = (() => {
-    // Normalized HTTP(S) origin of a URL the browser reported, such as a tab URL.
-    function urlOrigin(value) {
-        try {
-            const url = new URL(typeof value === "string" ? value : "");
-            if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-            const host = url.hostname.toLowerCase().replace(/\.$/, "");
-            return `${url.protocol}//${host}${url.port ? `:${url.port}` : ""}`;
-        } catch (_) {
-            return null;
-        }
+// Normalized HTTP(S) origin of a URL the browser reported, such as a tab URL.
+function urlOrigin(value) {
+    try {
+        const url = new URL(typeof value === "string" ? value : "");
+        if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+        const host = url.hostname.toLowerCase().replace(/\.$/, "");
+        return `${url.protocol}//${host}${url.port ? `:${url.port}` : ""}`;
+    } catch (_) {
+        return null;
     }
+}
 
-    // A message sender's security origin. Use the browser-computed origin, not the
-    // document URL: a CSP-sandboxed document keeps its site's URL but has an opaque
-    // ("null") origin, and a frame must never inherit its top-level tab's URL.
-    function senderOrigin(sender) {
-        const origin = sender?.origin;
-        if (typeof origin !== "string" || origin === "null") return null;
-        return urlOrigin(origin);
-    }
+// A message sender's security origin. Use the browser-computed origin, not the
+// document URL: a CSP-sandboxed document keeps its site's URL but has an opaque
+// ("null") origin, and a frame must never inherit its top-level tab's URL.
+function senderOrigin(sender) {
+    const origin = sender?.origin;
+    if (typeof origin !== "string" || origin === "null") return null;
+    return urlOrigin(origin);
+}
 
-    // Session-storage key prefix for a tab's remembered username step.
-    const PENDING_PREFIX = "pmPopupPending:";
-    function pendingStorageKey(sender) {
-        return Number.isInteger(sender?.tab?.id) ? `${PENDING_PREFIX}${sender.tab.id}` : null;
-    }
+// The document a content-script message came from: its origin, tab, frame and
+// browser document ID, or null unless all four are present and well formed.
+function senderDocument(sender) {
+    const origin = senderOrigin(sender);
+    const tabId = sender?.tab?.id;
+    const frameId = sender?.frameId;
+    const documentId = sender?.documentId;
+    if (
+        !origin ||
+        !Number.isInteger(tabId) ||
+        !Number.isInteger(frameId) ||
+        typeof documentId !== "string" ||
+        !documentId
+    )
+        return null;
+    return { origin, tabId, frameId, documentId };
+}
 
-    // Whether a message came from this extension's own page at pageUrl.
-    function extensionPageSender(sender, extensionId, pageUrl) {
-        try {
-            const senderUrl = new URL(sender?.url || "");
-            const expected = new URL(pageUrl);
-            return (
-                sender?.id === extensionId &&
-                // Extension URLs have an opaque ("null") WHATWG origin. Compare
-                // their scheme and authority rather than accepting any opaque URL.
-                senderUrl.protocol === expected.protocol &&
-                senderUrl.host === expected.host &&
-                senderUrl.pathname === expected.pathname
-            );
-        } catch (_) {
-            return false;
-        }
-    }
+// Session-storage key prefix for a tab's remembered username step.
+const PENDING_PREFIX = "pmPopupPending:";
+function pendingStorageKey(sender) {
+    return Number.isInteger(sender?.tab?.id) ? `${PENDING_PREFIX}${sender.tab.id}` : null;
+}
 
-    return { senderOrigin, urlOrigin, PENDING_PREFIX, pendingStorageKey, extensionPageSender };
-})();
-
-module.exports = PasswordManagerSecurity;
-
-},
-"background_state.js": (module, exports, require) => {
-// One classification of the worker's status record, shared by the worker
-// (badge, invalidation, Duo, passkeys) and every extension page (popup,
-// decision windows). The record keeps its version fields and `error` as data;
-// what to show and allow follows `state`:
-//   missing       no native messaging host (not installed or not reachable)
-//   incompatible  a host of another native protocol answered
-//   stopped       the host answered but the desktop service did not
-//   attention     the service runs and reports a warning (`error`); the vault
-//                 may be locked or unlocked (`locked`)
-//   locked        the service runs with the vault locked
-//   unlocked      the service runs with the vault unlocked
-var PasswordManagerBackgroundState = (() => {
-    const STATES = Object.freeze(["missing", "incompatible", "stopped", "attention", "locked", "unlocked"]);
-    const INCOMPATIBLE = "Incompatible native protocol. Update the native host and extension together.";
-
-    function parseServerStatus(value) {
-        if (value && typeof value === "object" && !Array.isArray(value)) {
-            if (
-                typeof value.locked !== "boolean" ||
-                typeof value.version !== "string" ||
-                !value.version ||
-                (value.warning != null && typeof value.warning !== "string")
-            ) {
-                throw new Error("Invalid server status");
-            }
-            return {
-                locked: value.locked,
-                serverVersion: value.version,
-                // The unlocked vault can confirm a passkey request in the desktop
-                // app (master password or passkey PIN). Always false while locked.
-                passkeyVerification: value.passkey_verification === true,
-                ...(value.warning ? { error: value.warning } : {}),
-            };
-        }
-        throw new Error("Invalid server status");
-    }
-
-    // The state of a record without one. A protocol mismatch is only known where
-    // it was caught (background_status.js), which sets "incompatible" itself.
-    function classify(status = {}) {
-        if (!status?.native) return "missing";
-        if (!status.running) return "stopped";
-        if (status.error) return "attention";
-        return status.locked ? "locked" : "unlocked";
-    }
-
-    // The record with its state.
-    function withState(status) {
-        return { ...status, state: classify(status) };
-    }
-
-    // The record's state; records from older versions, or built by hand, are classified.
-    function stateOf(status) {
-        return STATES.includes(status?.state) ? status.state : classify(status || {});
-    }
-
-    // The service answers requests (with or without a warning).
-    function serving(status) {
-        return ["attention", "locked", "unlocked"].includes(stateOf(status));
-    }
-
-    // Vault actions are possible: unlocked, or unlocked with a warning.
-    function unlocked(status) {
-        const current = stateOf(status);
-        return current === "unlocked" || (current === "attention" && !status.locked);
-    }
-
-    // Locked, with or without a warning: unlocking in the desktop app is the next step.
-    function locked(status) {
-        return serving(status) && Boolean(status.locked);
-    }
-
-    function badge(status) {
-        switch (stateOf(status)) {
-            case "missing":
-                return { text: "?", color: "#f59e0b", title: "Password Manager: native messaging host not installed" };
-            case "incompatible":
-                return { text: "!", color: "#f59e0b", title: `Password Manager: ${INCOMPATIBLE}` };
-            case "stopped":
-                return { text: "N", color: "#6b7280", title: "Password Manager: server not running" };
-            case "attention":
-                return { text: "!", color: "#f59e0b", title: `Password Manager: ${status.error}` };
-            case "locked":
-                return { text: "L", color: "#ef4444", title: "Password Manager: vault locked" };
-            default:
-                return { text: "U", color: "#22c55e", title: "Password Manager: vault unlocked" };
-        }
-    }
-
-    function equal(left, right) {
+// Whether a message came from this extension's own page at pageUrl.
+function extensionPageSender(sender, extensionId, pageUrl) {
+    try {
+        const senderUrl = new URL(sender?.url || "");
+        const expected = new URL(pageUrl);
         return (
-            stateOf(left) === stateOf(right) &&
-            left?.native === right?.native &&
-            left?.running === right?.running &&
-            left?.locked === right?.locked &&
-            left?.sessionId === right?.sessionId &&
-            left?.error === right?.error &&
-            left?.passkeyVerification === right?.passkeyVerification &&
-            left?.extensionVersion === right?.extensionVersion &&
-            left?.nativeVersion === right?.nativeVersion &&
-            left?.protocolVersion === right?.protocolVersion &&
-            left?.serverVersion === right?.serverVersion
+            sender?.id === extensionId &&
+            // Extension URLs have an opaque ("null") WHATWG origin. Compare
+            // their scheme and authority rather than accepting any opaque URL.
+            senderUrl.protocol === expected.protocol &&
+            senderUrl.host === expected.host &&
+            senderUrl.pathname === expected.pathname
         );
+    } catch (_) {
+        return false;
     }
+}
 
-    return {
-        STATES,
-        INCOMPATIBLE,
-        parseServerStatus,
-        classify,
-        withState,
-        stateOf,
-        serving,
-        unlocked,
-        locked,
-        badge,
-        equal,
-    };
-})();
-
-module.exports = PasswordManagerBackgroundState;
+module.exports = { senderOrigin, senderDocument, urlOrigin, PENDING_PREFIX, pendingStorageKey, extensionPageSender };
 
 },
 "credential_prompt_state.js": (module, exports, require) => {
+"use strict";
 const vaultItems = require("vault_items.js");
 const credentialFields = require("credential_fields.js");
-module.exports = (function () {
-    "use strict";
+function accountUsername(account) {
+    return account?.username ? String(account.username) : "";
+}
 
-    function accountUsername(account) {
-        return account?.username ? String(account.username) : "";
+// The service's save review (reviewLoginSave), decided from one vault
+// snapshot: the logins saved for the site as vault_items.js summaries,
+// whether one already holds the captured sign-in, and which one an update
+// would change. The matching rule (usernames ignore case and surrounding
+// space) is the vault's, shared with Android; this only reads it.
+function reviewFromLookup(response) {
+    if (!response?.success) throw new Error(response?.error || "Vault items unavailable");
+    const data = response.data;
+    if (!data || typeof data !== "object" || !Array.isArray(data.candidates))
+        throw new Error("Invalid vault item response");
+    const accounts = vaultItems.list({ success: true, data: data.candidates });
+    const matches = new Set(Array.isArray(data.usernameMatches) ? data.usernameMatches : []);
+    const target = accounts.find(account => account.id === data.target?.id) || null;
+    return {
+        accounts,
+        alreadySaved: Boolean(data.alreadySaved),
+        // Saved logins with the captured username; none when none was captured.
+        sameUsername: accounts.filter(account => matches.has(account.id)),
+        target,
+        // No username was captured and the site has one login: the new
+        // password almost certainly belongs to it (change-password forms).
+        preferUpdate: data.preferUpdate === true && target !== null,
+    };
+}
+
+function describe(review, username, domain) {
+    const accounts = review.accounts;
+    const updateTarget = review.target;
+    const existing = updateTarget && review.sameUsername.includes(updateTarget) ? updateTarget : null;
+    const preferUpdate = review.preferUpdate;
+    let site = String(domain || "");
+    let suggestedName = String(updateTarget?.name || "").trim();
+    try {
+        site = new URL(domain).origin;
+    } catch (_) {
+        // The background already validates page origins.
     }
-
-    // The service's save review (reviewLoginSave), decided from one vault
-    // snapshot: the logins saved for the site as vault_items.js summaries,
-    // whether one already holds the captured sign-in, and which one an update
-    // would change. The matching rule (usernames ignore case and surrounding
-    // space) is the vault's, shared with Android; this only reads it.
-    function reviewFromLookup(response) {
-        if (!response?.success) throw new Error(response?.error || "Vault items unavailable");
-        const data = response.data;
-        if (!data || typeof data !== "object" || !Array.isArray(data.candidates))
-            throw new Error("Invalid vault item response");
-        const accounts = vaultItems.list({ success: true, data: data.candidates });
-        const matches = new Set(Array.isArray(data.usernameMatches) ? data.usernameMatches : []);
-        const target = accounts.find(account => account.id === data.target?.id) || null;
-        return {
-            accounts,
-            alreadySaved: Boolean(data.alreadySaved),
-            // Saved logins with the captured username; none when none was captured.
-            sameUsername: accounts.filter(account => matches.has(account.id)),
-            target,
-            // No username was captured and the site has one login: the new
-            // password almost certainly belongs to it (change-password forms).
-            preferUpdate: data.preferUpdate === true && target !== null,
-        };
-    }
-
-    function describe(review, username, domain) {
-        const accounts = review.accounts;
-        const updateTarget = review.target;
-        const existing = updateTarget && review.sameUsername.includes(updateTarget) ? updateTarget : null;
-        const preferUpdate = review.preferUpdate;
-        let site = String(domain || "");
-        let suggestedName = String(updateTarget?.name || "").trim();
+    if (!suggestedName) {
         try {
-            site = new URL(domain).origin;
+            suggestedName = new URL(domain).hostname;
         } catch (_) {
-            // The background already validates page origins.
+            suggestedName = "";
         }
-        if (!suggestedName) {
-            try {
-                suggestedName = new URL(domain).hostname;
-            } catch (_) {
-                suggestedName = "";
-            }
-        }
-        const message = existing
-            ? "An account with this username already exists. Update it or save a new account."
-            : preferUpdate
-              ? `Update the saved password for “${String(updateTarget.name || accountUsername(updateTarget) || "this login")}”, or save a new account.`
-              : accounts.length
-              ? "No saved account has this username. Update an existing account or save a new one."
-              : "Would you like to save these credentials?";
-        const targetUsername = updateTarget ? accountUsername(updateTarget) : "";
-        const updateNote = noteFor(updateTarget, username, false);
-        return {
-            message,
-            site,
-            hasAccounts: accounts.length > 0,
-            suggestedName,
-            username: String(username || ""),
-            askForUsername: !username,
-            preferUpdate,
-            updateNote,
-            updateTarget: updateTarget
-                ? {
-                      id: updateTarget.id,
-                      ...(updateTarget.revision === undefined ? {} : { revision: updateTarget.revision }),
-                      name: String(updateTarget.name || ""),
-                      username: targetUsername,
-                  }
-                : null,
-        };
     }
+    const message = existing
+        ? "An account with this username already exists. Update it or save a new account."
+        : preferUpdate
+          ? `Update the saved password for “${String(updateTarget.name || accountUsername(updateTarget) || "this login")}”, or save a new account.`
+          : accounts.length
+          ? "No saved account has this username. Update an existing account or save a new one."
+          : "Would you like to save these credentials?";
+    const targetUsername = updateTarget ? accountUsername(updateTarget) : "";
+    const updateNote = noteFor(updateTarget, username, false);
+    return {
+        message,
+        site,
+        hasAccounts: accounts.length > 0,
+        suggestedName,
+        username: String(username || ""),
+        askForUsername: !username,
+        preferUpdate,
+        updateNote,
+        updateTarget: updateTarget
+            ? {
+                  id: updateTarget.id,
+                  ...(updateTarget.revision === undefined ? {} : { revision: updateTarget.revision }),
+                  name: String(updateTarget.name || ""),
+                  username: targetUsername,
+              }
+            : null,
+    };
+}
 
-    // Updating a different account replaces only its password. Say so, because
-    // the captured username is hidden and would otherwise look like it applies.
-    // A login saved for another site also gains this site's address.
-    function noteFor(target, username, addSite) {
-        if (!target) return "";
-        const targetUsername = accountUsername(target);
-        const label = String(target.name || targetUsername || "this login");
-        const notes = [];
-        if (username && targetUsername !== username) {
-            notes.push(
-                `Updating “${label}” changes only its password` +
-                    (targetUsername ? ` and keeps the username “${targetUsername}”.` : ".")
-            );
-        }
-        if (addSite) notes.push(`This site's address will be added to “${label}”.`);
-        return notes.join(" ");
+// Updating a different account replaces only its password. Say so, because
+// the captured username is hidden and would otherwise look like it applies.
+// A login saved for another site also gains this site's address.
+function noteFor(target, username, addSite) {
+    if (!target) return "";
+    const targetUsername = accountUsername(target);
+    const label = String(target.name || targetUsername || "this login");
+    const notes = [];
+    if (username && targetUsername !== username) {
+        notes.push(
+            `Updating “${label}” changes only its password` +
+                (targetUsername ? ` and keeps the username “${targetUsername}”.` : ".")
+        );
     }
+    if (addSite) notes.push(`This site's address will be added to “${label}”.`);
+    return notes.join(" ");
+}
 
-    // The person picked a saved login from a vault search, possibly one saved
-    // for another site. `siteAccounts` are the logins already saved for this site.
-    function chooseTarget(data, item, siteAccounts, username) {
-        if (!Number.isSafeInteger(item?.id) || item.id <= 0) throw new Error("Choose a saved login");
-        const addSite = !(Array.isArray(siteAccounts) && siteAccounts.some(account => account?.id === item.id));
-        const target = {
-            id: item.id,
-            ...(item.revision === undefined ? {} : { revision: item.revision }),
-            name: String(item.name || ""),
-            username: accountUsername(item),
-            addSite,
-        };
-        return {
-            ...data,
-            hasAccounts: true,
-            preferUpdate: true,
-            updateTarget: target,
-            updateNote: noteFor(target, username, addSite),
-            message: `Update the saved password for “${String(target.name || target.username || "this login")}”.`,
-        };
+// The person picked a saved login from a vault search, possibly one saved
+// for another site. `siteAccounts` are the logins already saved for this site.
+function chooseTarget(data, item, siteAccounts, username) {
+    if (!Number.isSafeInteger(item?.id) || item.id <= 0) throw new Error("Choose a saved login");
+    const addSite = !(Array.isArray(siteAccounts) && siteAccounts.some(account => account?.id === item.id));
+    const target = {
+        id: item.id,
+        ...(item.revision === undefined ? {} : { revision: item.revision }),
+        name: String(item.name || ""),
+        username: accountUsername(item),
+        addSite,
+    };
+    return {
+        ...data,
+        hasAccounts: true,
+        preferUpdate: true,
+        updateTarget: target,
+        updateNote: noteFor(target, username, addSite),
+        message: `Update the saved password for “${String(target.name || target.username || "this login")}”.`,
+    };
+}
+
+function operation(pending, request) {
+    const action = request?.action;
+    if (action === "cancel") return { action };
+    if (action !== "add" && action !== "update") {
+        throw new Error("Invalid credential prompt action");
     }
-
-    function operation(pending, request) {
-        const action = request?.action;
-        if (action === "cancel") return { action };
-        if (action !== "add" && action !== "update") {
-            throw new Error("Invalid credential prompt action");
-        }
-        const username = typeof request.username === "string" ? request.username.trim() : pending.username;
-        const name = typeof request.name === "string" ? request.name.trim() : "";
-        if (!name) throw new Error("Enter a name for these credentials");
-        // The person may correct the captured password after revealing it.
-        let password = pending.password;
-        if (request.password !== undefined) {
-            if (typeof request.password !== "string" || !request.password) throw new Error("Enter the password to save");
-            password = request.password;
-        }
-        // Limits are the command contract's; say which field breaks them.
-        const problem = credentialFields.problem({ name, username, password });
-        if (problem) throw new Error(problem);
-        const fields = {
-            domain: pending.domain,
-            expectedSession: pending.sessionId,
-            username,
-            password,
-            name,
-        };
-        if (action === "update") {
-            const entryId = pending.data?.updateTarget?.id;
-            if (!Number.isSafeInteger(entryId) || entryId <= 0) {
-                throw new Error("No credential is available to update");
-            }
-            delete fields.name;
-            // Keep the target's stored username unless the user explicitly entered
-            // a different one; a captured username for another account must never
-            // silently rename the account being updated.
-            const targetUsername = pending.data.updateTarget.username;
-            const captured = String(pending.username || "").trim();
-            if (typeof targetUsername === "string" && username === captured) fields.username = targetUsername;
-            fields.entryId = entryId;
-            fields.expectedRevision = pending.data.updateTarget.revision;
-            if (pending.data.updateTarget.addSite === true) fields.addDomain = true;
-        }
-        return { action, fields };
+    const username = typeof request.username === "string" ? request.username.trim() : pending.username;
+    const name = typeof request.name === "string" ? request.name.trim() : "";
+    if (!name) throw new Error("Enter a name for these credentials");
+    // The person may correct the captured password after revealing it.
+    let password = pending.password;
+    if (request.password !== undefined) {
+        if (typeof request.password !== "string" || !request.password) throw new Error("Enter the password to save");
+        password = request.password;
     }
+    // Limits are the command contract's; say which field breaks them.
+    const problem = credentialFields.problem({ name, username, password });
+    if (problem) throw new Error(problem);
+    const fields = {
+        domain: pending.domain,
+        expectedSession: pending.sessionId,
+        username,
+        password,
+        name,
+    };
+    if (action === "update") {
+        const entryId = pending.data?.updateTarget?.id;
+        if (!Number.isSafeInteger(entryId) || entryId <= 0) {
+            throw new Error("No credential is available to update");
+        }
+        delete fields.name;
+        // Keep the target's stored username unless the user explicitly entered
+        // a different one; a captured username for another account must never
+        // silently rename the account being updated.
+        const targetUsername = pending.data.updateTarget.username;
+        const captured = String(pending.username || "").trim();
+        if (typeof targetUsername === "string" && username === captured) fields.username = targetUsername;
+        fields.entryId = entryId;
+        fields.expectedRevision = pending.data.updateTarget.revision;
+        if (pending.data.updateTarget.addSite === true) fields.addDomain = true;
+    }
+    return { action, fields };
+}
 
-    return { accountUsername, reviewFromLookup, chooseTarget, describe, operation };
-})();
+module.exports = { accountUsername, reviewFromLookup, chooseTarget, describe, operation };
 
 },
 "vault_items.js": (module, exports, require) => {
@@ -1117,71 +997,68 @@ module.exports = { summary, list, forPage, search };
 
 },
 "native_protocol.js": (module, exports, require) => {
-module.exports = (function () {
-    "use strict";
-
-    function validateResponse(response, expectedProtocolVersion, expectedOperationId) {
-        if (expectedProtocolVersion !== undefined && response?.protocolVersion !== expectedProtocolVersion) {
-            // A reachable host of another version: status reports "Update needed".
-            throw Object.assign(
-                new Error("Incompatible native protocol. Update the native host and extension together."),
-                {
-                    code: "protocol_mismatch",
-                    protocolVersion: response?.protocolVersion,
-                    nativeVersion: response?.nativeVersion,
-                }
-            );
-        }
-        if (
-            !response ||
-            !Number.isSafeInteger(response.id) ||
-            response.id <= 0 ||
-            typeof response.success !== "boolean" ||
-            ("uncertain" in response && typeof response.uncertain !== "boolean") ||
-            (response.success && response.uncertain)
-        ) {
-            throw new Error("Invalid native host response");
-        }
-        if (response.sessionId != null) sessionId(response);
-        if (response.success) {
-            if (!("data" in response)) throw new Error("Invalid native host response");
-        } else if (typeof response.error !== "string" || !response.error.trim()) {
-            throw new Error("Invalid native host response");
-        }
-        if (expectedOperationId && response.success) {
-            const receipt = response.operation;
-            if (
-                !receipt ||
-                receipt.operationId !== expectedOperationId ||
-                receipt.state !== "committed" ||
-                !(receipt.revision === null || (Number.isSafeInteger(receipt.revision) && receipt.revision >= 0))
-            ) {
-                throw new Error("Invalid native mutation receipt");
+"use strict";
+function validateResponse(response, expectedProtocolVersion, expectedOperationId) {
+    if (expectedProtocolVersion !== undefined && response?.protocolVersion !== expectedProtocolVersion) {
+        // A reachable host of another version: status reports "Update needed".
+        throw Object.assign(
+            new Error("Incompatible native protocol. Update the native host and extension together."),
+            {
+                code: "protocol_mismatch",
+                protocolVersion: response?.protocolVersion,
+                nativeVersion: response?.nativeVersion,
             }
+        );
+    }
+    if (
+        !response ||
+        !Number.isSafeInteger(response.id) ||
+        response.id <= 0 ||
+        typeof response.success !== "boolean" ||
+        ("uncertain" in response && typeof response.uncertain !== "boolean") ||
+        (response.success && response.uncertain)
+    ) {
+        throw new Error("Invalid native host response");
+    }
+    if (response.sessionId != null) sessionId(response);
+    if (response.success) {
+        if (!("data" in response)) throw new Error("Invalid native host response");
+    } else if (typeof response.error !== "string" || !response.error.trim()) {
+        throw new Error("Invalid native host response");
+    }
+    if (expectedOperationId && response.success) {
+        const receipt = response.operation;
+        if (
+            !receipt ||
+            receipt.operationId !== expectedOperationId ||
+            receipt.state !== "committed" ||
+            !(receipt.revision === null || (Number.isSafeInteger(receipt.revision) && receipt.revision >= 0))
+        ) {
+            throw new Error("Invalid native mutation receipt");
         }
-        return response;
     }
+    return response;
+}
 
-    function parseItems(response) {
-        if (!response?.success) throw new Error(response?.error || "Vault items unavailable");
-        const items = response.data;
-        if (!Array.isArray(items)) throw new Error("Invalid vault item response");
-        return items;
-    }
+function parseItems(response) {
+    if (!response?.success) throw new Error(response?.error || "Vault items unavailable");
+    const items = response.data;
+    if (!Array.isArray(items)) throw new Error("Invalid vault item response");
+    return items;
+}
 
-    function sessionId(response) {
-        if (typeof response?.sessionId !== "string" || !/^[a-fA-F0-9]{64}$/.test(response.sessionId)) {
-            throw new Error("Unlock session unavailable; refresh and reopen the selection");
-        }
-        return response.sessionId;
+function sessionId(response) {
+    if (typeof response?.sessionId !== "string" || !/^[a-fA-F0-9]{64}$/.test(response.sessionId)) {
+        throw new Error("Unlock session unavailable; refresh and reopen the selection");
     }
-    // The one test for a failure that means "unlock the vault first", whether the
-    // native host or the worker reported it.
-    function lockedError(message) {
-        return /locked/i.test(String(message || ""));
-    }
-    return { validateResponse, parseItems, sessionId, lockedError };
-})();
+    return response.sessionId;
+}
+// The one test for a failure that means "unlock the vault first", whether the
+// native host or the worker reported it.
+function lockedError(message) {
+    return /locked/i.test(String(message || ""));
+}
+module.exports = { validateResponse, parseItems, sessionId, lockedError };
 
 },
 "credential_fields.js": (module, exports, require) => {
@@ -1225,439 +1102,433 @@ module.exports = { problem };
 
 },
 "pending_credentials.js": (module, exports, require) => {
+"use strict";
 // A username remembered between the steps of a multi-page sign-in. This is the
 // one validation and the one age limit for those records.
 const credentialFields = require("credential_fields.js");
-module.exports = (function () {
-    "use strict";
+const MAX_AGE_MS = 60_000;
 
-    const MAX_AGE_MS = 60_000;
+// Username limits are the command contract's (credential_fields.js).
+function validUsername(value) {
+    return typeof value === "string" && value.length > 0 && !credentialFields.problem({ username: value });
+}
 
-    // Username limits are the command contract's (credential_fields.js).
-    function validUsername(value) {
-        return typeof value === "string" && value.length > 0 && !credentialFields.problem({ username: value });
+function create(pending, domain, now = Date.now()) {
+    if (
+        !pending ||
+        typeof pending !== "object" ||
+        Array.isArray(pending) ||
+        !validUsername(pending.username) ||
+        "password" in pending ||
+        typeof domain !== "string"
+    ) {
+        throw new Error("Invalid pending credentials");
     }
+    return {
+        domain,
+        username: String(pending.username || ""),
+        time: now,
+    };
+}
 
-    function create(pending, domain, now = Date.now()) {
-        if (
-            !pending ||
-            typeof pending !== "object" ||
-            Array.isArray(pending) ||
-            !validUsername(pending.username) ||
-            "password" in pending ||
-            typeof domain !== "string"
-        ) {
-            throw new Error("Invalid pending credentials");
-        }
-        return {
-            domain,
-            username: String(pending.username || ""),
-            time: now,
-        };
-    }
+function usable(record, domain, now = Date.now()) {
+    return (
+        Boolean(record) &&
+        typeof record === "object" &&
+        !Array.isArray(record) &&
+        record.domain === domain &&
+        validUsername(record.username) &&
+        !("password" in record) &&
+        Number.isFinite(record.time) &&
+        now >= record.time &&
+        now - record.time < MAX_AGE_MS
+    );
+}
 
-    function usable(record, domain, now = Date.now()) {
-        return (
-            Boolean(record) &&
-            typeof record === "object" &&
-            !Array.isArray(record) &&
-            record.domain === domain &&
-            validUsername(record.username) &&
-            !("password" in record) &&
-            Number.isFinite(record.time) &&
-            now >= record.time &&
-            now - record.time < MAX_AGE_MS
-        );
-    }
-
-    return { MAX_AGE_MS, create, usable };
-})();
+module.exports = { MAX_AGE_MS, create, usable };
 
 },
 "background_native.js": (module, exports, require) => {
 // The daemon owns mutation identity. Timeouts never replay a sent operation.
 const outcome = require("operation_outcome.js");
-const PasswordManagerBackgroundNative = {
-    create({
-        chrome,
-        protocol,
-        contract = require("command_contract.js"),
-        onDisconnect,
-        // Runs when the list of operations to review gains or loses an entry.
-        onUnresolvedChange = () => {},
-        setTimeout,
-        clearTimeout,
-        crypto = globalThis.crypto,
-        idleTimeoutMs = 20_000,
-        recoveryGraceMs = 1000,
-    }) {
-        const NATIVE_HOST = "com.myproject.password_manager";
-        const channels = new Map(
-            ["control", "work", "duo", "approval"].map(name => [
-                name,
-                { name, port: null, active: null, queue: [], idleTimer: null, recoveryTimer: null },
-            ])
-        );
-        const unresolved = new Map();
-        const observedUnknown = new Set();
-        // Unresolved operations open views have been told about. An identity saved
-        // before sending is listed but not yet announced.
-        const announced = new Set();
-        const storageKey = "pmUnresolvedOperations";
-        let nextRequestId = 1;
-        const session = chrome.storage?.session;
-        let initialized = !session,
-            restoreError = null;
-        let storageOperations = Promise.resolve();
-        const ready = session
-            ? new Promise(resolve =>
-                  session.get(storageKey, stored => {
-                      if (chrome.runtime.lastError)
-                          restoreError = new Error("Could not restore operation recovery state");
-                      for (const record of Array.isArray(stored?.[storageKey]) ? stored[storageKey] : []) {
-                          // Retired operations still need review after an extension upgrade.
-                          // Restore identities only; never replay their old command payloads.
-                          if (
-                              typeof record?.operationId === "string" &&
-                              /^[a-zA-Z0-9_-]{1,128}$/.test(record.operationId) &&
-                              typeof record.action === "string" &&
-                              /^[a-zA-Z][a-zA-Z0-9]{0,127}$/.test(record.action)
-                          ) {
-                              announced.add(record.operationId);
-                              unresolved.set(record.operationId, {
-                                  operationId: record.operationId,
-                                  action: record.action,
-                              });
-                          }
+module.exports.create = function create({
+    chrome,
+    protocol,
+    contract = require("command_contract.js"),
+    onDisconnect,
+    // Runs when the list of operations to review gains or loses an entry.
+    onUnresolvedChange = () => {},
+    setTimeout,
+    clearTimeout,
+    crypto = globalThis.crypto,
+    idleTimeoutMs = 20_000,
+    recoveryGraceMs = 1000,
+}) {
+    const NATIVE_HOST = "com.myproject.password_manager";
+    const channels = new Map(
+        ["control", "work", "duo", "approval"].map(name => [
+            name,
+            { name, port: null, active: null, queue: [], idleTimer: null, recoveryTimer: null },
+        ])
+    );
+    const unresolved = new Map();
+    const observedUnknown = new Set();
+    // Unresolved operations open views have been told about. An identity saved
+    // before sending is listed but not yet announced.
+    const announced = new Set();
+    const storageKey = "pmUnresolvedOperations";
+    let nextRequestId = 1;
+    const session = chrome.storage?.session;
+    let initialized = !session,
+        restoreError = null;
+    let storageOperations = Promise.resolve();
+    const ready = session
+        ? new Promise(resolve =>
+              session.get(storageKey, stored => {
+                  if (chrome.runtime.lastError)
+                      restoreError = new Error("Could not restore operation recovery state");
+                  for (const record of Array.isArray(stored?.[storageKey]) ? stored[storageKey] : []) {
+                      // Retired operations still need review after an extension upgrade.
+                      // Restore identities only; never replay their old command payloads.
+                      if (
+                          typeof record?.operationId === "string" &&
+                          /^[a-zA-Z0-9_-]{1,128}$/.test(record.operationId) &&
+                          typeof record.action === "string" &&
+                          /^[a-zA-Z][a-zA-Z0-9]{0,127}$/.test(record.action)
+                      ) {
+                          announced.add(record.operationId);
+                          unresolved.set(record.operationId, {
+                              operationId: record.operationId,
+                              action: record.action,
+                          });
                       }
-                      initialized = true;
-                      resolve();
-                  })
-              )
-            : Promise.resolve();
-        function persist() {
-            if (!session) return Promise.resolve();
-            const snapshot = [...unresolved.values()];
-            const write = storageOperations
-                .catch(() => {})
-                .then(
-                    () =>
-                        new Promise((resolve, reject) => {
-                            session.set({ [storageKey]: snapshot }, () => {
-                                const message = chrome.runtime.lastError?.message;
-                                if (message) reject(new Error(message));
-                                else resolve();
-                            });
-                        })
-                );
-            storageOperations = write;
-            return write;
-        }
-        // The operation became uncertain: list it and announce it once, even when
-        // its identity was already listed before sending.
-        function remember(pending) {
-            if (!pending.operationId) return;
-            unresolved.set(pending.operationId, { operationId: pending.operationId, action: pending.action });
-            persist().catch(() => {});
-            if (announced.has(pending.operationId)) return;
-            announced.add(pending.operationId);
-            onUnresolvedChange();
-        }
-        function forget(operationId) {
-            observedUnknown.delete(operationId);
-            announced.delete(operationId);
-            if (!unresolved.delete(operationId)) return;
-            persist().catch(() => {});
-            onUnresolvedChange();
-        }
-        function failure(pending, message) {
-            const uncertain = pending.phase === "sent" && pending.policy.mutates;
-            if (uncertain) remember(pending);
-            else if (pending.operationId) forget(pending.operationId);
-            const error = new Error(
-                uncertain
-                    ? `${message}. The operation may still complete. Review its outcome before retrying.`
-                    : message
+                  }
+                  initialized = true;
+                  resolve();
+              })
+          )
+        : Promise.resolve();
+    function persist() {
+        if (!session) return Promise.resolve();
+        const snapshot = [...unresolved.values()];
+        const write = storageOperations
+            .catch(() => {})
+            .then(
+                () =>
+                    new Promise((resolve, reject) => {
+                        session.set({ [storageKey]: snapshot }, () => {
+                            const message = chrome.runtime.lastError?.message;
+                            if (message) reject(new Error(message));
+                            else resolve();
+                        });
+                    })
             );
-            Object.assign(error, {
-                uncertain,
-                operationId: uncertain ? pending.operationId : undefined,
-                operationAction: uncertain ? pending.action : undefined,
-            });
-            return error;
+        storageOperations = write;
+        return write;
+    }
+    // The operation became uncertain: list it and announce it once, even when
+    // its identity was already listed before sending.
+    function remember(pending) {
+        if (!pending.operationId) return;
+        unresolved.set(pending.operationId, { operationId: pending.operationId, action: pending.action });
+        persist().catch(() => {});
+        if (announced.has(pending.operationId)) return;
+        announced.add(pending.operationId);
+        onUnresolvedChange();
+    }
+    function forget(operationId) {
+        observedUnknown.delete(operationId);
+        announced.delete(operationId);
+        if (!unresolved.delete(operationId)) return;
+        persist().catch(() => {});
+        onUnresolvedChange();
+    }
+    function failure(pending, message) {
+        const uncertain = pending.phase === "sent" && pending.policy.mutates;
+        if (uncertain) remember(pending);
+        else if (pending.operationId) forget(pending.operationId);
+        const error = new Error(
+            uncertain
+                ? `${message}. The operation may still complete. Review its outcome before retrying.`
+                : message
+        );
+        Object.assign(error, {
+            uncertain,
+            operationId: uncertain ? pending.operationId : undefined,
+            operationAction: uncertain ? pending.action : undefined,
+        });
+        return error;
+    }
+    function clearTimers(channel) {
+        clearTimeout(channel.idleTimer);
+        clearTimeout(channel.recoveryTimer);
+        channel.idleTimer = channel.recoveryTimer = null;
+    }
+    function release(channel, pending) {
+        clearTimeout(pending.timer);
+        if (channel.active === pending) channel.active = null;
+        pending.phase = "settled";
+        pending.fields = null;
+    }
+    function disconnected(channel, port, message, intentional = false) {
+        if (channel.port !== port) return;
+        channel.port = null;
+        clearTimers(channel);
+        const requests = [channel.active, ...channel.queue].filter(Boolean);
+        channel.active = null;
+        channel.queue = [];
+        for (const pending of requests) {
+            pending.reject(failure(pending, message || "Native messaging host disconnected"));
+            release(channel, pending);
         }
-        function clearTimers(channel) {
-            clearTimeout(channel.idleTimer);
-            clearTimeout(channel.recoveryTimer);
-            channel.idleTimer = channel.recoveryTimer = null;
+        if (!intentional && channel.name !== "duo") onDisconnect();
+    }
+    function close(channel, reason, intentional = false) {
+        const port = channel.port;
+        if (!port) return;
+        disconnected(channel, port, reason, intentional);
+        try {
+            port.disconnect();
+        } catch (_) {
+            /* Already closed. */
         }
-        function release(channel, pending) {
+    }
+    function idle(channel) {
+        if (!idleTimeoutMs || channel.active || channel.queue.length || !channel.port) return;
+        clearTimeout(channel.idleTimer);
+        channel.idleTimer = setTimeout(() => close(channel, "Idle native connection closed", true), idleTimeoutMs);
+    }
+    function connect(channel) {
+        clearTimeout(channel.idleTimer);
+        channel.idleTimer = null;
+        if (channel.port) return channel.port;
+        const port = chrome.runtime.connectNative(NATIVE_HOST);
+        channel.port = port;
+        port.onMessage.addListener(response => {
+            const pending = channel.active;
+            if (channel.port !== port || !pending || pending.id !== response?.id) return;
             clearTimeout(pending.timer);
-            if (channel.active === pending) channel.active = null;
-            pending.phase = "settled";
-            pending.fields = null;
-        }
-        function disconnected(channel, port, message, intentional = false) {
-            if (channel.port !== port) return;
-            channel.port = null;
-            clearTimers(channel);
-            const requests = [channel.active, ...channel.queue].filter(Boolean);
+            clearTimeout(channel.recoveryTimer);
+            channel.recoveryTimer = null;
             channel.active = null;
-            channel.queue = [];
-            for (const pending of requests) {
-                pending.reject(failure(pending, message || "Native messaging host disconnected"));
-                release(channel, pending);
-            }
-            if (!intentional && channel.name !== "duo") onDisconnect();
-        }
-        function close(channel, reason, intentional = false) {
-            const port = channel.port;
-            if (!port) return;
-            disconnected(channel, port, reason, intentional);
             try {
-                port.disconnect();
+                protocol.validateResponse(response, contract.protocolVersion, pending.operationId);
+                if (response.success) contract.validateResult(pending.action, response.data);
+                // A caller that timed out was already told the outcome is
+                // uncertain and to review it: a late answer keeps the entry
+                // listed until that review settles it, instead of silently
+                // removing what the person was sent to look at.
+                if (response.uncertain || pending.callerTimedOut) remember(pending);
+                else if (pending.operationId) forget(pending.operationId);
+                pending.resolve({
+                    ...response,
+                    ...(response.uncertain
+                        ? { operationId: pending.operationId, operationAction: pending.action }
+                        : {}),
+                });
+            } catch (error) {
+                const mismatch = error.code === "protocol_mismatch";
+                const rejected = failure(pending, mismatch ? error.message : "Invalid native host response");
+                // Keep the versions so status can say "Update needed", not "not installed".
+                if (mismatch) {
+                    const { code, protocolVersion, nativeVersion } = error;
+                    Object.assign(rejected, { code, protocolVersion, nativeVersion });
+                }
+                pending.reject(rejected);
+            }
+            release(channel, pending);
+            pump(channel);
+        });
+        port.onDisconnect.addListener(() => disconnected(channel, port, chrome.runtime.lastError?.message));
+        return port;
+    }
+    function pump(channel) {
+        if (channel.active) return;
+        if (!channel.queue.length) {
+            idle(channel);
+            return;
+        }
+        const pending = channel.queue.shift();
+        if (pending.policy.mutates && pending.action !== "lock" && unresolved.size) {
+            clearTimeout(pending.timer);
+            pending.reject(
+                Object.assign(new Error("A previous operation must be reconciled before another change"), {
+                    uncertain: true,
+                    operationId: unresolved.keys().next().value,
+                    operationAction: unresolved.values().next().value.action,
+                })
+            );
+            release(channel, pending);
+            pump(channel);
+            return;
+        }
+        channel.active = pending;
+        function send() {
+            if (channel.active !== pending || pending.callerTimedOut) return;
+            try {
+                const port = connect(channel);
+                port.postMessage({ ...pending.fields, id: pending.id, action: pending.action });
+                pending.phase = "sent";
+                pending.fields = null;
+            } catch (error) {
+                pending.reject(failure(pending, error.message));
+                release(channel, pending);
+                pump(channel);
+            }
+        }
+        if (pending.operationId && session) {
+            pending.phase = "persistingIdentity";
+            // Persist identity before sending; browser crashes must not erase an
+            // accepted mutation's reconciliation obligation. No secrets are stored.
+            unresolved.set(pending.operationId, { operationId: pending.operationId, action: pending.action });
+            persist().then(send, () => {
+                if (channel.active !== pending) return;
+                pending.reject(failure(pending, "Could not retain operation identity"));
+                release(channel, pending);
+                pump(channel);
+            });
+        } else send();
+    }
+    function enqueue(action, fields) {
+        const policy = contract.operations[action];
+        if (!policy || !channels.has(policy.lane || "work"))
+            return Promise.reject(new Error("Unsupported native operation"));
+        if (policy.mutates && restoreError) return Promise.reject(restoreError);
+        const channel = channels.get(policy.lane || "work");
+        if (channel.queue.length >= 32) return Promise.reject(new Error("Too many pending native requests"));
+        const operationId = policy.mutates ? fields.operationId || crypto.randomUUID() : undefined;
+        fields = Object.fromEntries(
+            Object.entries({ ...fields, ...(operationId ? { operationId } : {}) }).filter(
+                ([key, value]) => value !== undefined && !["id", "action"].includes(key)
+            )
+        );
+        try {
+            contract.validateRequest(action, fields);
+        } catch (error) {
+            return Promise.reject(error);
+        }
+        return new Promise((resolve, reject) => {
+            const pending = {
+                id: nextRequestId++,
+                action,
+                policy,
+                operationId,
+                fields: { ...fields, ...(operationId ? { operationId } : {}) },
+                phase: "queued",
+                resolve,
+                reject,
+            };
+            pending.timer = setTimeout(() => {
+                // Caller lifetime is independent of a sent operation's lifetime.
+                pending.callerTimedOut = true;
+                const queued = channel.queue.indexOf(pending);
+                if (queued >= 0) channel.queue.splice(queued, 1);
+                pending.fields = null;
+                reject(
+                    failure(
+                        pending,
+                        pending.phase === "sent"
+                            ? "Native messaging request timed out"
+                            : "Native request expired before it was sent"
+                    )
+                );
+                if (queued >= 0) release(channel, pending);
+                if (channel.active === pending && pending.phase !== "sent") {
+                    release(channel, pending);
+                    pump(channel);
+                } else if (channel.active === pending && !channel.recoveryTimer) {
+                    // Bound a silent live port without assuming its mutation failed.
+                    channel.recoveryTimer = setTimeout(
+                        () => close(channel, "Native connection recovery deadline elapsed"),
+                        recoveryGraceMs
+                    );
+                }
+            }, policy.timeoutMs);
+            channel.queue.push(pending);
+            pump(channel);
+        });
+    }
+    function request(action, fields = {}) {
+        return initialized ? enqueue(action, fields) : ready.then(() => enqueue(action, fields));
+    }
+    async function reconcile(operationId) {
+        const response = await request("operationStatus", { operationId });
+        if (response.success) {
+            if (response.data.operationId !== operationId)
+                throw new Error("Operation review returned a different identity");
+            if (outcome.settled(response.data.state)) forget(operationId);
+            else if (outcome.awaitsAcknowledgement(response.data.state)) observedUnknown.add(operationId);
+            else observedUnknown.delete(operationId);
+        }
+        return response;
+    }
+    // Pushed status on a port of its own. The host sends a record whenever
+    // status changes and at least every 20 seconds, and exits once this port
+    // closes. onEnd reports why an unrequested end happened and how many
+    // records arrived, so callers can tell an unsupported host from a stop.
+    function subscribeStatus({ onStatus, onEnd }) {
+        const id = nextRequestId++;
+        let port = null;
+        let ended = false;
+        let received = 0;
+        function stop() {
+            ended = true;
+            try {
+                port?.disconnect();
             } catch (_) {
                 /* Already closed. */
             }
         }
-        function idle(channel) {
-            if (!idleTimeoutMs || channel.active || channel.queue.length || !channel.port) return;
-            clearTimeout(channel.idleTimer);
-            channel.idleTimer = setTimeout(() => close(channel, "Idle native connection closed", true), idleTimeoutMs);
+        function finish(error) {
+            if (ended) return;
+            stop();
+            onEnd({ error, received });
         }
-        function connect(channel) {
-            clearTimeout(channel.idleTimer);
-            channel.idleTimer = null;
-            if (channel.port) return channel.port;
-            const port = chrome.runtime.connectNative(NATIVE_HOST);
-            channel.port = port;
+        try {
+            port = chrome.runtime.connectNative(NATIVE_HOST);
             port.onMessage.addListener(response => {
-                const pending = channel.active;
-                if (channel.port !== port || !pending || pending.id !== response?.id) return;
-                clearTimeout(pending.timer);
-                clearTimeout(channel.recoveryTimer);
-                channel.recoveryTimer = null;
-                channel.active = null;
-                try {
-                    protocol.validateResponse(response, contract.protocolVersion, pending.operationId);
-                    if (response.success) contract.validateResult(pending.action, response.data);
-                    // A caller that timed out was already told the outcome is
-                    // uncertain and to review it: a late answer keeps the entry
-                    // listed until that review settles it, instead of silently
-                    // removing what the person was sent to look at.
-                    if (response.uncertain || pending.callerTimedOut) remember(pending);
-                    else if (pending.operationId) forget(pending.operationId);
-                    pending.resolve({
-                        ...response,
-                        ...(response.uncertain
-                            ? { operationId: pending.operationId, operationAction: pending.action }
-                            : {}),
-                    });
-                } catch (error) {
-                    const mismatch = error.code === "protocol_mismatch";
-                    const rejected = failure(pending, mismatch ? error.message : "Invalid native host response");
-                    // Keep the versions so status can say "Update needed", not "not installed".
-                    if (mismatch) {
-                        const { code, protocolVersion, nativeVersion } = error;
-                        Object.assign(rejected, { code, protocolVersion, nativeVersion });
-                    }
-                    pending.reject(rejected);
-                }
-                release(channel, pending);
-                pump(channel);
-            });
-            port.onDisconnect.addListener(() => disconnected(channel, port, chrome.runtime.lastError?.message));
-            return port;
-        }
-        function pump(channel) {
-            if (channel.active) return;
-            if (!channel.queue.length) {
-                idle(channel);
-                return;
-            }
-            const pending = channel.queue.shift();
-            if (pending.policy.mutates && pending.action !== "lock" && unresolved.size) {
-                clearTimeout(pending.timer);
-                pending.reject(
-                    Object.assign(new Error("A previous operation must be reconciled before another change"), {
-                        uncertain: true,
-                        operationId: unresolved.keys().next().value,
-                        operationAction: unresolved.values().next().value.action,
-                    })
-                );
-                release(channel, pending);
-                pump(channel);
-                return;
-            }
-            channel.active = pending;
-            function send() {
-                if (channel.active !== pending || pending.callerTimedOut) return;
-                try {
-                    const port = connect(channel);
-                    port.postMessage({ ...pending.fields, id: pending.id, action: pending.action });
-                    pending.phase = "sent";
-                    pending.fields = null;
-                } catch (error) {
-                    pending.reject(failure(pending, error.message));
-                    release(channel, pending);
-                    pump(channel);
-                }
-            }
-            if (pending.operationId && session) {
-                pending.phase = "persistingIdentity";
-                // Persist identity before sending; browser crashes must not erase an
-                // accepted mutation's reconciliation obligation. No secrets are stored.
-                unresolved.set(pending.operationId, { operationId: pending.operationId, action: pending.action });
-                persist().then(send, () => {
-                    if (channel.active !== pending) return;
-                    pending.reject(failure(pending, "Could not retain operation identity"));
-                    release(channel, pending);
-                    pump(channel);
-                });
-            } else send();
-        }
-        function enqueue(action, fields) {
-            const policy = contract.operations[action];
-            if (!policy || !channels.has(policy.lane || "work"))
-                return Promise.reject(new Error("Unsupported native operation"));
-            if (policy.mutates && restoreError) return Promise.reject(restoreError);
-            const channel = channels.get(policy.lane || "work");
-            if (channel.queue.length >= 32) return Promise.reject(new Error("Too many pending native requests"));
-            const operationId = policy.mutates ? fields.operationId || crypto.randomUUID() : undefined;
-            fields = Object.fromEntries(
-                Object.entries({ ...fields, ...(operationId ? { operationId } : {}) }).filter(
-                    ([key, value]) => value !== undefined && !["id", "action"].includes(key)
-                )
-            );
-            try {
-                contract.validateRequest(action, fields);
-            } catch (error) {
-                return Promise.reject(error);
-            }
-            return new Promise((resolve, reject) => {
-                const pending = {
-                    id: nextRequestId++,
-                    action,
-                    policy,
-                    operationId,
-                    fields: { ...fields, ...(operationId ? { operationId } : {}) },
-                    phase: "queued",
-                    resolve,
-                    reject,
-                };
-                pending.timer = setTimeout(() => {
-                    // Caller lifetime is independent of a sent operation's lifetime.
-                    pending.callerTimedOut = true;
-                    const queued = channel.queue.indexOf(pending);
-                    if (queued >= 0) channel.queue.splice(queued, 1);
-                    pending.fields = null;
-                    reject(
-                        failure(
-                            pending,
-                            pending.phase === "sent"
-                                ? "Native messaging request timed out"
-                                : "Native request expired before it was sent"
-                        )
-                    );
-                    if (queued >= 0) release(channel, pending);
-                    if (channel.active === pending && pending.phase !== "sent") {
-                        release(channel, pending);
-                        pump(channel);
-                    } else if (channel.active === pending && !channel.recoveryTimer) {
-                        // Bound a silent live port without assuming its mutation failed.
-                        channel.recoveryTimer = setTimeout(
-                            () => close(channel, "Native connection recovery deadline elapsed"),
-                            recoveryGraceMs
-                        );
-                    }
-                }, policy.timeoutMs);
-                channel.queue.push(pending);
-                pump(channel);
-            });
-        }
-        function request(action, fields = {}) {
-            return initialized ? enqueue(action, fields) : ready.then(() => enqueue(action, fields));
-        }
-        async function reconcile(operationId) {
-            const response = await request("operationStatus", { operationId });
-            if (response.success) {
-                if (response.data.operationId !== operationId)
-                    throw new Error("Operation review returned a different identity");
-                if (outcome.settled(response.data.state)) forget(operationId);
-                else if (outcome.awaitsAcknowledgement(response.data.state)) observedUnknown.add(operationId);
-                else observedUnknown.delete(operationId);
-            }
-            return response;
-        }
-        // Pushed status on a port of its own. The host sends a record whenever
-        // status changes and at least every 20 seconds, and exits once this port
-        // closes. onEnd reports why an unrequested end happened and how many
-        // records arrived, so callers can tell an unsupported host from a stop.
-        function subscribeStatus({ onStatus, onEnd }) {
-            const id = nextRequestId++;
-            let port = null;
-            let ended = false;
-            let received = 0;
-            function stop() {
-                ended = true;
-                try {
-                    port?.disconnect();
-                } catch (_) {
-                    /* Already closed. */
-                }
-            }
-            function finish(error) {
                 if (ended) return;
-                stop();
-                onEnd({ error, received });
-            }
-            try {
-                port = chrome.runtime.connectNative(NATIVE_HOST);
-                port.onMessage.addListener(response => {
-                    if (ended) return;
-                    try {
-                        // An older host cannot parse this action and answers with ID 0.
-                        if (response?.id !== id) throw new Error("Native host does not support status events");
-                        protocol.validateResponse(response, contract.protocolVersion);
-                        if (!response.success) throw new Error(response.error);
-                        contract.validateResult("statusEvents", response.data);
-                    } catch (error) {
-                        finish(error.message || "Invalid native host response");
-                        return;
-                    }
-                    received++;
-                    onStatus(response);
-                });
-                port.onDisconnect.addListener(() =>
-                    finish(chrome.runtime.lastError?.message || "Status subscription ended")
-                );
-                port.postMessage({ id, action: "statusEvents" });
-            } catch (error) {
-                // Report asynchronously, like every other end of the stream.
-                setTimeout(() => finish(error.message), 0);
-            }
-            return { close: stop };
+                try {
+                    // A host that cannot parse the request answers with ID 0.
+                    if (response?.id !== id) throw new Error("Native host does not support status events");
+                    protocol.validateResponse(response, contract.protocolVersion);
+                    if (!response.success) throw new Error(response.error);
+                    contract.validateResult("statusEvents", response.data);
+                } catch (error) {
+                    finish(error.message || "Invalid native host response");
+                    return;
+                }
+                received++;
+                onStatus(response);
+            });
+            port.onDisconnect.addListener(() =>
+                finish(chrome.runtime.lastError?.message || "Status subscription ended")
+            );
+            port.postMessage({ id, action: "statusEvents" });
+        } catch (error) {
+            // Report asynchronously, like every other end of the stream.
+            setTimeout(() => finish(error.message), 0);
         }
-        function acknowledgeUnknown(operationId) {
-            if (!unresolved.has(operationId) || !observedUnknown.has(operationId))
-                throw new Error("Only an explicitly reviewed unknown operation can be acknowledged");
-            forget(operationId);
-            return { success: true };
-        }
-        return {
-            request,
-            reconcile,
-            subscribeStatus,
-            acknowledgeUnknown,
-            unresolved: () => [...unresolved.values()],
-            closeIdle: () => {
-                for (const channel of channels.values())
-                    if (!channel.active && !channel.queue.length) close(channel, "Idle native connection closed", true);
-            },
-        };
-    },
+        return { close: stop };
+    }
+    function acknowledgeUnknown(operationId) {
+        if (!unresolved.has(operationId) || !observedUnknown.has(operationId))
+            throw new Error("Only an explicitly reviewed unknown operation can be acknowledged");
+        forget(operationId);
+        return { success: true };
+    }
+    return {
+        request,
+        reconcile,
+        subscribeStatus,
+        acknowledgeUnknown,
+        unresolved: () => [...unresolved.values()],
+        closeIdle: () => {
+            for (const channel of channels.values())
+                if (!channel.active && !channel.queue.length) close(channel, "Idle native connection closed", true);
+        },
+    };
 };
-module.exports = PasswordManagerBackgroundNative;
 
 },
 "operation_outcome.js": (module, exports, require) => {
@@ -1718,787 +1589,876 @@ module.exports = { STATES, settled, committed, needsReview, awaitsAcknowledgemen
 },
 "background_status.js": (module, exports, require) => {
 // Own state per worker instance; browser services are supplied by background.js.
-const PasswordManagerBackgroundStatus = {
-    create({
-        chrome,
-        nativeRequest,
-        // Pushed status while extension views are open; polling is the fallback.
-        subscribeStatus = null,
-        state,
-        version,
-        invalidate,
-        cleanupExpired,
-        setInterval,
-        clearInterval = globalThis.clearInterval,
-        closeIdle = () => {},
-        setTimeout = globalThis.setTimeout,
-        clearTimeout = globalThis.clearTimeout,
-        protocolVersion,
-        // The operations that need review (background_native.js); every status
-        // broadcast carries them so open popups list them without asking.
-        pendingOperations = () => [],
-        now = Date.now,
-    }) {
-        const STATUS_POLL_ALARM = "status-poll";
-        const LIVE_STATUS_POLL_MS = 2000;
-        // A subscription that delivers nothing (an older native host, or the
-        // server's subscriber limit) is retried only this often.
-        const EVENTS_RETRY_MS = 30_000;
-        // After the last view closes, native lanes and the subscription stay open
-        // this long, so reopening the popup or the next picker skips process
-        // start-up and a status round trip. Idle lanes send nothing, so they
-        // never extend the vault's inactivity timeout.
-        const LANE_GRACE_MS = 10_000;
-        // How long a view waits for a new subscription's first record before
-        // asking for status separately.
-        const FIRST_RECORD_MS = 2000;
-        let graceTimer = null;
-        // Resolves with a new subscription's first status, or null if it ended first.
-        let firstRecord = null;
-        let settleFirst = () => {};
-        let cachedStatus = null;
-        let lastStatus = null;
-        let lastStatusAt = -Infinity;
-        let statusRefresh = null;
-        let liveTimer = null;
-        let subscription = null;
-        // A subscription that has delivered a record: lastStatus is current and
-        // follows every change, so nothing needs to ask the service again.
-        let live = false;
-        let retryEventsAt = -Infinity;
-        let pollSawRunning = false;
-        // Counts pushed records, so a poll already in flight cannot replace newer pushed status.
-        let pushes = 0;
-        const views = new Set();
-        chrome.runtime.onConnect?.addListener(port => {
-            if (port.name !== "pm-ui") return;
-            views.add(port);
+const vaultState = require("background_state.js");
+
+// The service's status reply as the fields of a status record.
+function parseServerStatus(value) {
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+        if (
+            typeof value.locked !== "boolean" ||
+            typeof value.version !== "string" ||
+            !value.version ||
+            (value.warning != null && typeof value.warning !== "string")
+        ) {
+            throw new Error("Invalid server status");
+        }
+        return {
+            locked: value.locked,
+            serverVersion: value.version,
+            // The unlocked vault can confirm a passkey request in the desktop
+            // app (master password or passkey PIN). Always false while locked.
+            passkeyVerification: value.passkey_verification === true,
+            ...(value.warning ? { error: value.warning } : {}),
+        };
+    }
+    throw new Error("Invalid server status");
+}
+
+function badge(status) {
+    switch (vaultState.stateOf(status)) {
+        case "missing":
+            return { text: "?", color: "#f59e0b", title: "Password Manager: native messaging host not installed" };
+        case "incompatible":
+            return { text: "!", color: "#f59e0b", title: `Password Manager: ${vaultState.INCOMPATIBLE}` };
+        case "stopped":
+            return { text: "N", color: "#6b7280", title: "Password Manager: server not running" };
+        case "attention":
+            return { text: "!", color: "#f59e0b", title: `Password Manager: ${status.error}` };
+        case "locked":
+            return { text: "L", color: "#ef4444", title: "Password Manager: vault locked" };
+        default:
+            return { text: "U", color: "#22c55e", title: "Password Manager: vault unlocked" };
+    }
+}
+
+function equal(left, right) {
+    return (
+        vaultState.stateOf(left) === vaultState.stateOf(right) &&
+        left?.native === right?.native &&
+        left?.running === right?.running &&
+        left?.locked === right?.locked &&
+        left?.sessionId === right?.sessionId &&
+        left?.error === right?.error &&
+        left?.passkeyVerification === right?.passkeyVerification &&
+        left?.extensionVersion === right?.extensionVersion &&
+        left?.nativeVersion === right?.nativeVersion &&
+        left?.protocolVersion === right?.protocolVersion &&
+        left?.serverVersion === right?.serverVersion
+    );
+}
+
+function create({
+    chrome,
+    nativeRequest,
+    // Pushed status while extension views are open; polling is the fallback.
+    subscribeStatus = null,
+    version,
+    invalidate,
+    cleanupExpired,
+    setInterval,
+    clearInterval = globalThis.clearInterval,
+    closeIdle = () => {},
+    setTimeout = globalThis.setTimeout,
+    clearTimeout = globalThis.clearTimeout,
+    protocolVersion,
+    // The operations that need review (background_native.js); every status
+    // broadcast carries them so open popups list them without asking.
+    pendingOperations = () => [],
+    now = Date.now,
+}) {
+    const STATUS_POLL_ALARM = "status-poll";
+    const LIVE_STATUS_POLL_MS = 2000;
+    // A subscription that delivers nothing (the server's subscriber limit)
+    // is retried only this often.
+    const EVENTS_RETRY_MS = 30_000;
+    // After the last view closes, native lanes and the subscription stay open
+    // this long, so reopening the popup or the next picker skips process
+    // start-up and a status round trip. Idle lanes send nothing, so they
+    // never extend the vault's inactivity timeout.
+    const LANE_GRACE_MS = 10_000;
+    // How long a view waits for a new subscription's first record before
+    // asking for status separately.
+    const FIRST_RECORD_MS = 2000;
+    let graceTimer = null;
+    // Resolves with a new subscription's first status, or null if it ended first.
+    let firstRecord = null;
+    let settleFirst = () => {};
+    let cachedStatus = null;
+    let lastStatus = null;
+    let lastStatusAt = -Infinity;
+    let statusRefresh = null;
+    let liveTimer = null;
+    let subscription = null;
+    // A subscription that has delivered a record: lastStatus is current and
+    // follows every change, so nothing needs to ask the service again.
+    let live = false;
+    let retryEventsAt = -Infinity;
+    let pollSawRunning = false;
+    // Counts pushed records, so a poll already in flight cannot replace newer pushed status.
+    let pushes = 0;
+    const views = new Set();
+    chrome.runtime.onConnect?.addListener(port => {
+        if (port.name !== "pm-ui") return;
+        views.add(port);
+        clearTimeout(graceTimer);
+        graceTimer = null;
+        startLive();
+        // A live subscription is current; a new one's first record is the status.
+        if (!subscription) refreshStatus();
+        port.onDisconnect.addListener(() => {
+            views.delete(port);
+            if (views.size) return;
+            stopPolling();
             clearTimeout(graceTimer);
-            graceTimer = null;
-            startLive();
-            // A live subscription is current; a new one's first record is the status.
-            if (!subscription) refreshStatus();
-            port.onDisconnect.addListener(() => {
-                views.delete(port);
+            graceTimer = setTimeout(() => {
+                graceTimer = null;
                 if (views.size) return;
-                stopPolling();
-                clearTimeout(graceTimer);
-                graceTimer = setTimeout(() => {
-                    graceTimer = null;
-                    if (views.size) return;
-                    subscription?.close();
-                    subscription = null;
+                subscription?.close();
+                subscription = null;
+                live = false;
+                settleFirst(null);
+                closeIdle();
+            }, LANE_GRACE_MS);
+        });
+    });
+
+    function startPolling() {
+        if (liveTimer === null) liveTimer = setInterval(poll, LIVE_STATUS_POLL_MS);
+    }
+
+    function stopPolling() {
+        clearInterval(liveTimer);
+        liveTimer = null;
+    }
+
+    // Open views follow pushed status; each change arrives as it happens
+    // instead of within the next poll, and an idle vault costs no requests.
+    function startLive() {
+        if (!views.size || subscription) return;
+        if (!subscribeStatus || now() < retryEventsAt) {
+            startPolling();
+            return;
+        }
+        stopPolling();
+        firstRecord = new Promise(resolve => {
+            settleFirst = status => {
+                firstRecord = null;
+                settleFirst = () => {};
+                resolve(status);
+            };
+        });
+        subscription = subscribeStatus({
+            onStatus: response => {
+                pushes++;
+                try {
+                    publishStatus(statusFrom(response));
+                    live = true;
+                    settleFirst(lastStatus);
+                } catch (_) {
                     live = false;
                     settleFirst(null);
-                    closeIdle();
-                }, LANE_GRACE_MS);
-            });
-        });
-
-        function startPolling() {
-            if (liveTimer === null) liveTimer = setInterval(poll, LIVE_STATUS_POLL_MS);
-        }
-
-        function stopPolling() {
-            clearInterval(liveTimer);
-            liveTimer = null;
-        }
-
-        // Open views follow pushed status; each change arrives as it happens
-        // instead of within the next poll, and an idle vault costs no requests.
-        function startLive() {
-            if (!views.size || subscription) return;
-            if (!subscribeStatus || now() < retryEventsAt) {
+                    refreshStatus();
+                }
+            },
+            onEnd: ({ received }) => {
+                subscription = null;
+                live = false;
+                settleFirst(null);
+                if (!received) retryEventsAt = now() + EVENTS_RETRY_MS;
+                if (!views.size) return;
+                // The server may have stopped: show that now, then poll until it returns.
+                // Only a later not-running to running change resets the retry delay.
+                pollSawRunning = vaultState.serving(lastStatus);
+                refreshStatus();
                 startPolling();
+            },
+        });
+    }
+
+    function poll() {
+        refreshStatus().then(status => {
+            if (!vaultState.serving(status)) {
+                pollSawRunning = false;
                 return;
             }
-            stopPolling();
-            firstRecord = new Promise(resolve => {
-                settleFirst = status => {
-                    firstRecord = null;
-                    settleFirst = () => {};
-                    resolve(status);
-                };
-            });
-            subscription = subscribeStatus({
-                onStatus: response => {
-                    pushes++;
-                    try {
-                        publishStatus(statusFrom(response));
-                        live = true;
-                        settleFirst(lastStatus);
-                    } catch (_) {
-                        live = false;
-                        settleFirst(null);
-                        refreshStatus();
-                    }
-                },
-                onEnd: ({ received }) => {
-                    subscription = null;
-                    live = false;
-                    settleFirst(null);
-                    if (!received) retryEventsAt = now() + EVENTS_RETRY_MS;
-                    if (!views.size) return;
-                    // The server may have stopped: show that now, then poll until it returns.
-                    // Only a later not-running to running change resets the retry delay.
-                    pollSawRunning = state.serving(lastStatus);
-                    refreshStatus();
-                    startPolling();
-                },
-            });
-        }
-
-        function poll() {
-            refreshStatus().then(status => {
-                if (!state.serving(status)) {
-                    pollSawRunning = false;
-                    return;
-                }
-                // A server that just started gets a fresh subscription attempt.
-                if (!pollSawRunning) retryEventsAt = -Infinity;
-                pollSawRunning = true;
-                if (subscribeStatus && now() >= retryEventsAt) startLive();
-            });
-        }
-        chrome.runtime.onInstalled.addListener(() => {
-            startStatusMonitoring();
+            // A server that just started gets a fresh subscription attempt.
+            if (!pollSawRunning) retryEventsAt = -Infinity;
+            pollSawRunning = true;
+            if (subscribeStatus && now() >= retryEventsAt) startLive();
         });
+    }
+    chrome.runtime.onInstalled.addListener(() => {
+        startStatusMonitoring();
+    });
 
-        chrome.runtime.onStartup.addListener(() => {
-            startStatusMonitoring();
+    chrome.runtime.onStartup.addListener(() => {
+        startStatusMonitoring();
+    });
+
+    function startStatusMonitoring() {
+        // Re-creating an existing alarm restarts its period, so a worker that
+        // restarts more often than once a minute would never reach the alarm.
+        const create = () => chrome.alarms.create(STATUS_POLL_ALARM, { periodInMinutes: 1 });
+        if (typeof chrome.alarms.get !== "function") create();
+        else
+            chrome.alarms.get(STATUS_POLL_ALARM, alarm => {
+                void chrome.runtime.lastError;
+                if (alarm?.periodInMinutes !== 1) create();
+            });
+        refreshStatus();
+    }
+
+    chrome.alarms.onAlarm.addListener(alarm => {
+        if (alarm.name === STATUS_POLL_ALARM) {
+            cleanupExpired();
+            // A live subscription already reports every change.
+            if (!live) refreshStatus();
+        }
+    });
+
+    function setBadge(status) {
+        const { text, color, title } = badge(status);
+        chrome.action.setBadgeText({ text });
+        chrome.action.setBadgeBackgroundColor({ color });
+        chrome.action.setTitle({ title });
+    }
+
+    const available = status => vaultState.unlocked(status);
+
+    function broadcast(status) {
+        chrome.runtime.sendMessage(
+            { action: "statusChanged", status: { ...status, pendingOperations: pendingOperations() } },
+            () => void chrome.runtime.lastError
+        );
+    }
+
+    function publishStatus(status) {
+        lastStatus = status;
+        lastStatusAt = now();
+        const previous = cachedStatus;
+        // Invalidate only when the vault becomes unavailable or the unlock session
+        // changes. A picker opened while already locked stays open with its
+        // unlock guidance instead of being closed by every later refresh.
+        if (
+            (!available(status) && (previous === null || available(previous))) ||
+            (previous?.sessionId && previous.sessionId !== status.sessionId)
+        ) {
+            invalidate();
+        }
+        if (equal(previous, status)) return;
+
+        cachedStatus = status;
+        setBadge(status);
+        chrome.storage.local.set({ pmStatus: status });
+        broadcast(status);
+    }
+
+    // The list of operations to review changed: open views hear it with the
+    // current status, as they hear a status change.
+    function operationsChanged() {
+        if (cachedStatus) broadcast(cachedStatus);
+    }
+
+    // The versions a status record reports, from a response or protocol error.
+    const versions = source => ({
+        extensionVersion: version,
+        nativeVersion: source.nativeVersion,
+        protocolVersion: source.protocolVersion,
+        extensionProtocolVersion: protocolVersion,
+    });
+
+    // A successful status response, polled or pushed.
+    function statusFrom(response) {
+        return vaultState.withState({
+            native: true,
+            running: true,
+            sessionId: response.sessionId || null,
+            ...versions(response),
+            ...parseServerStatus(response.data),
         });
+    }
 
-        function startStatusMonitoring() {
-            // Re-creating an existing alarm restarts its period, so a worker that
-            // restarts more often than once a minute would never reach the alarm.
-            const create = () => chrome.alarms.create(STATUS_POLL_ALARM, { periodInMinutes: 1 });
-            if (typeof chrome.alarms.get !== "function") create();
-            else
-                chrome.alarms.get(STATUS_POLL_ALARM, alarm => {
-                    void chrome.runtime.lastError;
-                    if (alarm?.periodInMinutes !== 1) create();
-                });
-            refreshStatus();
-        }
-
-        chrome.alarms.onAlarm.addListener(alarm => {
-            if (alarm.name === STATUS_POLL_ALARM) {
-                cleanupExpired();
-                // A live subscription already reports every change.
-                if (!live) refreshStatus();
-            }
-        });
-
-        function setBadge(status) {
-            const { text, color, title } = state.badge(status);
-            chrome.action.setBadgeText({ text });
-            chrome.action.setBadgeBackgroundColor({ color });
-            chrome.action.setTitle({ title });
-        }
-
-        function sameStatus(left, right) {
-            return state.equal(left, right);
-        }
-
-        const available = status => state.unlocked(status);
-
-        function broadcast(status) {
-            chrome.runtime.sendMessage(
-                { action: "statusChanged", status: { ...status, pendingOperations: pendingOperations() } },
-                () => void chrome.runtime.lastError
-            );
-        }
-
-        function publishStatus(status) {
-            lastStatus = status;
-            lastStatusAt = now();
-            const previous = cachedStatus;
-            // Invalidate only when the vault becomes unavailable or the unlock session
-            // changes. A picker opened while already locked stays open with its
-            // unlock guidance instead of being closed by every later refresh.
-            if (
-                (!available(status) && (previous === null || available(previous))) ||
-                (previous?.sessionId && previous.sessionId !== status.sessionId)
-            ) {
-                invalidate();
-            }
-            if (sameStatus(previous, status)) return;
-
-            cachedStatus = status;
-            setBadge(status);
-            chrome.storage.local.set({ pmStatus: status });
-            broadcast(status);
-        }
-
-        // The list of operations to review changed: open views hear it with the
-        // current status, as they hear a status change.
-        function operationsChanged() {
-            if (cachedStatus) broadcast(cachedStatus);
-        }
-
-        // A successful status response, polled or pushed.
-        function statusFrom(response) {
-            const status = {
-                native: true,
-                running: true,
-                sessionId: response.sessionId || null,
-                extensionVersion: version,
-                nativeVersion: response.nativeVersion,
-                protocolVersion: response.protocolVersion,
-                extensionProtocolVersion: protocolVersion,
-                ...state.parseServerStatus(response.data),
-            };
-            return state.withState(status);
-        }
-
-        async function serverStatus() {
-            try {
-                const response = await nativeRequest("status");
-                if (!response.success) {
-                    const status = {
-                        native: true,
-                        running: false,
-                        locked: false,
-                        error: response.error,
-                        extensionVersion: version,
-                        nativeVersion: response.nativeVersion,
-                        protocolVersion: response.protocolVersion,
-                        extensionProtocolVersion: protocolVersion,
-                    };
-                    return state.withState(status);
-                }
-                return statusFrom(response);
-            } catch (error) {
-                // The host answered with another protocol version: it is installed
-                // and reachable but unusable until both sides are updated.
-                if (error.code === "protocol_mismatch") {
-                    return {
-                        native: true,
-                        running: false,
-                        locked: false,
-                        state: "incompatible",
-                        extensionVersion: version,
-                        nativeVersion: error.nativeVersion,
-                        protocolVersion: error.protocolVersion,
-                        extensionProtocolVersion: protocolVersion,
-                    };
-                }
-                return state.withState({
-                    native: false,
+    async function serverStatus() {
+        try {
+            const response = await nativeRequest("status");
+            if (!response.success) {
+                return vaultState.withState({
+                    native: true,
                     running: false,
                     locked: false,
-                    error: error.message,
-                    extensionVersion: version,
+                    error: response.error,
+                    ...versions(response),
                 });
             }
-        }
-
-        function refreshStatus() {
-            if (statusRefresh) return statusRefresh;
-            const pushesBefore = pushes;
-            statusRefresh = serverStatus()
-                .then(status => {
-                    if (pushes === pushesBefore) publishStatus(status);
-                    return status;
-                })
-                .finally(() => {
-                    statusRefresh = null;
-                });
-            return statusRefresh;
-        }
-
-        function start() {
-            // Quiet browsers wake only for an alarm; open extension views opt into live updates.
-            startStatusMonitoring();
-        }
-
-        // Reuse a recent result for frequent background checks, such as Duo page polls.
-        function recentStatus(maxAgeMs) {
-            if (lastStatus && (live || now() - lastStatusAt < maxAgeMs)) return Promise.resolve(lastStatus);
-            return refreshStatus();
-        }
-
-        // The current status: the pushed record while a subscription is live,
-        // otherwise a fresh answer from the service.
-        function currentStatus() {
-            if (live && lastStatus) return Promise.resolve(lastStatus);
-            // A subscription is starting: its first record answers, unless it ends
-            // or stays silent, when the service is asked directly.
-            if (firstRecord) {
-                let timer;
-                const deadline = new Promise(resolve => {
-                    timer = setTimeout(() => resolve(null), FIRST_RECORD_MS);
-                });
-                return Promise.race([firstRecord, deadline]).then(status => {
-                    clearTimeout(timer);
-                    return status || refreshStatus();
-                });
+            return statusFrom(response);
+        } catch (error) {
+            // The host answered with another protocol version: it is installed
+            // and reachable but unusable until both sides are updated.
+            if (error.code === "protocol_mismatch") {
+                return { native: true, running: false, locked: false, state: "incompatible", ...versions(error) };
             }
-            return refreshStatus();
+            return vaultState.withState({
+                native: false,
+                running: false,
+                locked: false,
+                error: error.message,
+                extensionVersion: version,
+            });
         }
+    }
 
-        // The last published status, without asking; null before the first.
-        function knownStatus() {
-            return cachedStatus;
+    function refreshStatus() {
+        if (statusRefresh) return statusRefresh;
+        const pushesBefore = pushes;
+        statusRefresh = serverStatus()
+            .then(status => {
+                if (pushes === pushesBefore) publishStatus(status);
+                return status;
+            })
+            .finally(() => {
+                statusRefresh = null;
+            });
+        return statusRefresh;
+    }
+
+    function start() {
+        // Quiet browsers wake only for an alarm; open extension views opt into live updates.
+        startStatusMonitoring();
+    }
+
+    // Reuse a recent result for frequent background checks, such as Duo page polls.
+    function recentStatus(maxAgeMs) {
+        if (lastStatus && (live || now() - lastStatusAt < maxAgeMs)) return Promise.resolve(lastStatus);
+        return refreshStatus();
+    }
+
+    // The current status: the pushed record while a subscription is live,
+    // otherwise a fresh answer from the service.
+    function currentStatus() {
+        if (live && lastStatus) return Promise.resolve(lastStatus);
+        // A subscription is starting: its first record answers, unless it ends
+        // or stays silent, when the service is asked directly.
+        if (firstRecord) {
+            let timer;
+            const deadline = new Promise(resolve => {
+                timer = setTimeout(() => resolve(null), FIRST_RECORD_MS);
+            });
+            return Promise.race([firstRecord, deadline]).then(status => {
+                clearTimeout(timer);
+                return status || refreshStatus();
+            });
         }
+        return refreshStatus();
+    }
 
-        return {
-            refresh: refreshStatus,
-            recent: recentStatus,
-            current: currentStatus,
-            known: knownStatus,
-            operationsChanged,
-            start,
-        };
-    },
+    // The last published status, without asking; null before the first.
+    function knownStatus() {
+        return cachedStatus;
+    }
+
+    return {
+        refresh: refreshStatus,
+        recent: recentStatus,
+        current: currentStatus,
+        known: knownStatus,
+        operationsChanged,
+        start,
+    };
+}
+
+module.exports = { parseServerStatus, badge, equal, create };
+
+},
+"background_state.js": (module, exports, require) => {
+// One classification of the worker's status record, shared by the worker
+// (badge, invalidation, Duo, passkeys) and every extension page (popup,
+// decision windows); parsing, the badge and change detection stay in the
+// worker (background_status.js). The record keeps its version fields and
+// `error` as data; what to show and allow follows `state`:
+//   missing       no native messaging host (not installed or not reachable)
+//   incompatible  a host of another native protocol answered
+//   stopped       the host answered but the desktop service did not
+//   attention     the service runs and reports a warning (`error`); the vault
+//                 may be locked or unlocked (`locked`)
+//   locked        the service runs with the vault locked
+//   unlocked      the service runs with the vault unlocked
+const STATES = Object.freeze(["missing", "incompatible", "stopped", "attention", "locked", "unlocked"]);
+const INCOMPATIBLE = "Incompatible native protocol. Update the native host and extension together.";
+
+// The state of a record without one. A protocol mismatch is only known where
+// it was caught (background_status.js), which sets "incompatible" itself.
+function classify(status = {}) {
+    if (!status?.native) return "missing";
+    if (!status.running) return "stopped";
+    if (status.error) return "attention";
+    return status.locked ? "locked" : "unlocked";
+}
+
+// The record with its state.
+function withState(status) {
+    return { ...status, state: classify(status) };
+}
+
+// The record's state; records without one (as tests build them) are classified.
+function stateOf(status) {
+    return STATES.includes(status?.state) ? status.state : classify(status || {});
+}
+
+// The service answers requests (with or without a warning).
+function serving(status) {
+    return ["attention", "locked", "unlocked"].includes(stateOf(status));
+}
+
+// Vault actions are possible: unlocked, or unlocked with a warning.
+function unlocked(status) {
+    const current = stateOf(status);
+    return current === "unlocked" || (current === "attention" && !status.locked);
+}
+
+// Locked, with or without a warning: unlocking in the desktop app is the next step.
+function locked(status) {
+    return serving(status) && Boolean(status.locked);
+}
+
+module.exports = {
+    STATES,
+    INCOMPATIBLE,
+    classify,
+    withState,
+    stateOf,
+    serving,
+    unlocked,
+    locked,
 };
-
-module.exports = PasswordManagerBackgroundStatus;
 
 },
 "background_pending.js": (module, exports, require) => {
 // Serialize operations per tab so consumption, replacement and expiry cannot race.
-const PasswordManagerBackgroundPending = {
-    create({ chrome, security, records, setTimeout }) {
-        const memory = new Map(),
-            operations = new Map();
-        const prefix = security.PENDING_PREFIX;
-        // This context bridges top-level login steps. An embedded document must
-        // never replace or consume the containing page's username.
-        const keyFor = sender =>
-            sender?.frameId === 0 && security.senderOrigin(sender) ? security.pendingStorageKey(sender) : null;
-        function storage(method, value) {
-            return new Promise((resolve, reject) =>
-                chrome.storage.session[method](value, result => {
-                    const error = chrome.runtime.lastError?.message;
-                    if (error) reject(new Error(error));
-                    else resolve(result);
-                })
-            );
-        }
-        function ordered(key, operation) {
-            const previous = operations.get(key) || Promise.resolve();
-            const next = previous.catch(() => {}).then(operation);
-            operations.set(key, next);
-            next.finally(() => {
-                if (operations.get(key) === next) operations.delete(key);
-            }).catch(() => {});
-            return next;
-        }
-        function respond(operation, sendResponse) {
-            operation.then(sendResponse, error => sendResponse({ success: false, error: error.message }));
-        }
-        function expire(key) {
-            return ordered(key, async () => {
-                const result = await storage("get", key);
-                const record = result?.[key];
-                if (record && !records.usable(record, record.domain)) await storage("remove", key);
-                const remembered = memory.get(key);
-                if (remembered && !records.usable(remembered, remembered.domain)) memory.delete(key);
-            });
-        }
-        function set(request, sender, sendResponse) {
-            const key = keyFor(sender),
-                domain = security.senderOrigin(sender);
-            let record;
-            try {
-                if (!key || !domain) throw new Error("Invalid pending credentials");
-                // pending_credentials.js owns what a valid record is.
-                record = records.create(request?.pending, domain);
-            } catch (error) {
-                sendResponse({ success: false, error: error.message });
-                return;
-            }
-            respond(
-                ordered(key, async () => {
-                    await storage("set", { [key]: record });
-                    memory.set(key, record);
-                    setTimeout(() => {
-                        expire(key).catch(() => {});
-                    }, records.MAX_AGE_MS);
-                    return { success: true };
-                }),
-                sendResponse
-            );
-        }
-        function take(key, domain) {
-            return ordered(key, async () => {
-                const result = await storage("get", key);
-                const pending = memory.get(key) || result?.[key] || null;
-                // Consume once across document and worker lifetimes.
-                await storage("remove", key);
-                memory.delete(key);
-                return records.usable(pending, domain) ? pending : null;
-            });
-        }
-        function consume(sender, sendResponse) {
-            const key = keyFor(sender),
-                domain = security.senderOrigin(sender);
-            if (!key || !domain) {
-                sendResponse({ success: false, error: "Invalid page origin" });
-                return;
-            }
-            respond(
-                take(key, domain).then(pending => ({ success: true, pending })),
-                sendResponse
-            );
-        }
-        function clearKey(key) {
-            return ordered(key, async () => {
-                memory.delete(key);
-                await storage("remove", key);
-                return { success: true };
-            });
-        }
-        function takeRemembered(sender) {
-            const key = keyFor(sender),
-                domain = security.senderOrigin(sender);
-            return key ? take(key, domain) : Promise.resolve(null);
-        }
-        async function cleanup() {
-            const stored = await storage("get", null);
-            await Promise.all(
-                Object.keys(stored || {})
-                    .filter(key => key.startsWith(prefix))
-                    .map(expire)
-            );
-        }
-        chrome.tabs.onRemoved?.addListener(tabId => {
-            clearKey(`${prefix}${tabId}`).catch(() => {});
+module.exports.create = function create({ chrome, security, records, setTimeout }) {
+    const memory = new Map(),
+        operations = new Map();
+    const prefix = security.PENDING_PREFIX;
+    // This context bridges top-level login steps. An embedded document must
+    // never replace or consume the containing page's username.
+    const keyFor = sender =>
+        sender?.frameId === 0 && security.senderOrigin(sender) ? security.pendingStorageKey(sender) : null;
+    function storage(method, value) {
+        return new Promise((resolve, reject) =>
+            chrome.storage.session[method](value, result => {
+                const error = chrome.runtime.lastError?.message;
+                if (error) reject(new Error(error));
+                else resolve(result);
+            })
+        );
+    }
+    function ordered(key, operation) {
+        const previous = operations.get(key) || Promise.resolve();
+        const next = previous.catch(() => {}).then(operation);
+        operations.set(key, next);
+        next.finally(() => {
+            if (operations.get(key) === next) operations.delete(key);
+        }).catch(() => {});
+        return next;
+    }
+    function respond(operation, sendResponse) {
+        operation.then(sendResponse, error => sendResponse({ success: false, error: error.message }));
+    }
+    function expire(key) {
+        return ordered(key, async () => {
+            const result = await storage("get", key);
+            const record = result?.[key];
+            if (record && !records.usable(record, record.domain)) await storage("remove", key);
+            const remembered = memory.get(key);
+            if (remembered && !records.usable(remembered, remembered.domain)) memory.delete(key);
         });
-        return { set, consume, takeRemembered, cleanup };
-    },
+    }
+    function set(request, sender, sendResponse) {
+        const key = keyFor(sender),
+            domain = security.senderOrigin(sender);
+        let record;
+        try {
+            if (!key || !domain) throw new Error("Invalid pending credentials");
+            // pending_credentials.js owns what a valid record is.
+            record = records.create(request?.pending, domain);
+        } catch (error) {
+            sendResponse({ success: false, error: error.message });
+            return;
+        }
+        respond(
+            ordered(key, async () => {
+                await storage("set", { [key]: record });
+                memory.set(key, record);
+                setTimeout(() => {
+                    expire(key).catch(() => {});
+                }, records.MAX_AGE_MS);
+                return { success: true };
+            }),
+            sendResponse
+        );
+    }
+    function take(key, domain) {
+        return ordered(key, async () => {
+            const result = await storage("get", key);
+            const pending = memory.get(key) || result?.[key] || null;
+            // Consume once across document and worker lifetimes.
+            await storage("remove", key);
+            memory.delete(key);
+            return records.usable(pending, domain) ? pending : null;
+        });
+    }
+    function consume(sender, sendResponse) {
+        const key = keyFor(sender),
+            domain = security.senderOrigin(sender);
+        if (!key || !domain) {
+            sendResponse({ success: false, error: "Invalid page origin" });
+            return;
+        }
+        respond(
+            take(key, domain).then(pending => ({ success: true, pending })),
+            sendResponse
+        );
+    }
+    function clearKey(key) {
+        return ordered(key, async () => {
+            memory.delete(key);
+            await storage("remove", key);
+            return { success: true };
+        });
+    }
+    function takeRemembered(sender) {
+        const key = keyFor(sender),
+            domain = security.senderOrigin(sender);
+        return key ? take(key, domain) : Promise.resolve(null);
+    }
+    async function cleanup() {
+        const stored = await storage("get", null);
+        await Promise.all(
+            Object.keys(stored || {})
+                .filter(key => key.startsWith(prefix))
+                .map(expire)
+        );
+    }
+    chrome.tabs.onRemoved?.addListener(tabId => {
+        clearKey(`${prefix}${tabId}`).catch(() => {});
+    });
+    return { set, consume, takeRemembered, cleanup };
 };
-module.exports = PasswordManagerBackgroundPending;
 
 },
 "background_pickers.js": (module, exports, require) => {
 // Own state per worker instance; browser services are supplied by background.js.
 const vaultItems = require("vault_items.js");
-const PasswordManagerBackgroundPickers = {
-    create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, clearTimeout, onLoginSelected }) {
-        // Pending pickers by token; a picker ends by completing (its fill is
-        // delivered), failing to open, or being discarded, which tells the page.
-        const pickers = require("background_windows.js").create({
-            chrome,
-            security,
-            page: "picker.html",
-            setTimeout,
-            clearTimeout,
-            unavailable: "Could not open secure picker",
-            onEnd: (pending, outcome, token) => {
-                if (outcome === "completed" || outcome === "failed") return;
-                chrome.tabs
-                    .sendMessage(
-                        pending.tabId,
-                        { action: "securePickerResult", token, payload: null },
-                        { documentId: pending.documentId }
-                    )
-                    .catch(() => {});
-            },
+module.exports.create = function create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, clearTimeout, onLoginSelected }) {
+    // Pending pickers by token; a picker ends by completing (its fill is
+    // delivered), failing to open, or being discarded, which tells the page.
+    const pickers = require("background_windows.js").create({
+        chrome,
+        security,
+        page: "picker.html",
+        setTimeout,
+        clearTimeout,
+        unavailable: "Could not open secure picker",
+        onEnd: (pending, outcome, token) => {
+            if (outcome === "completed" || outcome === "failed") return;
+            chrome.tabs
+                .sendMessage(
+                    pending.tabId,
+                    { action: "securePickerResult", token, payload: null },
+                    { documentId: pending.documentId }
+                )
+                .catch(() => {});
+        },
+    });
+    const filledLogins = new Map();
+    const filledLoginLifetime = 10 * 60_000;
+    let generation = 0;
+
+    function filledLoginKey({ tabId, frameId, domain }) {
+        return JSON.stringify([tabId, frameId, domain]);
+    }
+
+    async function loginFingerprint(username, password) {
+        const bytes = new TextEncoder().encode(JSON.stringify([username, password]));
+        const digest = await crypto.subtle.digest("SHA-256", bytes);
+        return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+    }
+
+    async function matchesFilledLogin(sender, username, password) {
+        const key = filledLoginKey({
+            tabId: sender?.tab?.id,
+            frameId: sender?.frameId,
+            domain: security.senderOrigin(sender),
         });
-        const filledLogins = new Map();
-        const filledLoginLifetime = 10 * 60_000;
-        let generation = 0;
+        const record = filledLogins.get(key);
+        if (!record || record.expiresAt <= Date.now()) return false;
+        // A password-only step can omit the username selected in the picker.
+        const fingerprint = await loginFingerprint(username || record.username, password);
+        return (
+            filledLogins.get(key) === record && record.expiresAt > Date.now() && record.fingerprint === fingerprint
+        );
+    }
 
-        function filledLoginKey({ tabId, frameId, domain }) {
-            return JSON.stringify([tabId, frameId, domain]);
+    // Remember a fingerprint of a login filled outside the picker (the popup).
+    async function rememberFilled(destination, username, password) {
+        const key = filledLoginKey(destination);
+        const record = {
+            username,
+            fingerprint: await loginFingerprint(username, password),
+            expiresAt: Date.now() + filledLoginLifetime,
+        };
+        filledLogins.set(key, record);
+        setTimeout(() => {
+            if (filledLogins.get(key) === record) filledLogins.delete(key);
+        }, filledLoginLifetime);
+    }
+
+    const pickerSenderAllowed = pickers.owns;
+
+    async function loadSecurePickerItems(kind, domain) {
+        let items, response;
+        if (kind === "login" || kind === "totp") {
+            response = await nativeRequest("getLoginItems", { domain });
+            items = vaultItems.list(response);
+            if (kind === "totp") items = items.filter(item => item.hasTotp);
+        } else {
+            response = await nativeRequest("getAutofillItems");
+            items = vaultItems.list(response).filter(item => item.kind === kind);
         }
+        return { items, sessionId: protocol.sessionId(response) };
+    }
 
-        async function loginFingerprint(username, password) {
-            const bytes = new TextEncoder().encode(JSON.stringify([username, password]));
-            const digest = await crypto.subtle.digest("SHA-256", bytes);
-            return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
-        }
-
-        async function matchesFilledLogin(sender, username, password) {
-            const key = filledLoginKey({
-                tabId: sender?.tab?.id,
-                frameId: sender?.frameId,
-                domain: security.senderOrigin(sender),
-            });
-            const record = filledLogins.get(key);
-            if (!record || record.expiresAt <= Date.now()) return false;
-            // A password-only step can omit the username selected in the picker.
-            const fingerprint = await loginFingerprint(username || record.username, password);
-            return (
-                filledLogins.get(key) === record && record.expiresAt > Date.now() && record.fingerprint === fingerprint
+    // Fetch account metadata into the pending picker. The returned promise
+    // always settles without rejecting, and a result for a picker that was
+    // discarded or replaced in the meantime is ignored.
+    function startLoading(token, pending, before = Promise.resolve()) {
+        Object.assign(pending, { loading: true, error: null, items: [], sessionId: null });
+        const current = () => pickers.current(token) === pending;
+        pending.load = before
+            .then(() => loadSecurePickerItems(pending.kind, pending.domain))
+            .then(
+                result => {
+                    if (current()) Object.assign(pending, result, { loading: false });
+                },
+                error => {
+                    if (pickers.get(token) !== pending) return;
+                    pending.loading = false;
+                    pending.error = error.message || "Vault items unavailable";
+                }
             );
+        return pending.load;
+    }
+
+    function discardPicker(token) {
+        pickers.end(token, "discarded");
+    }
+
+    function invalidateSecurePickers() {
+        generation++;
+        pickers.invalidate();
+        filledLogins.clear();
+    }
+
+    function requirePendingPicker(token, pending) {
+        if (pickers.current(token) !== pending) {
+            discardPicker(token);
+            throw new Error("Secure picker expired");
         }
+    }
 
-        // Remember a fingerprint of a login filled outside the picker (the popup).
-        async function rememberFilled(destination, username, password) {
-            const key = filledLoginKey(destination);
-            const record = {
-                username,
-                fingerprint: await loginFingerprint(username, password),
-                expiresAt: Date.now() + filledLoginLifetime,
-            };
-            filledLogins.set(key, record);
-            setTimeout(() => {
-                if (filledLogins.get(key) === record) filledLogins.delete(key);
-            }, filledLoginLifetime);
+    async function requireCurrentDestination(token, pending) {
+        let tab;
+        try {
+            tab = await chrome.tabs.get(pending.tabId);
+        } catch (_) {
+            discardPicker(token);
+            throw new Error("Secure picker expired; the destination is unavailable");
         }
+        if (pickers.current(token) !== pending || security.urlOrigin(tab.url) !== pending.topOrigin) {
+            discardPicker(token);
+            throw new Error("Secure picker expired; the destination changed");
+        }
+    }
 
-        const pickerSenderAllowed = pickers.owns;
+    async function openSecurePicker(request, sender) {
+        const epoch = generation;
+        const source = security.senderDocument(sender);
+        const kind = request?.kind;
+        if (!source || !["login", "totp", "payment-card", "identity"].includes(kind)) {
+            throw new Error("Invalid secure picker request");
+        }
+        const { origin: domain, tabId, frameId, documentId } = source;
+        const tab = await chrome.tabs.get(tabId);
+        if (epoch !== generation) throw new Error("Secure picker expired");
+        const topOrigin = security.urlOrigin(tab.url);
+        if (!topOrigin) throw new Error("Invalid top-level page origin");
 
-        async function loadSecurePickerItems(kind, domain) {
-            let items, response;
-            if (kind === "login" || kind === "totp") {
-                response = await nativeRequest("getLoginItems", { domain });
-                items = vaultItems.list(response);
-                if (kind === "totp") items = items.filter(item => item.hasTotp);
+        const token = crypto.randomUUID();
+        const pending = {
+            tabId,
+            frameId,
+            documentId,
+            kind,
+            domain,
+            topOrigin,
+            crossOrigin: domain !== topOrigin,
+            expiresAt: Date.now() + 60_000,
+        };
+        pickers.add(token, pending, { expiresAt: pending.expiresAt });
+        // Load accounts while the browser opens the window rather than after.
+        startLoading(token, pending);
+
+        let windowId;
+        try {
+            windowId = await pickers.show(token);
+        } catch (error) {
+            pickers.end(token, "failed");
+            throw error;
+        }
+        if (windowId === null) {
+            discardPicker(token);
+            throw new Error("Secure picker expired");
+        }
+        return { success: true, token };
+    }
+
+    async function completeSecurePicker(request, sender) {
+        if (!pickerSenderAllowed(sender)) throw new Error("Invalid picker sender");
+        const pending = pickers.current(request?.token);
+        if (!pending) {
+            discardPicker(request?.token);
+            throw new Error("Secure picker expired");
+        }
+        if (request.cancel === true) {
+            discardPicker(request.token);
+            return { success: true };
+        }
+        if (pending.loading) throw new Error("Secure picker is still loading");
+        if (pending.error) throw new Error(pending.error);
+        if (pending.completing) throw new Error("Selection is already in progress");
+        if (pending.crossOrigin && request.confirmCrossOrigin !== true) {
+            throw new Error("Confirm filling the embedded site's origin");
+        }
+        if (!Number.isSafeInteger(request.id) || request.id <= 0) {
+            throw new Error("Invalid picker selection");
+        }
+        const selected = pending.items.find(item => item?.id === request.id);
+        if (!selected) throw new Error("Picker selection is unavailable");
+
+        pending.completing = true;
+        const epoch = generation;
+        // Lock/disconnect invalidation also cancels selections awaiting native I/O.
+        let payload;
+        let filledLogin;
+        const binding = { expectedSession: pending.sessionId, expectedRevision: selected.revision };
+        try {
+            await requireCurrentDestination(request.token, pending);
+            requirePendingPicker(request.token, pending);
+            if (pending.kind === "login") {
+                const response = await nativeRequest("getLoginItem", {
+                    domain: pending.domain,
+                    entryId: selected.id,
+                    ...binding,
+                });
+                if (!response.success) throw new Error(response.error || "Login unavailable");
+                payload = response.data;
+                const username = payload.username ? String(payload.username).trim() : "";
+                filledLogin = {
+                    username,
+                    fingerprint: await loginFingerprint(username, payload.password),
+                    expiresAt: Date.now() + filledLoginLifetime,
+                };
+            } else if (pending.kind === "totp") {
+                const response = await nativeRequest("getTotp", {
+                    domain: pending.domain,
+                    entryId: selected.id,
+                    ...binding,
+                });
+                if (!response.success) throw new Error(response.error || "TOTP unavailable");
+                payload = response.data;
             } else {
-                response = await nativeRequest("getAutofillItems");
-                items = vaultItems.list(response).filter(item => item.kind === kind);
+                const response = await nativeRequest("getAutofillItem", { entryId: selected.id, ...binding });
+                if (!response.success) throw new Error(response.error || "Autofill item unavailable");
+                payload = response.data;
             }
-            return { items, sessionId: protocol.sessionId(response) };
-        }
-
-        // Fetch account metadata into the pending picker. The returned promise
-        // always settles without rejecting, and a result for a picker that was
-        // discarded or replaced in the meantime is ignored.
-        function startLoading(token, pending, before = Promise.resolve()) {
-            Object.assign(pending, { loading: true, error: null, items: [], sessionId: null });
-            const current = () => pickers.current(token) === pending;
-            pending.load = before
-                .then(() => loadSecurePickerItems(pending.kind, pending.domain))
-                .then(
-                    result => {
-                        if (current()) Object.assign(pending, result, { loading: false });
-                    },
-                    error => {
-                        if (pickers.get(token) !== pending) return;
-                        pending.loading = false;
-                        pending.error = error.message || "Vault items unavailable";
-                    }
+            // Recheck after native I/O as well: confirmation belongs to the
+            // top-level origin shown in the picker, even for an embedded frame.
+            await requireCurrentDestination(request.token, pending);
+            // Keep this guard in the continuation that releases the secret;
+            // cancellation can run between an async check and its caller.
+            requirePendingPicker(request.token, pending);
+            // The picker page closes its own window once the fill is delivered.
+            pickers.end(request.token, "completed", { closeWindow: false });
+            const key = filledLoginKey(pending);
+            if (filledLogin) {
+                // Remember only a fingerprint of the explicitly selected secret,
+                // before delivery so an immediate submit can recognize it.
+                filledLogins.set(key, filledLogin);
+                setTimeout(() => {
+                    if (filledLogins.get(key) === filledLogin) filledLogins.delete(key);
+                }, filledLoginLifetime);
+            }
+            try {
+                await chrome.tabs.sendMessage(
+                    pending.tabId,
+                    { action: "securePickerResult", token: request.token, payload },
+                    { documentId: pending.documentId }
                 );
-            return pending.load;
-        }
-
-        function discardPicker(token) {
-            pickers.end(token, "discarded");
-        }
-
-        function invalidateSecurePickers() {
-            generation++;
-            pickers.invalidate();
-            filledLogins.clear();
-        }
-
-        function requirePendingPicker(token, pending) {
-            if (pickers.current(token) !== pending) {
-                discardPicker(token);
-                throw new Error("Secure picker expired");
-            }
-        }
-
-        async function requireCurrentDestination(token, pending) {
-            let tab;
-            try {
-                tab = await chrome.tabs.get(pending.tabId);
-            } catch (_) {
-                discardPicker(token);
-                throw new Error("Secure picker expired; the destination is unavailable");
-            }
-            if (pickers.current(token) !== pending || security.urlOrigin(tab.url) !== pending.topOrigin) {
-                discardPicker(token);
-                throw new Error("Secure picker expired; the destination changed");
-            }
-        }
-
-        async function openSecurePicker(request, sender) {
-            const epoch = generation;
-            const domain = security.senderOrigin(sender);
-            const tabId = sender?.tab?.id;
-            const frameId = sender?.frameId;
-            const kind = request?.kind;
-            const documentId = sender?.documentId;
-            if (
-                !domain ||
-                !Number.isInteger(tabId) ||
-                !Number.isInteger(frameId) ||
-                typeof documentId !== "string" ||
-                !documentId ||
-                !["login", "totp", "payment-card", "identity"].includes(kind)
-            ) {
-                throw new Error("Invalid secure picker request");
-            }
-            const tab = await chrome.tabs.get(tabId);
-            if (epoch !== generation) throw new Error("Secure picker expired");
-            const topOrigin = security.urlOrigin(tab.url);
-            if (!topOrigin) throw new Error("Invalid top-level page origin");
-
-            const token = crypto.randomUUID();
-            const pending = {
-                tabId,
-                frameId,
-                documentId,
-                kind,
-                domain,
-                topOrigin,
-                crossOrigin: domain !== topOrigin,
-                expiresAt: Date.now() + 60_000,
-            };
-            pickers.add(token, pending, { expiresAt: pending.expiresAt });
-            // Load accounts while the browser opens the window rather than after.
-            startLoading(token, pending);
-
-            let windowId;
-            try {
-                windowId = await pickers.show(token);
+                if (filledLogin && epoch === generation)
+                    onLoginSelected?.({
+                        sender: { tab: { id: pending.tabId }, origin: pending.domain },
+                        accounts: [{ ...selected, sessionId: pending.sessionId }],
+                    });
             } catch (error) {
-                pickers.end(token, "failed");
+                if (filledLogin && filledLogins.get(key) === filledLogin) filledLogins.delete(key);
                 throw error;
             }
-            if (windowId === null) {
-                discardPicker(token);
-                throw new Error("Secure picker expired");
-            }
-            return { success: true, token };
+            return { success: true };
+        } finally {
+            pending.completing = false;
         }
+    }
 
-        async function completeSecurePicker(request, sender) {
-            if (!pickerSenderAllowed(sender)) throw new Error("Invalid picker sender");
-            const pending = pickers.current(request?.token);
-            if (!pending) {
-                discardPicker(request?.token);
-                throw new Error("Secure picker expired");
-            }
-            if (request.cancel === true) {
-                discardPicker(request.token);
-                return { success: true };
-            }
-            if (pending.loading) throw new Error("Secure picker is still loading");
-            if (pending.error) throw new Error(pending.error);
-            if (pending.completing) throw new Error("Selection is already in progress");
-            if (pending.crossOrigin && request.confirmCrossOrigin !== true) {
-                throw new Error("Confirm filling the embedded site's origin");
-            }
-            if (!Number.isSafeInteger(request.id) || request.id <= 0) {
-                throw new Error("Invalid picker selection");
-            }
-            const selected = pending.items.find(item => item?.id === request.id);
-            if (!selected) throw new Error("Picker selection is unavailable");
-
-            pending.completing = true;
-            const epoch = generation;
-            // Lock/disconnect invalidation also cancels selections awaiting native I/O.
-            let payload;
-            let filledLogin;
-            const binding = { expectedSession: pending.sessionId, expectedRevision: selected.revision };
-            try {
-                await requireCurrentDestination(request.token, pending);
-                requirePendingPicker(request.token, pending);
-                if (pending.kind === "login") {
-                    const response = await nativeRequest("getLoginItem", {
-                        domain: pending.domain,
-                        entryId: selected.id,
-                        ...binding,
-                    });
-                    if (!response.success) throw new Error(response.error || "Login unavailable");
-                    payload = response.data;
-                    const username = payload.username ? String(payload.username).trim() : "";
-                    filledLogin = {
-                        username,
-                        fingerprint: await loginFingerprint(username, payload.password),
-                        expiresAt: Date.now() + filledLoginLifetime,
-                    };
-                } else if (pending.kind === "totp") {
-                    const response = await nativeRequest("getTotp", {
-                        domain: pending.domain,
-                        entryId: selected.id,
-                        ...binding,
-                    });
-                    if (!response.success) throw new Error(response.error || "TOTP unavailable");
-                    payload = response.data;
-                } else {
-                    const response = await nativeRequest("getAutofillItem", { entryId: selected.id, ...binding });
-                    if (!response.success) throw new Error(response.error || "Autofill item unavailable");
-                    payload = response.data;
-                }
-                // Recheck after native I/O as well: confirmation belongs to the
-                // top-level origin shown in the picker, even for an embedded frame.
-                await requireCurrentDestination(request.token, pending);
-                // Keep this guard in the continuation that releases the secret;
-                // cancellation can run between an async check and its caller.
-                requirePendingPicker(request.token, pending);
-                // The picker page closes its own window once the fill is delivered.
-                pickers.end(request.token, "completed", { closeWindow: false });
-                const key = filledLoginKey(pending);
-                if (filledLogin) {
-                    // Remember only a fingerprint of the explicitly selected secret,
-                    // before delivery so an immediate submit can recognize it.
-                    filledLogins.set(key, filledLogin);
-                    setTimeout(() => {
-                        if (filledLogins.get(key) === filledLogin) filledLogins.delete(key);
-                    }, filledLoginLifetime);
-                }
-                try {
-                    await chrome.tabs.sendMessage(
-                        pending.tabId,
-                        { action: "securePickerResult", token: request.token, payload },
-                        { documentId: pending.documentId }
-                    );
-                    if (filledLogin && epoch === generation)
-                        onLoginSelected?.({
-                            sender: { tab: { id: pending.tabId }, origin: pending.domain },
-                            accounts: [{ ...selected, sessionId: pending.sessionId }],
-                        });
-                } catch (error) {
-                    if (filledLogin && filledLogins.get(key) === filledLogin) filledLogins.delete(key);
-                    throw error;
-                }
-                return { success: true };
-            } finally {
-                pending.completing = false;
-            }
+    function data(request, sender) {
+        if (!pickerSenderAllowed(sender)) return { success: false, error: "Invalid picker sender" };
+        const pending = pickers.current(request.token);
+        if (request.retry === true && pending && !pending.loading && !pending.completing) {
+            startLoading(request.token, pending, requireCurrentDestination(request.token, pending));
         }
+        return pending
+            ? {
+                  success: true,
+                  kind: pending.kind,
+                  origin: pending.domain,
+                  topOrigin: pending.topOrigin,
+                  crossOrigin: pending.crossOrigin,
+                  items: pending.items.map(vaultItems.forPage),
+                  loading: pending.loading,
+                  error: pending.error,
+              }
+            : { success: false, error: "Secure picker expired" };
+    }
+    // Answer once the accounts are available instead of making the picker poll.
+    async function dataWhenLoaded(request, sender) {
+        const response = data(request, sender);
+        const pending = pickers.get(request?.token);
+        if (!response.loading || !pending?.load) return response;
+        await pending.load;
+        return data({ token: request.token }, sender);
+    }
+    // A closed picker window discards its picker (default registry behaviour).
+    const windowRemoved = pickers.windowRemoved;
 
-        function data(request, sender) {
-            if (!pickerSenderAllowed(sender)) return { success: false, error: "Invalid picker sender" };
-            const pending = pickers.current(request.token);
-            if (request.retry === true && pending && !pending.loading && !pending.completing) {
-                startLoading(request.token, pending, requireCurrentDestination(request.token, pending));
-            }
-            return pending
-                ? {
-                      success: true,
-                      kind: pending.kind,
-                      origin: pending.domain,
-                      topOrigin: pending.topOrigin,
-                      crossOrigin: pending.crossOrigin,
-                      items: pending.items.map(vaultItems.forPage),
-                      loading: pending.loading,
-                      error: pending.error,
-                  }
-                : { success: false, error: "Secure picker expired" };
-        }
-        // Answer once the accounts are available instead of making the picker poll.
-        async function dataWhenLoaded(request, sender) {
-            const response = data(request, sender);
-            const pending = pickers.get(request?.token);
-            if (!response.loading || !pending?.load) return response;
-            await pending.load;
-            return data({ token: request.token }, sender);
-        }
-        // A closed picker window discards its picker (default registry behaviour).
-        const windowRemoved = pickers.windowRemoved;
-
-        return {
-            open: openSecurePicker,
-            complete: completeSecurePicker,
-            invalidate: invalidateSecurePickers,
-            data,
-            dataWhenLoaded,
-            windowRemoved,
-            matchesFilledLogin,
-            rememberFilled,
-        };
-    },
+    return {
+        open: openSecurePicker,
+        complete: completeSecurePicker,
+        invalidate: invalidateSecurePickers,
+        data,
+        dataWhenLoaded,
+        windowRemoved,
+        matchesFilledLogin,
+        rememberFilled,
+    };
 };
-
-module.exports = PasswordManagerBackgroundPickers;
 
 },
 "background_windows.js": (module, exports, require) => {
@@ -2699,318 +2659,308 @@ const vaultItems = require("vault_items.js");
 const credentialFields = require("credential_fields.js");
 const outcome = require("operation_outcome.js");
 const siteNames = require("site_names.js");
-const PasswordManagerBackgroundPrompts = {
-    create({
+module.exports.create = function create({
+    chrome,
+    security,
+    promptState,
+    pendingCredentials,
+    matchesFilledLogin,
+    nativeRequest,
+    reconcile,
+    refreshStatus,
+    crypto,
+    setTimeout,
+    clearTimeout,
+    onLoginContext,
+}) {
+    // Pending save prompts by token. A prompt ends with the action the page
+    // hears ("save", "update", "cancel", "skipped"), or "failed" when its
+    // window never opened (the page hears the error instead).
+    const prompts = require("background_windows.js").create({
         chrome,
         security,
-        promptState,
-        pendingCredentials,
-        matchesFilledLogin,
-        nativeRequest,
-        reconcile,
-        refreshStatus,
-        crypto,
+        page: "credential_prompt.html",
         setTimeout,
         clearTimeout,
-        onLoginContext,
-    }) {
-        // Pending save prompts by token. A prompt ends with the action the page
-        // hears ("save", "update", "cancel", "skipped"), or "failed" when its
-        // window never opened (the page hears the error instead).
-        const prompts = require("background_windows.js").create({
-            chrome,
-            security,
-            page: "credential_prompt.html",
-            setTimeout,
-            clearTimeout,
-            unavailable: "Could not open credential prompt",
-            onEnd: (pending, outcome, token) => {
-                pending.state = { phase: "closed" };
-                if (outcome === "failed") return;
-                const dismissed = outcome === "expired" || outcome === "closed";
-                notifyCredentialPrompt(token, pending, dismissed ? "cancel" : outcome);
-            },
-            // A closed window does not end a save in flight: its outcome is still
-            // reconciled and the page still hears it.
-            onWindowRemoved: (pending, token) => {
-                if (!saving(pending)) prompts.end(token, "cancel", { closeWindow: false });
-            },
+        unavailable: "Could not open credential prompt",
+        onEnd: (pending, outcome, token) => {
+            pending.state = { phase: "closed" };
+            if (outcome === "failed") return;
+            const dismissed = outcome === "expired" || outcome === "closed";
+            notifyCredentialPrompt(token, pending, dismissed ? "cancel" : outcome);
+        },
+        // A closed window does not end a save in flight: its outcome is still
+        // reconciled and the page still hears it.
+        onWindowRemoved: (pending, token) => {
+            if (!saving(pending)) prompts.end(token, "cancel", { closeWindow: false });
+        },
+    });
+    let generation = 0;
+    const credentialPromptSenderAllowed = prompts.owns;
+    const saving = pending => ["saving", "invalidatedSaving"].includes(pending.state.phase);
+
+    function notifyCredentialPrompt(token, pending, action) {
+        chrome.tabs.sendMessage(
+            pending.tabId,
+            { action: "credentialPromptResult", token, result: { action } },
+            { documentId: pending.documentId },
+            () => void chrome.runtime.lastError
+        );
+    }
+
+    function discardCredentialPrompt(token, action = "cancel", closeWindow = true) {
+        prompts.end(token, action, { closeWindow });
+    }
+
+    // Origins where the user chose "Never for this site". Missing storage
+    // (tests, restricted contexts) means nothing is excluded.
+    function neverSaveSites() {
+        return new Promise(resolve => {
+            const local = chrome.storage?.local;
+            if (typeof local?.get !== "function") return resolve([]);
+            local.get(siteNames.NEVER_SAVE_KEY, result =>
+                resolve(siteNames.neverSaveSites(result?.[siteNames.NEVER_SAVE_KEY]))
+            );
         });
-        let generation = 0;
-        const credentialPromptSenderAllowed = prompts.owns;
-        const saving = pending => ["saving", "invalidatedSaving"].includes(pending.state.phase);
+    }
 
-        function notifyCredentialPrompt(token, pending, action) {
-            chrome.tabs.sendMessage(
-                pending.tabId,
-                { action: "credentialPromptResult", token, result: { action } },
-                { documentId: pending.documentId },
-                () => void chrome.runtime.lastError
-            );
+    // Saves in flight and outcomes under review survive: their result still
+    // has to reach the person. A save in flight forgets its password.
+    function invalidateCredentialPrompts() {
+        generation++;
+        prompts.invalidate(pending => {
+            if (pending.state.phase === "saving") pending.state = { phase: "invalidatedSaving" };
+            return ["reviewingOutcome", "invalidatedSaving"].includes(pending.state.phase);
+        }, "skipped");
+    }
+
+    async function openCredentialPrompt(request, sender) {
+        const epoch = generation;
+        const source = security.senderDocument(sender);
+        let username = request?.username;
+        const password = request?.password;
+        if (
+            !source ||
+            typeof username !== "string" ||
+            typeof password !== "string" ||
+            !password ||
+            // Limits are the command contract's (credential_fields.js).
+            credentialFields.problem({ username, password })
+        ) {
+            throw new Error("Invalid credential prompt request");
         }
+        const { origin: domain, tabId, frameId, documentId } = source;
+        if ((await neverSaveSites()).includes(domain)) return { success: true, skipped: true };
+        // Only a record for this origin within pending_credentials.js's age
+        // limit is returned.
+        const remembered = await pendingCredentials.takeRemembered(sender);
+        if (epoch !== generation) return { success: true, skipped: true };
+        if (!username && remembered) username = remembered.username;
 
-        function discardCredentialPrompt(token, action = "cancel", closeWindow = true) {
-            prompts.end(token, action, { closeWindow });
-        }
-
-        // Origins where the user chose "Never for this site". Missing storage
-        // (tests, restricted contexts) means nothing is excluded.
-        function neverSaveSites() {
-            return new Promise(resolve => {
-                const local = chrome.storage?.local;
-                if (typeof local?.get !== "function") return resolve([]);
-                local.get(siteNames.NEVER_SAVE_KEY, result =>
-                    resolve(siteNames.neverSaveSites(result?.[siteNames.NEVER_SAVE_KEY]))
-                );
-            });
-        }
-
-        // Saves in flight and outcomes under review survive: their result still
-        // has to reach the person. A save in flight forgets its password.
-        function invalidateCredentialPrompts() {
-            generation++;
-            prompts.invalidate(pending => {
-                if (pending.state.phase === "saving") pending.state = { phase: "invalidatedSaving" };
-                return ["reviewingOutcome", "invalidatedSaving"].includes(pending.state.phase);
-            }, "skipped");
-        }
-
-        async function openCredentialPrompt(request, sender) {
-            const epoch = generation;
-            const domain = security.senderOrigin(sender);
-            const tabId = sender?.tab?.id;
-            const frameId = sender?.frameId;
-            const documentId = sender?.documentId;
-            let username = request?.username;
-            const password = request?.password;
-            if (
-                !domain ||
-                !Number.isInteger(tabId) ||
-                !Number.isInteger(frameId) ||
-                typeof documentId !== "string" ||
-                !documentId ||
-                typeof username !== "string" ||
-                typeof password !== "string" ||
-                !password ||
-                // Limits are the command contract's (credential_fields.js).
-                credentialFields.problem({ username, password })
-            ) {
-                throw new Error("Invalid credential prompt request");
-            }
-            if ((await neverSaveSites()).includes(domain)) return { success: true, skipped: true };
-            // Only a record for this origin within pending_credentials.js's age
-            // limit is returned.
-            const remembered = await pendingCredentials.takeRemembered(sender);
-            if (epoch !== generation) return { success: true, skipped: true };
-            if (!username && remembered) username = remembered.username;
-
-            // The background owns this request across page navigation. Only open an
-            // automatic prompt after an authenticated lookup confirms that the vault
-            // is available; a new site answers with no candidates. The desktop
-            // service compares the captured sign-in with the site's logins and
-            // answers with summaries only, so no saved secret reaches the browser.
-            let review, sessionId;
-            try {
-                const response = await nativeRequest("reviewLoginSave", { domain, username, password });
-                review = promptState.reviewFromLookup(response);
-                sessionId = response.sessionId;
-                if (typeof sessionId !== "string" || !/^[a-fA-F0-9]{64}$/.test(sessionId))
-                    return { success: true, skipped: true };
-            } catch (_) {
+        // The background owns this request across page navigation. Only open an
+        // automatic prompt after an authenticated lookup confirms that the vault
+        // is available; a new site answers with no candidates. The desktop
+        // service compares the captured sign-in with the site's logins and
+        // answers with summaries only, so no saved secret reaches the browser.
+        let review, sessionId;
+        try {
+            const response = await nativeRequest("reviewLoginSave", { domain, username, password });
+            review = promptState.reviewFromLookup(response);
+            sessionId = response.sessionId;
+            if (typeof sessionId !== "string" || !/^[a-fA-F0-9]{64}$/.test(sessionId))
                 return { success: true, skipped: true };
-            }
-            if (epoch !== generation) return { success: true, skipped: true };
-            // Compare only with a login explicitly released to this tab/frame/origin.
-            // Never fetch unselected secrets to test passwords supplied by a page.
-            const matched = await matchesFilledLogin(sender, username, password);
-            if (epoch !== generation) return { success: true, skipped: true };
-            onLoginContext?.({
-                sender,
-                accounts: (username ? review.sameUsername : review.accounts).map(account => ({ ...account, sessionId })),
-            });
-            // Typed, reloaded or filled by the browser: still unchanged if saved.
-            if (matched || review.alreadySaved) return { success: true, skipped: true };
-            const token = crypto.randomUUID();
-            const pending = {
-                tabId,
-                frameId,
-                documentId,
-                sessionId,
-                domain,
-                username,
-                state: { phase: "ready", password },
-                accounts: review.accounts,
-                searchResults: new Map(),
-                data: promptState.describe(review, username, domain),
-                expiresAt: Date.now() + 2 * 60_000,
-            };
-            prompts.add(token, pending, { expiresAt: pending.expiresAt });
-
-            let windowId;
-            try {
-                windowId = await prompts.show(token);
-            } catch (error) {
-                prompts.end(token, "failed");
-                throw error;
-            }
-            if (windowId === null) {
-                discardCredentialPrompt(token, "skipped");
-                return { success: true, skipped: true };
-            }
-            return { success: true, token };
+        } catch (_) {
+            return { success: true, skipped: true };
         }
+        if (epoch !== generation) return { success: true, skipped: true };
+        // Compare only with a login explicitly released to this tab/frame/origin.
+        // Never fetch unselected secrets to test passwords supplied by a page.
+        const matched = await matchesFilledLogin(sender, username, password);
+        if (epoch !== generation) return { success: true, skipped: true };
+        onLoginContext?.({
+            sender,
+            accounts: (username ? review.sameUsername : review.accounts).map(account => ({ ...account, sessionId })),
+        });
+        // Typed, reloaded or filled by the browser: still unchanged if saved.
+        if (matched || review.alreadySaved) return { success: true, skipped: true };
+        const token = crypto.randomUUID();
+        const pending = {
+            tabId,
+            frameId,
+            documentId,
+            sessionId,
+            domain,
+            username,
+            state: { phase: "ready", password },
+            accounts: review.accounts,
+            searchResults: new Map(),
+            data: promptState.describe(review, username, domain),
+            expiresAt: Date.now() + 2 * 60_000,
+        };
+        prompts.add(token, pending, { expiresAt: pending.expiresAt });
 
-        async function completeCredentialPrompt(request, sender) {
-            if (!credentialPromptSenderAllowed(sender)) throw new Error("Invalid credential prompt sender");
-            const pending = prompts.current(request?.token);
-            if (!pending) {
-                discardCredentialPrompt(request?.token);
-                throw new Error("Credential prompt expired");
-            }
-            if (saving(pending)) throw new Error("Credential operation is already in progress");
-            if (request.selection?.action === "cancel") {
-                discardCredentialPrompt(request.token, "cancel", false);
-                return { success: true };
-            }
-            if (request.selection?.action === "never") {
-                const sites = await neverSaveSites();
-                if (!sites.includes(pending.domain) && typeof chrome.storage?.local?.set === "function")
-                    chrome.storage.local.set({ [siteNames.NEVER_SAVE_KEY]: siteNames.withNeverSave(sites, pending.domain) });
-                discardCredentialPrompt(request.token, "cancel", false);
-                return { success: true };
-            }
-            if (pending.state.phase === "reviewingOutcome") throw new Error(pending.state.error);
-            const operation = promptState.operation(
-                { ...pending, password: pending.state.password },
-                request.selection
-            );
+        let windowId;
+        try {
+            windowId = await prompts.show(token);
+        } catch (error) {
+            prompts.end(token, "failed");
+            throw error;
+        }
+        if (windowId === null) {
+            discardCredentialPrompt(token, "skipped");
+            return { success: true, skipped: true };
+        }
+        return { success: true, token };
+    }
 
-            const nativeAction = operation.action === "update" ? "updateCredentials" : "saveCredentials";
-            pending.state = { phase: "saving", password: pending.state.password };
-            let response;
-            try {
-                response = await nativeRequest(nativeAction, operation.fields);
-                if (!response.success) {
-                    const error = new Error(response.error || "Could not save credentials");
-                    error.uncertain = Boolean(response.uncertain);
-                    error.operationId = response.operationId;
-                    throw error;
-                }
-            } catch (error) {
-                const shown = prompts.windowOf(request.token) !== null;
-                if (error.uncertain && shown) {
-                    // An accepted operation is now an outcome review, not a secret
-                    // decision. It can survive transport recovery without its password.
-                    pending.state = {
-                        phase: "reviewingOutcome",
-                        operationId: error.operationId,
-                        operationAction: operation.action,
-                        error: error.message,
-                    };
-                } else if (pending.state.phase !== "saving" || !shown) {
-                    discardCredentialPrompt(request.token, "skipped");
-                } else {
-                    pending.state = { phase: "ready", password: pending.state.password };
-                }
-                throw error;
-            }
-            discardCredentialPrompt(request.token, operation.action, false);
-            refreshStatus();
+    async function completeCredentialPrompt(request, sender) {
+        if (!credentialPromptSenderAllowed(sender)) throw new Error("Invalid credential prompt sender");
+        const pending = prompts.current(request?.token);
+        if (!pending) {
+            discardCredentialPrompt(request?.token);
+            throw new Error("Credential prompt expired");
+        }
+        if (saving(pending)) throw new Error("Credential operation is already in progress");
+        if (request.selection?.action === "cancel") {
+            discardCredentialPrompt(request.token, "cancel", false);
             return { success: true };
         }
+        if (request.selection?.action === "never") {
+            const sites = await neverSaveSites();
+            if (!sites.includes(pending.domain) && typeof chrome.storage?.local?.set === "function")
+                chrome.storage.local.set({ [siteNames.NEVER_SAVE_KEY]: siteNames.withNeverSave(sites, pending.domain) });
+            discardCredentialPrompt(request.token, "cancel", false);
+            return { success: true };
+        }
+        if (pending.state.phase === "reviewingOutcome") throw new Error(pending.state.error);
+        const operation = promptState.operation(
+            { ...pending, password: pending.state.password },
+            request.selection
+        );
 
-        async function review(request, sender) {
-            if (!credentialPromptSenderAllowed(sender)) throw new Error("Invalid credential prompt sender");
-            const pending = prompts.get(request?.token);
-            if (!pending || pending.state.phase !== "reviewingOutcome")
-                throw new Error("Credential operation is unavailable");
-            const response = await reconcile(pending.state.operationId);
-            if (!response.success) return response;
-            const state = response.data.state;
-            if (outcome.settled(state)) {
-                discardCredentialPrompt(
-                    request.token,
-                    outcome.committed(state) ? pending.state.operationAction : "skipped",
-                    false
-                );
-                refreshStatus();
+        const nativeAction = operation.action === "update" ? "updateCredentials" : "saveCredentials";
+        pending.state = { phase: "saving", password: pending.state.password };
+        let response;
+        try {
+            response = await nativeRequest(nativeAction, operation.fields);
+            if (!response.success) {
+                const error = new Error(response.error || "Could not save credentials");
+                error.uncertain = Boolean(response.uncertain);
+                error.operationId = response.operationId;
+                throw error;
             }
-            return response;
+        } catch (error) {
+            const shown = prompts.windowOf(request.token) !== null;
+            if (error.uncertain && shown) {
+                // An accepted operation is now an outcome review, not a secret
+                // decision. It can survive transport recovery without its password.
+                pending.state = {
+                    phase: "reviewingOutcome",
+                    operationId: error.operationId,
+                    operationAction: operation.action,
+                    error: error.message,
+                };
+            } else if (pending.state.phase !== "saving" || !shown) {
+                discardCredentialPrompt(request.token, "skipped");
+            } else {
+                pending.state = { phase: "ready", password: pending.state.password };
+            }
+            throw error;
         }
+        discardCredentialPrompt(request.token, operation.action, false);
+        refreshStatus();
+        return { success: true };
+    }
 
-        function data(request, sender) {
-            if (!credentialPromptSenderAllowed(sender))
-                return { success: false, error: "Invalid credential prompt sender" };
-            const pending = prompts.current(request.token);
-            return pending && !["invalidatedSaving", "closed"].includes(pending.state.phase)
-                ? {
-                      success: true,
-                      data: { ...pending.data, passwordLength: pending.state.password?.length || 0 },
-                      error: pending.state.error || null,
-                  }
-                : { success: false, error: "Credential prompt expired" };
+    async function review(request, sender) {
+        if (!credentialPromptSenderAllowed(sender)) throw new Error("Invalid credential prompt sender");
+        const pending = prompts.get(request?.token);
+        if (!pending || pending.state.phase !== "reviewingOutcome")
+            throw new Error("Credential operation is unavailable");
+        const response = await reconcile(pending.state.operationId);
+        if (!response.success) return response;
+        const state = response.data.state;
+        if (outcome.settled(state)) {
+            discardCredentialPrompt(
+                request.token,
+                outcome.committed(state) ? pending.state.operationAction : "skipped",
+                false
+            );
+            refreshStatus();
         }
-        function readyPrompt(request, sender) {
-            if (!credentialPromptSenderAllowed(sender)) throw new Error("Invalid credential prompt sender");
-            const pending = prompts.current(request?.token);
-            if (!pending || pending.state.phase !== "ready") throw new Error("Credential prompt expired");
-            return pending;
-        }
+        return response;
+    }
 
-        // Search every saved login, not only those for this site, so a new
-        // password can go to the right one when its saved address differs. The
-        // service returns names, usernames and addresses only, never a secret.
-        async function search(request, sender) {
-            const pending = readyPrompt(request, sender);
-            const result = await vaultItems.search(nativeRequest, request.query, { logins: true, limit: 20 });
-            if (!result) return { success: true, items: [] };
-            // IDs and revisions are only meaningful in the session this prompt reviewed.
-            if (result.sessionId !== undefined && result.sessionId !== pending.sessionId)
-                throw new Error("The vault was locked or switched; sign in on the page again to save");
-            pending.searchResults = new Map(result.items.map(item => [item.id, item]));
-            return {
-                success: true,
-                items: result.items.map(({ id, name, username, site }) => ({ id, name, username, site })),
-            };
-        }
+    function data(request, sender) {
+        if (!credentialPromptSenderAllowed(sender))
+            return { success: false, error: "Invalid credential prompt sender" };
+        const pending = prompts.current(request.token);
+        return pending && !["invalidatedSaving", "closed"].includes(pending.state.phase)
+            ? {
+                  success: true,
+                  data: { ...pending.data, passwordLength: pending.state.password?.length || 0 },
+                  error: pending.state.error || null,
+              }
+            : { success: false, error: "Credential prompt expired" };
+    }
+    function readyPrompt(request, sender) {
+        if (!credentialPromptSenderAllowed(sender)) throw new Error("Invalid credential prompt sender");
+        const pending = prompts.current(request?.token);
+        if (!pending || pending.state.phase !== "ready") throw new Error("Credential prompt expired");
+        return pending;
+    }
 
-        // Make a login from the latest search (or saved for this site) the one to update.
-        function choose(request, sender) {
-            const pending = readyPrompt(request, sender);
-            const id = request.entryId;
-            const item =
-                pending.searchResults.get(id) || pending.accounts.find(account => account?.id === id) || null;
-            if (!item) throw new Error("Search for the login again, then choose it");
-            pending.data = promptState.chooseTarget(pending.data, item, pending.accounts, pending.username);
-            return { success: true, data: { ...pending.data, passwordLength: pending.state.password?.length || 0 } };
-        }
-
-        // The captured password, shown only when the person asks to review it.
-        function reveal(request, sender) {
-            if (!credentialPromptSenderAllowed(sender))
-                return { success: false, error: "Invalid credential prompt sender" };
-            const pending = prompts.current(request?.token);
-            if (!pending || pending.state.phase !== "ready")
-                return { success: false, error: "Credential prompt expired" };
-            return { success: true, password: pending.state.password };
-        }
-        const windowRemoved = prompts.windowRemoved;
-
+    // Search every saved login, not only those for this site, so a new
+    // password can go to the right one when its saved address differs. The
+    // service returns names, usernames and addresses only, never a secret.
+    async function search(request, sender) {
+        const pending = readyPrompt(request, sender);
+        const result = await vaultItems.search(nativeRequest, request.query, { logins: true, limit: 20 });
+        if (!result) return { success: true, items: [] };
+        // IDs and revisions are only meaningful in the session this prompt reviewed.
+        if (result.sessionId !== undefined && result.sessionId !== pending.sessionId)
+            throw new Error("The vault was locked or switched; sign in on the page again to save");
+        pending.searchResults = new Map(result.items.map(item => [item.id, item]));
         return {
-            review,
-            open: openCredentialPrompt,
-            complete: completeCredentialPrompt,
-            invalidate: invalidateCredentialPrompts,
-            data,
-            reveal,
-            search,
-            choose,
-            windowRemoved,
+            success: true,
+            items: result.items.map(({ id, name, username, site }) => ({ id, name, username, site })),
         };
-    },
-};
+    }
 
-module.exports = PasswordManagerBackgroundPrompts;
+    // Make a login from the latest search (or saved for this site) the one to update.
+    function choose(request, sender) {
+        const pending = readyPrompt(request, sender);
+        const id = request.entryId;
+        const item =
+            pending.searchResults.get(id) || pending.accounts.find(account => account?.id === id) || null;
+        if (!item) throw new Error("Search for the login again, then choose it");
+        pending.data = promptState.chooseTarget(pending.data, item, pending.accounts, pending.username);
+        return { success: true, data: { ...pending.data, passwordLength: pending.state.password?.length || 0 } };
+    }
+
+    // The captured password, shown only when the person asks to review it.
+    function reveal(request, sender) {
+        if (!credentialPromptSenderAllowed(sender))
+            return { success: false, error: "Invalid credential prompt sender" };
+        const pending = prompts.current(request?.token);
+        if (!pending || pending.state.phase !== "ready")
+            return { success: false, error: "Credential prompt expired" };
+        return { success: true, password: pending.state.password };
+    }
+    const windowRemoved = prompts.windowRemoved;
+
+    return {
+        review,
+        open: openCredentialPrompt,
+        complete: completeCredentialPrompt,
+        invalidate: invalidateCredentialPrompts,
+        data,
+        reveal,
+        search,
+        choose,
+        windowRemoved,
+    };
+};
 
 },
 "site_names.js": (module, exports, require) => {
@@ -3042,568 +2992,552 @@ module.exports = { hostOf, NEVER_SAVE_KEY, neverSaveSites, withNeverSave };
 "background_router.js": (module, exports, require) => {
 // Own state per worker instance; browser services are supplied by background.js.
 const pages = require("background_windows.js");
-const PasswordManagerBackgroundRouter = {
-    create({
-        chrome,
-        security,
-        contract,
-        nativeRequest,
-        reconcile,
-        pendingOperations = () => [],
-        acknowledgeUnknown,
-        startup = Promise.resolve(),
-        refreshStatus,
-        // Status for the popup: pushed status while it is live, else a fresh answer.
-        currentStatus = refreshStatus,
-        invalidateAll,
-        pickers,
-        prompts,
-        pendingCredentials,
-        duo,
-        passkeys,
-        popup,
-    }) {
-        // Pages that ask for a native action directly must hold a role the
-        // command contract allows for it (allowedSenders); the page-to-role map is
-        // background_windows.js. Content scripts and unknown pages hold none.
-        function roleOf(sender) {
-            return pages.roleOf(sender, { chrome, security });
-        }
-        function allowed(action, sender) {
-            const role = roleOf(sender);
-            return role !== null && contract.operations[action].allowedSenders.includes(role);
-        }
+module.exports.create = function create({
+    chrome,
+    security,
+    contract,
+    nativeRequest,
+    reconcile,
+    pendingOperations = () => [],
+    acknowledgeUnknown,
+    startup = Promise.resolve(),
+    refreshStatus,
+    // Status for the popup: pushed status while it is live, else a fresh answer.
+    currentStatus = refreshStatus,
+    invalidateAll,
+    pickers,
+    prompts,
+    pendingCredentials,
+    duo,
+    passkeys,
+    popup,
+}) {
+    // Pages that ask for a native action directly must hold a role the
+    // command contract allows for it (allowedSenders); the page-to-role map is
+    // background_windows.js. Content scripts and unknown pages hold none.
+    function roleOf(sender) {
+        return pages.roleOf(sender, { chrome, security });
+    }
+    function allowed(action, sender) {
+        const role = roleOf(sender);
+        return role !== null && contract.operations[action].allowedSenders.includes(role);
+    }
 
-        function sendAction(action, fields, sendResponse, refreshAfter = false) {
-            nativeRequest(action, fields)
-                .then(response => {
-                    sendResponse(
-                        response.success
-                            ? {
-                                  success: true,
-                                  data: response.data,
-                                  operation: response.operation,
-                                  sessionId: response.sessionId,
-                              }
-                            : {
-                                  success: false,
-                                  error: response.error,
-                                  uncertain: Boolean(response.uncertain),
-                                  operationId: response.operationId,
-                                  operationAction: response.operationAction,
-                                  code: response.code,
-                              }
-                    );
-                    if (refreshAfter) refreshStatus();
-                })
-                .catch(error => {
-                    sendResponse(operationFailure(error));
-                    if (refreshAfter) refreshStatus();
-                });
-        }
+    function sendAction(action, fields, sendResponse, refreshAfter = false) {
+        nativeRequest(action, fields)
+            .then(response => {
+                sendResponse(
+                    response.success
+                        ? {
+                              success: true,
+                              data: response.data,
+                              operation: response.operation,
+                              sessionId: response.sessionId,
+                          }
+                        : {
+                              success: false,
+                              error: response.error,
+                              uncertain: Boolean(response.uncertain),
+                              operationId: response.operationId,
+                              operationAction: response.operationAction,
+                              code: response.code,
+                          }
+                );
+                if (refreshAfter) refreshStatus();
+            })
+            .catch(error => {
+                sendResponse(operationFailure(error));
+                if (refreshAfter) refreshStatus();
+            });
+    }
 
-        function errorResponse(error) {
-            return { success: false, error: error.message };
-        }
-        function operationFailure(error) {
-            return {
-                success: false,
-                error: error.message,
-                uncertain: Boolean(error.uncertain),
-                operationId: error.operationId,
-                operationAction: error.operationAction,
-            };
-        }
-        // Requests answered by one service method. Each method authorizes its own
-        // sender; rejections become failure responses.
-        const serviceActions = {
-            observeDuoChallenge: { handle: (request, sender) => duo.observe(request, sender) },
-            getDuoPromptData: { handle: (request, sender) => duo.data(request, sender) },
-            completeDuoPrompt: { handle: (request, sender) => duo.complete(request, sender) },
-            openCredentialPrompt: { handle: (request, sender) => prompts.open(request, sender) },
-            reviewCredentialPrompt: { handle: (request, sender) => prompts.review(request, sender) },
-            getCredentialPromptData: { handle: (request, sender) => prompts.data(request, sender) },
-            revealCredentialPassword: { handle: (request, sender) => prompts.reveal(request, sender) },
-            searchCredentialTargets: { handle: (request, sender) => prompts.search(request, sender) },
-            chooseCredentialTarget: { handle: (request, sender) => prompts.choose(request, sender) },
-            completeCredentialPrompt: {
-                handle: (request, sender) => prompts.complete(request, sender),
-                failure: operationFailure,
-            },
-            openSecurePicker: { handle: (request, sender) => pickers.open(request, sender) },
-            getSecurePickerData: { handle: (request, sender) => pickers.dataWhenLoaded(request, sender) },
-            completeSecurePicker: { handle: (request, sender) => pickers.complete(request, sender) },
-            passkeyRequest: { handle: (request, sender) => passkeys.request(request, sender) },
-            getPasskeyPromptData: { handle: (request, sender) => passkeys.data(request, sender) },
-            completePasskeyPrompt: { handle: (request, sender) => passkeys.complete(request, sender) },
-            cancelPasskeyRequest: { handle: (request, sender) => passkeys.cancel(request, sender) },
-            popupOpen: { handle: (request, sender) => popup.open(request, sender) },
-            popupLogins: { handle: (request, sender) => popup.logins(request, sender) },
-            popupCopy: { handle: (request, sender) => popup.copy(request, sender) },
-            popupSearch: { handle: (request, sender) => popup.search(request, sender) },
-            popupCopyItem: { handle: (request, sender) => popup.copyItem(request, sender) },
-            popupCopyGenerated: { handle: (request, sender) => popup.copyGenerated(request, sender) },
-            popupFill: { handle: (request, sender) => popup.fill(request, sender) },
-            popupSave: {
-                handle: (request, sender) => popup.save(request, sender),
-                failure: operationFailure,
-            },
-            claimPopupFill: { handle: (request, sender) => popup.claim(request, sender) },
+    function errorResponse(error) {
+        return { success: false, error: error.message };
+    }
+    function operationFailure(error) {
+        return {
+            success: false,
+            error: error.message,
+            uncertain: Boolean(error.uncertain),
+            operationId: error.operationId,
+            operationAction: error.operationAction,
         };
+    }
+    // Requests answered by one service method. Each method authorizes its own
+    // sender; rejections become failure responses.
+    const serviceActions = {
+        observeDuoChallenge: { handle: (request, sender) => duo.observe(request, sender) },
+        getDuoPromptData: { handle: (request, sender) => duo.data(request, sender) },
+        completeDuoPrompt: { handle: (request, sender) => duo.complete(request, sender) },
+        openCredentialPrompt: { handle: (request, sender) => prompts.open(request, sender) },
+        reviewCredentialPrompt: { handle: (request, sender) => prompts.review(request, sender) },
+        getCredentialPromptData: { handle: (request, sender) => prompts.data(request, sender) },
+        revealCredentialPassword: { handle: (request, sender) => prompts.reveal(request, sender) },
+        searchCredentialTargets: { handle: (request, sender) => prompts.search(request, sender) },
+        chooseCredentialTarget: { handle: (request, sender) => prompts.choose(request, sender) },
+        completeCredentialPrompt: {
+            handle: (request, sender) => prompts.complete(request, sender),
+            failure: operationFailure,
+        },
+        openSecurePicker: { handle: (request, sender) => pickers.open(request, sender) },
+        getSecurePickerData: { handle: (request, sender) => pickers.dataWhenLoaded(request, sender) },
+        completeSecurePicker: { handle: (request, sender) => pickers.complete(request, sender) },
+        passkeyRequest: { handle: (request, sender) => passkeys.request(request, sender) },
+        getPasskeyPromptData: { handle: (request, sender) => passkeys.data(request, sender) },
+        completePasskeyPrompt: { handle: (request, sender) => passkeys.complete(request, sender) },
+        cancelPasskeyRequest: { handle: (request, sender) => passkeys.cancel(request, sender) },
+        popupOpen: { handle: (request, sender) => popup.open(request, sender) },
+        popupLogins: { handle: (request, sender) => popup.logins(request, sender) },
+        popupCopy: { handle: (request, sender) => popup.copy(request, sender) },
+        popupSearch: { handle: (request, sender) => popup.search(request, sender) },
+        popupCopyItem: { handle: (request, sender) => popup.copyItem(request, sender) },
+        popupCopyGenerated: { handle: (request, sender) => popup.copyGenerated(request, sender) },
+        popupFill: { handle: (request, sender) => popup.fill(request, sender) },
+        popupSave: {
+            handle: (request, sender) => popup.save(request, sender),
+            failure: operationFailure,
+        },
+        claimPopupFill: { handle: (request, sender) => popup.claim(request, sender) },
+    };
 
-        function handleRequest(request, sender, sendResponse) {
-            if (!request || typeof request !== "object" || typeof request.action !== "string") {
-                sendResponse({ success: false, error: "Invalid extension request" });
-                return false;
-            }
-            if (request.action === "acknowledgeUnknownOperation") {
-                // Worker-local: only the popup lists unknown operations to acknowledge.
-                const trusted = roleOf(sender) === "popup";
-                if (!trusted || request.inspected !== true || typeof request.operationId !== "string") {
-                    sendResponse({ success: false, error: "Invalid operation acknowledgement" });
-                    return false;
-                }
-                try {
-                    sendResponse(acknowledgeUnknown(request.operationId));
-                } catch (error) {
-                    sendResponse({ success: false, error: error.message });
-                }
-                return false;
-            }
-            if (request.action === "reconcileOperation") {
-                if (!allowed("operationStatus", sender) || typeof request.operationId !== "string") {
-                    sendResponse({ success: false, error: "Invalid operation review" });
-                    return false;
-                }
-                reconcile(request.operationId).then(sendResponse, error => sendResponse(errorResponse(error)));
-                return true;
-            }
-            if (Object.hasOwn(serviceActions, request.action)) {
-                const { handle, failure = errorResponse } = serviceActions[request.action];
-                let result;
-                try {
-                    result = handle(request, sender);
-                } catch (error) {
-                    sendResponse(failure(error));
-                    return false;
-                }
-                Promise.resolve(result).then(sendResponse, error => sendResponse(failure(error)));
-                return true;
-            }
-            if (request.action === "getStatus") {
-                currentStatus()
-                    .then(status => sendResponse({ ...status, pendingOperations: pendingOperations() }))
-                    .catch(error =>
-                        sendResponse({
-                            native: false,
-                            running: false,
-                            locked: false,
-                            error: error.message,
-                        })
-                    );
-                return true;
-            }
-            if (request.action === "setPendingCredentials") {
-                pendingCredentials.set(request, sender, sendResponse);
-                return true;
-            }
-            if (request.action === "consumePendingCredentials") {
-                pendingCredentials.consume(sender, sendResponse);
-                return true;
-            }
-            if (request.action === "openDesktop") {
-                // Only the popup may name an item to open ("Open in desktop app").
-                const item = request.id;
-                const fromPopup = roleOf(sender) === "popup";
-                const validItem = item === undefined || (fromPopup && Number.isSafeInteger(item) && item > 0);
-                if (!allowed("openDesktop", sender) || !validItem) {
-                    sendResponse({ success: false, error: "Invalid desktop launch request" });
-                    return false;
-                }
-                sendAction("openDesktop", item === undefined ? {} : { entryId: item }, sendResponse);
-                return true;
-            }
-            if (request.action === "lockVault") {
-                if (!allowed("lock", sender)) {
-                    sendResponse({ success: false, error: "Invalid lock request" });
-                    return false;
-                }
-                invalidateAll();
-                sendAction("lock", {}, sendResponse, true);
-                return true;
-            }
-            sendResponse({ success: false, error: "Unsupported extension request" });
+    function handleRequest(request, sender, sendResponse) {
+        if (!request || typeof request !== "object" || typeof request.action !== "string") {
+            sendResponse({ success: false, error: "Invalid extension request" });
             return false;
         }
-        // Keyboard shortcut: ask the focused frame to open the login picker.
-        chrome.commands?.onCommand.addListener((command, tab) => {
-            if (command !== "fill-login" || !Number.isSafeInteger(tab?.id)) return;
-            chrome.tabs.sendMessage(tab.id, { action: "pmShortcutFill" }, () => void chrome.runtime.lastError);
-        });
-        chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-            startup
-                .then(() => handleRequest(request, sender, sendResponse))
-                .catch(error => sendResponse({ success: false, error: error.message }));
+        if (request.action === "acknowledgeUnknownOperation") {
+            // Worker-local: only the popup lists unknown operations to acknowledge.
+            const trusted = roleOf(sender) === "popup";
+            if (!trusted || request.inspected !== true || typeof request.operationId !== "string") {
+                sendResponse({ success: false, error: "Invalid operation acknowledgement" });
+                return false;
+            }
+            try {
+                sendResponse(acknowledgeUnknown(request.operationId));
+            } catch (error) {
+                sendResponse({ success: false, error: error.message });
+            }
+            return false;
+        }
+        if (request.action === "reconcileOperation") {
+            if (!allowed("operationStatus", sender) || typeof request.operationId !== "string") {
+                sendResponse({ success: false, error: "Invalid operation review" });
+                return false;
+            }
+            reconcile(request.operationId).then(sendResponse, error => sendResponse(errorResponse(error)));
             return true;
-        });
+        }
+        if (Object.hasOwn(serviceActions, request.action)) {
+            const { handle, failure = errorResponse } = serviceActions[request.action];
+            let result;
+            try {
+                result = handle(request, sender);
+            } catch (error) {
+                sendResponse(failure(error));
+                return false;
+            }
+            Promise.resolve(result).then(sendResponse, error => sendResponse(failure(error)));
+            return true;
+        }
+        if (request.action === "getStatus") {
+            currentStatus()
+                .then(status => sendResponse({ ...status, pendingOperations: pendingOperations() }))
+                .catch(error =>
+                    sendResponse({
+                        native: false,
+                        running: false,
+                        locked: false,
+                        error: error.message,
+                    })
+                );
+            return true;
+        }
+        if (request.action === "setPendingCredentials") {
+            pendingCredentials.set(request, sender, sendResponse);
+            return true;
+        }
+        if (request.action === "consumePendingCredentials") {
+            pendingCredentials.consume(sender, sendResponse);
+            return true;
+        }
+        if (request.action === "openDesktop") {
+            // Only the popup may name an item to open ("Open in desktop app").
+            const item = request.id;
+            const fromPopup = roleOf(sender) === "popup";
+            const validItem = item === undefined || (fromPopup && Number.isSafeInteger(item) && item > 0);
+            if (!allowed("openDesktop", sender) || !validItem) {
+                sendResponse({ success: false, error: "Invalid desktop launch request" });
+                return false;
+            }
+            sendAction("openDesktop", item === undefined ? {} : { entryId: item }, sendResponse);
+            return true;
+        }
+        if (request.action === "lockVault") {
+            if (!allowed("lock", sender)) {
+                sendResponse({ success: false, error: "Invalid lock request" });
+                return false;
+            }
+            invalidateAll();
+            sendAction("lock", {}, sendResponse, true);
+            return true;
+        }
+        sendResponse({ success: false, error: "Unsupported extension request" });
+        return false;
+    }
+    // Keyboard shortcut: ask the focused frame to open the login picker.
+    chrome.commands?.onCommand.addListener((command, tab) => {
+        if (command !== "fill-login" || !Number.isSafeInteger(tab?.id)) return;
+        chrome.tabs.sendMessage(tab.id, { action: "pmShortcutFill" }, () => void chrome.runtime.lastError);
+    });
+    chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+        startup
+            .then(() => handleRequest(request, sender, sendResponse))
+            .catch(error => sendResponse({ success: false, error: error.message }));
+        return true;
+    });
 
-        return {};
-    },
+    return {};
 };
-
-module.exports = PasswordManagerBackgroundRouter;
 
 },
 "duo_detection.js": (module, exports, require) => {
-module.exports = (function () {
-    function duoOrigin(value) {
-        try {
-            const url = new URL(value);
-            return url.protocol === "https:" && !url.port && url.hostname.toLowerCase().endsWith(".duosecurity.com");
-        } catch (_) {
-            return false;
-        }
+function duoOrigin(value) {
+    try {
+        const url = new URL(value);
+        return url.protocol === "https:" && !url.port && url.hostname.toLowerCase().endsWith(".duosecurity.com");
+    } catch (_) {
+        return false;
     }
-    function challenge(text, url) {
-        const words = String(text || "")
-            .slice(0, 32_000)
-            .replace(/\s+/g, " ");
-        if (/\bduo\s+push\b/i.test(words)) {
-            return /check for (?:a )?duo push|send (?:me )?a push|push (?:sent|notification)|check (?:your |the )?(?:phone|device)|open duo mobile|approve (?:the |this )?(?:request|login)|waiting for|verify (?:your |the )?identity/i.test(
-                words
-            );
-        }
-        return duoOrigin(url) && /push sent|check (?:your |the )?(?:phone|device)|open duo mobile/i.test(words);
+}
+function challenge(text, url) {
+    const words = String(text || "")
+        .slice(0, 32_000)
+        .replace(/\s+/g, " ");
+    if (/\bduo\s+push\b/i.test(words)) {
+        return /check for (?:a )?duo push|send (?:me )?a push|push (?:sent|notification)|check (?:your |the )?(?:phone|device)|open duo mobile|approve (?:the |this )?(?:request|login)|waiting for|verify (?:your |the )?identity/i.test(
+            words
+        );
     }
-    return { duoOrigin, challenge };
-})();
+    return duoOrigin(url) && /push sent|check (?:your |the )?(?:phone|device)|open duo mobile/i.test(words);
+}
+module.exports = { duoOrigin, challenge };
 
 },
 "background_duo.js": (module, exports, require) => {
 const vaultItems = require("vault_items.js");
 const vaultStatus = require("background_state.js");
-const PasswordManagerBackgroundDuo = {
-    create({ chrome, security, protocol, detection, nativeRequest, refreshStatus, crypto, setTimeout, clearTimeout }) {
-        // Sessions are keyed by document (tab, frame, document); a session holds a
-        // window token only while its Duo window is open. Ending that window's
-        // decision leaves the session, whose requests then count as dismissed.
-        const sessions = new Map(),
-            windows = require("background_windows.js").create({
-                chrome,
-                security,
-                page: "duo_prompt.html",
-                setTimeout,
-                clearTimeout,
-                unavailable: "Could not open Duo window",
-                onEnd: session => {
-                    session.token = null;
-                },
-                onWindowRemoved: session => dismiss(session),
-            }),
-            recentLogins = new Map(),
-            observers = new Map(),
-            // Documents whose origins have no Duo-enrolled login. Their content
-            // loop keeps reporting challenges; skip repeated vault lookups.
-            // Short-lived: enrolling Duo in another app changes no session here.
-            unenrolled = new Map();
-        const unenrolledLifetime = 10_000;
-        let generation = 0;
-        const lifetime = 5 * 60_000;
-        const keyFor = sender => JSON.stringify([sender.tab.id, sender.frameId, sender.documentId]);
-        const requestKey = r => JSON.stringify([r.entryId, r.id, r.fingerprint]);
-        const trusted = windows.owns;
+module.exports.create = function create({ chrome, security, protocol, detection, nativeRequest, refreshStatus, crypto, setTimeout, clearTimeout }) {
+    // Sessions are keyed by document (tab, frame, document); a session holds a
+    // window token only while its Duo window is open. Ending that window's
+    // decision leaves the session, whose requests then count as dismissed.
+    const sessions = new Map(),
+        windows = require("background_windows.js").create({
+            chrome,
+            security,
+            page: "duo_prompt.html",
+            setTimeout,
+            clearTimeout,
+            unavailable: "Could not open Duo window",
+            onEnd: session => {
+                session.token = null;
+            },
+            onWindowRemoved: session => dismiss(session),
+        }),
+        recentLogins = new Map(),
+        observers = new Map(),
+        // Documents whose origins have no Duo-enrolled login. Their content
+        // loop keeps reporting challenges; skip repeated vault lookups.
+        // Short-lived: enrolling Duo in another app changes no session here.
+        unenrolled = new Map();
+    const unenrolledLifetime = 10_000;
+    let generation = 0;
+    const lifetime = 5 * 60_000;
+    const keyFor = sender => JSON.stringify([sender.tab.id, sender.frameId, sender.documentId]);
+    const requestKey = r => JSON.stringify([r.entryId, r.id, r.fingerprint]);
+    const trusted = windows.owns;
 
-        // Accounts are vault_items.js summaries with the session that listed them.
-        function rememberLogin({ sender, accounts }) {
-            const items = accounts
-                .filter(item => item.hasDuo === true)
-                .map(({ id, name, sessionId }) => ({ id, name, sessionId }));
-            if (!Number.isInteger(sender?.tab?.id)) return;
-            // A new login context can enroll a Duo-hosted page in this tab.
-            for (const key of unenrolled.keys()) if (JSON.parse(key)[0] === sender.tab.id) unenrolled.delete(key);
-            if (!items.length) {
-                recentLogins.delete(sender.tab.id);
-                return;
-            }
-            const record = { origin: security.senderOrigin(sender), items, expiresAt: Date.now() + lifetime };
-            recentLogins.set(sender.tab.id, record);
-            setTimeout(() => {
-                if (recentLogins.get(sender.tab.id) === record) recentLogins.delete(sender.tab.id);
-            }, lifetime);
+    // Accounts are vault_items.js summaries with the session that listed them.
+    function rememberLogin({ sender, accounts }) {
+        const items = accounts
+            .filter(item => item.hasDuo === true)
+            .map(({ id, name, sessionId }) => ({ id, name, sessionId }));
+        if (!Number.isInteger(sender?.tab?.id)) return;
+        // A new login context can enroll a Duo-hosted page in this tab.
+        for (const key of unenrolled.keys()) if (JSON.parse(key)[0] === sender.tab.id) unenrolled.delete(key);
+        if (!items.length) {
+            recentLogins.delete(sender.tab.id);
+            return;
         }
-        function dismiss(session) {
-            for (const r of session.requests) session.dismissed.add(requestKey(r));
-            if (session.token) windows.end(session.token, "dismissed");
-        }
-        function discard(session) {
-            dismiss(session);
-            if (sessions.get(session.key) === session) sessions.delete(session.key);
-        }
-        function invalidate() {
-            generation++;
-            for (const session of sessions.values()) dismiss(session);
-            sessions.clear();
-            recentLogins.clear();
-            windows.invalidate();
-            unenrolled.clear();
-        }
-        async function current(session) {
-            if (sessions.get(session.key) !== session || session.expiresAt <= Date.now()) return false;
-            try {
-                const tab = await chrome.tabs.get(session.tabId);
-                const state = await chrome.tabs.sendMessage(
-                    session.tabId,
-                    { action: "getDuoChallengeState" },
-                    { documentId: session.documentId }
-                );
-                return (
-                    sessions.get(session.key) === session &&
-                    session.expiresAt > Date.now() &&
-                    security.urlOrigin(tab.url) === session.topOrigin &&
-                    state?.active === true
-                );
-            } catch (_) {
-                return false;
-            }
-        }
-        async function lookup(origin, action = "getLoginItems") {
-            const response = await nativeRequest(action, { domain: origin });
-            const items = vaultItems.list(response).filter(item => item.hasDuo);
-            return items.map(({ id, name }) => ({ id, name, sessionId: protocol.sessionId(response) }));
-        }
-        async function poll(session) {
-            if (session.decision.phase === "failed") throw new Error(session.decision.error);
-            if (session.polling) return session.polling;
-            session.polling = (async () => {
-                if (!(await current(session))) {
-                    discard(session);
-                    throw new Error("Duo login page is no longer active");
-                }
-                const requests = [];
-                for (const item of session.items) {
-                    const response = await nativeRequest("duoRequests", {
-                        entryId: item.id,
-                        expectedSession: item.sessionId,
-                    });
-                    if (!response.success) throw new Error(response.error || "Duo requests unavailable");
-                    if (!Array.isArray(response.data)) throw new Error("Invalid Duo request response");
-                    for (const r of response.data) {
-                        if (r.expires_at * 1000 > Date.now())
-                            requests.push({ ...r, entryId: item.id, entryName: item.name, sessionId: item.sessionId });
-                    }
-                }
-                if (!(await current(session))) {
-                    discard(session);
-                    throw new Error("Duo login page is no longer active");
-                }
-                session.requests = requests;
-                const pending = new Set(requests.map(requestKey));
-                for (const key of session.dismissed) if (!pending.has(key)) session.dismissed.delete(key);
-                return requests;
-            })().finally(() => {
-                session.polling = null;
-            });
-            return session.polling;
-        }
-        async function beginObserve(_request, sender) {
-            const origin = security.senderOrigin(sender);
-            if (
-                !origin ||
-                !Number.isInteger(sender?.tab?.id) ||
-                !Number.isInteger(sender?.frameId) ||
-                typeof sender.documentId !== "string" ||
-                !sender.documentId
-            )
-                throw new Error("Invalid Duo page request");
-            const key = keyFor(sender);
-            const existing = sessions.get(key);
-            // While a Duo window is open it polls for itself; a failed decision
-            // waits for a new page. Either way the page loop has nothing to add.
-            if (existing && (existing.token || existing.decision.phase === "failed")) return { success: true };
-            if (unenrolled.get(key) > Date.now()) return { success: true };
-            const epoch = generation;
-            const status = await refreshStatus();
-            if (epoch !== generation || !vaultStatus.unlocked(status)) return { success: true };
-            for (const other of sessions.values()) {
-                if (
-                    other.tabId === sender.tab.id &&
-                    other.frameId === sender.frameId &&
-                    other.documentId !== sender.documentId
-                )
-                    discard(other);
-            }
-            let session = sessions.get(key);
-            if (!session) {
-                // Reserve before I/O so repeated content messages cannot open duplicates.
-                if (sessions.size >= 64) return { success: true };
-                const tab = await chrome.tabs.get(sender.tab.id);
-                if (epoch !== generation) return { success: true };
-                const topOrigin = security.urlOrigin(tab.url);
-                if (!topOrigin) throw new Error("Invalid top-level login page");
-                session = {
-                    key,
-                    tabId: sender.tab.id,
-                    frameId: sender.frameId,
-                    documentId: sender.documentId,
-                    origin,
-                    topOrigin,
-                    sourceOrigin: topOrigin,
-                    decision: { phase: "reviewing" },
-                    items: [],
-                    requests: [],
-                    dismissed: new Set(),
-                    token: null,
-                    expiresAt: Date.now() + lifetime,
-                };
-                sessions.set(key, session);
-                setTimeout(() => {
-                    if (sessions.get(key) === session) discard(session);
-                }, lifetime);
-                session.loading = (async () => {
-                    if (!(await current(session))) throw new Error("Duo login page is no longer active");
-                    session.items = await lookup(topOrigin);
-                    if (!session.items.length && origin !== topOrigin) session.items = await lookup(origin);
-                    if (!session.items.length && detection.duoOrigin(origin)) {
-                        session.items = await lookup(origin, "getDuoItems");
-                    }
-                    const recent = recentLogins.get(sender.tab.id);
-                    if (!session.items.length && detection.duoOrigin(origin) && recent?.expiresAt > Date.now()) {
-                        session.items = recent.items;
-                        session.sourceOrigin = recent.origin;
-                    }
-                })();
-            }
-            try {
-                await session.loading;
-                if (session.decision.phase === "failed") return { success: true };
-                if (!(await current(session))) {
-                    discard(session);
-                    return { success: true };
-                }
-                if (!session.items.length) {
-                    discard(session);
-                    if (epoch === generation) {
-                        if (unenrolled.size >= 256) unenrolled.delete(unenrolled.keys().next().value);
-                        unenrolled.set(key, Date.now() + unenrolledLifetime);
-                    }
-                    return { success: true };
-                }
-                const requests = await poll(session);
-                if (!session.token && requests.some(r => !session.dismissed.has(requestKey(r)))) {
-                    const token = crypto.randomUUID();
-                    session.token = token;
-                    windows.add(token, session);
-                    try {
-                        await windows.show(token);
-                    } catch (error) {
-                        dismiss(session);
-                        throw error;
-                    }
-                }
-                // Never expose tokens, account names, requests or fingerprints to a page.
-                return { success: true };
-            } catch (error) {
-                discard(session);
-                throw error;
-            }
-        }
-        function observe(request, sender) {
-            if (
-                !Number.isInteger(sender?.tab?.id) ||
-                !Number.isInteger(sender?.frameId) ||
-                typeof sender.documentId !== "string"
-            ) {
-                return Promise.reject(new Error("Invalid Duo page request"));
-            }
-            const key = keyFor(sender);
-            if (observers.has(key)) return observers.get(key);
-            const work = beginObserve(request, sender).finally(() => {
-                if (observers.get(key) === work) observers.delete(key);
-            });
-            observers.set(key, work);
-            return work;
-        }
-        function authorize(request, sender) {
-            if (!trusted(sender)) throw new Error("Invalid Duo window sender");
-            const session = windows.get(request.token);
-            if (!session || session.expiresAt <= Date.now()) throw new Error("Duo window expired");
-            return session;
-        }
-        async function data(request, sender) {
-            const session = authorize(request, sender);
-            if (session.decision.phase !== "deciding") await poll(session);
-            if (windows.get(request.token) !== session) throw new Error("Duo window expired");
-            return {
-                success: true,
-                origin: session.origin,
-                topOrigin: session.topOrigin,
-                sourceOrigin: session.sourceOrigin,
-                requests: session.requests,
-            };
-        }
-        async function complete(request, sender) {
-            const session = authorize(request, sender);
-            if (session.decision.phase === "deciding") throw new Error("Duo decision is already in progress");
-            if (request.cancel === true) {
-                dismiss(session);
-                return { success: true };
-            }
-            if (session.decision.phase === "failed") throw new Error(session.decision.error);
-            const r = session.requests.find(
-                r =>
-                    r.entryId === request.entryId && r.id === request.requestId && r.fingerprint === request.fingerprint
+        const record = { origin: security.senderOrigin(sender), items, expiresAt: Date.now() + lifetime };
+        recentLogins.set(sender.tab.id, record);
+        setTimeout(() => {
+            if (recentLogins.get(sender.tab.id) === record) recentLogins.delete(sender.tab.id);
+        }, lifetime);
+    }
+    function dismiss(session) {
+        for (const r of session.requests) session.dismissed.add(requestKey(r));
+        if (session.token) windows.end(session.token, "dismissed");
+    }
+    function discard(session) {
+        dismiss(session);
+        if (sessions.get(session.key) === session) sessions.delete(session.key);
+    }
+    function invalidate() {
+        generation++;
+        for (const session of sessions.values()) dismiss(session);
+        sessions.clear();
+        recentLogins.clear();
+        windows.invalidate();
+        unenrolled.clear();
+    }
+    async function current(session) {
+        if (sessions.get(session.key) !== session || session.expiresAt <= Date.now()) return false;
+        try {
+            const tab = await chrome.tabs.get(session.tabId);
+            const state = await chrome.tabs.sendMessage(
+                session.tabId,
+                { action: "getDuoChallengeState" },
+                { documentId: session.documentId }
             );
-            if (!r || r.expires_at * 1000 <= Date.now())
-                throw new Error("Duo request changed or expired; review it again");
-            if (typeof request.approve !== "boolean") throw new Error("Choose approve or deny");
-            if (request.approve && r.unsupported) throw new Error(r.unsupported);
-            const code = request.approve ? request.verificationCode || "" : "";
-            if (
-                typeof code !== "string" ||
-                (request.approve && r.code_digits && !new RegExp(`^[0-9]{${r.code_digits}}$`).test(code)) ||
-                (!r.code_digits && code !== "")
-            )
-                throw new Error("Enter the verification code shown on the login page");
-            session.decision = { phase: "deciding" };
-            try {
-                if (!(await current(session)) || windows.get(request.token) !== session) {
-                    discard(session);
-                    throw new Error("Duo login page is no longer active");
-                }
-                const response = await nativeRequest("duoRespond", {
-                    entryId: r.entryId,
-                    requestId: r.id,
-                    expectedSession: r.sessionId,
-                    fingerprint: r.fingerprint,
-                    approve: request.approve,
-                    verificationCode: code,
-                });
-                if (!response.success) throw new Error(response.error || "Duo decision failed");
-                session.dismissed.add(requestKey(r));
-                session.requests = session.requests.filter(other => requestKey(other) !== requestKey(r));
-                if (!session.requests.length) dismiss(session);
-                return { success: true, remaining: session.requests.length };
-            } catch (error) {
-                // A timeout may have answered the request. Show the error, remove
-                // decision controls, and require a new page/review before retrying.
-                if (windows.get(request.token) === session) {
-                    session.decision = {
-                        phase: "failed",
-                        error: `${error.message || "Duo decision failed"}. Check the login before retrying.`,
-                    };
-                    session.requests = [];
-                    throw new Error(session.decision.error);
-                }
-                throw error;
-            } finally {
-                if (session.decision.phase === "deciding") session.decision = { phase: "reviewing" };
-            }
+            return (
+                sessions.get(session.key) === session &&
+                session.expiresAt > Date.now() &&
+                security.urlOrigin(tab.url) === session.topOrigin &&
+                state?.active === true
+            );
+        } catch (_) {
+            return false;
         }
-        const windowRemoved = windows.windowRemoved;
-        return { observe, data, complete, rememberLogin, invalidate, windowRemoved };
-    },
+    }
+    async function lookup(origin, action = "getLoginItems") {
+        const response = await nativeRequest(action, { domain: origin });
+        const items = vaultItems.list(response).filter(item => item.hasDuo);
+        return items.map(({ id, name }) => ({ id, name, sessionId: protocol.sessionId(response) }));
+    }
+    // A session whose login page went away is discarded.
+    async function stillCurrent(session) {
+        if (await current(session)) return;
+        discard(session);
+        throw new Error("Duo login page is no longer active");
+    }
+    async function poll(session) {
+        if (session.decision.phase === "failed") throw new Error(session.decision.error);
+        if (session.polling) return session.polling;
+        session.polling = (async () => {
+            await stillCurrent(session);
+            const requests = [];
+            for (const item of session.items) {
+                const response = await nativeRequest("duoRequests", {
+                    entryId: item.id,
+                    expectedSession: item.sessionId,
+                });
+                if (!response.success) throw new Error(response.error || "Duo requests unavailable");
+                if (!Array.isArray(response.data)) throw new Error("Invalid Duo request response");
+                for (const r of response.data) {
+                    if (r.expires_at * 1000 > Date.now())
+                        requests.push({ ...r, entryId: item.id, entryName: item.name, sessionId: item.sessionId });
+                }
+            }
+            await stillCurrent(session);
+            session.requests = requests;
+            const pending = new Set(requests.map(requestKey));
+            for (const key of session.dismissed) if (!pending.has(key)) session.dismissed.delete(key);
+            return requests;
+        })().finally(() => {
+            session.polling = null;
+        });
+        return session.polling;
+    }
+    async function beginObserve(_request, sender) {
+        const origin = security.senderDocument(sender)?.origin;
+        if (!origin) throw new Error("Invalid Duo page request");
+        const key = keyFor(sender);
+        const existing = sessions.get(key);
+        // While a Duo window is open it polls for itself; a failed decision
+        // waits for a new page. Either way the page loop has nothing to add.
+        if (existing && (existing.token || existing.decision.phase === "failed")) return { success: true };
+        if (unenrolled.get(key) > Date.now()) return { success: true };
+        const epoch = generation;
+        const status = await refreshStatus();
+        if (epoch !== generation || !vaultStatus.unlocked(status)) return { success: true };
+        for (const other of sessions.values()) {
+            if (
+                other.tabId === sender.tab.id &&
+                other.frameId === sender.frameId &&
+                other.documentId !== sender.documentId
+            )
+                discard(other);
+        }
+        let session = sessions.get(key);
+        if (!session) {
+            // Reserve before I/O so repeated content messages cannot open duplicates.
+            if (sessions.size >= 64) return { success: true };
+            const tab = await chrome.tabs.get(sender.tab.id);
+            if (epoch !== generation) return { success: true };
+            const topOrigin = security.urlOrigin(tab.url);
+            if (!topOrigin) throw new Error("Invalid top-level login page");
+            session = {
+                key,
+                tabId: sender.tab.id,
+                frameId: sender.frameId,
+                documentId: sender.documentId,
+                origin,
+                topOrigin,
+                sourceOrigin: topOrigin,
+                decision: { phase: "reviewing" },
+                items: [],
+                requests: [],
+                dismissed: new Set(),
+                token: null,
+                expiresAt: Date.now() + lifetime,
+            };
+            sessions.set(key, session);
+            setTimeout(() => {
+                if (sessions.get(key) === session) discard(session);
+            }, lifetime);
+            session.loading = (async () => {
+                if (!(await current(session))) throw new Error("Duo login page is no longer active");
+                session.items = await lookup(topOrigin);
+                if (!session.items.length && origin !== topOrigin) session.items = await lookup(origin);
+                if (!session.items.length && detection.duoOrigin(origin)) {
+                    session.items = await lookup(origin, "getDuoItems");
+                }
+                const recent = recentLogins.get(sender.tab.id);
+                if (!session.items.length && detection.duoOrigin(origin) && recent?.expiresAt > Date.now()) {
+                    session.items = recent.items;
+                    session.sourceOrigin = recent.origin;
+                }
+            })();
+        }
+        try {
+            await session.loading;
+            if (session.decision.phase === "failed") return { success: true };
+            if (!(await current(session))) {
+                discard(session);
+                return { success: true };
+            }
+            if (!session.items.length) {
+                discard(session);
+                if (epoch === generation) {
+                    if (unenrolled.size >= 256) unenrolled.delete(unenrolled.keys().next().value);
+                    unenrolled.set(key, Date.now() + unenrolledLifetime);
+                }
+                return { success: true };
+            }
+            const requests = await poll(session);
+            if (!session.token && requests.some(r => !session.dismissed.has(requestKey(r)))) {
+                const token = crypto.randomUUID();
+                session.token = token;
+                windows.add(token, session);
+                try {
+                    await windows.show(token);
+                } catch (error) {
+                    dismiss(session);
+                    throw error;
+                }
+            }
+            // Never expose tokens, account names, requests or fingerprints to a page.
+            return { success: true };
+        } catch (error) {
+            discard(session);
+            throw error;
+        }
+    }
+    function observe(request, sender) {
+        if (
+            !Number.isInteger(sender?.tab?.id) ||
+            !Number.isInteger(sender?.frameId) ||
+            typeof sender.documentId !== "string"
+        ) {
+            return Promise.reject(new Error("Invalid Duo page request"));
+        }
+        const key = keyFor(sender);
+        if (observers.has(key)) return observers.get(key);
+        const work = beginObserve(request, sender).finally(() => {
+            if (observers.get(key) === work) observers.delete(key);
+        });
+        observers.set(key, work);
+        return work;
+    }
+    function authorize(request, sender) {
+        if (!trusted(sender)) throw new Error("Invalid Duo window sender");
+        const session = windows.get(request.token);
+        if (!session || session.expiresAt <= Date.now()) throw new Error("Duo window expired");
+        return session;
+    }
+    async function data(request, sender) {
+        const session = authorize(request, sender);
+        if (session.decision.phase !== "deciding") await poll(session);
+        if (windows.get(request.token) !== session) throw new Error("Duo window expired");
+        return {
+            success: true,
+            origin: session.origin,
+            topOrigin: session.topOrigin,
+            sourceOrigin: session.sourceOrigin,
+            requests: session.requests,
+        };
+    }
+    async function complete(request, sender) {
+        const session = authorize(request, sender);
+        if (session.decision.phase === "deciding") throw new Error("Duo decision is already in progress");
+        if (request.cancel === true) {
+            dismiss(session);
+            return { success: true };
+        }
+        if (session.decision.phase === "failed") throw new Error(session.decision.error);
+        const r = session.requests.find(
+            r =>
+                r.entryId === request.entryId && r.id === request.requestId && r.fingerprint === request.fingerprint
+        );
+        if (!r || r.expires_at * 1000 <= Date.now())
+            throw new Error("Duo request changed or expired; review it again");
+        if (typeof request.approve !== "boolean") throw new Error("Choose approve or deny");
+        if (request.approve && r.unsupported) throw new Error(r.unsupported);
+        const code = request.approve ? request.verificationCode || "" : "";
+        if (
+            typeof code !== "string" ||
+            (request.approve && r.code_digits && !new RegExp(`^[0-9]{${r.code_digits}}$`).test(code)) ||
+            (!r.code_digits && code !== "")
+        )
+            throw new Error("Enter the verification code shown on the login page");
+        session.decision = { phase: "deciding" };
+        try {
+            if (!(await current(session)) || windows.get(request.token) !== session) {
+                discard(session);
+                throw new Error("Duo login page is no longer active");
+            }
+            const response = await nativeRequest("duoRespond", {
+                entryId: r.entryId,
+                requestId: r.id,
+                expectedSession: r.sessionId,
+                fingerprint: r.fingerprint,
+                approve: request.approve,
+                verificationCode: code,
+            });
+            if (!response.success) throw new Error(response.error || "Duo decision failed");
+            session.dismissed.add(requestKey(r));
+            session.requests = session.requests.filter(other => requestKey(other) !== requestKey(r));
+            if (!session.requests.length) dismiss(session);
+            return { success: true, remaining: session.requests.length };
+        } catch (error) {
+            // A timeout may have answered the request. Show the error, remove
+            // decision controls, and require a new page/review before retrying.
+            if (windows.get(request.token) === session) {
+                session.decision = {
+                    phase: "failed",
+                    error: `${error.message || "Duo decision failed"}. Check the login before retrying.`,
+                };
+                session.requests = [];
+                throw new Error(session.decision.error);
+            }
+            throw error;
+        } finally {
+            if (session.decision.phase === "deciding") session.decision = { phase: "reviewing" };
+        }
+    }
+    const windowRemoved = windows.windowRemoved;
+    return { observe, data, complete, rememberLogin, invalidate, windowRemoved };
 };
-module.exports = PasswordManagerBackgroundDuo;
 
 },
 "background_passkeys.js": (module, exports, require) => {
@@ -3621,369 +3555,360 @@ const vaultStatus = require("background_state.js");
 // disconnect) during a lookup ends it, and nothing opens afterwards. Its expiry
 // runs from registration too: a lookup that outlasts it ends the request as
 // timed out and frees the tab.
-const PasswordManagerBackgroundPasskeys = {
-    create({
+module.exports.create = function create({
+    chrome,
+    security,
+    nativeRequest,
+    // The worker's status record (background_status.js current()): pushed
+    // status while it is live, else a fresh answer.
+    currentStatus,
+    crypto,
+    setTimeout,
+    clearTimeout,
+    lifetimeMs = 180_000,
+}) {
+    const FALLBACK = Object.freeze({ fallback: true });
+    const ENDINGS = {
+        expired: { error: "NotAllowedError", message: "The passkey request timed out." },
+        closed: { error: "NotAllowedError" },
+        invalidated: { error: "NotAllowedError" },
+    };
+    const decisions = require("background_windows.js").create({
         chrome,
         security,
-        nativeRequest,
-        // The worker's status record (background_status.js current()): pushed
-        // status while it is live, else a fresh answer.
-        currentStatus,
-        crypto,
+        page: "passkey_prompt.html",
         setTimeout,
         clearTimeout,
-        lifetimeMs = 180_000,
-    }) {
-        const FALLBACK = Object.freeze({ fallback: true });
-        const ENDINGS = {
-            expired: { error: "NotAllowedError", message: "The passkey request timed out." },
-            closed: { error: "NotAllowedError" },
-            invalidated: { error: "NotAllowedError" },
-        };
-        const decisions = require("background_windows.js").create({
-            chrome,
-            security,
-            page: "passkey_prompt.html",
-            setTimeout,
-            clearTimeout,
-            unavailable: "Could not open passkey prompt",
-            onEnd: (record, outcome, token) => {
-                if (byTab.get(record.tabId) === token) byTab.delete(record.tabId);
-                record.phase = "finished";
-                record.resolve(typeof outcome === "string" ? ENDINGS[outcome] : outcome);
-            },
+        unavailable: "Could not open passkey prompt",
+        onEnd: (record, outcome, token) => {
+            if (byTab.get(record.tabId) === token) byTab.delete(record.tabId);
+            record.phase = "finished";
+            record.resolve(typeof outcome === "string" ? ENDINGS[outcome] : outcome);
+        },
+    });
+    // One request per tab: tab ID -> token.
+    const byTab = new Map();
+
+    const promptSender = decisions.owns;
+
+    function finish(token, result) {
+        decisions.end(token, result);
+    }
+
+    // WebAuthn's default is "preferred".
+    function requestedVerification(kind, options) {
+        const requested =
+            kind === "create" ? options.authenticatorSelection?.userVerification : options.userVerification;
+        return ["required", "discouraged"].includes(requested) ? requested : "preferred";
+    }
+
+    // Requests the vault cannot serve go straight back to the browser.
+    function supported(kind, options) {
+        if (Array.isArray(options.hints) && options.hints.some(hint => hint !== "client-device")) return false;
+        const extensions = options.extensions && typeof options.extensions === "object" ? options.extensions : {};
+        if (kind === "get") return Object.keys(extensions).length === 0;
+        return (
+            Array.isArray(options.pubKeyCredParams) &&
+            options.pubKeyCredParams.some(param => param?.type === "public-key" && param?.alg === -7) &&
+            options.authenticatorSelection?.authenticatorAttachment !== "cross-platform" &&
+            Object.keys(extensions).every(name => name === "credProps") &&
+            typeof options.rp?.id === "string" &&
+            typeof options.user?.name === "string"
+        );
+    }
+
+    async function request(message, sender) {
+        const { origin, tabId, frameId } = security.senderDocument(sender) || {};
+        if (
+            !origin?.startsWith("https://") ||
+            frameId !== 0 ||
+            !["create", "get"].includes(message?.kind) ||
+            typeof message.requestId !== "string" ||
+            message.requestId.length > 64 ||
+            typeof message.options !== "string" ||
+            message.options.length > 64 * 1024
+        ) {
+            throw new Error("Invalid passkey request");
+        }
+        let options;
+        try {
+            options = JSON.parse(message.options);
+        } catch (_) {
+            throw new Error("Invalid passkey request");
+        }
+        if (!options || typeof options !== "object" || Array.isArray(options)) {
+            throw new Error("Invalid passkey request");
+        }
+        if (!supported(message.kind, options)) return FALLBACK;
+        // One decision per tab; a second concurrent request is refused.
+        if (byTab.has(tabId)) return { error: "NotAllowedError", message: "Another passkey request is waiting." };
+        const token = crypto.randomUUID();
+        return new Promise(resolve => {
+            const record = {
+                token,
+                phase: "prechecking",
+                tabId,
+                documentId: sender.documentId,
+                requestId: message.requestId,
+                origin,
+                kind: message.kind,
+                options: message.options,
+                rp: message.kind === "create" ? options.rp.id : options.rpId,
+                verification: requestedVerification(message.kind, options),
+                user: message.kind === "create" ? options.user.name : "",
+                choices: [],
+                sessionId: null,
+                locked: false,
+                // Whether the desktop app can confirm it is you: the vault has a
+                // master password or a passkey PIN on this device.
+                canConfirm: false,
+                resolve,
+            };
+            decisions.add(token, record, { expiresAt: Date.now() + lifetimeMs });
+            byTab.set(tabId, token);
+            // A failed lookup or window hands the request back to the browser.
+            prepare(record).catch(() => finish(token, FALLBACK));
         });
-        // One request per tab: tab ID -> token.
-        const byTab = new Map();
+    }
 
-        const promptSender = decisions.owns;
+    // Whether the request is still the one registered under its token: every
+    // continuation after native I/O checks this before acting.
+    function live(record) {
+        return decisions.get(record.token) === record;
+    }
 
-        function finish(token, result) {
-            decisions.end(token, result);
-        }
+    // The vault's passkeys for the request's site and options.
+    function passkeysFor(record) {
+        return nativeRequest("getPasskeys", { domain: record.origin, passkeyRequest: record.options });
+    }
 
-        // WebAuthn's default is "preferred".
-        function requestedVerification(kind, options) {
-            const requested =
-                kind === "create" ? options.authenticatorSelection?.userVerification : options.userVerification;
-            return ["required", "discouraged"].includes(requested) ? requested : "preferred";
-        }
-
-        // Requests the vault cannot serve go straight back to the browser.
-        function supported(kind, options) {
-            if (Array.isArray(options.hints) && options.hints.some(hint => hint !== "client-device")) return false;
-            const extensions = options.extensions && typeof options.extensions === "object" ? options.extensions : {};
-            if (kind === "get") return Object.keys(extensions).length === 0;
-            return (
-                Array.isArray(options.pubKeyCredParams) &&
-                options.pubKeyCredParams.some(param => param?.type === "public-key" && param?.alg === -7) &&
-                options.authenticatorSelection?.authenticatorAttachment !== "cross-platform" &&
-                Object.keys(extensions).every(name => name === "credProps") &&
-                typeof options.rp?.id === "string" &&
-                typeof options.user?.name === "string"
-            );
-        }
-
-        async function request(message, sender) {
-            const origin = security.senderOrigin(sender);
-            const tabId = sender?.tab?.id;
-            if (
-                !origin?.startsWith("https://") ||
-                sender?.frameId !== 0 ||
-                !Number.isInteger(tabId) ||
-                typeof sender?.documentId !== "string" ||
-                !sender.documentId ||
-                !["create", "get"].includes(message?.kind) ||
-                typeof message.requestId !== "string" ||
-                message.requestId.length > 64 ||
-                typeof message.options !== "string" ||
-                message.options.length > 64 * 1024
-            ) {
-                throw new Error("Invalid passkey request");
-            }
-            let options;
-            try {
-                options = JSON.parse(message.options);
-            } catch (_) {
-                throw new Error("Invalid passkey request");
-            }
-            if (!options || typeof options !== "object" || Array.isArray(options)) {
-                throw new Error("Invalid passkey request");
-            }
-            if (!supported(message.kind, options)) return FALLBACK;
-            // One decision per tab; a second concurrent request is refused.
-            if (byTab.has(tabId)) return { error: "NotAllowedError", message: "Another passkey request is waiting." };
-            const token = crypto.randomUUID();
-            return new Promise(resolve => {
-                const record = {
-                    token,
-                    phase: "prechecking",
-                    tabId,
-                    documentId: sender.documentId,
-                    requestId: message.requestId,
-                    origin,
-                    kind: message.kind,
-                    options: message.options,
-                    rp: message.kind === "create" ? options.rp.id : options.rpId,
-                    verification: requestedVerification(message.kind, options),
-                    user: message.kind === "create" ? options.user.name : "",
-                    choices: [],
-                    sessionId: null,
-                    locked: false,
-                    // Whether the desktop app can confirm it is you: the vault has a
-                    // master password or a passkey PIN on this device.
-                    canConfirm: false,
-                    resolve,
-                };
-                decisions.add(token, record, { expiresAt: Date.now() + lifetimeMs });
-                byTab.set(tabId, token);
-                // A failed lookup or window hands the request back to the browser.
-                prepare(record).catch(() => finish(token, FALLBACK));
-            });
-        }
-
-        // Whether the request is still the one registered under its token: every
-        // continuation after native I/O checks this before acting.
-        function live(record) {
-            return decisions.get(record.token) === record;
-        }
-
-        // Look up what the prompt shows, then open it.
-        async function prepare(record) {
-            if (record.kind === "get") {
-                const lookup = await nativeRequest("getPasskeys", {
-                    domain: record.origin,
-                    passkeyRequest: record.options,
-                });
-                if (!live(record)) return;
-                if (!lookup.success) {
-                    if (!lockedError(lookup.error)) return finish(record.token, FALLBACK);
-                    record.locked = true;
-                } else {
-                    // Nothing saved for this site: the browser may have one.
-                    if (!lookup.data.length) return finish(record.token, FALLBACK);
-                    record.choices = lookup.data;
-                    record.sessionId = lookup.sessionId;
-                }
-            }
-            if (record.kind === "create" || !record.locked) {
-                const status = await currentStatus();
-                if (!live(record)) return;
-                if (record.kind === "get") {
-                    record.canConfirm = canConfirm(status);
-                    // The choices came from a session that has since ended: show
-                    // the locked prompt, which looks them up again after an unlock.
-                    if (
-                        vaultStatus.serving(status) &&
-                        (status.locked === true || (status.sessionId && status.sessionId !== record.sessionId))
-                    ) {
-                        record.locked = true;
-                        record.choices = [];
-                        record.sessionId = null;
-                        // Already unlocked again in a new session: look the
-                        // choices up there now, since that unlock was announced
-                        // before the prompt could listen for it.
-                        if (status.locked !== true) {
-                            await refreshLocked(record);
-                            if (!live(record)) return;
-                        }
-                    }
-                } else if (!vaultStatus.serving(status)) {
-                    if (!lockedError(status.error)) return finish(record.token, FALLBACK);
-                    record.locked = true;
-                } else {
-                    record.locked = status.locked === true;
-                    record.sessionId = status.sessionId || null;
-                    record.canConfirm = canConfirm(status);
-                }
-            }
-            record.phase = "ready";
-            // null: the request ended or expired before its window opened. The
-            // registry has already ended it (an expired one as "expired"); ending
-            // it again here is a no-op that keeps the page and tab from waiting.
-            if ((await decisions.show(record.token)) === null) decisions.end(record.token, "expired");
-        }
-
-        function canConfirm(status) {
-            return vaultStatus.serving(status) && status.passkeyVerification === true;
-        }
-
-        function current(message, sender) {
-            if (!promptSender(sender)) throw new Error("Invalid passkey prompt");
-            const record = decisions.current(message?.token);
-            if (!record || record.phase === "prechecking") throw new Error("Passkey request expired");
-            return record;
-        }
-
-        // After the vault unlocks elsewhere, a locked request looks up its choices again.
-        async function refreshLocked(record) {
-            if (!record.locked) return;
-            if (record.kind === "get") {
-                const lookup = await nativeRequest("getPasskeys", {
-                    domain: record.origin,
-                    passkeyRequest: record.options,
-                });
-                if (!lookup.success || !live(record)) return;
-                // As on first lookup: with no passkey for this site, the browser's own
-                // passkey options take over instead of an empty prompt.
-                if (!Array.isArray(lookup.data) || !lookup.data.length) {
-                    finish(record.token, FALLBACK);
-                    return;
-                }
-                const status = await currentStatus();
-                if (!live(record)) return;
+    // Look up what the prompt shows, then open it.
+    async function prepare(record) {
+        if (record.kind === "get") {
+            const lookup = await passkeysFor(record);
+            if (!live(record)) return;
+            if (!lookup.success) {
+                if (!lockedError(lookup.error)) return finish(record.token, FALLBACK);
+                record.locked = true;
+            } else {
+                // Nothing saved for this site: the browser may have one.
+                if (!lookup.data.length) return finish(record.token, FALLBACK);
                 record.choices = lookup.data;
                 record.sessionId = lookup.sessionId;
+            }
+        }
+        if (record.kind === "create" || !record.locked) {
+            const status = await currentStatus();
+            if (!live(record)) return;
+            if (record.kind === "get") {
                 record.canConfirm = canConfirm(status);
-                record.locked = false;
+                // The choices came from a session that has since ended: show
+                // the locked prompt, which looks them up again after an unlock.
+                if (
+                    vaultStatus.serving(status) &&
+                    (status.locked === true || (status.sessionId && status.sessionId !== record.sessionId))
+                ) {
+                    record.locked = true;
+                    record.choices = [];
+                    record.sessionId = null;
+                    // Already unlocked again in a new session: look the
+                    // choices up there now, since that unlock was announced
+                    // before the prompt could listen for it.
+                    if (status.locked !== true) {
+                        await refreshLocked(record);
+                        if (!live(record)) return;
+                    }
+                }
+            } else if (!vaultStatus.serving(status)) {
+                if (!lockedError(status.error)) return finish(record.token, FALLBACK);
+                record.locked = true;
             } else {
-                const status = await currentStatus();
-                if (!live(record) || !vaultStatus.serving(status) || status.locked) return;
+                record.locked = status.locked === true;
                 record.sessionId = status.sessionId || null;
                 record.canConfirm = canConfirm(status);
-                record.locked = false;
             }
         }
+        record.phase = "ready";
+        // null: the request ended or expired before its window opened. The
+        // registry has already ended it (an expired one as "expired"); ending
+        // it again here is a no-op that keeps the page and tab from waiting.
+        if ((await decisions.show(record.token)) === null) decisions.end(record.token, "expired");
+    }
 
-        function data(message, sender) {
-            const record = current(message, sender);
-            if (message?.refresh === true && record.locked)
-                return refreshLocked(record).then(() => describe(record));
-            return describe(record);
-        }
-        function describe(record) {
-            return {
-                success: true,
-                kind: record.kind,
-                origin: record.origin,
-                rp: record.rp,
-                user: record.user,
-                locked: record.locked,
-                verification: record.verification,
-                canConfirm: record.canConfirm,
-                choices: record.choices.map(choice => ({
-                    id: choice.id,
-                    userName: choice.user_name,
-                    displayName: choice.display_name,
-                })),
-            };
-        }
+    function canConfirm(status) {
+        return vaultStatus.serving(status) && status.passkeyVerification === true;
+    }
 
-        // The page that asked must still be showing the same site.
-        async function requireDestination(record) {
-            const tab = await chrome.tabs.get(record.tabId).catch(() => null);
-            if (!live(record) || security.urlOrigin(tab?.url) !== record.origin) {
-                finish(record.token, { error: "NotAllowedError", message: "The page changed." });
-                throw new Error("The page changed; the passkey request was cancelled");
-            }
-        }
+    function current(message, sender) {
+        if (!promptSender(sender)) throw new Error("Invalid passkey prompt");
+        const record = decisions.current(message?.token);
+        if (!record || record.phase === "prechecking") throw new Error("Passkey request expired");
+        return record;
+    }
 
-        async function complete(message, sender) {
-            const record = current(message, sender);
-            const action = message.selection?.action;
-            if (action === "fallback") {
+    // After the vault unlocks elsewhere, a locked request looks up its choices again.
+    async function refreshLocked(record) {
+        if (!record.locked) return;
+        if (record.kind === "get") {
+            const lookup = await passkeysFor(record);
+            if (!lookup.success || !live(record)) return;
+            // As on first lookup: with no passkey for this site, the browser's own
+            // passkey options take over instead of an empty prompt.
+            if (!Array.isArray(lookup.data) || !lookup.data.length) {
                 finish(record.token, FALLBACK);
-                return { success: true };
+                return;
             }
-            if (action !== "confirm") {
-                finish(record.token, { error: "NotAllowedError" });
-                return { success: true };
-            }
-            if (record.phase !== "ready") throw new Error("This passkey request is already being confirmed.");
-            if (record.locked) throw new Error("Unlock the vault in the desktop app, then try again.");
-            const wantsProof = record.verification !== "discouraged" && message.selection?.confirmInDesktop === true;
-            if (record.verification === "required" && !record.canConfirm) {
-                throw new Error(
-                    "This site requires proof that it is you. Set a passkey PIN in the desktop app (Settings → Security), or use another passkey provider."
-                );
-            }
-            if (record.verification === "required" && !wantsProof) {
-                throw new Error("This site requires you to confirm it is you in the desktop app.");
-            }
-            if (wantsProof && !record.canConfirm) throw new Error("This vault cannot confirm it is you.");
-            const choice =
-                record.kind === "get" ? record.choices.find(candidate => candidate.id === message.selection.id) : null;
-            if (record.kind === "get" && !choice) throw new Error("Choose one of the listed passkeys");
-            record.phase = "confirming";
-            try {
-                return await confirm(record, choice, wantsProof);
-            } finally {
-                // Still open (not confirmed, or a check failed): it can be tried again.
-                if (record.phase === "confirming") record.phase = "ready";
-            }
+            const status = await currentStatus();
+            if (!live(record)) return;
+            record.choices = lookup.data;
+            record.sessionId = lookup.sessionId;
+            record.canConfirm = canConfirm(status);
+            record.locked = false;
+        } else {
+            const status = await currentStatus();
+            if (!live(record) || !vaultStatus.serving(status) || status.locked) return;
+            record.sessionId = status.sessionId || null;
+            record.canConfirm = canConfirm(status);
+            record.locked = false;
         }
+    }
 
-        async function confirm(record, choice, wantsProof) {
-            const ended = { success: false, error: "The passkey request ended." };
-            await requireDestination(record);
-            let verification = {};
-            if (wantsProof) {
-                // The service waits for the person to confirm in the desktop app.
-                const confirmed = await nativeRequest("verifyPasskeyUser", {
-                    domain: record.origin,
-                    expectedSession: record.sessionId,
-                });
-                if (!live(record)) return ended;
-                // Not confirmed: the window stays open to try again or cancel.
-                if (!confirmed.success) return { success: false, error: confirmed.error || "Not confirmed" };
-                verification = { verificationToken: confirmed.data };
-                await requireDestination(record);
-            }
-            let response;
-            if (record.kind === "create") {
-                response = await nativeRequest("createPasskey", {
-                    domain: record.origin,
-                    passkeyRequest: record.options,
-                    expectedSession: record.sessionId,
-                    ...verification,
-                });
-            } else {
-                response = await nativeRequest("getPasskeyAssertion", {
-                    domain: record.origin,
-                    entryId: choice.id,
-                    expectedRevision: choice.revision,
-                    expectedSession: record.sessionId,
-                    passkeyRequest: record.options,
-                    ...verification,
-                });
-            }
-            if (!live(record)) return ended;
-            if (!response.success) {
-                const excluded = /CredentialExcluded/.test(response.error || "");
-                finish(record.token, {
-                    error: excluded ? "InvalidStateError" : "NotAllowedError",
-                    message: excluded ? "A passkey for this account is already saved." : undefined,
-                });
-                return { success: false, error: response.error || "Passkey request failed" };
-            }
-            finish(record.token, { credential: response.data });
-            return { success: true };
-        }
-
-        // The page aborted its request, in any phase, including the lookup.
-        function cancel(message, sender) {
-            const token = byTab.get(sender?.tab?.id);
-            const record = token === undefined ? null : decisions.get(token);
-            if (record && record.documentId === sender?.documentId && record.requestId === message?.requestId)
-                finish(token, { error: "AbortError" });
-            return { success: true };
-        }
-
+    function data(message, sender) {
+        const record = current(message, sender);
+        if (message?.refresh === true && record.locked)
+            return refreshLocked(record).then(() => describe(record));
+        return describe(record);
+    }
+    function describe(record) {
         return {
-            request,
-            data,
-            complete,
-            cancel,
-            windowRemoved: decisions.windowRemoved,
-            // A request still prechecking reads the vault's state after its own
-            // lookups, so a lock seen meanwhile (often by that very status check)
-            // turns it into a locked prompt instead of ending it.
-            invalidate: () => decisions.invalidate(record => record.phase === "prechecking"),
+            success: true,
+            kind: record.kind,
+            origin: record.origin,
+            rp: record.rp,
+            user: record.user,
+            locked: record.locked,
+            verification: record.verification,
+            canConfirm: record.canConfirm,
+            choices: record.choices.map(choice => ({
+                id: choice.id,
+                userName: choice.user_name,
+                displayName: choice.display_name,
+            })),
         };
-    },
-};
+    }
 
-module.exports = PasswordManagerBackgroundPasskeys;
+    // The page that asked must still be showing the same site.
+    async function requireDestination(record) {
+        const tab = await chrome.tabs.get(record.tabId).catch(() => null);
+        if (!live(record) || security.urlOrigin(tab?.url) !== record.origin) {
+            finish(record.token, { error: "NotAllowedError", message: "The page changed." });
+            throw new Error("The page changed; the passkey request was cancelled");
+        }
+    }
+
+    async function complete(message, sender) {
+        const record = current(message, sender);
+        const action = message.selection?.action;
+        if (action === "fallback") {
+            finish(record.token, FALLBACK);
+            return { success: true };
+        }
+        if (action !== "confirm") {
+            finish(record.token, { error: "NotAllowedError" });
+            return { success: true };
+        }
+        if (record.phase !== "ready") throw new Error("This passkey request is already being confirmed.");
+        if (record.locked) throw new Error("Unlock the vault in the desktop app, then try again.");
+        const wantsProof = record.verification !== "discouraged" && message.selection?.confirmInDesktop === true;
+        if (record.verification === "required" && !record.canConfirm) {
+            throw new Error(
+                "This site requires proof that it is you. Set a passkey PIN in the desktop app (Settings → Security), or use another passkey provider."
+            );
+        }
+        if (record.verification === "required" && !wantsProof) {
+            throw new Error("This site requires you to confirm it is you in the desktop app.");
+        }
+        if (wantsProof && !record.canConfirm) throw new Error("This vault cannot confirm it is you.");
+        const choice =
+            record.kind === "get" ? record.choices.find(candidate => candidate.id === message.selection.id) : null;
+        if (record.kind === "get" && !choice) throw new Error("Choose one of the listed passkeys");
+        record.phase = "confirming";
+        try {
+            return await confirm(record, choice, wantsProof);
+        } finally {
+            // Still open (not confirmed, or a check failed): it can be tried again.
+            if (record.phase === "confirming") record.phase = "ready";
+        }
+    }
+
+    async function confirm(record, choice, wantsProof) {
+        const ended = { success: false, error: "The passkey request ended." };
+        await requireDestination(record);
+        let verification = {};
+        if (wantsProof) {
+            // The service waits for the person to confirm in the desktop app.
+            const confirmed = await nativeRequest("verifyPasskeyUser", {
+                domain: record.origin,
+                expectedSession: record.sessionId,
+            });
+            if (!live(record)) return ended;
+            // Not confirmed: the window stays open to try again or cancel.
+            if (!confirmed.success) return { success: false, error: confirmed.error || "Not confirmed" };
+            verification = { verificationToken: confirmed.data };
+            await requireDestination(record);
+        }
+        let response;
+        if (record.kind === "create") {
+            response = await nativeRequest("createPasskey", {
+                domain: record.origin,
+                passkeyRequest: record.options,
+                expectedSession: record.sessionId,
+                ...verification,
+            });
+        } else {
+            response = await nativeRequest("getPasskeyAssertion", {
+                domain: record.origin,
+                entryId: choice.id,
+                expectedRevision: choice.revision,
+                expectedSession: record.sessionId,
+                passkeyRequest: record.options,
+                ...verification,
+            });
+        }
+        if (!live(record)) return ended;
+        if (!response.success) {
+            const excluded = /CredentialExcluded/.test(response.error || "");
+            finish(record.token, {
+                error: excluded ? "InvalidStateError" : "NotAllowedError",
+                message: excluded ? "A passkey for this account is already saved." : undefined,
+            });
+            return { success: false, error: response.error || "Passkey request failed" };
+        }
+        finish(record.token, { credential: response.data });
+        return { success: true };
+    }
+
+    // The page aborted its request, in any phase, including the lookup.
+    function cancel(message, sender) {
+        const token = byTab.get(sender?.tab?.id);
+        const record = token === undefined ? null : decisions.get(token);
+        if (record && record.documentId === sender?.documentId && record.requestId === message?.requestId)
+            finish(token, { error: "AbortError" });
+        return { success: true };
+    }
+
+    return {
+        request,
+        data,
+        complete,
+        cancel,
+        windowRemoved: decisions.windowRemoved,
+        // A request still prechecking reads the vault's state after its own
+        // lookups, so a lock seen meanwhile (often by that very status check)
+        // turns it into a locked prompt instead of ending it.
+        invalidate: () => decisions.invalidate(record => record.phase === "prechecking"),
+    };
+};
 
 },
 "background_popup.js": (module, exports, require) => {
@@ -3993,279 +3918,291 @@ module.exports = PasswordManagerBackgroundPasskeys;
 const vaultItems = require("vault_items.js");
 const credentialFields = require("credential_fields.js");
 const vaultState = require("background_state.js");
-const PasswordManagerBackgroundPopup = {
-    create({
-        chrome,
-        security,
-        protocol,
-        nativeRequest,
-        crypto,
-        setTimeout,
-        rememberFilled = () => {},
-        // Status for popupOpen (background_status.js): current, and last known.
-        currentStatus = async () => ({}),
-        knownStatus = () => null,
-        pendingOperations = () => [],
-    }) {
-        const FILL_LIFETIME = 15_000;
-        const FIELDS = new Set(["username", "password", "totp"]);
-        const pendingFills = new Map();
-        let listing = null;
-        // The latest vault-wide search, so a copy names one of its results.
-        let found = null;
-        let generation = 0;
+module.exports.create = function create({
+    chrome,
+    security,
+    protocol,
+    nativeRequest,
+    crypto,
+    setTimeout,
+    rememberFilled = () => {},
+    // Status for popupOpen (background_status.js): current, and last known.
+    currentStatus = async () => ({}),
+    knownStatus = () => null,
+    pendingOperations = () => [],
+}) {
+    const FILL_LIFETIME = 15_000;
+    const FIELDS = new Set(["username", "password", "totp"]);
+    const pendingFills = new Map();
+    let listing = null;
+    // The latest vault-wide search, so a copy names one of its results.
+    let found = null;
+    let generation = 0;
 
-        function popupSender(sender) {
-            return security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL("popup.html"));
+    // Every popup action must come from this extension's own popup page.
+    const fromPopup =
+        action =>
+        async (request, sender) => {
+            if (!security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL("popup.html")))
+                throw new Error("Invalid popup request");
+            return action(request, sender);
+        };
+
+    // The listing's tab must still show the listed origin.
+    async function checkListing() {
+        const tab = await chrome.tabs.get(listing.tabId).catch(() => null);
+        if (!tab || security.urlOrigin(tab.url) !== listing.origin) {
+            listing = null;
+            throw new Error("The page changed; reopen the popup");
         }
+    }
 
-        async function activeTab() {
-            const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-            return tab;
+    // A desktop-service reply as the popup's answer.
+    function reply(response, fallback) {
+        if (!response.success) throw new Error(response.error || fallback);
+        return { success: true, data: response.data };
+    }
+
+    async function activeTab() {
+        const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        return tab;
+    }
+
+    // Only https pages receive the content script, so only they can be filled.
+    function siteOf(tab) {
+        const origin = security.urlOrigin(tab?.url);
+        if (!origin) return { origin: null, reason: "unsupported" };
+        if (!origin.startsWith("https://")) return { origin: null, reason: "insecure", host: origin };
+        return { origin, reason: null };
+    }
+
+    async function logins() {
+        const epoch = generation;
+        const tab = await activeTab();
+        const site = siteOf(tab);
+        if (!site.origin) {
+            listing = null;
+            return { success: true, site: null, reason: site.reason, host: site.host || null, items: [] };
         }
+        const response = await nativeRequest("getLoginItems", { domain: site.origin });
+        if (epoch !== generation) throw new Error("The vault locked; try again");
+        const items = vaultItems.list(response);
+        listing = { tabId: tab.id, origin: site.origin, items, sessionId: protocol.sessionId(response) };
+        return {
+            success: true,
+            site: site.origin,
+            items: items.map(({ id, name, username, hasTotp }) => ({ id, name, username, hasTotp })),
+        };
+    }
 
-        // Only https pages receive the content script, so only they can be filled.
-        function siteOf(tab) {
-            const origin = security.urlOrigin(tab?.url);
-            if (!origin) return { origin: null, reason: "unsupported" };
-            if (!origin.startsWith("https://")) return { origin: null, reason: "insecure", host: origin };
-            return { origin, reason: null };
-        }
+    // Everything the popup shows first, in one message: status and, while
+    // unlocked, this tab's logins. The tab lookup and listing start with the
+    // status request unless the vault is already known to be unavailable;
+    // the listing still binds to the session that answered it.
+    async function open() {
+        const known = knownStatus();
+        const listingFor = () =>
+            logins().catch(error => ({ success: false, error: error.message, items: [] }));
+        let site = known && !vaultState.unlocked(known) ? null : listingFor();
+        const status = await currentStatus().catch(error => ({
+            native: false,
+            running: false,
+            locked: false,
+            error: error.message,
+        }));
+        const unlocked = vaultState.unlocked(status);
+        // Unlocked meanwhile: list now. No longer unlocked: the listing is not shown.
+        if (unlocked && !site) site = listingFor();
+        return {
+            success: true,
+            status: { ...status, pendingOperations: pendingOperations() },
+            site: unlocked ? await site : null,
+        };
+    }
 
-        async function logins(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
-            const epoch = generation;
-            const tab = await activeTab();
-            const site = siteOf(tab);
-            if (!site.origin) {
-                listing = null;
-                return { success: true, site: null, reason: site.reason, host: site.host || null, items: [] };
-            }
-            const response = await nativeRequest("getLoginItems", { domain: site.origin });
-            if (epoch !== generation) throw new Error("The vault locked; try again");
-            const items = vaultItems.list(response);
-            listing = { tabId: tab.id, origin: site.origin, items, sessionId: protocol.sessionId(response) };
-            return {
-                success: true,
-                site: site.origin,
-                items: items.map(({ id, name, username, hasTotp }) => ({ id, name, username, hasTotp })),
-            };
-        }
+    // The selection must come from the latest listing for the same tab and origin.
+    async function selected(request) {
+        if (!listing) throw new Error("Reopen the popup to see this site's logins");
+        const item = listing.items.find(candidate => candidate.id === request?.id);
+        if (!item) throw new Error("That login is no longer available");
+        await checkListing();
+        return { item, origin: listing.origin, tabId: listing.tabId, sessionId: listing.sessionId };
+    }
 
-        // Everything the popup shows first, in one message: status and, while
-        // unlocked, this tab's logins. The tab lookup and listing start with the
-        // status request unless the vault is already known to be unavailable;
-        // the listing still binds to the session that answered it.
-        async function open(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
-            const known = knownStatus();
-            const listingFor = () =>
-                logins(request, sender).catch(error => ({ success: false, error: error.message, items: [] }));
-            let site = known && !vaultState.unlocked(known) ? null : listingFor();
-            const status = await currentStatus().catch(error => ({
-                native: false,
-                running: false,
-                locked: false,
-                error: error.message,
-            }));
-            const unlocked = vaultState.unlocked(status);
-            // Unlocked meanwhile: list now. No longer unlocked: the listing is not shown.
-            if (unlocked && !site) site = listingFor();
-            return {
-                success: true,
-                status: { ...status, pendingOperations: pendingOperations() },
-                site: unlocked ? await site : null,
-            };
-        }
-
-        // The selection must come from the latest listing for the same tab and origin.
-        async function selected(request) {
-            if (!listing) throw new Error("Reopen the popup to see this site's logins");
-            const item = listing.items.find(candidate => candidate.id === request?.id);
-            if (!item) throw new Error("That login is no longer available");
-            const tab = await chrome.tabs.get(listing.tabId).catch(() => null);
-            if (!tab || security.urlOrigin(tab.url) !== listing.origin) {
-                listing = null;
-                throw new Error("The page changed; reopen the popup");
-            }
-            return { item, origin: listing.origin, tabId: listing.tabId, sessionId: listing.sessionId };
-        }
-
-        async function copy(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
-            if (!FIELDS.has(request?.field)) throw new Error("Invalid copy request");
-            const choice = await selected(request);
-            const response = await nativeRequest("copyLoginValue", {
+    async function copy(request) {
+        if (!FIELDS.has(request?.field)) throw new Error("Invalid copy request");
+        const choice = await selected(request);
+        return reply(
+            await nativeRequest("copyLoginValue", {
                 domain: choice.origin,
                 entryId: choice.item.id,
                 field: request.field,
                 expectedRevision: choice.item.revision,
                 expectedSession: choice.sessionId,
-            });
-            if (!response.success) throw new Error(response.error || "Could not copy");
-            return { success: true, data: response.data };
-        }
+            }),
+            "Could not copy"
+        );
+    }
 
-        // Vault-wide search over names, usernames, and addresses; no secrets.
-        async function search(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
-            const epoch = generation;
-            const result = await vaultItems.search(nativeRequest, request?.query, { limit: 50 });
-            if (epoch !== generation) throw new Error("The vault locked; try again");
-            if (!result) return { success: true, items: [], total: 0 };
-            found = { items: result.items, sessionId: protocol.sessionId(result) };
-            return {
-                success: true,
-                total: result.total,
-                items: result.items.map(({ id, name, username, kind, site, hasTotp }) => ({
-                    id,
-                    name,
-                    username,
-                    kind,
-                    site,
-                    hasTotp,
-                })),
-            };
-        }
+    // Vault-wide search over names, usernames, and addresses; no secrets.
+    async function search(request) {
+        const epoch = generation;
+        const result = await vaultItems.search(nativeRequest, request?.query, { limit: 50 });
+        if (epoch !== generation) throw new Error("The vault locked; try again");
+        if (!result) return { success: true, items: [], total: 0 };
+        found = { items: result.items, sessionId: protocol.sessionId(result) };
+        return {
+            success: true,
+            total: result.total,
+            items: result.items.map(({ id, name, username, kind, site, hasTotp }) => ({
+                id,
+                name,
+                username,
+                kind,
+                site,
+                hasTotp,
+            })),
+        };
+    }
 
-        // Copy a search result's main secret through the desktop service.
-        async function copyItem(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
-            const item = found?.items.find(candidate => candidate.id === request?.id);
-            if (!item) throw new Error("Search again to copy this item");
-            const field = request?.field || "password";
-            if (!FIELDS.has(field)) throw new Error("Invalid copy request");
-            const response = await nativeRequest("copyItem", {
+    // Copy a search result's main secret through the desktop service.
+    async function copyItem(request) {
+        const item = found?.items.find(candidate => candidate.id === request?.id);
+        if (!item) throw new Error("Search again to copy this item");
+        const field = request?.field || "password";
+        if (!FIELDS.has(field)) throw new Error("Invalid copy request");
+        return reply(
+            await nativeRequest("copyItem", {
                 entryId: item.id,
                 field,
                 expectedRevision: item.revision,
                 expectedSession: found.sessionId,
-            });
-            if (!response.success) throw new Error(response.error || "Could not copy");
-            return { success: true, data: response.data };
-        }
+            }),
+            "Could not copy"
+        );
+    }
 
-        async function copyGenerated(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
-            const value = request?.value;
-            // The command contract bounds the value.
-            if (typeof value !== "string" || !value) throw new Error("Invalid copy request");
-            const response = await nativeRequest("copyGenerated", { password: value });
-            if (!response.success) throw new Error(response.error || "Could not copy");
-            return { success: true, data: response.data };
-        }
+    async function copyGenerated(request) {
+        const value = request?.value;
+        // The command contract bounds the value.
+        if (typeof value !== "string" || !value) throw new Error("Invalid copy request");
+        return reply(await nativeRequest("copyGenerated", { password: value }), "Could not copy");
+    }
 
-        // Save a new login for the listed site with a password generated in the popup.
-        async function save(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
-            const name = typeof request?.name === "string" ? request.name.trim() : "";
-            const username = typeof request?.username === "string" ? request.username.trim() : "";
-            const password = request?.password;
-            if (!name) throw new Error("Enter a name for the login");
-            if (typeof password !== "string" || !password) throw new Error("Enter or generate a password");
-            // Limits are the command contract's; say which field breaks them.
-            const problem = credentialFields.problem({ name, username, password });
-            if (problem) throw new Error(problem);
-            if (!listing) throw new Error("Reopen the popup to add a login for this site");
-            const tab = await chrome.tabs.get(listing.tabId).catch(() => null);
-            if (!tab || security.urlOrigin(tab.url) !== listing.origin) {
-                listing = null;
-                throw new Error("The page changed; reopen the popup");
-            }
-            const response = await nativeRequest("saveCredentials", {
+    // Save a new login for the listed site with a password generated in the popup.
+    async function save(request) {
+        const name = typeof request?.name === "string" ? request.name.trim() : "";
+        const username = typeof request?.username === "string" ? request.username.trim() : "";
+        const password = request?.password;
+        if (!name) throw new Error("Enter a name for the login");
+        if (typeof password !== "string" || !password) throw new Error("Enter or generate a password");
+        // Limits are the command contract's; say which field breaks them.
+        const problem = credentialFields.problem({ name, username, password });
+        if (problem) throw new Error(problem);
+        if (!listing) throw new Error("Reopen the popup to add a login for this site");
+        await checkListing();
+        return reply(
+            await nativeRequest("saveCredentials", {
                 domain: listing.origin,
                 name,
                 username,
                 password,
                 expectedSession: listing.sessionId,
-            });
-            if (!response.success) throw new Error(response.error || "Could not save");
-            return { success: true, data: response.data };
-        }
+            }),
+            "Could not save"
+        );
+    }
 
-        async function fill(request, sender) {
-            if (!popupSender(sender)) throw new Error("Invalid popup request");
-            const choice = await selected(request);
-            const token = crypto.randomUUID();
-            const pending = { ...choice, expiresAt: Date.now() + FILL_LIFETIME, generation };
-            pendingFills.set(token, pending);
-            setTimeout(() => {
-                if (pendingFills.get(token) === pending) pendingFills.delete(token);
-            }, FILL_LIFETIME);
-            let answer;
-            try {
-                answer = await chrome.tabs.sendMessage(choice.tabId, { action: "pmPopupFill", token }, { frameId: 0 });
-                // Sign-in forms are often in an iframe. Same-origin frames with a
-                // login form answer; the claim still checks each frame's origin.
-                if (answer?.noForm) {
-                    answer =
-                        (await chrome.tabs
-                            .sendMessage(choice.tabId, {
-                                action: "pmPopupFill",
-                                token,
-                                embedded: true,
-                                origin: choice.origin,
-                            })
-                            .catch(() => null)) || answer;
-                }
-            } catch (_) {
-                answer = null;
+    async function fill(request) {
+        const choice = await selected(request);
+        const token = crypto.randomUUID();
+        const pending = { ...choice, expiresAt: Date.now() + FILL_LIFETIME, generation };
+        pendingFills.set(token, pending);
+        setTimeout(() => {
+            if (pendingFills.get(token) === pending) pendingFills.delete(token);
+        }, FILL_LIFETIME);
+        let answer;
+        try {
+            answer = await chrome.tabs.sendMessage(choice.tabId, { action: "pmPopupFill", token }, { frameId: 0 });
+            // Sign-in forms are often in an iframe. Same-origin frames with a
+            // login form answer; the claim still checks each frame's origin.
+            if (answer?.noForm) {
+                answer =
+                    (await chrome.tabs
+                        .sendMessage(choice.tabId, {
+                            action: "pmPopupFill",
+                            token,
+                            embedded: true,
+                            origin: choice.origin,
+                        })
+                        .catch(() => null)) || answer;
             }
-            if (!answer?.success) {
-                pendingFills.delete(token);
-                throw new Error(
-                    answer?.error ||
-                        "This page is not ready for filling. Reload it, or use the key button in the login field."
-                );
-            }
-            return { success: true };
+        } catch (_) {
+            answer = null;
         }
-
-        // The page frame that holds the login form claims the fill it was asked
-        // to perform. Only one frame may claim it.
-        async function claim(request, sender) {
-            const pending = pendingFills.get(request?.token);
-            if (
-                !pending ||
-                pending.expiresAt <= Date.now() ||
-                pending.generation !== generation ||
-                sender?.tab?.id !== pending.tabId ||
-                !Number.isInteger(sender?.frameId) ||
-                security.senderOrigin(sender) !== pending.origin
-            ) {
-                throw new Error("Fill request expired");
-            }
-            if (pending.claimed) return { success: false, duplicate: true, error: "Already filled" };
-            pending.claimed = true;
-            const response = await nativeRequest("getLoginItem", {
-                domain: pending.origin,
-                entryId: pending.item.id,
-                expectedRevision: pending.item.revision,
-                expectedSession: pending.sessionId,
-            });
-            if (!response.success) throw new Error(response.error || "Login unavailable");
-            if (pending.generation !== generation) throw new Error("Fill request expired");
-            const payload = response.data;
-            await rememberFilled(
-                { tabId: pending.tabId, frameId: sender.frameId, domain: pending.origin },
-                payload.username ? String(payload.username).trim() : "",
-                payload.password
+        if (!answer?.success) {
+            pendingFills.delete(token);
+            throw new Error(
+                answer?.error ||
+                    "This page is not ready for filling. Reload it, or use the key button in the login field."
             );
-            return { success: true, payload };
         }
+        return { success: true };
+    }
 
-        function invalidate() {
-            generation++;
-            pendingFills.clear();
-            listing = null;
-            found = null;
+    // The page frame that holds the login form claims the fill it was asked
+    // to perform. Only one frame may claim it.
+    async function claim(request, sender) {
+        const pending = pendingFills.get(request?.token);
+        if (
+            !pending ||
+            pending.expiresAt <= Date.now() ||
+            pending.generation !== generation ||
+            sender?.tab?.id !== pending.tabId ||
+            !Number.isInteger(sender?.frameId) ||
+            security.senderOrigin(sender) !== pending.origin
+        ) {
+            throw new Error("Fill request expired");
         }
+        if (pending.claimed) return { success: false, duplicate: true, error: "Already filled" };
+        pending.claimed = true;
+        const response = await nativeRequest("getLoginItem", {
+            domain: pending.origin,
+            entryId: pending.item.id,
+            expectedRevision: pending.item.revision,
+            expectedSession: pending.sessionId,
+        });
+        if (!response.success) throw new Error(response.error || "Login unavailable");
+        if (pending.generation !== generation) throw new Error("Fill request expired");
+        const payload = response.data;
+        await rememberFilled(
+            { tabId: pending.tabId, frameId: sender.frameId, domain: pending.origin },
+            payload.username ? String(payload.username).trim() : "",
+            payload.password
+        );
+        return { success: true, payload };
+    }
 
-        return { open, logins, search, copyItem, copy, copyGenerated, save, fill, claim, invalidate };
-    },
+    function invalidate() {
+        generation++;
+        pendingFills.clear();
+        listing = null;
+        found = null;
+    }
+
+    return {
+        open: fromPopup(open),
+        logins: fromPopup(logins),
+        search: fromPopup(search),
+        copyItem: fromPopup(copyItem),
+        copy: fromPopup(copy),
+        copyGenerated: fromPopup(copyGenerated),
+        save: fromPopup(save),
+        fill: fromPopup(fill),
+        claim,
+        invalidate,
+    };
 };
-
-module.exports = PasswordManagerBackgroundPopup;
 
 }
 };

@@ -95,218 +95,44 @@ long-term installation. Never commit or upload signing keys or their passwords.
 
 ## Setup
 
-Download an existing vault using its HTTPS sync server and a distinct device token,
-or import an encrypted `.enc` vault using the system file picker. For key-file
-vaults, choose the external key file on unlock; its contents are passed transiently
-to Rust and are not saved. Create a new vault if needed.
-
-After unlocking with the original credential, explicitly enable biometric unlock.
-The app protects a saved vault key using an authentication-per-use Android Keystore
-key; each unwrap uses BiometricPrompt with a CryptoObject and strong biometrics.
-Enrollment changes invalidate the protected key. Use the original password/key
-after invalidation, a vault password change, or moving to another phone.
-The authenticated cipher processes AAD and vault material only after the
-CryptoObject succeeds. Provider errors are displayed instead of escaping a
-callback; backgrounding cancels pending authentication and clears setup material.
-The home, Settings, and unlock screens show whether biometric unlock is enabled
-for the selected vault on this device. **Settings → Biometric unlock** shows the
-matching enable/disable action. The unlock button is disabled for vaults
-that have no biometric enrollment, and updates when the vault selection changes.
-
-Enable Password Manager in the Android autofill/provider settings using the app's
-buttons. Chrome also has an autofill provider preference; choose other providers
-there if Chrome continues using Google Password Manager. No AccessibilityService
-is used. Browser origins are accepted only for release-signed packages in the
-bundled Google privileged-browser allowlist. Native app logins bind to package
-and certificate; passkeys additionally require an HTTPS Digital Asset Link.
-
-Android's legacy Autofill structure reports scheme and hostname but omits the
-port. A matching native browser address bar supplies an exact origin when
-available. HTML-supplied addresses are never accepted, and conflicting native
-addresses are rejected. In release-signed Chrome, missing address-bar metadata
-uses the user-approved exact-hostname picker: unlock (or reuse a valid completed
-same-site autofill grant), then explicitly choose a login and its saved HTTPS
-address. No choice is automatic, wildcard
-and parent/sibling domains are excluded, and saved nonstandard ports are shown.
-The current page's port cannot be verified in this mode. Secret retrieval still
-validates the selected saved origin through Rust's existing exact-origin API;
-desktop and Credential Manager origin rules are unchanged. Other browsers
-without full native address evidence still refuse legacy filling. Saving in
-hostname mode asks the user to check the saved address/port and prevents an
-update from silently moving an existing login to another port. Invisible form
-fields are ignored. Actual browser filling remains a separate hardware check.
-
-Payment-card and identity forms (checkout, address, and contact forms) are offered
-only when the screen has no login fields. Fields are classified by the Rust vault
-library with the same rules as the browser extension, and the same caller checks
-apply: native apps by package and certificate, browsers only through the trusted
-allowlist. The person always unlocks if needed and picks the card or identity in
-the fill sheet; no card or identity data reaches Android before that choice.
-Dropdown fields are not filled. Real checkout and address forms remain a separate
-hardware check. See the [user guide](../docs/user-guide.md#fingerprint-unlock-and-autofill)
-for which fields are filled.
-
-Autofill reuses a successful unlock for the same caller and site for up to five
-minutes between completed fills, so username, password, and code steps do not
-each require authentication. Each step still requires an explicit account
-choice. Only a completed fill/copy handoff keeps the session: cancellation,
-backgrounding before completion, opening vault management, explicit locking,
-screen-off, expiration, or process restart ends it. Grants are kept only in
-memory; different sites/callers require a new unlock. Passkey/provider requests
-continue to require fresh authentication.
-
-Verification-code fields with explicit hints (including Google's `totpPin`)
-offer matching TOTP-enabled entries, including code-only entries. They use the
-existing Rust generator, not a new enrollment. Codes must be associated with a
-matching website address in the vault; issuer names alone never authorize
-filling. HOTP counters are not consumed. The picker offers **Copy verification
-code and return**, and item details provide **Copy username**, **Copy password**,
-and **Copy verification code**. A code is generated afresh for each action.
-Copied values are marked sensitive to suppress clipboard previews. A best-effort
-ownership-checked timer clears them after the configured interval (30 seconds by
-default, 1–300 seconds), sooner when a TOTP code expires. It never clears a newer
-clipboard value. HOTP is available only through its explicit counter-consuming
-management action, never through automatic filling.
-
-On sign-up and change-password forms, focusing a new-password field also offers
-**Use a strong password**. It fills the new and confirmation fields with one
-password from the generator settings, as the browser extension's generator button
-does, without unlocking or reading the vault. Android's save prompt then offers to
-keep the password when the form is submitted.
+Follow the [Android daily-use guide](../docs/user-guide.md#android-app) for vault
+creation/import/download, external keys, biometric setup and system-provider settings.
+The [Android threat model](../SECURITY.md#android-client) defines biometric,
+caller/origin, hostname-picker and autofill-grant restrictions. No AccessibilityService
+is used; browser origins require the bundled release-signer allowlist.
 
 ## Vault management and recovery
 
-The app is organized around **Vault**, **Tools**, and **Settings**.
-The vault has live search, horizontally scrollable item-type filters, and rows
-showing the account and item type. Item details group secrets with explicit
-show/hide and copy controls. Light and dark appearances follow Android.
-
-Editing keeps **Cancel** and **Save item** above the keyboard, asks before
-discarding a changed draft, and preserves inputs when saving fails. Management
-screens have a consistent Back action and show progress for background work.
-Results from screens you have left cannot replace the current screen.
-
-**Tools & recovery**, on the **Tools** tab, includes:
-
-- All eight item types, multiple websites, notes, ordinary/secret custom fields,
-  revision-checked editing, and copy actions. Passkey private fields stay hidden
-  from normal details and cannot be modified through the ordinary item editor.
-- Password history with restore, encrypted trash with restore/confirmed purge,
-  advanced search/filter/sort, and vault health reports. Breach checks are off by
-  default and require opting into sending hash prefixes to the shared checker.
-- Configurable password/passphrase generation and local strength assessment.
-  The standalone generator also works from the locked home screen.
-- Authenticator setup/change/removal for Base32 or otpauth input; HOTP generation
-  requires confirmation and persists its counter. Use one device at a time for
-  HOTP; counter conflicts still require explicit sync reconciliation.
-- Duo activation and HOTP/TOTP selection. Pending push requests for every
-  enrolled account appear on one screen (vault list → **Duo Push requests**),
-  answered with one tap on the reviewed card, plus Verified Push input. Shared expiry/fingerprint validation
-  applies. Do not retry a decision with an unknown outcome without checking the
-  login. Live Duo enrollment/push acceptance requires a dedicated test account.
-- Complete encrypted backup containers using a dedicated backup password or an
-  existing key file. Restore creates a separate vault identity and preserves
-  history, trash, authenticators and passkeys. Snapshot `.enc` import/export is
-  also available. Mobile document transfers are limited to **16 MiB**.
-- CSV/JSON imports with preview and duplicate policies. Applying an import checks
-  the preview token, file digest, selected policy and unchanged local revision.
-  Leaving/locking the session invalidates approval. Plaintext exports require
-  explicit consent; JSON preserves richer metadata. CSV cannot preserve passkeys
-  and is rejected for vaults containing them.
-
-File destinations are picked before export contents are generated. Returning from
-an external picker locks the vault and requires unlocking again for vault exports.
-No plaintext staging files are written inside the app. Returning to the main
-home screen from a management tool locks the vault. A cancelled picker does
-not mutate the vault; an interrupted external write can leave a partial document
-that must not be treated as a valid backup.
-
-**External-key vault tools** on the home screen first saves a new random key file,
-then asks you to choose that saved file to create a vault. **Vault credentials**
-requires an original password/key-file unlock for rekeying or local vault deletion.
-Rekeying preserves a private encrypted recovery snapshot before atomic replacement,
-then locks the vault. Biometric enrollment is disabled and must be set up again.
-Sync is opt-in for every vault, including recovery and comparison copies: turn
-it on under **Tools → Sync controls**. Old encrypted recovery copies still need
-their original credentials.
-
-**Mobile settings** groups preferences and displays readable current values such
-as **5 minutes** or **24 characters**. Tap a row for its units, default, valid
-range and explanation; the edit dialog validates before saving and offers common
-auto-lock presets. Cancel leaves the preference unchanged. It controls auto-lock (15 seconds–24 hours), clipboard expiry,
-history limit, generator defaults and trash retention. Trash retention is applied
-explicitly from Deleted items; zero disables age-based purging. Autofill grants
-remain scoped to one caller/site and at most five minutes between completed fills,
-and can end sooner when the configured vault timeout expires.
-
-**Sync controls** shows local checkpoint state, checks the server without applying
-changes, and turns sync on or off per vault. Turning it on connects the vault and
-synchronizes at once, as `pm sync enable` does on the desktop; until then, opening
-the vault and saving changes never contact the server. A downloaded vault stays
-connected; Cloud download also offers a separate comparison copy with sync off. Use Review sync conflicts to resolve concurrent
-changes; full two-device acceptance remains a separate test.
+See [find, edit, and recover items](../docs/user-guide.md#find-edit-and-recover-items)
+and [mobile preferences](../docs/user-guide.md#android-preferences) for the
+Vault/Tools/Settings workflows, backups, rekeying and sync conflicts.
 
 ## Keyboard autofill interaction
 
-On Android 11+, supported keyboards receive inline suggestions, with Android's
-dropdown as fallback. A locked vault exposes only an **Unlock** chip. It opens
-a secure, height-limited bottom sheet and automatically offers the selected
-vault's configured biometrics; password/key-file fallback stays in the sheet.
-After unlocking, account choice is explicit. During the same-site session,
-named account chips fill directly on tap without reopening the account picker.
-Large account lists include **More accounts**. Saved nonstandard ports appear
-at the beginning of chip subtitles. Account metadata, vault selection, and the
-site are revalidated after tapping; stale suggestions return to the chooser.
-Suggestions contain authentication actions and null field values until tapped,
-never passwords or verification codes. The keyboard ultimately decides whether
-to render inline suggestions.
+See [fingerprint unlock and autofill](../docs/user-guide.md#fingerprint-unlock-and-autofill)
+for inline suggestions, account choice, TOTP, signup passwords and card/identity fields.
 
 ## Passkey behavior
 
-New ES256 passkeys are discoverable and their private keys are encrypted inside
-the existing vault as the reserved secret field `pm.passkey.v1`. This preserves
-desktop-format compatibility, encrypted backups, portable JSON, and snapshot sync.
-The app asks for a fresh vault unlock and explicit consent before credential use.
-Normal item details omit the private passkey field. Deleting the item moves it to
-encrypted trash using the existing vault policy.
-
-The authenticator uses `none` attestation, zero counters for synchronized passkeys,
-and UP/UV/BE flags (backup completion is not asserted). Hardware attestation, roaming/security-key operation,
-cross-device QR authentication, PRF/largeBlob extensions, and related-origin
-requests are not implemented. There is no claim of FIDO certification.
+See the [Android security model and passkey limitations](../SECURITY.md#android-client).
 
 ## Sync and recovery
 
-Changes save locally first. The sync action uses the existing HTTPS protocol and
-optimistic version checks. If both local and remote have changed, both encrypted
-copies are preserved and a comparison `.enc` is saved beside the local vault;
-the app does not silently choose a winner. Use **Review sync conflicts** to choose
-local/cloud values per field, or use the desktop conflict review workflow. Reviews
-are bound to the local revision and remote version; stale reviews are rejected.
-Both original snapshots are saved before applying a merge. The server token is encrypted using a separate Android Keystore
-key. Android backup/device-transfer of this app's files is disabled.
-
-Saving a connection clears the credential field before testing the server. New
-credentials are saved only after that test succeeds; paste the credential again
-after a failed first connection. A blank field reuses a previously saved
-credential. Connection errors include the underlying network/certificate cause.
-The complete Rustls Android AAR is resolved at the companion version in
-`Cargo.lock`, including its narrowly scoped HTTP permissions for CA-signed
-certificate revocation lists. Vault sync itself still requires HTTPS. Stripping
-the AAR to a JAR loses that policy and can produce misleading `Revoked` errors
-for valid Let's Encrypt certificates; see
-[upstream issue 221](https://github.com/rustls/rustls-platform-verifier/issues/221).
-
-Import Google CSV on the desktop with an import preview, review any other password
-manager you used (such as a phone vendor's) for unique items, and sync the resulting vault. Direct Google credential exchange
-requires separate implementation; do not assume Google's passkeys were included
-in a CSV export.
+See [Android vault setup and recovery](../docs/user-guide.md#find-edit-and-recover-items)
+and the [cloud-sync guide](../docs/cloud-sync.md). TLS-companion packaging is documented
+under [Android development](../docs/development.md#android-development).
 
 ## Verification
 
 See [the acceptance checklist](../docs/mobile-implementation.md). A successful APK
 build is distinct from physical-phone verification of autofill, biometric
 invalidation, HTTPS passkeys, and installation/upgrades.
+
+The JNI adapter caches its first storage directory for the process lifetime.
+Run each isolated class in a separate instrumentation process with the target
+app force-stopped first. Cache-only classes prime JNI before launching UI;
+`MobileIntegrationTest` uses normal app storage and is **emulator-only**.
+Never run the complete instrumentation suite against a personal phone.
 
 The JNI integration tests create and remove synthetic vaults. Run them only on
 an isolated emulator after building the app. Set `ANDROID_SERIAL` to that emulator:

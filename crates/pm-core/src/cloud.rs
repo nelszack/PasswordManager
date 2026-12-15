@@ -33,18 +33,13 @@ const MIN_UPLOAD_BYTES_PER_SECOND: u64 = 32 * 1024;
 /// lose the rejection).
 pub(crate) const DIRECT_UPLOAD_BYTES: usize = 192 * 1024;
 
-/// Delta sync capability (docs/sync-deltas.md): requested on downloads and
-/// advertised by servers that store encrypted delta chains.
+/// Delta sync format (docs/sync-deltas.md), requested on every download.
 const CHAIN: &str = "chain-v1";
 const ACCEPT_HEADER: &str = "pm-sync-accept";
-const FEATURES_HEADER: &str = "pm-sync-features";
-const FORMAT_HEADER: &str = "pm-sync-format";
-const WANTED_HEADER: &str = "pm-sync-snapshot";
 /// The server's limit on records after one full snapshot.
 const MAX_CHAIN: usize = 64;
 
-/// The cloud records a download returned. A server without delta support
-/// always returns one full snapshot.
+/// The cloud records a download returned.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Remote {
     /// The cloud version (the newest record).
@@ -54,8 +49,6 @@ pub(crate) struct Remote {
     pub snapshot: Option<(String, Vec<u8>)>,
     /// Encrypted delta records after the snapshot or requested version.
     pub deltas: Vec<Vec<u8>>,
-    /// The server asks for a full snapshot (an older client uses this vault).
-    pub wanted: bool,
 }
 
 impl Remote {
@@ -77,9 +70,7 @@ impl Remote {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Fetched {
     /// The cloud version still equals the one supplied.
-    NotModified {
-        wanted: bool,
-    },
+    NotModified,
     Missing,
     Remote(Remote),
 }
@@ -90,14 +81,9 @@ pub(crate) enum DeltaUploaded {
     Committed(String),
     /// The cloud version no longer matches the base; nothing was stored.
     Stale,
-    /// Upload a full snapshot instead (server policy, or no delta support).
+    /// Upload a full snapshot instead (server policy).
     Snapshot,
 }
-
-/// Servers that answered a delta upload as an unknown path. Deltas are not
-/// tried again in this process until the server advertises support.
-static LEGACY_SERVERS: std::sync::Mutex<std::collections::BTreeSet<String>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// An optional anchor snapshot (version, bytes) and the delta records after it.
 type Chain = (Option<(String, Vec<u8>)>, Vec<Vec<u8>>);
@@ -475,27 +461,6 @@ impl CloudClient {
             _ => Err("Unexpected cloud response".into()),
         }
     }
-    fn header_is(response: &reqwest::Response, name: &str, value: &str) -> bool {
-        response
-            .headers()
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.split(',').any(|v| v.trim() == value))
-    }
-    /// Remembers whether this server supports delta records.
-    fn note_features(&self, response: &reqwest::Response) {
-        if Self::header_is(response, FEATURES_HEADER, CHAIN)
-            && let Ok(mut legacy) = LEGACY_SERVERS.lock()
-        {
-            legacy.remove(&self.url);
-        }
-    }
-    /// Whether delta uploads may be tried with this server.
-    pub(crate) fn deltas_allowed(&self) -> bool {
-        !LEGACY_SERVERS
-            .lock()
-            .is_ok_and(|legacy| legacy.contains(&self.url))
-    }
     /// Downloads what changed since `known` (If-None-Match) in one
     /// response: nothing, the delta records after it, or the full copy.
     pub(crate) async fn fetch(&self, id: &str, known: Option<&str>) -> Result<Fetched, String> {
@@ -509,36 +474,21 @@ impl CloudClient {
             request = request.header(reqwest::header::IF_NONE_MATCH, format!("\"{known}\""));
         }
         let response = idle(request.send()).await?;
-        self.note_features(&response);
-        let wanted = Self::header_is(&response, WANTED_HEADER, "wanted");
         match response.status() {
             reqwest::StatusCode::NOT_FOUND => return Ok(Fetched::Missing),
             reqwest::StatusCode::NOT_MODIFIED if known.is_some() => {
-                return Ok(Fetched::NotModified { wanted });
+                return Ok(Fetched::NotModified);
             }
             _ => {}
         }
         let response = Self::checked(response)?;
         let version = Self::response_version(&response)?;
-        // Only a body the server labels as a chain is parsed as one; any
-        // other body is a plain snapshot, as from an older server.
-        if Self::header_is(&response, FORMAT_HEADER, CHAIN) {
-            let bytes = Self::read(response, 2 * MAX_BYTES + 4096).await?;
-            let (snapshot, deltas) = parse_chain(bytes, &version)?;
-            return Ok(Fetched::Remote(Remote {
-                version,
-                snapshot,
-                deltas,
-                wanted,
-            }));
-        }
-        let bytes = Self::read(response, MAX_BYTES).await?;
-        crate::encryption::validate_vault_header(&bytes).map_err(str::to_owned)?;
+        let bytes = Self::read(response, 2 * MAX_BYTES + 4096).await?;
+        let (snapshot, deltas) = parse_chain(bytes, &version)?;
         Ok(Fetched::Remote(Remote {
-            snapshot: Some((version.clone(), bytes)),
             version,
-            deltas: Vec::new(),
-            wanted,
+            snapshot,
+            deltas,
         }))
     }
     /// Appends one encrypted delta record after cloud version `version`.
@@ -559,19 +509,9 @@ impl CloudClient {
             .send()
             .await
             .map_err(transport_error)?;
-        self.note_features(&response);
         match response.status() {
             reqwest::StatusCode::PRECONDITION_FAILED => return Ok(DeltaUploaded::Stale),
             reqwest::StatusCode::CONFLICT => return Ok(DeltaUploaded::Snapshot),
-            reqwest::StatusCode::NOT_FOUND => {
-                // An older server: the path is unknown and nothing was stored.
-                if !Self::header_is(&response, FEATURES_HEADER, CHAIN)
-                    && let Ok(mut legacy) = LEGACY_SERVERS.lock()
-                {
-                    legacy.insert(self.url.clone());
-                }
-                return Ok(DeltaUploaded::Snapshot);
-            }
             _ => {}
         }
         let response = Self::checked(response)?;
@@ -605,7 +545,6 @@ impl CloudClient {
             request.header(reqwest::header::IF_NONE_MATCH, "*")
         };
         let response = request.body(bytes).send().await.map_err(transport_error)?;
-        self.note_features(&response);
         if response.status() == reqwest::StatusCode::PRECONDITION_FAILED {
             return Ok(Uploaded::Stale);
         }

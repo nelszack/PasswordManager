@@ -20,7 +20,6 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
         alreadySaved: null, candidates: [summary()], usernameMatches: [1], target: summary(), preferUpdate: false
     } };
     const requests = [], deliveries = [], removed = [], removedTabs = [], created = [], badge = [], responses = new Map();
-    const installed = [], storageRemoved = [];
     const sessionData = {};
     const event = capture => ({ addListener(fn) { capture?.(fn); } });
     const origin = "https://shop.example";
@@ -32,7 +31,7 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
             id: "abcdefghijklmnopabcdefghijklmnop", lastError: null,
             getManifest: () => ({ version: "1.6", version_name: "0.1.0" }),
             getURL: value => `chrome-extension://abcdefghijklmnopabcdefghijklmnop/${value}`,
-            onInstalled: event(fn => installed.push(fn)), onStartup: event(), onMessage: event(fn => listener = fn),
+            onInstalled: event(), onStartup: event(), onMessage: event(fn => listener = fn),
             sendMessage(_message, callback) { callback?.(); },
             connectNative() {
                 let portListener;
@@ -56,7 +55,7 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
                 };
             }
         },
-        storage: { local: { set() {}, remove(key) { storageRemoved.push(key); } }, session: {
+        storage: { local: { set() {} }, session: {
             get(key, callback) { callback(key === null ? { ...sessionData } : { [key]: sessionData[key] }); },
             set(value, callback) { Object.assign(sessionData, value); callback(); },
             remove(key, callback) { delete sessionData[key]; callback(); }
@@ -87,7 +86,6 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
     const message = (request, source = sender) => new Promise(resolve => listener(request, source, resolve));
     return {
         context, requests, deliveries, removed, removedTabs, created, badge, sender, pickerSender, message,
-        installed, storageRemoved,
         advanceTime(milliseconds) { now += milliseconds; },
         failDelivery(error) { deliveryError = error; },
         setCredentialResponse(response) { credentialResponse = response; },
@@ -455,14 +453,6 @@ test("pages reach native actions only with a role the command contract allows", 
     await new Promise(resolve => setImmediate(resolve));
     for (const action of ["openDesktop", "lockVault"]) assert.equal((await env.message({ action })).success, false);
     assert.equal((await env.message({ action: "reconcileOperation", operationId: "op-1" })).success, false);
-});
-
-test("an update removes the retired per-site generator settings once", async () => {
-    const env = securityEnvironment();
-    for (const listener of env.installed) listener({ reason: "install" });
-    assert.deepEqual(env.storageRemoved, []);
-    for (const listener of env.installed) listener({ reason: "update" });
-    assert.deepEqual(env.storageRemoved, ["pmGeneratorsByOrigin"]);
 });
 
 test("the extension cannot unlock or switch vaults", async () => {

@@ -72,6 +72,17 @@ impl CommandTimeout for Command {
     }
 }
 
+#[track_caller]
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "command failed ({}):\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn pm() -> Command {
     Command::new(env!("CARGO_BIN_EXE_pm"))
 }
@@ -221,11 +232,7 @@ fn desktop_shortcut_targets_the_same_binary_and_never_starts_the_server() {
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .output_timeout("desktop shortcut install");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let launcher = std::fs::read_to_string(
         root.path()
             .join("data/applications/com.passwordmanager.Pm.desktop"),
@@ -305,11 +312,7 @@ fn dynamic_completion_registration_skips_application_initialization() {
         let output = isolated_pm(root.path())
             .env("COMPLETE", shell)
             .output_timeout("dynamic completion registration");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         let script = String::from_utf8(output.stdout).unwrap();
         assert!(script.contains("COMPLETE"));
         assert!(script.contains("pm"));
@@ -356,11 +359,7 @@ fn dynamic_completion_reads_current_cli_without_running_commands_or_loading_conf
             .args(["--"])
             .args(&words)
             .output_timeout("dynamic completion query");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         assert!(output.stderr.is_empty());
         let suggestions = String::from_utf8(output.stdout).unwrap();
         for candidate in expected {
@@ -445,7 +444,7 @@ fn disabled_dynamic_completion_preserves_normal_cli_help() {
     let baseline = isolated_pm(root.path())
         .args(["duo", "--help"])
         .output_timeout("CLI help without completion activation");
-    assert!(baseline.status.success());
+    assert_success(&baseline);
     assert!(String::from_utf8_lossy(&baseline.stdout).contains("Usage:"));
     assert!(baseline.stderr.is_empty());
     for value in ["", "0"] {
@@ -453,7 +452,7 @@ fn disabled_dynamic_completion_preserves_normal_cli_help() {
             .env("COMPLETE", value)
             .args(["duo", "--help"])
             .output_timeout("ordinary CLI help");
-        assert!(output.status.success());
+        assert_success(&output);
         // Clap uses the executable's actual name, including .exe on Windows.
         // Disabled completion must preserve the ordinary help on each platform.
         assert_eq!(output.stdout, baseline.stdout);
@@ -485,11 +484,7 @@ fn native_host_updates_are_explicit_and_preserve_browser_manifests() {
     std::fs::write(&manifest, original).unwrap();
     for _ in 0..2 {
         let output = run(root.path(), port, &["native-host", "update"]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         assert_eq!(std::fs::read(&manifest).unwrap(), original);
         #[cfg(unix)]
         assert_eq!(
@@ -550,7 +545,7 @@ fn running_native_host_does_not_lock_the_build_executable() {
         .env("PM_DATA_DIR", root.path().join("data"))
         .args(["native-host", "update"])
         .output_timeout("update native host from build executable");
-    assert!(updated.status.success(), "{:?}", updated);
+    assert_success(&updated);
 
     let mut child = Command::new(&host)
         .env("PM_CONFIG_DIR", root.path().join("config"))
@@ -756,7 +751,7 @@ fn kill_exits_during_stalled_cloud_headers_and_body() {
             .expect("cloud request did not start");
         let before_kill = Instant::now();
         let killed = run(root.path(), port, &["kill"]);
-        assert!(killed.status.success(), "{killed:?}");
+        assert_success(&killed);
         #[cfg(target_os = "windows")]
         assert!(
             server.0.try_wait().unwrap().is_some(),
@@ -819,7 +814,7 @@ fn file_commands_resolve_client_paths_and_preserve_application_files() {
         .current_dir(&server_directory)
         .args(["--port", &port.to_string(), "start"])
         .output_timeout("start in another directory");
-    assert!(started.status.success(), "{started:?}");
+    assert_success(&started);
     let _server = ServerGuard {
         root: root.path().into(),
         port,
@@ -870,7 +865,7 @@ fn file_commands_resolve_client_paths_and_preserve_application_files() {
         "--key",
         key.to_str().unwrap(),
     ]);
-    assert!(restored.status.success(), "{restored:?}");
+    assert_success(&restored);
     let receipt: serde_json::Value = serde_json::from_slice(&restored.stdout).unwrap();
     let restored_id = receipt["data"]["vaultFile"].as_str().unwrap();
     assert!(
@@ -889,7 +884,7 @@ fn file_commands_resolve_client_paths_and_preserve_application_files() {
         .success()
     );
     let secret = run(root.path(), port, &["get", "--id", "1", "--password-only"]);
-    assert!(secret.status.success(), "{secret:?}");
+    assert_success(&secret);
     assert_eq!(
         String::from_utf8_lossy(&secret.stdout).trim(),
         "synthetic-secret"
@@ -966,7 +961,7 @@ fn assert_protected_output_destinations(root: &Path, port: u16, key: &Path) {
             vault.file_name().unwrap().to_str().unwrap(),
         ],
     );
-    assert!(result.status.success(), "{result:?}");
+    assert_success(&result);
 }
 
 #[test]
@@ -1001,11 +996,7 @@ fn imported_terminal_controls_are_escaped_without_changing_secrets_or_exports() 
         vec!["audit", "--require-totp"],
     ] {
         let result = run(root.path(), port, &args);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        assert_success(&result);
         let text = String::from_utf8(result.stdout).unwrap();
         assert!(!text.contains(['\x1b', '\x07', '\u{009b}']));
         assert!(text.contains("\\u{1b}]52;"));
@@ -1025,7 +1016,7 @@ fn imported_terminal_controls_are_escaped_without_changing_secrets_or_exports() 
         }
     }
     let result = run(root.path(), port, &["get", "--id", "1", "--password-only"]);
-    assert!(result.status.success());
+    assert_success(&result);
     assert_eq!(result.stdout, secret.as_bytes());
     let export = root.path().join("export.csv");
     assert!(
@@ -1069,17 +1060,13 @@ fn config_and_completion_commands_persist_in_an_isolated_home() {
         ])
         .output()
         .unwrap();
-    assert!(
-        updated.status.success(),
-        "{}",
-        String::from_utf8_lossy(&updated.stderr)
-    );
+    assert_success(&updated);
 
     let displayed = isolated_pm(root.path())
         .args(["--json", "config"])
         .output()
         .unwrap();
-    assert!(displayed.status.success());
+    assert_success(&displayed);
     let json: serde_json::Value = serde_json::from_slice(&displayed.stdout).unwrap();
     assert_eq!(json["data"]["genpass"]["length"], 24);
     assert_eq!(json["data"]["genpass"]["copy"], false);
@@ -1124,26 +1111,18 @@ fn machine_readable_secrets_preserve_whitespace_empty_values_and_unicode() {
         port,
         &["import", "--path", input.to_str().unwrap()],
     );
-    assert!(
-        imported.status.success(),
-        "{}",
-        String::from_utf8_lossy(&imported.stderr)
-    );
+    assert_success(&imported);
     for (index, secret) in secrets.iter().enumerate() {
         let id = (index + 1).to_string();
         for selector in [vec!["--password-only"], vec!["--field", "payload"]] {
             let mut args = vec!["get", "--id", &id];
             args.extend(selector);
             let raw = run(root.path(), port, &args);
-            assert!(
-                raw.status.success(),
-                "{}",
-                String::from_utf8_lossy(&raw.stderr)
-            );
+            assert_success(&raw);
             assert_eq!(raw.stdout, secret.as_bytes());
             args.insert(0, "--json");
             let structured = run(root.path(), port, &args);
-            assert!(structured.status.success());
+            assert_success(&structured);
             let data: serde_json::Value = serde_json::from_slice(&structured.stdout).unwrap();
             assert_eq!(data["data"], *secret);
         }
@@ -1221,7 +1200,7 @@ fn totp_watch_refreshes_codes_and_stops_when_the_vault_locks() {
         })
         .collect();
     let locked = run(root.path(), port, &["lock"]);
-    assert!(locked.status.success());
+    assert_success(&locked);
     let deadline = Instant::now() + Duration::from_secs(3);
     for (json, watcher, _file, stdout, stderr, output) in &mut watchers {
         let stopped = loop {
@@ -1290,22 +1269,14 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
         .args(["--port", &port.to_string(), "new", "--locked", "--key"])
         .arg(&key)
         .output_timeout("pm new --key");
-    assert!(
-        created.status.success(),
-        "{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
+    assert_success(&created);
 
     let unlocked = isolated_pm(root.path())
         .args(["--port", &port.to_string(), "unlock", "--key"])
         .arg(&key)
         .args(["--timeout", "0"])
         .output_timeout("pm unlock --key");
-    assert!(
-        unlocked.status.success(),
-        "{}",
-        String::from_utf8_lossy(&unlocked.stderr)
-    );
+    assert_success(&unlocked);
 
     let added = run(
         root.path(),
@@ -1322,18 +1293,14 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
             "--no-copy",
         ],
     );
-    assert!(
-        added.status.success(),
-        "{}",
-        String::from_utf8_lossy(&added.stderr)
-    );
+    assert_success(&added);
 
     let viewed = run(root.path(), port, &["view"]);
-    assert!(viewed.status.success());
+    assert_success(&viewed);
     assert!(String::from_utf8_lossy(&viewed.stdout).contains("example"));
 
     let secret = run(root.path(), port, &["get", "example", "--password-only"]);
-    assert!(secret.status.success());
+    assert_success(&secret);
     assert!(!secret.stdout.is_empty());
 
     let updated = run(
@@ -1350,14 +1317,10 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
             "--generate-password",
         ],
     );
-    assert!(
-        updated.status.success(),
-        "{}",
-        String::from_utf8_lossy(&updated.stderr)
-    );
+    assert_success(&updated);
 
     let history = run(root.path(), port, &["--json", "history", "example"]);
-    assert!(history.status.success());
+    assert_success(&history);
     let history: serde_json::Value = serde_json::from_slice(&history.stdout).unwrap();
     assert_eq!(history["ok"], true);
     assert_eq!(history["data"]["history"].as_array().unwrap().len(), 1);
@@ -1375,7 +1338,7 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
         .args(["--port", &port.to_string(), "export", "--yes", "--path"])
         .arg(&json_export)
         .output_timeout("pm export");
-    assert!(exported.status.success(), "{exported:?}");
+    assert_success(&exported);
     assert!(json_export.is_file());
 
     // Portable imports let the executable exercise secret fields without a TTY prompt.
@@ -1395,7 +1358,7 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
         .arg(&json_export)
         .arg("--preview")
         .output_timeout("pm import --preview");
-    assert!(previewed.status.success());
+    assert_success(&previewed);
 
     assert!(
         run(root.path(), port, &["delete", "example"])
@@ -1404,7 +1367,7 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
     );
     assert!(run(root.path(), port, &["trash"]).status.success());
     let trash = run(root.path(), port, &["--json", "trash"]);
-    assert!(trash.status.success());
+    assert_success(&trash);
     let trash: serde_json::Value = serde_json::from_slice(&trash.stdout).unwrap();
     assert_eq!(trash["ok"], true);
     assert_eq!(trash["data"]["trash"].as_array().unwrap().len(), 1);
@@ -1418,18 +1381,14 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
         .args(["--port", &port.to_string(), "import", "--path"])
         .arg(&json_export)
         .output_timeout("pm import");
-    assert!(imported.status.success());
+    assert_success(&imported);
     assert!(String::from_utf8_lossy(&run(root.path(), port, &["view"]).stdout).contains("bob"));
 
     let hotp_watch = run(root.path(), port, &["totp", "show", "example", "--watch"]);
     assert!(!hotp_watch.status.success());
     assert!(String::from_utf8_lossy(&hotp_watch.stderr).contains("time-based authenticator"));
     let hotp = run(root.path(), port, &["totp", "show", "example"]);
-    assert!(
-        hotp.status.success(),
-        "{}",
-        String::from_utf8_lossy(&hotp.stderr)
-    );
+    assert_success(&hotp);
     // In a pipe, only the code is printed; the counter note goes to stderr.
     assert_eq!(String::from_utf8_lossy(&hotp.stdout), "755224\n");
     assert!(String::from_utf8_lossy(&hotp.stderr).contains("counter 0"));
@@ -1449,11 +1408,7 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
             .chain(flags)
             .collect();
         let result = run(root.path(), port, &args);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        assert_success(&result);
         let output: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(
             output["data"]
@@ -1472,7 +1427,7 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
         port,
         &["get", "example", "--field", "environment"],
     );
-    assert!(public.status.success());
+    assert_success(&public);
     assert_eq!(String::from_utf8_lossy(&public.stdout).trim(), "production");
     for args in [
         vec!["--json", "get", "example", "--field", "missing"],
@@ -1499,7 +1454,7 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
         .arg("--key")
         .arg(&key)
         .output_timeout("pm backup create");
-    assert!(backed_up.status.success());
+    assert_success(&backed_up);
     assert!(backup.is_file());
 
     assert!(run(root.path(), port, &["lock"]).status.success());
@@ -1516,7 +1471,7 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
         .arg("--key")
         .arg(&key)
         .output_timeout("pm backup restore");
-    assert!(restored.status.success());
+    assert_success(&restored);
     let receipt: serde_json::Value = serde_json::from_slice(&restored.stdout).unwrap();
     let restored_id = receipt["data"]["vaultFile"].as_str().unwrap();
     let unlocked = isolated_pm(root.path())
@@ -1531,15 +1486,11 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
         .arg(&key)
         .args(["--timeout", "0"])
         .output_timeout("pm unlock restored backup");
-    assert!(unlocked.status.success());
+    assert_success(&unlocked);
     assert!(String::from_utf8_lossy(&run(root.path(), port, &["view"]).stdout).contains("example"));
 
     let hotp = run(root.path(), port, &["totp", "show", "example"]);
-    assert!(
-        hotp.status.success(),
-        "{}",
-        String::from_utf8_lossy(&hotp.stderr)
-    );
+    assert_success(&hotp);
     assert_eq!(String::from_utf8_lossy(&hotp.stdout), "287082\n");
     assert!(String::from_utf8_lossy(&hotp.stderr).contains("counter 1"));
 
@@ -1616,7 +1567,7 @@ fn deleting_a_selected_or_default_vault_preserves_other_vaults_and_shared_keys()
             "--keep-key",
         ],
     );
-    assert!(deleted.status.success(), "{deleted:?}");
+    assert_success(&deleted);
     assert!(keys[1].is_file());
     assert!(!root.path().join("data").join(&ids[1]).exists());
     assert!(root.path().join("data").join(&ids[0]).is_file());
@@ -1632,7 +1583,7 @@ fn deleting_a_selected_or_default_vault_preserves_other_vaults_and_shared_keys()
             keys[0].to_str().unwrap(),
         ],
     );
-    assert!(deleted.status.success(), "{deleted:?}");
+    assert_success(&deleted);
     assert!(!keys[0].exists());
     assert!(!root.path().join("data").join(&ids[0]).exists());
     assert!(root.path().join("data").join(&ids[2]).is_file());
@@ -1649,7 +1600,7 @@ fn explicit_vault_selection_and_rekey_preserve_the_vault_id() {
     let initial = isolated_pm(root.path())
         .args(["--json", "vaults"])
         .output_timeout("pm vaults before server startup");
-    assert!(initial.status.success());
+    assert_success(&initial);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&initial.stdout).unwrap()["data"],
         serde_json::json!([])
@@ -1781,7 +1732,7 @@ fn explicit_vault_selection_and_rekey_preserve_the_vault_id() {
         .unwrap();
     // A key file opens exactly one vault, so it is found without a selection.
     let found = run(root.path(), port, &["unlock", "--key", &second_key]);
-    assert!(found.status.success(), "{found:?}");
+    assert_success(&found);
     assert!(run(root.path(), port, &["lock"]).status.success());
     assert!(
         run(root.path(), port, &["config", "--default-vault", second_id])
@@ -1817,7 +1768,7 @@ fn command_launch_waits_for_a_busy_executable() {
     });
     let output = command.output_timeout("executable with a transient writable handle");
     release.join().unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert_success(&output);
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("pm "));
 }
 
@@ -1876,11 +1827,7 @@ fn output_capture_returns_when_launcher_exits_while_descendant_holds_handles() {
         root.path().join("finished").exists(),
         "descendant did not finish"
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("launcher exited while descendant remained alive"));
     assert!(
@@ -2035,11 +1982,11 @@ fn operation_inspection_and_empty_audits_have_clear_outcomes() {
     let _guard = ServerGuard::start(root.path(), port);
     let _key = create_unlocked_key_vault(root.path(), port, None);
     let report = run(root.path(), port, &["audit"]);
-    assert!(report.status.success());
+    assert_success(&report);
     let text = String::from_utf8(report.stdout).unwrap();
     assert!(text.contains("No passwords to assess"));
     assert!(!text.contains("100/100"));
     let outcome = run(root.path(), port, &["operation", "--id", &"a".repeat(32)]);
-    assert!(outcome.status.success(), "{outcome:?}");
+    assert_success(&outcome);
     assert!(String::from_utf8_lossy(&outcome.stdout).contains("Inspect the vault"));
 }

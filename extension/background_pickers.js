@@ -1,326 +1,313 @@
 // Own state per worker instance; browser services are supplied by background.js.
 const vaultItems = require("./vault_items.js");
-const PasswordManagerBackgroundPickers = {
-    create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, clearTimeout, onLoginSelected }) {
-        // Pending pickers by token; a picker ends by completing (its fill is
-        // delivered), failing to open, or being discarded, which tells the page.
-        const pickers = require("./background_windows.js").create({
-            chrome,
-            security,
-            page: "picker.html",
-            setTimeout,
-            clearTimeout,
-            unavailable: "Could not open secure picker",
-            onEnd: (pending, outcome, token) => {
-                if (outcome === "completed" || outcome === "failed") return;
-                chrome.tabs
-                    .sendMessage(
-                        pending.tabId,
-                        { action: "securePickerResult", token, payload: null },
-                        { documentId: pending.documentId }
-                    )
-                    .catch(() => {});
-            },
+module.exports.create = function create({ chrome, security, protocol, nativeRequest, crypto, setTimeout, clearTimeout, onLoginSelected }) {
+    // Pending pickers by token; a picker ends by completing (its fill is
+    // delivered), failing to open, or being discarded, which tells the page.
+    const pickers = require("./background_windows.js").create({
+        chrome,
+        security,
+        page: "picker.html",
+        setTimeout,
+        clearTimeout,
+        unavailable: "Could not open secure picker",
+        onEnd: (pending, outcome, token) => {
+            if (outcome === "completed" || outcome === "failed") return;
+            chrome.tabs
+                .sendMessage(
+                    pending.tabId,
+                    { action: "securePickerResult", token, payload: null },
+                    { documentId: pending.documentId }
+                )
+                .catch(() => {});
+        },
+    });
+    const filledLogins = new Map();
+    const filledLoginLifetime = 10 * 60_000;
+    let generation = 0;
+
+    function filledLoginKey({ tabId, frameId, domain }) {
+        return JSON.stringify([tabId, frameId, domain]);
+    }
+
+    async function loginFingerprint(username, password) {
+        const bytes = new TextEncoder().encode(JSON.stringify([username, password]));
+        const digest = await crypto.subtle.digest("SHA-256", bytes);
+        return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+    }
+
+    async function matchesFilledLogin(sender, username, password) {
+        const key = filledLoginKey({
+            tabId: sender?.tab?.id,
+            frameId: sender?.frameId,
+            domain: security.senderOrigin(sender),
         });
-        const filledLogins = new Map();
-        const filledLoginLifetime = 10 * 60_000;
-        let generation = 0;
+        const record = filledLogins.get(key);
+        if (!record || record.expiresAt <= Date.now()) return false;
+        // A password-only step can omit the username selected in the picker.
+        const fingerprint = await loginFingerprint(username || record.username, password);
+        return (
+            filledLogins.get(key) === record && record.expiresAt > Date.now() && record.fingerprint === fingerprint
+        );
+    }
 
-        function filledLoginKey({ tabId, frameId, domain }) {
-            return JSON.stringify([tabId, frameId, domain]);
+    // Remember a fingerprint of a login filled outside the picker (the popup).
+    async function rememberFilled(destination, username, password) {
+        const key = filledLoginKey(destination);
+        const record = {
+            username,
+            fingerprint: await loginFingerprint(username, password),
+            expiresAt: Date.now() + filledLoginLifetime,
+        };
+        filledLogins.set(key, record);
+        setTimeout(() => {
+            if (filledLogins.get(key) === record) filledLogins.delete(key);
+        }, filledLoginLifetime);
+    }
+
+    const pickerSenderAllowed = pickers.owns;
+
+    async function loadSecurePickerItems(kind, domain) {
+        let items, response;
+        if (kind === "login" || kind === "totp") {
+            response = await nativeRequest("getLoginItems", { domain });
+            items = vaultItems.list(response);
+            if (kind === "totp") items = items.filter(item => item.hasTotp);
+        } else {
+            response = await nativeRequest("getAutofillItems");
+            items = vaultItems.list(response).filter(item => item.kind === kind);
         }
+        return { items, sessionId: protocol.sessionId(response) };
+    }
 
-        async function loginFingerprint(username, password) {
-            const bytes = new TextEncoder().encode(JSON.stringify([username, password]));
-            const digest = await crypto.subtle.digest("SHA-256", bytes);
-            return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
-        }
-
-        async function matchesFilledLogin(sender, username, password) {
-            const key = filledLoginKey({
-                tabId: sender?.tab?.id,
-                frameId: sender?.frameId,
-                domain: security.senderOrigin(sender),
-            });
-            const record = filledLogins.get(key);
-            if (!record || record.expiresAt <= Date.now()) return false;
-            // A password-only step can omit the username selected in the picker.
-            const fingerprint = await loginFingerprint(username || record.username, password);
-            return (
-                filledLogins.get(key) === record && record.expiresAt > Date.now() && record.fingerprint === fingerprint
+    // Fetch account metadata into the pending picker. The returned promise
+    // always settles without rejecting, and a result for a picker that was
+    // discarded or replaced in the meantime is ignored.
+    function startLoading(token, pending, before = Promise.resolve()) {
+        Object.assign(pending, { loading: true, error: null, items: [], sessionId: null });
+        const current = () => pickers.current(token) === pending;
+        pending.load = before
+            .then(() => loadSecurePickerItems(pending.kind, pending.domain))
+            .then(
+                result => {
+                    if (current()) Object.assign(pending, result, { loading: false });
+                },
+                error => {
+                    if (pickers.get(token) !== pending) return;
+                    pending.loading = false;
+                    pending.error = error.message || "Vault items unavailable";
+                }
             );
+        return pending.load;
+    }
+
+    function discardPicker(token) {
+        pickers.end(token, "discarded");
+    }
+
+    function invalidateSecurePickers() {
+        generation++;
+        pickers.invalidate();
+        filledLogins.clear();
+    }
+
+    function requirePendingPicker(token, pending) {
+        if (pickers.current(token) !== pending) {
+            discardPicker(token);
+            throw new Error("Secure picker expired");
         }
+    }
 
-        // Remember a fingerprint of a login filled outside the picker (the popup).
-        async function rememberFilled(destination, username, password) {
-            const key = filledLoginKey(destination);
-            const record = {
-                username,
-                fingerprint: await loginFingerprint(username, password),
-                expiresAt: Date.now() + filledLoginLifetime,
-            };
-            filledLogins.set(key, record);
-            setTimeout(() => {
-                if (filledLogins.get(key) === record) filledLogins.delete(key);
-            }, filledLoginLifetime);
+    async function requireCurrentDestination(token, pending) {
+        let tab;
+        try {
+            tab = await chrome.tabs.get(pending.tabId);
+        } catch (_) {
+            discardPicker(token);
+            throw new Error("Secure picker expired; the destination is unavailable");
         }
+        if (pickers.current(token) !== pending || security.urlOrigin(tab.url) !== pending.topOrigin) {
+            discardPicker(token);
+            throw new Error("Secure picker expired; the destination changed");
+        }
+    }
 
-        const pickerSenderAllowed = pickers.owns;
+    async function openSecurePicker(request, sender) {
+        const epoch = generation;
+        const source = security.senderDocument(sender);
+        const kind = request?.kind;
+        if (!source || !["login", "totp", "payment-card", "identity"].includes(kind)) {
+            throw new Error("Invalid secure picker request");
+        }
+        const { origin: domain, tabId, frameId, documentId } = source;
+        const tab = await chrome.tabs.get(tabId);
+        if (epoch !== generation) throw new Error("Secure picker expired");
+        const topOrigin = security.urlOrigin(tab.url);
+        if (!topOrigin) throw new Error("Invalid top-level page origin");
 
-        async function loadSecurePickerItems(kind, domain) {
-            let items, response;
-            if (kind === "login" || kind === "totp") {
-                response = await nativeRequest("getLoginItems", { domain });
-                items = vaultItems.list(response);
-                if (kind === "totp") items = items.filter(item => item.hasTotp);
+        const token = crypto.randomUUID();
+        const pending = {
+            tabId,
+            frameId,
+            documentId,
+            kind,
+            domain,
+            topOrigin,
+            crossOrigin: domain !== topOrigin,
+            expiresAt: Date.now() + 60_000,
+        };
+        pickers.add(token, pending, { expiresAt: pending.expiresAt });
+        // Load accounts while the browser opens the window rather than after.
+        startLoading(token, pending);
+
+        let windowId;
+        try {
+            windowId = await pickers.show(token);
+        } catch (error) {
+            pickers.end(token, "failed");
+            throw error;
+        }
+        if (windowId === null) {
+            discardPicker(token);
+            throw new Error("Secure picker expired");
+        }
+        return { success: true, token };
+    }
+
+    async function completeSecurePicker(request, sender) {
+        if (!pickerSenderAllowed(sender)) throw new Error("Invalid picker sender");
+        const pending = pickers.current(request?.token);
+        if (!pending) {
+            discardPicker(request?.token);
+            throw new Error("Secure picker expired");
+        }
+        if (request.cancel === true) {
+            discardPicker(request.token);
+            return { success: true };
+        }
+        if (pending.loading) throw new Error("Secure picker is still loading");
+        if (pending.error) throw new Error(pending.error);
+        if (pending.completing) throw new Error("Selection is already in progress");
+        if (pending.crossOrigin && request.confirmCrossOrigin !== true) {
+            throw new Error("Confirm filling the embedded site's origin");
+        }
+        if (!Number.isSafeInteger(request.id) || request.id <= 0) {
+            throw new Error("Invalid picker selection");
+        }
+        const selected = pending.items.find(item => item?.id === request.id);
+        if (!selected) throw new Error("Picker selection is unavailable");
+
+        pending.completing = true;
+        const epoch = generation;
+        // Lock/disconnect invalidation also cancels selections awaiting native I/O.
+        let payload;
+        let filledLogin;
+        const binding = { expectedSession: pending.sessionId, expectedRevision: selected.revision };
+        try {
+            await requireCurrentDestination(request.token, pending);
+            requirePendingPicker(request.token, pending);
+            if (pending.kind === "login") {
+                const response = await nativeRequest("getLoginItem", {
+                    domain: pending.domain,
+                    entryId: selected.id,
+                    ...binding,
+                });
+                if (!response.success) throw new Error(response.error || "Login unavailable");
+                payload = response.data;
+                const username = payload.username ? String(payload.username).trim() : "";
+                filledLogin = {
+                    username,
+                    fingerprint: await loginFingerprint(username, payload.password),
+                    expiresAt: Date.now() + filledLoginLifetime,
+                };
+            } else if (pending.kind === "totp") {
+                const response = await nativeRequest("getTotp", {
+                    domain: pending.domain,
+                    entryId: selected.id,
+                    ...binding,
+                });
+                if (!response.success) throw new Error(response.error || "TOTP unavailable");
+                payload = response.data;
             } else {
-                response = await nativeRequest("getAutofillItems");
-                items = vaultItems.list(response).filter(item => item.kind === kind);
+                const response = await nativeRequest("getAutofillItem", { entryId: selected.id, ...binding });
+                if (!response.success) throw new Error(response.error || "Autofill item unavailable");
+                payload = response.data;
             }
-            return { items, sessionId: protocol.sessionId(response) };
-        }
-
-        // Fetch account metadata into the pending picker. The returned promise
-        // always settles without rejecting, and a result for a picker that was
-        // discarded or replaced in the meantime is ignored.
-        function startLoading(token, pending, before = Promise.resolve()) {
-            Object.assign(pending, { loading: true, error: null, items: [], sessionId: null });
-            const current = () => pickers.current(token) === pending;
-            pending.load = before
-                .then(() => loadSecurePickerItems(pending.kind, pending.domain))
-                .then(
-                    result => {
-                        if (current()) Object.assign(pending, result, { loading: false });
-                    },
-                    error => {
-                        if (pickers.get(token) !== pending) return;
-                        pending.loading = false;
-                        pending.error = error.message || "Vault items unavailable";
-                    }
+            // Recheck after native I/O as well: confirmation belongs to the
+            // top-level origin shown in the picker, even for an embedded frame.
+            await requireCurrentDestination(request.token, pending);
+            // Keep this guard in the continuation that releases the secret;
+            // cancellation can run between an async check and its caller.
+            requirePendingPicker(request.token, pending);
+            // The picker page closes its own window once the fill is delivered.
+            pickers.end(request.token, "completed", { closeWindow: false });
+            const key = filledLoginKey(pending);
+            if (filledLogin) {
+                // Remember only a fingerprint of the explicitly selected secret,
+                // before delivery so an immediate submit can recognize it.
+                filledLogins.set(key, filledLogin);
+                setTimeout(() => {
+                    if (filledLogins.get(key) === filledLogin) filledLogins.delete(key);
+                }, filledLoginLifetime);
+            }
+            try {
+                await chrome.tabs.sendMessage(
+                    pending.tabId,
+                    { action: "securePickerResult", token: request.token, payload },
+                    { documentId: pending.documentId }
                 );
-            return pending.load;
-        }
-
-        function discardPicker(token) {
-            pickers.end(token, "discarded");
-        }
-
-        function invalidateSecurePickers() {
-            generation++;
-            pickers.invalidate();
-            filledLogins.clear();
-        }
-
-        function requirePendingPicker(token, pending) {
-            if (pickers.current(token) !== pending) {
-                discardPicker(token);
-                throw new Error("Secure picker expired");
-            }
-        }
-
-        async function requireCurrentDestination(token, pending) {
-            let tab;
-            try {
-                tab = await chrome.tabs.get(pending.tabId);
-            } catch (_) {
-                discardPicker(token);
-                throw new Error("Secure picker expired; the destination is unavailable");
-            }
-            if (pickers.current(token) !== pending || security.urlOrigin(tab.url) !== pending.topOrigin) {
-                discardPicker(token);
-                throw new Error("Secure picker expired; the destination changed");
-            }
-        }
-
-        async function openSecurePicker(request, sender) {
-            const epoch = generation;
-            const domain = security.senderOrigin(sender);
-            const tabId = sender?.tab?.id;
-            const frameId = sender?.frameId;
-            const kind = request?.kind;
-            const documentId = sender?.documentId;
-            if (
-                !domain ||
-                !Number.isInteger(tabId) ||
-                !Number.isInteger(frameId) ||
-                typeof documentId !== "string" ||
-                !documentId ||
-                !["login", "totp", "payment-card", "identity"].includes(kind)
-            ) {
-                throw new Error("Invalid secure picker request");
-            }
-            const tab = await chrome.tabs.get(tabId);
-            if (epoch !== generation) throw new Error("Secure picker expired");
-            const topOrigin = security.urlOrigin(tab.url);
-            if (!topOrigin) throw new Error("Invalid top-level page origin");
-
-            const token = crypto.randomUUID();
-            const pending = {
-                tabId,
-                frameId,
-                documentId,
-                kind,
-                domain,
-                topOrigin,
-                crossOrigin: domain !== topOrigin,
-                expiresAt: Date.now() + 60_000,
-            };
-            pickers.add(token, pending, { expiresAt: pending.expiresAt });
-            // Load accounts while the browser opens the window rather than after.
-            startLoading(token, pending);
-
-            let windowId;
-            try {
-                windowId = await pickers.show(token);
+                if (filledLogin && epoch === generation)
+                    onLoginSelected?.({
+                        sender: { tab: { id: pending.tabId }, origin: pending.domain },
+                        accounts: [{ ...selected, sessionId: pending.sessionId }],
+                    });
             } catch (error) {
-                pickers.end(token, "failed");
+                if (filledLogin && filledLogins.get(key) === filledLogin) filledLogins.delete(key);
                 throw error;
             }
-            if (windowId === null) {
-                discardPicker(token);
-                throw new Error("Secure picker expired");
-            }
-            return { success: true, token };
+            return { success: true };
+        } finally {
+            pending.completing = false;
         }
+    }
 
-        async function completeSecurePicker(request, sender) {
-            if (!pickerSenderAllowed(sender)) throw new Error("Invalid picker sender");
-            const pending = pickers.current(request?.token);
-            if (!pending) {
-                discardPicker(request?.token);
-                throw new Error("Secure picker expired");
-            }
-            if (request.cancel === true) {
-                discardPicker(request.token);
-                return { success: true };
-            }
-            if (pending.loading) throw new Error("Secure picker is still loading");
-            if (pending.error) throw new Error(pending.error);
-            if (pending.completing) throw new Error("Selection is already in progress");
-            if (pending.crossOrigin && request.confirmCrossOrigin !== true) {
-                throw new Error("Confirm filling the embedded site's origin");
-            }
-            if (!Number.isSafeInteger(request.id) || request.id <= 0) {
-                throw new Error("Invalid picker selection");
-            }
-            const selected = pending.items.find(item => item?.id === request.id);
-            if (!selected) throw new Error("Picker selection is unavailable");
-
-            pending.completing = true;
-            const epoch = generation;
-            // Lock/disconnect invalidation also cancels selections awaiting native I/O.
-            let payload;
-            let filledLogin;
-            const binding = { expectedSession: pending.sessionId, expectedRevision: selected.revision };
-            try {
-                await requireCurrentDestination(request.token, pending);
-                requirePendingPicker(request.token, pending);
-                if (pending.kind === "login") {
-                    const response = await nativeRequest("getLoginItem", {
-                        domain: pending.domain,
-                        entryId: selected.id,
-                        ...binding,
-                    });
-                    if (!response.success) throw new Error(response.error || "Login unavailable");
-                    payload = response.data;
-                    const username = payload.username ? String(payload.username).trim() : "";
-                    filledLogin = {
-                        username,
-                        fingerprint: await loginFingerprint(username, payload.password),
-                        expiresAt: Date.now() + filledLoginLifetime,
-                    };
-                } else if (pending.kind === "totp") {
-                    const response = await nativeRequest("getTotp", {
-                        domain: pending.domain,
-                        entryId: selected.id,
-                        ...binding,
-                    });
-                    if (!response.success) throw new Error(response.error || "TOTP unavailable");
-                    payload = response.data;
-                } else {
-                    const response = await nativeRequest("getAutofillItem", { entryId: selected.id, ...binding });
-                    if (!response.success) throw new Error(response.error || "Autofill item unavailable");
-                    payload = response.data;
-                }
-                // Recheck after native I/O as well: confirmation belongs to the
-                // top-level origin shown in the picker, even for an embedded frame.
-                await requireCurrentDestination(request.token, pending);
-                // Keep this guard in the continuation that releases the secret;
-                // cancellation can run between an async check and its caller.
-                requirePendingPicker(request.token, pending);
-                // The picker page closes its own window once the fill is delivered.
-                pickers.end(request.token, "completed", { closeWindow: false });
-                const key = filledLoginKey(pending);
-                if (filledLogin) {
-                    // Remember only a fingerprint of the explicitly selected secret,
-                    // before delivery so an immediate submit can recognize it.
-                    filledLogins.set(key, filledLogin);
-                    setTimeout(() => {
-                        if (filledLogins.get(key) === filledLogin) filledLogins.delete(key);
-                    }, filledLoginLifetime);
-                }
-                try {
-                    await chrome.tabs.sendMessage(
-                        pending.tabId,
-                        { action: "securePickerResult", token: request.token, payload },
-                        { documentId: pending.documentId }
-                    );
-                    if (filledLogin && epoch === generation)
-                        onLoginSelected?.({
-                            sender: { tab: { id: pending.tabId }, origin: pending.domain },
-                            accounts: [{ ...selected, sessionId: pending.sessionId }],
-                        });
-                } catch (error) {
-                    if (filledLogin && filledLogins.get(key) === filledLogin) filledLogins.delete(key);
-                    throw error;
-                }
-                return { success: true };
-            } finally {
-                pending.completing = false;
-            }
+    function data(request, sender) {
+        if (!pickerSenderAllowed(sender)) return { success: false, error: "Invalid picker sender" };
+        const pending = pickers.current(request.token);
+        if (request.retry === true && pending && !pending.loading && !pending.completing) {
+            startLoading(request.token, pending, requireCurrentDestination(request.token, pending));
         }
+        return pending
+            ? {
+                  success: true,
+                  kind: pending.kind,
+                  origin: pending.domain,
+                  topOrigin: pending.topOrigin,
+                  crossOrigin: pending.crossOrigin,
+                  items: pending.items.map(vaultItems.forPage),
+                  loading: pending.loading,
+                  error: pending.error,
+              }
+            : { success: false, error: "Secure picker expired" };
+    }
+    // Answer once the accounts are available instead of making the picker poll.
+    async function dataWhenLoaded(request, sender) {
+        const response = data(request, sender);
+        const pending = pickers.get(request?.token);
+        if (!response.loading || !pending?.load) return response;
+        await pending.load;
+        return data({ token: request.token }, sender);
+    }
+    // A closed picker window discards its picker (default registry behaviour).
+    const windowRemoved = pickers.windowRemoved;
 
-        function data(request, sender) {
-            if (!pickerSenderAllowed(sender)) return { success: false, error: "Invalid picker sender" };
-            const pending = pickers.current(request.token);
-            if (request.retry === true && pending && !pending.loading && !pending.completing) {
-                startLoading(request.token, pending, requireCurrentDestination(request.token, pending));
-            }
-            return pending
-                ? {
-                      success: true,
-                      kind: pending.kind,
-                      origin: pending.domain,
-                      topOrigin: pending.topOrigin,
-                      crossOrigin: pending.crossOrigin,
-                      items: pending.items.map(vaultItems.forPage),
-                      loading: pending.loading,
-                      error: pending.error,
-                  }
-                : { success: false, error: "Secure picker expired" };
-        }
-        // Answer once the accounts are available instead of making the picker poll.
-        async function dataWhenLoaded(request, sender) {
-            const response = data(request, sender);
-            const pending = pickers.get(request?.token);
-            if (!response.loading || !pending?.load) return response;
-            await pending.load;
-            return data({ token: request.token }, sender);
-        }
-        // A closed picker window discards its picker (default registry behaviour).
-        const windowRemoved = pickers.windowRemoved;
-
-        return {
-            open: openSecurePicker,
-            complete: completeSecurePicker,
-            invalidate: invalidateSecurePickers,
-            data,
-            dataWhenLoaded,
-            windowRemoved,
-            matchesFilledLogin,
-            rememberFilled,
-        };
-    },
+    return {
+        open: openSecurePicker,
+        complete: completeSecurePicker,
+        invalidate: invalidateSecurePickers,
+        data,
+        dataWhenLoaded,
+        windowRemoved,
+        matchesFilledLogin,
+        rememberFilled,
+    };
 };
-
-module.exports = PasswordManagerBackgroundPickers;

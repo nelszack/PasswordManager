@@ -18,7 +18,14 @@ pub(super) fn app() -> App {
     )
 }
 
-fn item() -> ItemDetail {
+impl App {
+    /// Deliver a worker completion through the same serial/context checks as the event loop.
+    pub(super) fn finish_task(&mut self, serial: u64, job: Job, result: Result<Reply, Failure>) {
+        let _ = self.update(Message::Finished(serial, job, Arc::new(result)));
+    }
+}
+
+pub(super) fn item() -> ItemDetail {
     ItemDetail {
         attachments: vec![],
         tags: vec![],
@@ -116,14 +123,11 @@ fn locking_invalidates_an_in_flight_reveal_reply() {
     let old_serial = app.serial;
     let _ = app.update(Message::Lock);
     assert!(app.serial > old_serial);
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         old_serial,
         Job::Reveal,
-        Arc::new(Ok(reply(
-            ResponsePayload::Item(item()),
-            Some(&"a".repeat(64)),
-        ))),
-    ));
+        Ok(reply(ResponsePayload::Item(item()), Some(&"a".repeat(64)))),
+    );
     assert!(app.vault.item.is_none());
     assert!(app.connection.session.is_none());
 }
@@ -193,14 +197,14 @@ fn uncertain_operations_block_writes_and_remain_reviewable_from_both_origins() {
         let mut app = if lost_reply { unlocked() } else { app() };
         let id = "f".repeat(32);
         if lost_reply {
-            let _ = app.update(Message::Finished(
+            app.finish_task(
                 app.serial,
                 Job::Save,
-                Arc::new(Err(Failure {
+                Err(Failure {
                     message: "reply lost".into(),
                     uncertain_operation: Some(id.clone()),
-                })),
-            ));
+                }),
+            );
             assert!(app.vault.editor.is_none());
             assert!(app.vault.item.as_ref().unwrap().password.is_none());
         } else {
@@ -351,14 +355,11 @@ fn focus_loss_invalidates_a_reveal_that_has_not_returned_yet() {
     );
     let serial = app.serial;
     let _ = app.update(Message::HideSecrets);
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         serial,
         Job::Reveal,
-        Arc::new(Ok(reply(
-            ResponsePayload::Item(item()),
-            Some(&"a".repeat(64)),
-        ))),
-    ));
+        Ok(reply(ResponsePayload::Item(item()), Some(&"a".repeat(64)))),
+    );
     assert!(app.vault.item.as_ref().unwrap().password.is_none());
     assert!(!app.busy());
     assert!(app.vault.reveal_until.is_none());
@@ -628,11 +629,7 @@ fn hotp_generation_refreshes_the_revision_before_the_next_item_action() {
             ResponsePayload::ItemPage(vault.management_list(SearchFilter::default()).unwrap()),
             Some(&"a".repeat(64)),
         );
-        let _ = app.update(Message::Finished(
-            app.serial,
-            Job::List,
-            Arc::new(Ok(result)),
-        ));
+        app.finish_task(app.serial, Job::List, Ok(result));
         assert!(!app.busy());
         let next = app
             .workspace
@@ -684,9 +681,6 @@ fn opening_the_generator_previews_a_value_without_copying_and_options_refresh_it
 
 fn editor_summary(item: &ItemDetail) -> ItemSummary {
     ItemSummary {
-        tags: vec![],
-        favorite: false,
-        id: item.id,
         revision: item.revision,
         name: item.name.clone(),
         username: item.username.clone(),
@@ -694,6 +688,7 @@ fn editor_summary(item: &ItemDetail) -> ItemSummary {
         urls: item.urls.clone(),
         has_totp: item.has_totp,
         has_duo: item.has_duo,
+        ..summary(item.id)
     }
 }
 
@@ -709,10 +704,10 @@ fn editor_app() -> App {
 
 fn finish_editor_refresh(app: &mut App, mut updated: ItemDetail) {
     updated.password = None; // Management reads never reveal the primary secret.
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::RefreshItem(updated.id, ItemIntent::Edit),
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::ItemPage(pm_service::vault::ItemPage {
                 cursor: None,
                 revision: 0,
@@ -721,17 +716,14 @@ fn finish_editor_refresh(app: &mut App, mut updated: ItemDetail) {
                 total: 1,
             }),
             Some(&"a".repeat(64)),
-        ))),
-    ));
+        )),
+    );
     assert!(app.busy(), "wait for the matching detail revision too");
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::OpenItem(updated.id, ItemIntent::Edit),
-        Arc::new(Ok(reply(
-            ResponsePayload::Item(updated),
-            Some(&"a".repeat(64)),
-        ))),
-    ));
+        Ok(reply(ResponsePayload::Item(updated), Some(&"a".repeat(64)))),
+    );
     assert!(!app.busy());
 }
 
@@ -856,21 +848,21 @@ fn save_and_continue_editing_preserves_edits_until_saved_and_reopens_the_current
         app.vault.editor.as_ref().unwrap().name,
         "Updated credential"
     );
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Reload(Then::SaveEditor),
-        Arc::new(Ok(Reply::Configuration(Config::default()))),
-    ));
+        Ok(Reply::Configuration(Config::default())),
+    );
     assert!(app.busy());
     assert!(app.vault.editor.as_ref().unwrap().dirty);
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::SaveEditor,
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::Message("Item saved".into()),
             Some(&"a".repeat(64)),
-        ))),
-    ));
+        )),
+    );
     let mut updated = item();
     updated.name = "Updated credential".into();
     updated.revision = 4;
@@ -891,14 +883,11 @@ fn locking_during_editor_refresh_prevents_the_old_editor_from_reappearing() {
         assert!(app.workspace.authenticator.activation.is_empty());
         let old_serial = app.serial;
         let _ = app.update(Message::Lock);
-        let _ = app.update(Message::Finished(
+        app.finish_task(
             old_serial,
             Job::OpenItem(1, ItemIntent::Edit),
-            Arc::new(Ok(reply(
-                ResponsePayload::Item(item()),
-                Some(&"a".repeat(64)),
-            ))),
-        ));
+            Ok(reply(ResponsePayload::Item(item()), Some(&"a".repeat(64)))),
+        );
         assert!(
             app.vault.editor.is_none()
                 && app.vault.item.is_none()
@@ -944,14 +933,14 @@ fn clicking_a_duo_account_fetches_once_and_never_enables_watching() {
     );
     assert!(app.polling() && !app.busy());
     assert!(app.workspace.watch.duo_target().is_none());
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Workflow(workflows::Action::Requests),
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::DuoRequests(vec![pending_account_request()]),
             Some(&"a".repeat(64)),
-        ))),
-    ));
+        )),
+    );
     assert_eq!(app.workspace.duo_requests_for(&app).unwrap().len(), 1);
     let serial = app.serial;
     let now = Instant::now();
@@ -991,22 +980,19 @@ fn switching_accounts_rejects_late_duo_results_and_keeps_watch_off() {
     app.vault.items.push(editor_summary(&other));
     let _ = app.update(Message::Navigate(Navigate::Select(2)));
     let serial = app.serial;
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         old_serial,
         Job::Workflow(workflows::Action::Requests),
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::DuoRequests(vec![pending_account_request()]),
             Some(&"a".repeat(64)),
-        ))),
-    ));
-    let _ = app.update(Message::Finished(
+        )),
+    );
+    app.finish_task(
         serial,
         Job::Item,
-        Arc::new(Ok(reply(
-            ResponsePayload::Item(other),
-            Some(&"a".repeat(64)),
-        ))),
-    ));
+        Ok(reply(ResponsePayload::Item(other), Some(&"a".repeat(64)))),
+    );
     assert_eq!(app.vault.item.as_ref().unwrap().id, 2);
     assert_eq!(app.workspace.selected.as_ref().unwrap().id, 2);
     assert!(app.workspace.duo_requests_for(&app).is_none());
@@ -1042,11 +1028,11 @@ fn account_otp_is_bound_to_its_account_and_hides_on_focus_loss_or_navigation() {
     let _ = app.update(Message::Workflow(workflows::Event::Run(
         workflows::Action::ShowOtp(false),
     )));
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Workflow(workflows::Action::ShowOtp(false)),
-        Arc::new(Ok(reply(account_otp(None), Some(&"a".repeat(64))))),
-    ));
+        Ok(reply(account_otp(None), Some(&"a".repeat(64)))),
+    );
     assert!(app.workspace.otp_result_for(&app).is_some());
     app.workspace.selected.as_mut().unwrap().id = 2;
     assert!(app.workspace.otp_result_for(&app).is_none());
@@ -1057,11 +1043,11 @@ fn account_otp_is_bound_to_its_account_and_hides_on_focus_loss_or_navigation() {
         workflows::Action::ShowOtp(false),
     )));
     let _ = app.update(Message::HideSecrets);
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Workflow(workflows::Action::ShowOtp(false)),
-        Arc::new(Ok(reply(account_otp(None), Some(&"a".repeat(64))))),
-    ));
+        Ok(reply(account_otp(None), Some(&"a".repeat(64)))),
+    );
     assert!(
         app.workspace.otp_result_for(&app).is_none(),
         "late replies must remain concealed"
@@ -1075,20 +1061,20 @@ fn account_hotp_keeps_its_code_and_details_while_refreshing_for_repeated_actions
         let _ = app.update(Message::Workflow(workflows::Event::Run(
             workflows::Action::ShowOtp(false),
         )));
-        let _ = app.update(Message::Finished(
+        app.finish_task(
             app.serial,
             Job::Workflow(workflows::Action::ShowOtp(false)),
-            Arc::new(Ok(reply(account_otp(Some(counter)), Some(&"a".repeat(64))))),
-        ));
+            Ok(reply(account_otp(Some(counter)), Some(&"a".repeat(64)))),
+        );
         assert!(app.busy() && app.vault.item.is_none());
         assert!(app.workspace.otp_result_for(&app).is_some());
         let mut refreshed = item();
         refreshed.has_totp = true;
         refreshed.revision = 4 + counter;
-        let _ = app.update(Message::Finished(
+        app.finish_task(
             app.serial,
             Job::RefreshItem(1, ItemIntent::View),
-            Arc::new(Ok(reply(
+            Ok(reply(
                 ResponsePayload::ItemPage(pm_service::vault::ItemPage {
                     cursor: None,
                     revision: 0,
@@ -1097,16 +1083,16 @@ fn account_hotp_keeps_its_code_and_details_while_refreshing_for_repeated_actions
                     total: 1,
                 }),
                 Some(&"a".repeat(64)),
-            ))),
-        ));
-        let _ = app.update(Message::Finished(
+            )),
+        );
+        app.finish_task(
             app.serial,
             Job::OpenItem(1, ItemIntent::View),
-            Arc::new(Ok(reply(
+            Ok(reply(
                 ResponsePayload::Item(refreshed),
                 Some(&"a".repeat(64)),
-            ))),
-        ));
+            )),
+        );
         assert!(!app.busy() && app.vault.editor.is_none());
         assert_eq!(app.vault.item.as_ref().unwrap().id, 1);
         assert_eq!(
@@ -1195,14 +1181,14 @@ fn custom_field_reveal_only_shows_the_requested_secret_and_expires() {
     assert!(app.request_state == RequestState::Revealing && app.busy());
     assert!(app.vault.item.as_ref().unwrap().password.is_none());
     assert!(app.vault.item.as_ref().unwrap().fields[2].value.is_none());
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Field(target),
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::Secret("synthetic recovery code".into()),
             Some(&"a".repeat(64)),
-        ))),
-    ));
+        )),
+    );
     let fields = &app.vault.item.as_ref().unwrap().fields;
     assert_eq!(
         fields[0].value.as_ref().unwrap().expose(),
@@ -1224,14 +1210,14 @@ fn custom_field_reveals_cannot_reappear_after_focus_loss_or_account_changes() {
     let old_serial = app.serial;
     let _ = app.update(Message::HideSecrets);
     assert!(app.serial > old_serial);
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         old_serial,
         Job::Field(target),
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::Secret("late synthetic secret".into()),
             Some(&"a".repeat(64)),
-        ))),
-    ));
+        )),
+    );
     assert!(app.vault.item.as_ref().unwrap().fields[0].value.is_none());
     app.vault.item.as_mut().unwrap().id = 2;
     let _ = app.complete(
@@ -1252,11 +1238,11 @@ fn custom_field_copy_reloads_timeout_and_never_reveals_the_value() {
     let serial = app.serial;
     let mut current = Config::default();
     current.clipboard.timeout = 12;
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         serial,
         Job::Reload(Then::CopyField(target)),
-        Arc::new(Ok(Reply::Configuration(current))),
-    ));
+        Ok(Reply::Configuration(current)),
+    );
     assert!(app.busy() && app.serial > serial);
     let (command, _) = app.custom_field_command(target, true).unwrap();
     assert!(matches!(
@@ -1266,14 +1252,14 @@ fn custom_field_copy_reloads_timeout_and_never_reveals_the_value() {
             ..
         }
     ));
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::FieldCopy,
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::Message("Custom field copied to clipboard.".into()),
             Some(&"a".repeat(64)),
-        ))),
-    ));
+        )),
+    );
     assert!(app.vault.item.as_ref().unwrap().fields[0].value.is_none());
     let mut disabled = app.conf.clone();
     disabled.clipboard.timeout = 0;
@@ -1294,14 +1280,14 @@ fn custom_field_copy_reloads_timeout_and_never_reveals_the_value() {
 fn hiding_the_last_custom_field_restores_the_primary_reveal_action() {
     let (mut app, target) = field_account();
     let _ = app.update(Message::RevealField(target));
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Field(target),
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::Secret("synthetic secret".into()),
             Some(&"a".repeat(64)),
-        ))),
-    ));
+        )),
+    );
     assert!(app.vault.reveal_until.is_some());
     let _ = app.update(Message::HideField(target));
     assert!(app.vault.item.as_ref().unwrap().fields[0].value.is_none());
@@ -1326,11 +1312,11 @@ fn review_hiding_secrets_cancels_otp_preflights_before_dispatch() {
         assert!(app.busy());
         let _ = app.update(Message::HideSecrets);
         let hidden_serial = app.serial;
-        let _ = app.update(Message::Finished(
+        app.finish_task(
             preflight_serial,
             job,
-            Arc::new(Ok(Reply::Configuration(app.conf.clone()))),
-        ));
+            Ok(Reply::Configuration(app.conf.clone())),
+        );
         assert!(app.workspace.watch.otp_target().is_none());
         assert!(
             !app.busy() && !app.polling(),
@@ -1482,16 +1468,16 @@ fn pending_gui_creation() -> App {
 #[test]
 fn gui_creation_opens_exactly_the_file_the_server_named() {
     let mut app = pending_gui_creation();
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Create,
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::Vault(pm_service::protocol::VaultReference {
                 vault_file: "new.enc".into(),
             }),
             None,
-        ))),
-    ));
+        )),
+    );
     assert_eq!(app.connection.vault.as_deref(), Some("new.enc"));
     assert!(app.connection.creation.is_none());
     assert!(!app.connection.creating);
@@ -1510,14 +1496,14 @@ fn gui_creation_opens_exactly_the_file_the_server_named() {
 fn a_creation_reply_without_a_file_never_guesses_which_vault_to_open() {
     let mut app = pending_gui_creation();
     app.connection.vault = Some("existing.enc".into());
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Create,
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::Message("Vault created".into()),
             None,
-        ))),
-    ));
+        )),
+    );
     assert!(
         app.connection.creation.is_none(),
         "the credentials are dropped"
@@ -1547,16 +1533,16 @@ fn explicit_lock_drops_the_creation_credential_before_late_replies() {
     let serial = app.serial;
     let _ = app.update(Message::Lock);
     assert!(app.connection.creation.is_none());
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         serial,
         Job::Create,
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::Vault(pm_service::protocol::VaultReference {
                 vault_file: "new.enc".into(),
             }),
             None,
-        ))),
-    ));
+        )),
+    );
     assert!(app.connection.creation.is_none());
     assert!(app.connection.session.is_none());
     assert_ne!(app.connection.vault.as_deref(), Some("new.enc"));
@@ -1584,14 +1570,11 @@ fn username_copy_checks_timeout_and_the_selected_revision() {
     let serial = app.serial;
     let mut changed = item();
     changed.revision += 1;
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         serial,
         Job::UsernameValue,
-        Arc::new(Ok(reply(
-            ResponsePayload::Item(changed),
-            Some(&"a".repeat(64)),
-        ))),
-    ));
+        Ok(reply(ResponsePayload::Item(changed), Some(&"a".repeat(64)))),
+    );
     assert_eq!(app.serial, serial); // No clipboard task for a stale revision.
     assert!(!app.busy());
 }
@@ -1637,10 +1620,10 @@ fn duplicate_vault_names_remain_distinguishable_without_showing_filenames() {
 #[test]
 fn a_pending_change_discovered_after_creation_prevents_automatic_unlock() {
     let mut app = pending_gui_creation();
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Create,
-        Arc::new(Ok(Reply::Server {
+        Ok(Reply::Server {
             response: Box::new(RpcResponse::success(ResponsePayload::Vault(
                 pm_service::protocol::VaultReference {
                     vault_file: "new.enc".into(),
@@ -1648,8 +1631,8 @@ fn a_pending_change_discovered_after_creation_prevents_automatic_unlock() {
             ))),
             vaults: vec!["existing.enc".into(), "new.enc".into()],
             pending: vec!["f".repeat(32)],
-        })),
-    ));
+        }),
+    );
     assert!(app.recovery.id().is_some());
     assert!(app.connection.creation.is_none());
     assert_eq!(app.connection.vault.as_deref(), Some("new.enc"));
@@ -2234,7 +2217,7 @@ fn pushed_status_applies_without_requests_and_heartbeats_change_nothing() {
     assert!(app.polling());
     app.request_state = RequestState::Idle;
 
-    // When the stream ends (or an older server refuses it), polling resumes.
+    // When the stream ends (or the server refuses it), polling resumes.
     let _ = app.update(Message::StatusEvent(
         app.connection.endpoint,
         backend::StatusEvent::Ended,
@@ -2262,21 +2245,21 @@ fn status_pushed_during_an_operation_clears_an_ended_session_and_applies_after_i
     assert_eq!(app.tick_interval(), Duration::from_secs(1));
     // Status is requested as soon as the request finishes; its reply
     // replaces the held-back record.
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         serial,
         Job::Favorite(1),
-        Arc::new(Err(Failure::from("synthetic".to_owned()))),
-    ));
+        Err(Failure::from("synthetic".to_owned())),
+    );
     assert!(app.polling());
     let status_serial = app.serial;
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         status_serial,
         Job::Status,
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::Status(ServerStatus::new(true, None)),
             None,
-        ))),
-    ));
+        )),
+    );
     assert!(!app.connection.feed.deferred());
     assert!(app.connection.status_record.is_some());
 
@@ -2337,11 +2320,7 @@ fn a_record_pushed_during_an_operation_cannot_reopen_its_settled_change() {
         items: vec![],
         removed: vec![1],
     });
-    let _ = app.update(Message::Finished(
-        serial,
-        Job::Delete,
-        Arc::new(Ok(server_reply(response))),
-    ));
+    app.finish_task(serial, Job::Delete, Ok(server_reply(response)));
     assert!(
         app.recovery.id().is_none(),
         "the settled deletion stays settled"
@@ -2353,14 +2332,14 @@ fn a_record_pushed_during_an_operation_cannot_reopen_its_settled_change() {
     );
     // Fresh status is requested instead; its reply carries the current journal.
     assert!(app.polling() && app.connection.feed.deferred());
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Status,
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::Status(ServerStatus::new(false, None)),
             session.as_deref(),
-        ))),
-    ));
+        )),
+    );
     assert!(!app.connection.feed.deferred());
     assert!(app.recovery.id().is_none());
 }
@@ -2852,16 +2831,16 @@ fn tools_new_vault_is_named_and_opened_like_onboarding() {
     let _ = app.update(Message::Workflow(Event::Confirm));
     assert!(app.workspace.credentials.password.is_empty());
     assert_eq!(app.connection.creation.as_ref().unwrap().name, "Travel");
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Workflow(Action::NewVault),
-        Arc::new(Ok(reply(
+        Ok(reply(
             ResponsePayload::Vault(pm_service::protocol::VaultReference {
                 vault_file: "travel.enc".into(),
             }),
             None,
-        ))),
-    ));
+        )),
+    );
     // The vault the server named is saved under its name and unlocked.
     assert_eq!(app.connection.vault.as_deref(), Some("travel.enc"));
     assert!(app.connection.creation.is_none());
@@ -2881,11 +2860,11 @@ fn a_failed_tools_vault_creation_forgets_its_credentials() {
     });
     let mut response = RpcResponse::success(ResponsePayload::Message(String::new()));
     response.code = ResponseCode::Failure as i32;
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Workflow(Action::NewVault),
-        Arc::new(Ok(server_reply(response))),
-    ));
+        Ok(server_reply(response)),
+    );
     assert!(app.connection.creation.is_none());
 }
 
@@ -2904,11 +2883,11 @@ fn opening_an_item_from_another_launch_waits_for_the_request_in_flight() {
     let _ = app.load_items();
     assert_eq!(app.serial, serial);
     // Once it finishes, the requested item opens.
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         serial,
         Job::Favorite(1),
-        Arc::new(Err(Failure::from("synthetic".to_owned()))),
-    ));
+        Err(Failure::from("synthetic".to_owned())),
+    );
     assert!(app.ui.open_after_unlock.is_none());
     assert!(
         app.busy() && app.serial > serial,
@@ -3010,20 +2989,20 @@ fn a_failed_lock_to_close_never_closes_on_a_later_lock() {
     assert_eq!(app.ui.close, presentation::CloseFlow::Locking(id));
     let mut refused = RpcResponse::message(ResponseCode::Failure, "refused");
     refused.session_id = app.connection.session.clone();
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Lock { close: Some(id) },
-        Arc::new(Ok(server_reply(refused))),
-    ));
+        Ok(server_reply(refused)),
+    );
     assert_eq!(app.ui.close, presentation::CloseFlow::Open);
     // A later lock only locks: its completion refreshes status instead of closing.
     app.request_state = RequestState::Idle;
     let _ = app.update(Message::Lock);
-    let _ = app.update(Message::Finished(
+    app.finish_task(
         app.serial,
         Job::Lock { close: None },
-        Arc::new(Ok(reply(ResponsePayload::Message("Locked".into()), None))),
-    ));
+        Ok(reply(ResponsePayload::Message("Locked".into()), None)),
+    );
     assert!(app.polling());
     assert_eq!(app.ui.close, presentation::CloseFlow::Open);
 }
@@ -3048,11 +3027,11 @@ fn follow_ups_travel_with_their_job() {
     assert!(!app.busy());
     for then_connect in [false, true] {
         let mut app = super::tests::app();
-        let _ = app.update(Message::Finished(
+        app.finish_task(
             app.serial,
             Job::DiscoverVaults { then_connect },
-            Arc::new(Err(Failure::from("unreadable".to_owned()))),
-        ));
+            Err(Failure::from("unreadable".to_owned())),
+        );
         assert_eq!(app.busy(), then_connect);
     }
 }

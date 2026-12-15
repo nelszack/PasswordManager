@@ -677,16 +677,8 @@ mod tests {
     fn item_deltas_preserve_unchanged_search_text_and_remove_stale_metadata() {
         let mut app = crate::gui::tests::app();
         let item = |id, name: &str| ItemSummary {
-            tags: vec![],
-            favorite: false,
-            id,
-            revision: 1,
             name: name.into(),
-            username: None,
-            kind: ItemKind::Login,
-            urls: vec![],
-            has_totp: false,
-            has_duo: false,
+            ..crate::gui::tests::summary(id)
         };
         app.replace_items(vec![item(1, "Alpha"), item(2, "ÉCOLE")]);
         app.vault.items_revision = Some(1);
@@ -725,16 +717,9 @@ mod tests {
     fn several_changed_items_merge_into_name_order() {
         let mut app = crate::gui::tests::app();
         let item = |id, name: &str| ItemSummary {
-            tags: vec![],
-            favorite: false,
-            id,
             revision: 2,
             name: name.into(),
-            username: None,
-            kind: ItemKind::Login,
-            urls: vec![],
-            has_totp: false,
-            has_duo: false,
+            ..crate::gui::tests::summary(id)
         };
         app.replace_items(vec![item(1, "bravo"), item(2, "delta"), item(3, "Foxtrot")]);
         app.vault.items_revision = Some(1);
@@ -758,16 +743,10 @@ mod tests {
     fn cached_matches_follow_search_kind_refresh_and_lock() {
         let mut app = crate::gui::tests::app();
         let summary = |name: &str, kind| ItemSummary {
-            tags: vec![],
-            favorite: false,
-            id: 1,
-            revision: 1,
             name: name.into(),
-            username: None,
             kind,
             urls: vec!["https://école.example".into()],
-            has_totp: false,
-            has_duo: false,
+            ..crate::gui::tests::summary(1)
         };
         app.replace_items(vec![summary("ÉCOLE", ItemKind::Login)]);
         let _ = app.update(Message::Search(" École ".into()));
@@ -789,15 +768,9 @@ mod tests {
         let mut app = crate::gui::tests::app();
         let item = |id, revision, tags: &[&str]| ItemSummary {
             tags: tags.iter().map(|tag| (*tag).into()).collect(),
-            favorite: false,
-            id,
             revision,
             name: format!("item {id}"),
-            username: None,
-            kind: ItemKind::Login,
-            urls: vec![],
-            has_totp: false,
-            has_duo: false,
+            ..crate::gui::tests::summary(id)
         };
         app.replace_items(vec![
             item(1, 1, &["work", "Bank"]),

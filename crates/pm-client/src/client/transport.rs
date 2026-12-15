@@ -231,7 +231,7 @@ impl AuthenticatedClient {
         let (mut connection, keys) = self.open_secure(read_timeout, kind)?;
         #[cfg(target_os = "windows")]
         let shutdown_wait = if matches!(command, ServerCommand::Kill) {
-            super::shutdown::ShutdownWait::capture(&self.token_path)?
+            Some(super::shutdown::ShutdownWait::capture(&self.token_path)?)
         } else {
             None
         };
@@ -292,15 +292,11 @@ impl AuthenticatedClient {
         });
         plaintext.zeroize();
         #[cfg(target_os = "windows")]
-        let response = response.and_then(|mut response| {
-            if matches!(command, ServerCommand::Kill) && response.code == 0 {
-                if let Some(waiter) = shutdown_wait {
-                    waiter.wait()?;
-                } else {
-                    response.payload = crate::protocol::ResponsePayload::Message(
-                        "Server shutdown requested. This older server does not support process-exit verification; restart it to enable shutdown waiting.".into(),
-                    );
-                }
+        let response = response.and_then(|response| {
+            if response.code == 0
+                && let Some(waiter) = shutdown_wait
+            {
+                waiter.wait()?;
             }
             Ok(response)
         });
@@ -342,8 +338,9 @@ impl AuthenticatedClient {
         Ok((connection, keys))
     }
 
-    /// Subscribe to pushed status records. Older servers close the connection,
-    /// which surfaces as an error from the first [`StatusEvents::recv`].
+    /// Subscribe to pushed status records. A server at its subscriber limit
+    /// closes the connection, which surfaces as an error from the first
+    /// [`StatusEvents::recv`].
     pub fn status_events(&self) -> Result<StatusEvents, String> {
         let envelope = RequestEnvelope::new(ServerCommand::StatusEvents);
         let (mut connection, keys) =
@@ -783,10 +780,10 @@ mod tests {
     }
 
     #[test]
-    fn older_servers_without_channels_get_one_shot_requests() {
+    fn servers_that_refuse_channels_get_one_shot_requests() {
         let (client, listener, token, _root) = persistent_client();
         let server = thread::spawn(move || {
-            // Cannot decode OpenChannel: closes the connection.
+            // Refuses OpenChannel: closes the connection.
             let (old, _) = FakeChannel::accept(&listener, &token);
             drop(old);
             let (mut one_shot, request) = FakeChannel::accept(&listener, &token);

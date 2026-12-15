@@ -110,16 +110,19 @@ impl Default for DesktopConfig {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 pub struct GeneratorConfig {
-    /// Older releases accepted shorter lengths; they load raised into the
-    /// shared range, as Android does, so generation and settings keep working.
+    /// Must be within the shared generator range, as `pm config` enforces.
     #[serde(deserialize_with = "generator_length")]
     pub length: u8,
     pub stats: bool,
     pub copy: bool,
 }
 fn generator_length<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
-    let range = crate::password::LENGTH_RANGE;
-    Ok(u8::deserialize(deserializer)?.clamp(*range.start(), *range.end()))
+    let length = u8::deserialize(deserializer)?;
+    if crate::password::LENGTH_RANGE.contains(&length) {
+        Ok(length)
+    } else {
+        Err(serde::de::Error::custom(crate::password::length_error()))
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]

@@ -20,3 +20,15 @@ The GetTextSelections XML check validates the return signature: the protocol dec
   A `("", <non-null path>)` pair from a bus peer is now a deserialization
   error instead of an `assert!` panic. Message-header conversions and
   `EventProperties::object_ref` keep the real sender on the null path.
+
+## Local pruning
+
+Unused `xml/schemas/` files (the W3C XML schema, D-Bus schema, and type
+reference) and the stale `Cargo.toml.orig` were removed. Both registry lockstep
+implementations skip directories; no build, test, or repository tool reads
+those schema files. All top-level interface XML and their contract tests remain.
+
+The six property-access methods shared by event wrapper enums are generated
+from one variant list per enum. Expansion retains the same static matches,
+variant order, and delegated calls; event definitions, parsing, and serializers
+are unchanged. The Accessible proxy's role-name test was moved beside `Role`.

@@ -9,3 +9,13 @@ The patch adds `Operation::accessible` and semantic role/state/value types. The
 application additionally distinguishes protected password inputs. No AccessKit
 dependency is introduced into this crate. See `vendor/iced_winit/README.pm.md`
 for the platform bridge and validation requirements.
+
+The Wasm window settings (`window/settings/wasm.rs`) were removed; other
+targets without platform settings, now including `wasm32`, use the empty
+fallback.
+
+Only the Light and Dark built-in themes (the defaults) are kept; the other 20
+named upstream themes (Dracula, Nord, Solarized, Gruvbox, Catppuccin, Tokyo
+Night, Kanagawa, Moonfly, Nightfly, Oxocarbon, Ferra) and their palettes were
+removed. The application always supplies its own custom theme, and `ICED_THEME`
+still selects Light or Dark when a program has no theme of its own.

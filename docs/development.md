@@ -573,14 +573,8 @@ off because release configuration would store signing passwords in it. PR build
 caches stay isolated by GitHub's merge ref, and main warms shared outputs.
 
 Use [the Android build guide](../android/README.md#build) for JDK/Gradle/SDK/NDK
-versions and signing setup. Build JNI libraries and the APK together; Gradle
-alone only packages existing `jniLibs` and does not rebuild Rust:
-
-```bash
-python3 scripts/build_android.py
-# Build only the ABI your device uses (most phones are arm64-v8a):
-python3 scripts/build_android.py --abi arm64-v8a
-```
+versions, build commands and signing setup. Build JNI libraries and the APK
+together; Gradle alone only packages existing `jniLibs` and does not rebuild Rust.
 
 Release APKs are shrunk by R8 with resource shrinking (`isMinifyEnabled` and
 `isShrinkResources`); debug APKs are not. Native code finds the JNI bridge and
@@ -594,6 +588,13 @@ unshrunk APK's Java side. R8 also renames app classes, so keep
 build: `retrace` needs it to read that build's stack traces and log messages
 that name exception classes. CI builds only debug APKs, so build and smoke-test
 a release APK whenever the keep rules or JNI bridge change.
+
+The complete Rustls Android AAR is resolved at the companion version in
+`Cargo.lock`, including its narrowly scoped HTTP permissions for CA-signed
+certificate revocation lists. Vault sync itself still requires HTTPS. Stripping
+the AAR to a JAR loses that policy and can produce misleading `Revoked` errors
+for valid Let's Encrypt certificates; see
+[upstream issue 221](https://github.com/rustls/rustls-platform-verifier/issues/221).
 
 The helper runs Android JVM tests and lint. Shared Rust changes still need the
 normal root validation and `pm-mobile` checks; Kotlin/resource changes need the
@@ -642,20 +643,6 @@ bypasses the vault mutex, interrupts network waits, and returns the owner to loc
 state at a safe boundary; only a queued follow-up sync may finish uploading its
 already-encrypted snapshot, and its apply step still needs the original session.
 Do not weaken these checks to make a UI test pass.
-
-The JNI adapter caches its first storage directory for the process lifetime.
-Run each isolated test class in a separate instrumentation process with the
-target app force-stopped first. Cache-only test classes prime JNI before launching
-UI; `MobileIntegrationTest` is **emulator-only** because it uses normal app vault
-storage. Never run the complete instrumentation suite against a personal phone.
-For example, after installing the current main/test APKs on an isolated emulator:
-
-```bash
-adb -s "$ANDROID_SERIAL" shell am force-stop dev.nelszack.passwordmanager
-adb -s "$ANDROID_SERIAL" shell am instrument -w \
-  -e class dev.nelszack.passwordmanager.MobileRedesignTest \
-  dev.nelszack.passwordmanager.test/androidx.test.runner.AndroidJUnitRunner
-```
 
 See [Android verification](../android/README.md#verification) for each test's
 scope and opt-in interactive biometric behavior. `MobileRedesignTest` can select
@@ -842,9 +829,8 @@ on:
   class budget, shared with one-shot requests. A channel holds no handshake
   permit after authentication. Status subscriptions remain separate
   connections with their own limit; a channel carries no pushed status.
-- **Version mismatch.** Protocol 11 peers only: an older server cannot decode
-  `OpenChannel` and closes the connection before `opened`, so the client sends
-  that request one-shot and gets the ordinary version error.
+- **Refusal.** A server that refuses `OpenChannel` closes the connection
+  before `opened`, so the client sends that request one-shot.
 
 CLI commands send their request directly instead of probing status first. A
 failed connection (nothing sent) is reported as a stopped server; `pm new` and
@@ -1231,7 +1217,7 @@ workload for `PM_PROFILE_SECS` seconds (default 10) on a vault of
 `export`, `import_portable` or `clone`.
 
 Ignored Rust tests in `crates/pm-core/src/vault/benchmarks.rs` hold narrower opt-in comparisons
-(search strategies, list pipelines, cursors and bulk edits). Run one by name with
+(search strategies, cursors and bulk edits). Run one by name with
 release optimizations; `PM_BENCH_OUTPUT` appends JSON lines, so use a fresh file:
 
 ```bash
@@ -1370,10 +1356,7 @@ cargo test --locked --release -p pm-core --lib sync_benchmarks -- --ignored --no
 
 Snapshot commits use the v2 record layout (see `sync-server/snapshot_store.go`
 and docs/cloud-sync-admin.md): a commit to an existing vault costs one file and
-one directory fsync, instead of the legacy data sync, parent-directory sync and
-separate `head.json` file and directory syncs. Legacy vaults are read unchanged
-and migrate on their next commit; `pm-sync --rollback-storage` converts back
-offline before installing an older binary.
+one directory fsync.
 
 Reports go to a new directory under `test-results/benchmarks/` (gitignored), with
 per-suite logs/JSONL, a machine/runtime/build manifest and source fingerprint, and

@@ -3,43 +3,13 @@
 //! Private temporary directories; cached session keys, so no KDF is measured.
 use super::*;
 use crate::benchmarks::Config;
+use crate::vault::benchmarks::session_key as session;
 use std::hint::black_box;
 
 /// The core suite's fixture (crates/pm-core/src/vault/benchmarks.rs), so single-file numbers
 /// here are comparable with its `mutation_durable` baseline.
 fn fixture(size: usize, attachments: usize) -> Vault {
-    let entries = (1..=size)
-        .map(|id| VaultEntry {
-            id,
-            name: format!("École account {id:06}"),
-            username: Some(format!("person-{id}@example.invalid")),
-            password: format!("synthetic-password-{id:06}").into(),
-            url: Some(format!(
-                "https://service-{}.example.invalid/login",
-                id % 100
-            )),
-            notes: Some(format!("Synthetic private note {id}: {}", "note ".repeat(40)).into()),
-            created: "2026-01-01T00:00:00Z".into(),
-            modified: "2026-01-01T00:00:00Z".into(),
-        })
-        .collect();
-    let mut vault = Vault::from_entries(entries, None);
-    vault.data.vault_id = [7; 16];
-    for item in vault.data.items.values_mut() {
-        item.metadata.additional_urls = vec!["https://alternate.example.invalid".into()];
-        item.metadata.custom_fields = vec![
-            CustomField {
-                name: "Environment".into(),
-                value: "production synthetic".into(),
-                secret: false,
-            },
-            CustomField {
-                name: "Token".into(),
-                value: "synthetic-private-token".into(),
-                secret: true,
-            },
-        ];
-    }
+    let mut vault = crate::vault::benchmarks::fixture(size);
     // Attachment-heavy: 1 MiB files on the last items, never on item 1.
     for id in (size + 1 - attachments.min(size - 1))..=size {
         vault.item_mut(id).unwrap().attachments.push(Attachment {
@@ -49,16 +19,6 @@ fn fixture(size: usize, attachments: usize) -> Vault {
         });
     }
     vault
-}
-fn session() -> VaultCredentials {
-    VaultCredentials::Session {
-        encryption_key: [42; 32],
-        salt: [7; 16],
-        kdf: 1,
-        memory_kib: 8192,
-        iterations: 1,
-        parallelism: 1,
-    }
 }
 fn stored(vault: &Vault, migrate: bool) -> (tempfile::TempDir, Vault, VaultCredentials) {
     let directory = tempfile::tempdir().unwrap();

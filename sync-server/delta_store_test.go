@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -63,7 +62,7 @@ func parseChain(t *testing.T, w *httptest.ResponseRecorder) []chainPart {
 }
 
 func etag(w *httptest.ResponseRecorder) string { return w.Header().Get("ETag") }
-func unquote(tag string) string                  { return strings.Trim(tag, `"`) }
+func unquote(tag string) string                { return strings.Trim(tag, `"`) }
 
 // A chain grows by compare-and-swap; a client gets exactly the records after
 // the version it has, or the anchor and every delta when that version is not
@@ -117,59 +116,32 @@ func TestDeltaChainCommitsAndServesOnlyMissingRecords(t *testing.T) {
 	checkAccounting(t, s)
 }
 
-// Older clients never receive a delta: while one is current they get 503 and
-// new clients are asked for a full snapshot; their reads also stop new deltas.
-func TestOlderClientsNeverReadDeltasAndSteerTowardSnapshots(t *testing.T) {
+// HEAD reports the current version and its anchor's size; downloads must ask
+// for the chain format.
+func TestHeadReportsTheAnchorAndDownloadsRequireChains(t *testing.T) {
 	s, _, token := fixture(t)
 	id := strings.Repeat("c", 32)
 	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 50)))
 	head := etag(deltaPut(s, token, id, base, "delta"))
-	if w := chainGet(s, token, id, head); w.Code != 304 || w.Header().Get(wantedHeader) != "" {
-		t.Fatalf("before an older reader: %d %q", w.Code, w.Header().Get(wantedHeader))
-	}
 	r := httptest.NewRequest("HEAD", "/v1/vaults/"+id, nil)
 	requestHeaders(r, token, "")
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
 	if w.Code != 200 || etag(w) != head || w.Header().Get("Content-Length") != "50" {
-		t.Fatalf("legacy HEAD: %d %s %s", w.Code, etag(w), w.Header().Get("Content-Length"))
+		t.Fatalf("HEAD: %d %s %s", w.Code, etag(w), w.Header().Get("Content-Length"))
 	}
-	if legacyReaderActive(filepath.Join(s.root, "vaults", id)) {
-		t.Fatal("HEAD must not mark an older reader")
+	r = httptest.NewRequest("GET", "/v1/vaults/"+id, nil)
+	requestHeaders(r, token, "")
+	r.Header.Del(chainAccept)
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != 400 || strings.Contains(w.Body.String(), "delta\n") {
+		t.Fatalf("GET without the chain format: %d %q", w.Code, w.Body)
 	}
-	w = localGet(s, token, id)
-	if w.Code != 503 || strings.Contains(w.Body.String(), "delta\n") || w.Header().Get("Retry-After") == "" {
-		t.Fatalf("legacy GET of a delta: %d %q", w.Code, w.Body)
-	}
-	if w := chainGet(s, token, id, head); w.Code != 304 || w.Header().Get(wantedHeader) != "wanted" {
-		t.Fatalf("snapshot wanted: %d", w.Code)
-	}
-	if w := deltaPut(s, token, id, head, "more"); w.Code != 409 {
-		t.Fatalf("delta while an older client reads: %d", w.Code)
-	}
-	// An older client may still replace the head with a full snapshot.
-	next := localPut(s, token, id, head, "legacy-full")
-	if next.Code != 200 {
-		t.Fatal(next.Code)
-	}
-	if w := localGet(s, token, id); w.Code != 200 || w.Body.String() != "legacy-full" {
-		t.Fatalf("legacy read of snapshot: %d", w.Code)
-	}
-	if w := deltaPut(s, token, id, etag(next), "more"); w.Code != 409 {
-		t.Fatalf("deltas stay refused within the window: %d", w.Code)
-	}
-	old := time.Now().Add(-legacyWindow - time.Hour)
-	if err := os.Chtimes(filepath.Join(s.root, "vaults", id, legacyMarker), old, old); err != nil {
-		t.Fatal(err)
-	}
-	if w := deltaPut(s, token, id, etag(next), "more"); w.Code != 200 {
-		t.Fatalf("deltas resume after the window: %d", w.Code)
-	}
-	// The health endpoint and every response advertise the capability.
 	r = httptest.NewRequest("GET", "/v1/health", nil)
 	w = httptest.NewRecorder()
 	s.ServeHTTP(w, r)
-	if !strings.Contains(w.Body.String(), `"features":"chain-v1"`) || w.Header().Get(featuresHeader) != chainFeature {
+	if !strings.Contains(w.Body.String(), `"features":"chain-v1"`) {
 		t.Fatalf("health: %s", w.Body)
 	}
 	checkAccounting(t, s)
@@ -194,18 +166,6 @@ func TestDeltaLimitsRequireSnapshots(t *testing.T) {
 	}
 	if parts := parseChain(t, chainGet(s, token, id, "")); len(parts) != maxChain+1 {
 		t.Fatalf("full chain: %d records", len(parts))
-	}
-	// A legacy (pre-v2) snapshot head needs a full snapshot first.
-	legacy := strings.Repeat("f", 32)
-	dir := filepath.Join(s.root, "vaults", legacy)
-	version := strings.Repeat("1", 32)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(filepath.Join(dir, version+".vault"), []byte("bare"), 0600)
-	os.WriteFile(filepath.Join(dir, "head.json"), []byte(`{"version":"`+version+`","size":4}`), 0600)
-	if w := deltaPut(s, token, legacy, `"`+version+`"`, "x"); w.Code != 409 {
-		t.Fatalf("delta onto a legacy head: %d", w.Code)
 	}
 }
 
@@ -279,31 +239,12 @@ func TestDeltaCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 			id := strings.Repeat("3", 32)
 			base := etag(localPut(s, token, id, "*", strings.Repeat("s", 100)))
 			acked := etag(deltaPut(s, token, id, base, "acknowledged"))
-			flush, rename, dirSync := syncFile, renameSnapshot, syncDirectory
-			t.Cleanup(func() { syncFile, renameSnapshot, syncDirectory = flush, rename, dirSync })
-			switch phase {
-			case "sync-enospc", "sync-eio":
-				syncFile = func(*os.File) error {
-					if phase == "sync-enospc" {
-						return syscall.ENOSPC
-					}
-					return syscall.EIO
-				}
-			case "directory-sync":
-				syncDirectory = func(string) error { return syscall.EIO }
-			default:
-				renameSnapshot = func(from, to string) error {
-					if (phase == "head-rename") == strings.HasSuffix(to, "head.json") {
-						return syscall.ENOSPC
-					}
-					return rename(from, to)
-				}
-			}
+			restore := injectCommitFault(t, phase)
 			w := deltaPut(s, token, id, acked, "unacknowledged")
 			if w.Code != 500 {
 				t.Fatalf("failure returned %d", w.Code)
 			}
-			syncFile, renameSnapshot, syncDirectory = flush, rename, dirSync
+			restore()
 			if err := removeAbandoned(s.root); err != nil {
 				t.Fatal(err)
 			}
@@ -356,46 +297,6 @@ func TestOnlyOneDeltaWriterCommitsTheSameBase(t *testing.T) {
 		t.Fatalf("%d writers committed one base", committed)
 	}
 	checkAccounting(t, s)
-}
-
-// Older server binaries refuse delta heads; offline rollback refuses them too
-// (only a client can produce a snapshot) and removes unreachable deltas.
-func TestOlderBinariesAndRollbackNeverMisreadDeltas(t *testing.T) {
-	s, _, token := fixture(t)
-	withDelta, compacted := strings.Repeat("5", 32), strings.Repeat("6", 32)
-	base := etag(localPut(s, token, withDelta, "*", strings.Repeat("s", 100)))
-	head := etag(deltaPut(s, token, withDelta, base, "delta"))
-	if _, _, err := legacyRead(filepath.Join(s.root, "vaults", withDelta)); err == nil {
-		t.Fatal("an older binary read a delta head")
-	}
-	other := etag(localPut(s, token, compacted, "*", strings.Repeat("s", 100)))
-	other = etag(deltaPut(s, token, compacted, other, "delta"))
-	other = etag(localPut(s, token, compacted, other, "snapshot"))
-	err := s.rollbackStorage()
-	if err == nil || !strings.Contains(err.Error(), withDelta) || strings.Contains(err.Error(), compacted) {
-		t.Fatalf("rollback: %v", err)
-	}
-	if deltas, _ := filepath.Glob(filepath.Join(s.root, "vaults", compacted, "*.delta")); len(deltas) != 0 {
-		t.Fatalf("unreachable deltas kept: %v", deltas)
-	}
-	if h, data, err := legacyRead(filepath.Join(s.root, "vaults", compacted)); err != nil ||
-		string(data) != "snapshot" || `"`+h.Version+`"` != other {
-		t.Fatalf("converted vault: %v", err)
-	}
-	// The delta vault now asks clients for a snapshot; once one arrives the
-	// rollback completes.
-	if w := chainGet(s, token, withDelta, head); w.Header().Get(wantedHeader) != "wanted" {
-		t.Fatal("rollback did not request a snapshot")
-	}
-	if localPut(s, token, withDelta, head, "full").Code != 200 {
-		t.Fatal("snapshot upload")
-	}
-	if err := s.rollbackStorage(); err != nil {
-		t.Fatal(err)
-	}
-	if _, data, err := legacyRead(filepath.Join(s.root, "vaults", withDelta)); err != nil || string(data) != "full" {
-		t.Fatalf("after snapshot: %v", err)
-	}
 }
 
 func TestStartupRemovesDeltasWithoutAnchors(t *testing.T) {

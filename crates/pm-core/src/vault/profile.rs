@@ -108,7 +108,7 @@ fn profile_loop() {
     let case = std::env::var("PM_PROFILE_LOOP").expect("PM_PROFILE_LOOP");
     let secs: u64 = std::env::var("PM_PROFILE_SECS").map_or(10, |v| v.parse().unwrap());
     let size: usize = std::env::var("PM_PROFILE_SIZE").map_or(10_000, |v| v.parse().unwrap());
-    let vault = loop_fixture(size);
+    let vault = super::benchmarks::fixture(size);
     let query = SearchFilter {
         query: Some("person-1".into()),
         ..Default::default()
@@ -127,14 +127,7 @@ fn profile_loop() {
             password: None,
         })
     };
-    let key = || VaultCredentials::Session {
-        encryption_key: [42; 32],
-        salt: [7; 16],
-        kdf: 1,
-        memory_kib: 8192,
-        iterations: 1,
-        parallelism: 1,
-    };
+    let key = super::benchmarks::session_key;
     let audit_options = AuditOptions::default();
     let document = PortableExport {
         format: PORTABLE_FORMAT.into(),
@@ -247,41 +240,4 @@ fn profile_loop() {
         "PROFILE loop={case} size={size} iterations={iterations} ns/op={}",
         start.elapsed().as_nanos() / u128::from(iterations)
     );
-}
-
-/// The same synthetic vault as the performance benchmarks' fixture.
-fn loop_fixture(size: usize) -> Vault {
-    let entries = (1..=size)
-        .map(|id| VaultEntry {
-            id,
-            name: format!("École account {id:06}"),
-            username: Some(format!("person-{id}@example.invalid")),
-            password: format!("synthetic-password-{id:06}").into(),
-            url: Some(format!(
-                "https://service-{}.example.invalid/login",
-                id % 100
-            )),
-            notes: Some(format!("Synthetic private note {id}: {}", "note ".repeat(40)).into()),
-            created: "2026-01-01T00:00:00Z".into(),
-            modified: "2026-01-01T00:00:00Z".into(),
-        })
-        .collect();
-    let mut vault = Vault::from_entries(entries, None);
-    vault.data.vault_id = [7; 16];
-    for item in vault.data.items.values_mut() {
-        item.metadata.additional_urls = vec!["https://alternate.example.invalid".into()];
-        item.metadata.custom_fields = vec![
-            CustomField {
-                name: "Environment".into(),
-                value: "production synthetic".into(),
-                secret: false,
-            },
-            CustomField {
-                name: "Token".into(),
-                value: "synthetic-private-token".into(),
-                secret: true,
-            },
-        ];
-    }
-    vault
 }

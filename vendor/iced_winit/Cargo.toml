@@ -41,12 +41,9 @@ default = [
     "x11",
     "wayland",
 ]
-linux-theme-detection = [
-    "dep:mundy",
-    "mundy/async-io",
-    "mundy/color-scheme",
-]
-sysinfo = ["dep:sysinfo"]
+# Pruned from this local copy (see README.pm.md); enabling one is a compile error.
+linux-theme-detection = []
+sysinfo = []
 unconditional-rendering = []
 wayland = [
     "winit/wayland",
@@ -78,10 +75,6 @@ version = "1"
 [dependencies.rustc-hash]
 version = "2.0"
 
-[dependencies.sysinfo]
-version = "0.33"
-optional = true
-
 [dependencies.thiserror]
 version = "2"
 
@@ -95,22 +88,6 @@ default-features = false
 [dependencies.winit]
 version = "0.30"
 features = ["rwh_06"]
-default-features = false
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.wasm-bindgen-futures]
-version = "0.4"
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
-version = "0.3.69"
-features = [
-    "Document",
-    "Window",
-    "HtmlCanvasElement",
-]
-
-[target.'cfg(target_os = "linux")'.dependencies.mundy]
-version = "0.2"
-optional = true
 default-features = false
 
 [lints.clippy]

@@ -28,3 +28,7 @@ is driven by zbus's runtime; the old manual executor tick tasks are removed.
 Object-server insertion follows the new optional previous-interface return.
 Protocol signatures and serialization are checked by the crate's wire tests,
 and the application acceptance script exercises the real DBus/Orca interaction.
+
+The stale upstream `Cargo.toml.orig` and imported changelog were removed; Cargo
+uses the maintained manifest. Upstream release history remains in the
+[AccessKit repository](https://github.com/AccessKit/accesskit/tree/accesskit_unix-v0.21.1/platforms/unix).

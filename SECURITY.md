@@ -36,9 +36,14 @@ The trusted components are the local operating system and user account, the
 browser extension and native host. Websites, page scripts, imported documents, encrypted file headers, native
 messages, and network responses are untrusted inputs.
 
-Vaults and backups authenticate their ciphertext and format metadata. Password
-keys use Argon2id; external key files must be kept separately from application
-data. File permissions restrict vault and token access to the current user.
+Vaults and backups authenticate their ciphertext and format metadata with
+XChaCha20-Poly1305. Password keys use Argon2id with a fresh random salt when a
+password-encryption key is created; BLAKE3 derives keys. A versioned authenticated
+header records the format and exact KDF parameters for the cached session key.
+Vault filenames are random and password-independent. External key files must be
+kept separately from application data. Vault, key and token files use owner-only
+`0600` permissions on Linux/macOS and current-user-only ACLs on Windows.
+Zeroize wipes owned secret memory; locking does not depend on a disk write.
 Vault and backup writes enforce a 128 MiB encrypted-file limit before replacement.
 Export and backup destinations cannot replace files in application data or
 configuration directories, including through symlink aliases. An exclusive
@@ -250,7 +255,11 @@ an explicit account/saved-address choice; saved nonstandard ports are shown.
 It cannot verify the current page port. Wildcard, parent, sibling, and lookalike
 hosts do not match in this fallback. HTML URL attributes never establish trust,
 and other browsers without full native origin evidence are rejected. Rust still
-checks the chosen saved origin before releasing its secret.
+checks the chosen saved origin before releasing its secret. Conflicting native
+address evidence is rejected, and invisible form fields are ignored. Hostname-mode
+saves ask the person to check the address/port and prevent updates from silently
+moving an existing login to a different port; Credential Manager and desktop
+origin checks are unchanged.
 
 Only a completed autofill handoff can retain a memory-only grant for the same
 caller/site, for up to five minutes between completed fills, also bounded by
@@ -273,7 +282,10 @@ supports ES256, discoverable credentials, no identifying attestation, and zero
 signature counters for credentials eligible for synchronization. It sets backup
 eligibility without claiming that a backup has completed. Direct credential
 exchange, PRF/largeBlob extensions, hardware attestation, and cross-device QR
-authentication are outside this initial adapter.
+authentication are outside this initial adapter. Related-origin requests and
+roaming/security-key operation are also unsupported; there is no claim of FIDO
+certification. Android passkeys set UP/UV/BE flags, without asserting backup
+completion. Deleting their item uses the normal encrypted-trash policy.
 
 In desktop browsers, a page-world script wraps `navigator.credentials` in
 top-level HTTPS documents. The page can call, replace, or observe that wrapper,

@@ -1985,10 +1985,8 @@ version = "0.14.2"
 dependencies = [
  "iced_renderer",
  "log",
- "num-traits",
  "ouroboros",
  "rustc-hash 2.1.3",
- "thiserror 2.0.18",
  "unicode-segmentation",
 ]
 
@@ -2005,8 +2003,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "unicode-segmentation",
- "wasm-bindgen-futures",
- "web-sys",
  "window_clipboard",
  "winit",
 ]

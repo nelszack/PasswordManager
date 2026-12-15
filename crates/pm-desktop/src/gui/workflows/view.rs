@@ -886,6 +886,22 @@ fn files_form<'a>(
 }
 
 /// Credential changes and vault lifecycle.
+fn vault_operation(value: VaultOperation) -> Element<'static, AppMessage> {
+    pick_list(
+        [
+            VaultOperation::Rekey,
+            VaultOperation::Create,
+            VaultOperation::Delete,
+            VaultOperation::Storage,
+        ],
+        Some(value),
+        |value| event(Event::VaultOperation(value)),
+    )
+    .placeholder("Vault operation")
+    .padding(10)
+    .into()
+}
+
 fn security_form<'a>(
     state: &'a State,
     app: &'a App,
@@ -917,20 +933,7 @@ fn security_form<'a>(
             )
             .size(14),
         )
-        .push(
-            pick_list(
-                [
-                    VaultOperation::Rekey,
-                    VaultOperation::Create,
-                    VaultOperation::Delete,
-                    VaultOperation::Storage,
-                ],
-                Some(state.credentials.vault_operation),
-                |value| event(Event::VaultOperation(value)),
-            )
-            .placeholder("Vault operation")
-            .padding(10),
-        )
+        .push(vault_operation(state.credentials.vault_operation))
         .push(
             if state.credentials.vault_operation == VaultOperation::Create {
                 field(
@@ -989,20 +992,7 @@ fn storage_form<'a>(
     use pm_service::types::StorageFormat;
     let mut form = form
         .push(text("Vault storage format").size(19))
-        .push(
-            pick_list(
-                [
-                    VaultOperation::Rekey,
-                    VaultOperation::Create,
-                    VaultOperation::Delete,
-                    VaultOperation::Storage,
-                ],
-                Some(state.credentials.vault_operation),
-                |value| event(Event::VaultOperation(value)),
-            )
-            .placeholder("Vault operation")
-            .padding(10),
-        )
+        .push(vault_operation(state.credentials.vault_operation))
         .push(
             text(
                 "Single-file vaults rewrite the whole encrypted file on every save. Transaction \
@@ -1088,17 +1078,6 @@ fn search_form<'a>(
     enabled: bool,
     unlocked: bool,
 ) -> Column<'a, AppMessage> {
-    let mut kinds = vec!["All types".to_owned()];
-    kinds.extend(
-        model::KINDS
-            .iter()
-            .map(|kind| model::profile(*kind).title.to_owned()),
-    );
-    let selected = state
-        .search
-        .kind
-        .map(|kind| model::profile(kind).title.to_owned())
-        .unwrap_or_else(|| "All types".into());
     let mut form = form.push(text("Search metadata, notes, and non-secret custom fields").size(18));
     for (label, value, key) in [
         (
@@ -1133,18 +1112,10 @@ fn search_form<'a>(
             enabled,
         ));
     }
-    form.push(
-        pick_list(kinds, Some(selected), |value| {
-            event(Event::Kind(
-                model::KINDS
-                    .iter()
-                    .find(|kind| model::profile(**kind).title == value)
-                    .copied(),
-            ))
-        })
-        .placeholder("Filter item type")
-        .padding(10),
-    )
+    form.push(crate::gui::widgets::kind_filter(
+        state.search.kind,
+        |kind| event(Event::Kind(kind)),
+    ))
     .push(
         pick_list(
             [

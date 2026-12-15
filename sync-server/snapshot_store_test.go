@@ -56,11 +56,6 @@ func TestRecordCommitBarriersAndWireRepresentation(t *testing.T) {
 	if err := json.Unmarshal(next.Body.Bytes(), &wire); err != nil || len(wire) != 2 || wire["size"] != float64(len("next-ciphertext")) {
 		t.Fatalf("HTTP shape: %s %v", next.Body, err)
 	}
-	headBytes, err := os.ReadFile(filepath.Join(s.root, "vaults", id, "head.json"))
-	var oldHead snapshot
-	if err != nil || json.Unmarshal(headBytes, &oldHead) == nil {
-		t.Fatal("older server must reject v2 storage")
-	}
 	checkAccounting(t, s)
 }
 
@@ -98,34 +93,48 @@ func TestCommitAcknowledgementWaitsForEachBarrier(t *testing.T) {
 	}
 }
 
+// Both snapshot and delta commits use the same barriers. Restore explicitly
+// before restarting, and through Cleanup even when an assertion aborts the case.
+func injectCommitFault(t *testing.T, phase string) func() {
+	t.Helper()
+	flush, rename, dirSync := syncFile, renameSnapshot, syncDirectory
+	restore := func() { syncFile, renameSnapshot, syncDirectory = flush, rename, dirSync }
+	t.Cleanup(restore)
+	switch phase {
+	case "sync-enospc", "sync-eio":
+		syncFile = func(*os.File) error {
+			if phase == "sync-enospc" {
+				return syscall.ENOSPC
+			}
+			return syscall.EIO
+		}
+	case "directory-sync":
+		syncDirectory = func(string) error { return syscall.EIO }
+	case "snapshot-rename", "delta-rename", "head-rename":
+		renameSnapshot = func(from, to string) error {
+			if (phase == "head-rename") == strings.HasSuffix(to, "head.json") {
+				return syscall.ENOSPC
+			}
+			return rename(from, to)
+		}
+	default:
+		t.Fatalf("unknown commit fault: %s", phase)
+	}
+	return restore
+}
+
 func TestRecordCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 	for _, phase := range []string{"sync-enospc", "sync-eio", "snapshot-rename", "head-rename"} {
 		t.Run(phase, func(t *testing.T) {
 			s, _, token := fixture(t)
 			id := strings.Repeat("3", 32)
 			first := localPut(s, token, id, "*", "acknowledged")
-			flush, rename := syncFile, renameSnapshot
-			if strings.HasPrefix(phase, "sync-") {
-				syncFile = func(*os.File) error {
-					if phase == "sync-enospc" {
-						return syscall.ENOSPC
-					}
-					return syscall.EIO
-				}
-			} else {
-				renameSnapshot = func(from, to string) error {
-					if (phase == "head-rename") == strings.HasSuffix(to, "head.json") {
-						return syscall.ENOSPC
-					}
-					return rename(from, to)
-				}
-			}
-			t.Cleanup(func() { syncFile, renameSnapshot = flush, rename })
+			restore := injectCommitFault(t, phase)
 			w := localPut(s, token, id, first.Header().Get("ETag"), "unacknowledged")
 			if w.Code != 500 {
 				t.Fatalf("failure returned %d", w.Code)
 			}
-			syncFile, renameSnapshot = flush, rename
+			restore()
 			if err := removeAbandoned(s.root); err != nil {
 				t.Fatal(err)
 			}
@@ -140,7 +149,7 @@ func TestRecordCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 			requestHeaders(r, token, "")
 			got := httptest.NewRecorder()
 			restarted.ServeHTTP(got, r)
-			if got.Code != 200 || got.Body.String() != "acknowledged" || got.Header().Get("ETag") != first.Header().Get("ETag") {
+			if got.Code != 200 || snapshotBody(got.Body.Bytes()) != "acknowledged" || got.Header().Get("ETag") != first.Header().Get("ETag") {
 				t.Fatalf("lost last ack: %d %s", got.Code, got.Body)
 			}
 		})
@@ -258,172 +267,4 @@ func TestLosingCASWriterDoesNotSyncItsStagedBody(t *testing.T) {
 		t.Fatal(result.Code)
 	}
 	checkAccounting(t, s)
-}
-
-func TestRecordDownloadRangeExcludesHeader(t *testing.T) {
-	s, _, token := fixture(t)
-	id := strings.Repeat("8", 32)
-	localPut(s, token, id, "*", "0123456789")
-	r := httptest.NewRequest("GET", "/v1/vaults/"+id, nil)
-	r.Header.Set("Range", "bytes=2-5")
-	requestHeaders(r, token, "")
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
-	if w.Code != 206 || w.Body.String() != "2345" {
-		t.Fatalf("range: %d %q", w.Code, w.Body.String())
-	}
-}
-
-func localGet(s *server, token, id string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest("GET", "/v1/vaults/"+id, nil)
-	requestHeaders(r, token, "")
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
-	return w
-}
-
-// legacyRead reads a vault the way the previous server binary did.
-func legacyRead(dir string) (snapshot, []byte, error) {
-	var h snapshot
-	b, err := os.ReadFile(filepath.Join(dir, "head.json"))
-	if err == nil {
-		err = json.Unmarshal(b, &h)
-	}
-	if err != nil {
-		return h, nil, err
-	}
-	data, err := os.ReadFile(filepath.Join(dir, h.Version+".vault"))
-	if err == nil && int64(len(data)) != h.Size {
-		err = errors.New("invalid snapshot")
-	}
-	return h, data, err
-}
-
-func TestLegacyMigrationAndOfflineRollbackPreserveVersionsCiphertextAndHistory(t *testing.T) {
-	s, _, token := fixture(t)
-	id := strings.Repeat("5", 32)
-	dir := filepath.Join(s.root, "vaults", id)
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	legacy := snapshot{Version: strings.Repeat("a", 32), Size: 6}
-	if err := os.WriteFile(filepath.Join(dir, legacy.Version+".vault"), []byte("legacy"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	b, _ := json.Marshal(legacy)
-	if err := atomicWrite(filepath.Join(dir, "head.json"), b); err != nil {
-		t.Fatal(err)
-	}
-	s, err := newServer(s.root, s.budget, s.keep)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := localGet(s, token, id); got.Code != 200 || got.Body.String() != "legacy" || got.Header().Get("ETag") != `"`+legacy.Version+`"` {
-		t.Fatalf("legacy read: %d %q", got.Code, got.Body)
-	}
-	base := `"` + legacy.Version + `"`
-	versions := map[string]string{legacy.Version: "legacy"}
-	for _, contents := range []string{"first-v2", "second-v2"} {
-		w := localPut(s, token, id, base, contents)
-		if w.Code != 200 {
-			t.Fatal(w.Code)
-		}
-		base = w.Header().Get("ETag")
-		versions[strings.Trim(base, `"`)] = contents
-	}
-	if _, _, err := legacyRead(dir); err == nil {
-		t.Fatal("older server must refuse v2 storage")
-	}
-	for run := 0; run < 2; run++ { // Rerunning a completed rollback is a no-op.
-		if err := s.rollbackStorage(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	h, data, err := legacyRead(dir)
-	if err != nil || `"`+h.Version+`"` != base || string(data) != "second-v2" {
-		t.Fatalf("rolled-back head: %+v %q %v", h, data, err)
-	}
-	if info, err := os.Lstat(filepath.Join(dir, "head.json")); err != nil || !info.Mode().IsRegular() {
-		t.Fatalf("head is not a regular file: %v", err)
-	}
-	retained, err := filepath.Glob(filepath.Join(dir, "*.vault"))
-	if err != nil || len(retained) != 3 {
-		t.Fatalf("rollback history: %v %v", retained, err)
-	}
-	for _, path := range retained {
-		data, err := os.ReadFile(path)
-		version := strings.TrimSuffix(filepath.Base(path), ".vault")
-		if err != nil || versions[version] != string(data) {
-			t.Fatalf("history %s: %q %v", version, data, err)
-		}
-	}
-	restarted, err := newServer(s.root, s.budget, s.keep)
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkAccounting(t, restarted)
-	if got := localGet(restarted, token, id); got.Code != 200 || got.Body.String() != "second-v2" || got.Header().Get("ETag") != base {
-		t.Fatalf("read after rollback: %d %q", got.Code, got.Body)
-	}
-	// Clients keep syncing against the unchanged version; this migrates again.
-	if w := localPut(restarted, token, id, base, "after-rollback"); w.Code != 200 {
-		t.Fatal(w.Code)
-	}
-	checkAccounting(t, restarted)
-}
-
-func TestInterruptedRollbackIsServedAndCanBeRetried(t *testing.T) {
-	for _, phase := range []string{"head-dir-sync", "unwrap-sync", "unwrap-rename"} {
-		t.Run(phase, func(t *testing.T) {
-			s, _, token := fixture(t)
-			id := strings.Repeat("9", 32)
-			dir := filepath.Join(s.root, "vaults", id)
-			first := localPut(s, token, id, "*", "older-payload")
-			current := localPut(s, token, id, first.Header().Get("ETag"), "rollback-payload")
-			etag := current.Header().Get("ETag")
-			flushFile, flushDir, rename := syncFile, syncDirectory, renameSnapshot
-			switch phase {
-			case "head-dir-sync":
-				syncDirectory = func(string) error { return syscall.EIO }
-			case "unwrap-sync":
-				syncFile = func(*os.File) error { return syscall.ENOSPC }
-			case "unwrap-rename":
-				renameSnapshot = func(string, string) error { return syscall.ENOSPC }
-			}
-			err := s.rollbackStorage()
-			syncFile, syncDirectory, renameSnapshot = flushFile, flushDir, rename
-			if err == nil {
-				t.Fatal("fault not injected")
-			}
-			if err := removeAbandoned(s.root); err != nil {
-				t.Fatal(err)
-			}
-			restarted, err := newServer(s.root, s.budget, s.keep)
-			if err != nil {
-				t.Fatal(err)
-			}
-			checkAccounting(t, restarted)
-			// The interrupted state is still served correctly by this binary.
-			if got := localGet(restarted, token, id); got.Code != 200 || got.Body.String() != "rollback-payload" || got.Header().Get("ETag") != etag {
-				t.Fatalf("interrupted rollback read: %d %q", got.Code, got.Body)
-			}
-			if err := restarted.rollbackStorage(); err != nil {
-				t.Fatal(err)
-			}
-			h, data, err := legacyRead(dir)
-			if err != nil || `"`+h.Version+`"` != etag || string(data) != "rollback-payload" {
-				t.Fatalf("rollback retry: %+v %q %v", h, data, err)
-			}
-			older, err := os.ReadFile(filepath.Join(dir, strings.Trim(first.Header().Get("ETag"), `"`)+".vault"))
-			if err != nil || string(older) != "older-payload" {
-				t.Fatalf("history after retry: %q %v", older, err)
-			}
-			// Rollback is offline: the next server start recomputes usage.
-			final, err := newServer(s.root, s.budget, s.keep)
-			if err != nil {
-				t.Fatal(err)
-			}
-			checkAccounting(t, final)
-		})
-	}
 }

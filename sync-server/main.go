@@ -38,8 +38,8 @@ func versionInfo() serverVersion { return serverVersion{1, version, buildID, cha
 
 const maxVault = 128 << 20
 
-// Upload overhead bound: legacy JSON head, or the 20-byte v2 metadata header
-// plus its 38-byte head symlink. Retained metadata is included in actual usage.
+// Upload overhead bound: the 20-byte v2 metadata header plus its 38-byte head
+// symlink. Retained metadata is included in actual usage.
 const maxHeadBytes = 64
 
 // Requests get a short deadline; vault transfers instead fail only after a
@@ -105,7 +105,6 @@ func uploadFailure(disk, err error) (int, string) {
 type snapshot struct {
 	Version string `json:"version"`
 	Size    int64  `json:"size"`
-	record  bool   // v2 immutable record; never part of the HTTP representation
 	// A delta record (delta_store.go): its predecessor, the anchor snapshot,
 	// its 1-based position after the anchor, and the chain's delta bytes.
 	delta bool
@@ -411,7 +410,7 @@ func removeAbandoned(root string) error {
 		for _, f := range files {
 			name := f.Name()
 			if strings.HasPrefix(name, ".pending-") || (headless && (strings.HasSuffix(name, ".vault") ||
-				strings.HasSuffix(name, ".delta") || name == legacyMarker)) {
+				strings.HasSuffix(name, ".delta"))) {
 				if err := os.Remove(filepath.Join(dir, name)); err != nil {
 					return err
 				}
@@ -452,32 +451,14 @@ func writeJSON(w http.ResponseWriter, value any) {
 }
 func (s *server) head(id string) (snapshot, error) {
 	dir := filepath.Join(s.root, "vaults", id)
-	if target, err := os.Readlink(filepath.Join(dir, "head.json")); err == nil {
-		if strings.HasSuffix(target, ".delta") {
-			return deltaHead(dir, target)
-		}
-		return s.recordHead(dir, target)
-	}
-	var h snapshot
-	b, err := os.ReadFile(filepath.Join(dir, "head.json"))
+	target, err := os.Readlink(filepath.Join(dir, "head.json"))
 	if err != nil {
-		return h, err
+		return snapshot{}, err // Missing (os.ErrNotExist), or not a v2 head link.
 	}
-	err = json.Unmarshal(b, &h)
-	if err == nil && (!validID(h.Version, 16) || h.Size <= 0 || h.Size > maxVault) {
-		err = errors.New("invalid snapshot metadata")
+	if strings.HasSuffix(target, ".delta") {
+		return deltaHead(dir, target)
 	}
-	if err == nil {
-		// An interrupted --rollback-storage can leave a legacy head naming a
-		// still-wrapped record of the same version and size.
-		name := h.Version + ".vault"
-		if info, statErr := os.Stat(filepath.Join(dir, name)); statErr == nil && info.Size() == h.Size+recordHeaderSize {
-			if r, recErr := s.recordHead(dir, name); recErr == nil && r.Size == h.Size {
-				h.record = true
-			}
-		}
-	}
-	return h, err
+	return s.recordHead(dir, target)
 }
 
 // Every request gets its own deadlines (there are no fixed body timeouts) and
@@ -489,7 +470,6 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetReadDeadline(time.Now().Add(requestTimeout))
 	_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set(featuresHeader, chainFeature)
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -620,60 +600,27 @@ func (s *server) listVaults(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) getVault(w http.ResponseWriter, r *http.Request, v *vaultRequest) {
-	rc := http.NewResponseController(w)
-	id, h := v.id, v.head
 	if !v.exists {
 		http.NotFound(w, r)
 		return
 	}
-	dir := filepath.Join(s.root, "vaults", id)
-	if acceptsChain(r) {
-		s.serveChain(w, r, v)
-		return
-	}
-	if r.Method == http.MethodGet {
-		markLegacyReader(dir)
-	}
-	if h.delta {
-		// An older client can read neither the delta nor a stale anchor as
-		// current. It retries; new clients now publish a full snapshot.
-		if r.Method == http.MethodHead {
-			size, err := s.anchorSize(dir, h)
-			if err != nil {
-				http.Error(w, "invalid snapshot", 500)
-				return
-			}
-			w.Header().Set("ETag", `"`+h.Version+`"`)
-			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-			w.WriteHeader(200)
+	if r.Method == http.MethodHead {
+		// Metadata only: the version and its anchor snapshot's size.
+		size, err := s.anchorSize(filepath.Join(s.root, "vaults", v.id), v.head)
+		if err != nil {
+			http.Error(w, "invalid snapshot", 500)
 			return
 		}
-		w.Header().Set("Retry-After", "300")
-		http.Error(w, "vault is waiting for an updated client to publish a full snapshot", 503)
+		w.Header().Set("ETag", `"`+v.head.Version+`"`)
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		w.WriteHeader(200)
 		return
 	}
-	w.Header().Set("ETag", `"`+h.Version+`"`)
-	w.Header().Set("Content-Type", "application/octet-stream")
-	f, err := os.Open(filepath.Join(s.root, "vaults", id, h.Version+".vault"))
-	if err != nil {
-		http.Error(w, "snapshot unavailable", 500)
+	if !acceptsChain(r) {
+		http.Error(w, "downloads require "+chainAccept+": "+chainFeature, 400)
 		return
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	offset := int64(0)
-	if h.record {
-		offset = recordHeaderSize
-	}
-	if err != nil || info.Size() != h.Size+offset {
-		http.Error(w, "invalid snapshot", 500)
-		return
-	}
-	// Snapshots are immutable. An open descriptor remains valid if a later
-	// commit prunes its directory entry while this client is downloading.
-	v.unlock()
-	_ = rc.SetWriteDeadline(transferDeadline(h.Size))
-	http.ServeContent(w, r, "vault", time.Time{}, io.NewSectionReader(f, offset, h.Size))
+	s.serveChain(w, r, v)
 }
 
 func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultRequest) {
@@ -829,7 +776,7 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	}
 	version := randomID()
 	header, name := recordHeader(version, n), version+".vault"
-	next := snapshot{Version: version, Size: n, record: true}
+	next := snapshot{Version: version, Size: n}
 	if delta {
 		next = snapshot{Version: version, Size: n, delta: true, prev: current.Version, base: current.anchor(),
 			seq: current.seq + 1, total: current.total + uint64(n)}
@@ -874,7 +821,6 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 }
 
 func main() {
-	rollback := flag.Bool("rollback-storage", false, "Convert current snapshots to the legacy storage format, then exit (offline)")
 	showVersion := flag.Bool("version", false, "Print sync server version and protocol as JSON")
 	healthCheck := flag.String("health-check", "", "Verify a running local server matches this executable")
 	root := flag.String("data", "./sync-data", "Private storage directory")
@@ -970,12 +916,6 @@ func main() {
 	s, err := newServer(*root, *budget, *keep)
 	if err != nil {
 		log.Fatal(err)
-	}
-	if *rollback {
-		if err := s.rollbackStorage(); err != nil {
-			log.Fatal(err)
-		}
-		return
 	}
 	// Body deadlines are per request (see ServeHTTP); headers stay short.
 	srv := &http.Server{Addr: *listen, Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}

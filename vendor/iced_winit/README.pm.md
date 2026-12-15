@@ -14,6 +14,12 @@ application/window APIs are unchanged.
 Two event-queue reads also use futures-channel's current `try_recv` API instead
 of deprecated `try_next`, preserving the previous empty/closed queue behavior.
 
+The Wasm (`wasm32`) code paths and their `web-sys`/`wasm-bindgen-futures`
+dependencies, and the `sysinfo` and `linux-theme-detection` features (with
+`sysinfo` and `mundy`), were pruned: the application targets only Windows,
+macOS and Linux desktops and enables neither feature. The feature names remain
+because the `iced` manifest forwards to them; enabling one is a compile error.
+
 Linux desktop builds need pkg-config, Fontconfig, and FreeType development
 packages. CLI-only builds do not include this integration.
 

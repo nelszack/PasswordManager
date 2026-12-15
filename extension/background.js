@@ -3,7 +3,6 @@
 // dependencies into background_runtime.js, which both browsers load.
 const PasswordManagerCommandContract = require("./command_contract.js");
 const PasswordManagerSecurity = require("./background_security.js");
-const PasswordManagerBackgroundState = require("./background_state.js");
 const PasswordManagerCredentialPrompt = require("./credential_prompt_state.js");
 const PasswordManagerNativeProtocol = require("./native_protocol.js");
 const PasswordManagerPendingCredentials = require("./pending_credentials.js");
@@ -104,7 +103,6 @@ const status = PasswordManagerBackgroundStatus.create({
     chrome,
     nativeRequest: native.request,
     subscribeStatus: native.subscribeStatus,
-    state: PasswordManagerBackgroundState,
     version: manifest.version_name || manifest.version,
     protocolVersion: PasswordManagerCommandContract.protocolVersion,
     setInterval,
@@ -163,11 +161,6 @@ chrome.windows.onRemoved.addListener(windowId => {
     [duo, prompts, passkeys, pickers].some(service => service.windowRemoved(windowId));
 });
 status.start();
-// Per-site generator settings were retired; every site uses pmGenerator. Remove
-// the stale key once, when an older version is updated.
-chrome.runtime.onInstalled.addListener(details => {
-    if (details?.reason === "update") chrome.storage.local.remove?.("pmGeneratorsByOrigin");
-});
 
 // Browser tests reach these services from the worker console, as they did when
 // the worker ran as separate scripts. Only extension code shares this global.
