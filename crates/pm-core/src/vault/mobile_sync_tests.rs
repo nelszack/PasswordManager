@@ -66,6 +66,7 @@ impl Peer {
                 let mut lines = headers.lines();
                 let first = lines.next().unwrap();
                 let method = first.split_whitespace().next().unwrap();
+                let delta = first.split_whitespace().nth(1).unwrap().ends_with("/delta");
                 let lower = headers.to_lowercase();
                 assert!(lower.contains(&format!("authorization: bearer {}", "1".repeat(64))));
                 let length = lower
@@ -80,7 +81,16 @@ impl Peer {
                 let (code, response) = match method {
                     "HEAD" | "GET" if remote.version == 0 => (404, vec![]),
                     "HEAD" => (200, vec![]),
-                    "GET" => (200, remote.bytes.clone()),
+                    "GET" => {
+                        // One chain-v1 snapshot record (docs/sync-deltas.md).
+                        let mut body = b"PMC1\x01".to_vec();
+                        body.extend(hex::decode(format!("{:032x}", remote.version)).unwrap());
+                        body.extend((remote.bytes.len() as u64).to_be_bytes());
+                        body.extend_from_slice(&remote.bytes);
+                        (200, body)
+                    }
+                    // This peer stores full snapshots only.
+                    "PUT" if delta => (409, vec![]),
                     "PUT" => {
                         let expected = if remote.version == 0 {
                             "if-none-match: *".into()

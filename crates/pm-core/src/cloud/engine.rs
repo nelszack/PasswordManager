@@ -296,15 +296,7 @@ pub async fn sync_checked<H: SyncHost>(
         }),
     };
     let fetched = if local_changed {
-        let outgoing = prepare(
-            host,
-            &snap,
-            checkpoint.clone(),
-            &state,
-            &client,
-            &local_digest,
-        )
-        .await;
+        let outgoing = prepare(host, &snap, checkpoint.clone(), &state, &local_digest).await;
         let mut stale = false;
         if let (Some((delta, after)), Some(base)) = (outgoing.delta, state.version.clone()) {
             match client.try_upload_delta(&snap.id, &base, delta).await? {
@@ -353,12 +345,7 @@ pub async fn sync_checked<H: SyncHost>(
         client.fetch(&snap.id, state.version.as_deref()).await?
     };
     let mut remote = match fetched {
-        Fetched::NotModified { wanted } => {
-            if wanted {
-                publish_snapshot(host, &client, &mut snap, &mut state).await;
-            }
-            return Ok(in_place(UP_TO_DATE, &state));
-        }
+        Fetched::NotModified => return Ok(in_place(UP_TO_DATE, &state)),
         Fetched::Missing if state.version.is_none() && !local_changed => {
             return Ok(in_place(UP_TO_DATE, &state));
         }
@@ -493,13 +480,11 @@ async fn prepare<H: SyncHost>(
     snap: &Snapshot,
     checkpoint: Option<Binding>,
     state: &Binding,
-    client: &CloudClient,
     local_digest: &str,
 ) -> Outgoing {
     let (path, stamp, len) = (snap.path.clone(), snap.stamp, snap.len);
     let (version, digest) = (state.version.clone(), state.digest.clone());
     let local = local_digest.to_owned();
-    let deltas = client.deltas_allowed();
     with_unlocked(host, snap.session.clone(), move |vault, credentials| {
         if stamp.is_none() || FileStamp::of(&path).ok() != stamp || binding(&path)? != checkpoint {
             return Ok(Outgoing {
@@ -507,7 +492,7 @@ async fn prepare<H: SyncHost>(
                 full: None,
             });
         }
-        let base = deltas.then(|| read_base(&path)).flatten();
+        let base = read_base(&path);
         Ok(vault.prepare_sync_upload(
             credentials,
             base.as_deref(),
@@ -570,26 +555,6 @@ async fn apply_deltas<H: SyncHost>(
         }))
     })
     .await
-}
-
-/// An older client reads this vault and cannot read its current delta:
-/// publish the synchronized local snapshot as a full cloud snapshot. Best
-/// effort; any failure leaves the vault synchronized as it was.
-async fn publish_snapshot<H: SyncHost>(
-    host: &H,
-    client: &CloudClient,
-    snap: &mut Snapshot,
-    state: &mut Binding,
-) {
-    let Some(base) = state.version.clone() else {
-        return;
-    };
-    let bytes = std::mem::take(&mut snap.bytes);
-    if let Ok(Uploaded::Committed(version)) = client.try_upload(&snap.id, Some(&base), bytes).await
-    {
-        state.version = Some(version);
-        let _ = commit(host, snap, state, None).await;
-    }
 }
 
 /// Whether both copies a stuck sync compared are still unchanged. Costs one

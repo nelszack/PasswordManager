@@ -1,8 +1,5 @@
 use super::*;
-use crate::cloud::{
-    Binding, binding,
-    engine::{self, Bind},
-};
+use crate::cloud::engine::{self, Bind};
 use crate::vault::sync::engine_tests::{Host, Remote, requests, serve, tag};
 use std::sync::{Arc, Mutex};
 
@@ -92,10 +89,7 @@ async fn connected_with(
     if migrate {
         vault.migrate_storage(&credentials).unwrap();
     }
-    let remote = Arc::new(Mutex::new(Remote {
-        chain: true,
-        ..Default::default()
-    }));
+    let remote = Arc::new(Mutex::new(Remote::default()));
     let host = Host {
         url: serve(remote.clone()),
         vault: Mutex::new((vault, credentials)),
@@ -443,80 +437,6 @@ async fn concurrent_deltas_go_through_conflict_review() {
     engine::sync(&a, None, Bind::Existing).await.unwrap();
     assert_eq!(data(&a), data(&b));
     drop(b_dir);
-}
-
-/// Against a server without delta support, the client falls back to full
-/// snapshots once and does not try deltas again.
-#[tokio::test(flavor = "multi_thread")]
-async fn servers_without_delta_support_keep_receiving_full_snapshots() {
-    let (_a_dir, a, remote) = connected(10).await;
-    remote.lock().unwrap().chain = false;
-    rename(&a, 1, "One");
-    engine::sync(&a, None, Bind::Existing).await.unwrap();
-    assert_eq!(
-        requests(&remote),
-        [
-            format!("PUT delta if-match {}", tag(1)),
-            format!("PUT if-match {}", tag(1))
-        ]
-    );
-    rename(&a, 2, "Two");
-    engine::sync(&a, None, Bind::Existing).await.unwrap();
-    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
-    // A delta-capable server again: deltas resume after it says so.
-    remote.lock().unwrap().chain = true;
-    assert_eq!(
-        engine::sync(&a, None, Bind::Existing).await.unwrap(),
-        "Vault is up to date"
-    );
-    rename(&a, 3, "Three");
-    requests(&remote);
-    engine::sync(&a, None, Bind::Existing).await.unwrap();
-    assert_eq!(
-        requests(&remote),
-        [format!("PUT delta if-match {}", tag(3))]
-    );
-}
-
-/// A server asking for a full snapshot (an older client reads the vault)
-/// gets one from a synchronized device; other devices follow the new chain.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_wanted_snapshot_is_published_by_a_synchronized_device() {
-    let (_a_dir, a, remote) = connected(10).await;
-    let (_b_dir, b) = second_device(&a, &a.url);
-    rename(&a, 1, "One");
-    engine::sync(&a, None, Bind::Existing).await.unwrap();
-    engine::sync(&b, None, Bind::Existing).await.unwrap();
-    remote.lock().unwrap().wanted = true;
-    requests(&remote);
-    assert_eq!(
-        engine::sync(&a, None, Bind::Existing).await.unwrap(),
-        "Vault is up to date"
-    );
-    assert_eq!(
-        requests(&remote),
-        [
-            format!("GET if-none-match {}", tag(2)),
-            format!("PUT if-match {}", tag(2))
-        ]
-    );
-    remote.lock().unwrap().wanted = false;
-    assert!(remote.lock().unwrap().deltas.is_empty());
-    let state: Binding = binding(&path(&a)).unwrap().unwrap();
-    assert_eq!(state.version, Some(format!("{:032x}", 3)));
-    // B (at the old head) reads the new snapshot once, then deltas resume.
-    engine::sync(&b, None, Bind::Existing).await.unwrap();
-    assert_eq!(data(&b), data(&a));
-    rename(&a, 2, "Two");
-    requests(&remote);
-    engine::sync(&a, None, Bind::Existing).await.unwrap();
-    assert_eq!(
-        requests(&remote),
-        [format!("PUT delta if-match {}", tag(3))]
-    );
-    engine::sync(&b, None, Bind::Existing).await.unwrap();
-    assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(3))]);
-    assert_eq!(data(&b), data(&a));
 }
 
 /// Differential check: a delta derived from any sequence of edits, applied to

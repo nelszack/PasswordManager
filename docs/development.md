@@ -829,9 +829,8 @@ on:
   class budget, shared with one-shot requests. A channel holds no handshake
   permit after authentication. Status subscriptions remain separate
   connections with their own limit; a channel carries no pushed status.
-- **Version mismatch.** Protocol 11 peers only: an older server cannot decode
-  `OpenChannel` and closes the connection before `opened`, so the client sends
-  that request one-shot and gets the ordinary version error.
+- **Refusal.** A server that refuses `OpenChannel` closes the connection
+  before `opened`, so the client sends that request one-shot.
 
 CLI commands send their request directly instead of probing status first. A
 failed connection (nothing sent) is reported as a stopped server; `pm new` and
@@ -1357,10 +1356,7 @@ cargo test --locked --release -p pm-core --lib sync_benchmarks -- --ignored --no
 
 Snapshot commits use the v2 record layout (see `sync-server/snapshot_store.go`
 and docs/cloud-sync-admin.md): a commit to an existing vault costs one file and
-one directory fsync, instead of the legacy data sync, parent-directory sync and
-separate `head.json` file and directory syncs. Legacy vaults are read unchanged
-and migrate on their next commit; `pm-sync --rollback-storage` converts back
-offline before installing an older binary.
+one directory fsync.
 
 Reports go to a new directory under `test-results/benchmarks/` (gitignored), with
 per-suite logs/JSONL, a machine/runtime/build manifest and source fingerprint, and

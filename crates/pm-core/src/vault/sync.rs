@@ -258,9 +258,8 @@ pub(super) mod engine_tests {
         sync::{Arc, Mutex},
     };
 
-    /// A scripted sync server. `chain` enables the delta protocol
-    /// (docs/sync-deltas.md); without it the server behaves like one that
-    /// predates deltas. Version numbers count every committed record.
+    /// A scripted sync server speaking the delta protocol (docs/sync-deltas.md).
+    /// Version numbers count every committed record.
     #[derive(Default)]
     pub(in crate::vault) struct Remote {
         /// The anchor snapshot of the current chain.
@@ -268,9 +267,6 @@ pub(super) mod engine_tests {
         pub(in crate::vault) version: u64,
         pub(in crate::vault) anchor: u64,
         pub(in crate::vault) deltas: Vec<(u64, Vec<u8>)>,
-        pub(in crate::vault) chain: bool,
-        /// Ask clients for a full snapshot (an older client reads the vault).
-        pub(in crate::vault) wanted: bool,
         pub(in crate::vault) log: Vec<String>,
         /// Request and response body bytes.
         pub(in crate::vault) up: usize,
@@ -321,16 +317,8 @@ pub(super) mod engine_tests {
                     .unwrap_or_default();
                 let kind = if delta { " delta" } else { "" };
                 remote.log.push(format!("{method}{kind}{condition}"));
-                let chain = remote.chain && header("pm-sync-accept").as_deref() == Some("chain-v1");
-                let mut extra = String::new();
-                if remote.chain {
-                    extra.push_str("PM-Sync-Features: chain-v1\r\n");
-                }
-                if remote.wanted && method == "GET" {
-                    extra.push_str("PM-Sync-Snapshot: wanted\r\n");
-                }
+                let chain = header("pm-sync-accept").as_deref() == Some("chain-v1");
                 let (code, response) = match method.as_str() {
-                    "PUT" if delta && !remote.chain => (404, vec![]),
                     "PUT" if delta => {
                         if remote.version == 0 || header("if-match") != Some(current) {
                             (412, vec![])
@@ -364,11 +352,10 @@ pub(super) mod engine_tests {
                         for (version, bytes) in &remote.deltas[start.unwrap_or(0)..] {
                             records.push((2, *version, bytes));
                         }
-                        extra.push_str("PM-Sync-Format: chain-v1\r\n");
                         (200, chain_body(&records))
                     }
-                    "GET" if !remote.deltas.is_empty() => (503, vec![]),
-                    "HEAD" | "GET" => (200, remote.bytes.clone()),
+                    "GET" => (400, vec![]),
+                    "HEAD" => (200, remote.bytes.clone()),
                     "PUT" => {
                         let allowed = if remote.version == 0 {
                             header("if-none-match").as_deref() == Some("*")
@@ -393,7 +380,7 @@ pub(super) mod engine_tests {
                 }
                 let reply = format!(
                     "HTTP/1.1 {code} Reply\r\nConnection: close\r\nContent-Length: {}\r\nETag: \
-                     {}\r\n{extra}\r\n",
+                     {}\r\n\r\n",
                     response.len(),
                     tag(remote.version)
                 );

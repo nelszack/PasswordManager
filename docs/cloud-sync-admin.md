@@ -234,39 +234,19 @@ and a SHA-256 digest of the version and length, which detects torn or
 truncated records) followed by the unchanged client ciphertext, and
 `head.json` is a symbolic link to the current record. A commit is acknowledged
 only after the record and the directory holding the link are flushed to disk.
-Vaults written by older servers (a JSON `head.json`) keep working and convert on
-their next upload. To recover a retained v2 snapshot by hand, drop the header:
-`tail -c +21 VERSION.vault > recovered.vault`.
+To recover a retained v2 snapshot by hand, drop the header:
+`tail -c +21 VERSION.vault > recovered.vault`. The server, CLI, desktop app,
+extension and Android app are released together; run the same version of each.
 
-Older server
-binaries refuse v2 vaults (they never misread them). Before downgrading, stop
-the service and convert the storage with the current binary:
-
-```bash
-systemctl --user stop pm-sync.service
-~/.local/bin/pm-sync --data ~/.local/share/pm-sync --rollback-storage
-```
-
-Rollback rewrites current and retained v2 records in place as legacy files,
-keeping their version identifiers, so clients notice no change. It is safe to
-rerun after an interruption; the current binary still serves a partially
-converted directory.
-
-Current servers and clients also exchange **delta records**
+Servers and clients also exchange **delta records**
 ([docs/sync-deltas.md](sync-deltas.md)): after a full snapshot, a client uploads
 only the items that changed, end-to-end encrypted and chained to that snapshot,
 as `VERSION.delta` files (a 64-byte header, `PMD1`, then the opaque record);
 `head.json` then links to the newest delta. At most 64 deltas follow one
 snapshot, and their total never exceeds the snapshot's size, so clients upload a
 new full snapshot regularly; deltas are pruned with their snapshot. `GET
-/v1/health` reports `"features": "chain-v1"`. Clients that predate delta sync
-keep working: once such a client reads a vault, the server marks it
-(`legacy-reader`) and refuses deltas for that vault for 7 days, so new clients
-upload full snapshots it can read; if a delta was already current, the older
-client gets `503` until an updated client publishes a snapshot (it is asked to
-on its next sync). Older server binaries refuse a vault whose head is a delta.
-`--rollback-storage` refuses those vaults (and asks the next updated client to
-publish a snapshot); rerun it after each listed vault has synced once.
+/v1/health` reports `"features": "chain-v1"`, and vault downloads must request
+that format.
 
 Clients store nonsecret checkpoints next to each local vault as `.sync.json`,
 containing its server origin, expected identity, remote version, ciphertext hash,
