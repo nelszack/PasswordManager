@@ -619,6 +619,12 @@ impl std::fmt::Display for Role {
 
 #[cfg(test)]
 pub mod tests {
+    #[test]
+    fn test_output_of_role_name() {
+        assert_eq!(super::Role::Invalid.name(), "invalid");
+        assert_eq!(super::Role::PushButtonMenu.name(), "push button menu");
+    }
+
     use super::Role;
     use zbus::wire::serialized::Context;
     use zbus::wire::{to_bytes, LE};
