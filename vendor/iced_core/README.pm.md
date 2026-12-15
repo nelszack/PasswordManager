@@ -9,3 +9,7 @@ The patch adds `Operation::accessible` and semantic role/state/value types. The
 application additionally distinguishes protected password inputs. No AccessKit
 dependency is introduced into this crate. See `vendor/iced_winit/README.pm.md`
 for the platform bridge and validation requirements.
+
+The Wasm window settings (`window/settings/wasm.rs`) were removed; other
+targets without platform settings, now including `wasm32`, use the empty
+fallback.

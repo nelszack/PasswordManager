@@ -233,33 +233,15 @@ pub fn window_event(
         WindowEvent::KeyboardInput { is_synthetic, .. } if is_synthetic => None,
         WindowEvent::KeyboardInput { event, .. } => Some(Event::Keyboard({
             let key = {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-                    event.key_without_modifiers()
-                }
-
-                #[cfg(target_arch = "wasm32")]
-                {
-                    // TODO: Fix inconsistent API on Wasm
-                    event.logical_key.clone()
-                }
+                use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+                event.key_without_modifiers()
             };
 
             let text = {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    use crate::core::SmolStr;
-                    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+                use crate::core::SmolStr;
+                use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
-                    event.text_with_all_modifiers().map(SmolStr::new)
-                }
-
-                #[cfg(target_arch = "wasm32")]
-                {
-                    // TODO: Fix inconsistent API on Wasm
-                    event.text
-                }
+                event.text_with_all_modifiers().map(SmolStr::new)
             }.filter(|text| !text.as_str().chars().any(is_private_use));
 
             let winit::event::KeyEvent {
