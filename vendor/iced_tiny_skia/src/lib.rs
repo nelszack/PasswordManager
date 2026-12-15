@@ -1,35 +1,28 @@
 #![allow(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+// Canvas geometry, raster images and SVG were pruned from this local copy;
+// see README.pm.md.
+#[cfg(any(feature = "geometry", feature = "image", feature = "svg"))]
+compile_error!(
+    "the local iced_tiny_skia copy omits geometry, image and svg support; \
+    see vendor/iced_tiny_skia/README.pm.md"
+);
 pub mod window;
 
 mod engine;
 mod layer;
-mod primitive;
 mod settings;
 mod text;
 
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "image")]
-mod raster;
-
-#[cfg(feature = "svg")]
-mod vector;
-
-#[cfg(feature = "geometry")]
-pub mod geometry;
-
 use iced_debug as debug;
 pub use iced_graphics as graphics;
 pub use iced_graphics::core;
 
 pub use layer::Layer;
-pub use primitive::Primitive;
 pub use settings::Settings;
-
-#[cfg(feature = "geometry")]
-pub use geometry::Geometry;
 
 use crate::core::renderer;
 use crate::core::{
@@ -149,66 +142,17 @@ impl Renderer {
                     render_span.finish();
                 }
 
-                if !layer.primitives.is_empty() {
-                    let render_span = debug::render(debug::Primitive::Triangle);
-
-                    for group in &layer.primitives {
-                        let Some(group_bounds) = (group.clip_bounds()
-                            * scale_factor)
-                            .intersection(&layer_bounds)
-                        else {
-                            continue;
-                        };
-
-                        clip_mask.set(group_bounds);
-
-                        for primitive in group.as_slice() {
-                            self.engine.draw_primitive(
-                                primitive,
-                                Transformation::scale(scale_factor)
-                                    * group.transformation(),
-                                pixels,
-                                &mut clip_mask,
-                                group_bounds,
-                            );
-                        }
-
-                        clip_mask.set(layer_bounds);
-                    }
-
-                    render_span.finish();
-                }
-
-                if !layer.images.is_empty() {
+                if !layer.text.is_empty() {
                     let render_span = debug::render(debug::Primitive::Image);
 
-                    for image in &layer.images {
-                        self.engine.draw_image(
-                            image,
+                    for text in &layer.text {
+                        self.engine.draw_text(
+                            text,
                             Transformation::scale(scale_factor),
                             pixels,
                             &mut clip_mask,
                             layer_bounds,
                         );
-                    }
-
-                    render_span.finish();
-                }
-
-                if !layer.text.is_empty() {
-                    let render_span = debug::render(debug::Primitive::Image);
-
-                    for group in &layer.text {
-                        for text in group.as_slice() {
-                            self.engine.draw_text(
-                                text,
-                                Transformation::scale(scale_factor)
-                                    * group.transformation(),
-                                pixels,
-                                &mut clip_mask,
-                                layer_bounds,
-                            );
-                        }
                     }
 
                     render_span.finish();
@@ -257,12 +201,6 @@ impl core::Renderer for Renderer {
         + Send
         + 'static,
     ) {
-        #[cfg(feature = "image")]
-        #[allow(unsafe_code)]
-        // TODO: Concurrency
-        callback(self.engine.raster_pipeline.load(_handle));
-
-        #[cfg(not(feature = "image"))]
         callback(Err(core::image::Error::Unsupported));
     }
 }
@@ -337,58 +275,6 @@ impl graphics::text::Renderer for Renderer {
     }
 }
 
-#[cfg(feature = "geometry")]
-impl graphics::geometry::Renderer for Renderer {
-    type Geometry = Geometry;
-    type Frame = geometry::Frame;
-
-    fn new_frame(&self, bounds: Rectangle) -> Self::Frame {
-        geometry::Frame::new(bounds)
-    }
-
-    fn draw_geometry(&mut self, geometry: Self::Geometry) {
-        let (layer, transformation) = self.layers.current_mut();
-
-        match geometry {
-            Geometry::Live {
-                primitives,
-                images,
-                text,
-                clip_bounds,
-            } => {
-                layer.draw_primitive_group(
-                    primitives,
-                    clip_bounds,
-                    transformation,
-                );
-
-                for image in images {
-                    layer.draw_image(image, transformation);
-                }
-
-                layer.draw_text_group(text, clip_bounds, transformation);
-            }
-            Geometry::Cache(cache) => {
-                layer.draw_primitive_cache(
-                    cache.primitives,
-                    cache.clip_bounds,
-                    transformation,
-                );
-
-                for image in cache.images.iter() {
-                    layer.draw_image(image.clone(), transformation);
-                }
-
-                layer.draw_text_cache(
-                    cache.text,
-                    cache.clip_bounds,
-                    transformation,
-                );
-            }
-        }
-    }
-}
-
 impl graphics::mesh::Renderer for Renderer {
     fn draw_mesh(&mut self, _mesh: graphics::Mesh) {
         log::warn!("iced_tiny_skia does not support drawing meshes");
@@ -396,55 +282,6 @@ impl graphics::mesh::Renderer for Renderer {
 
     fn draw_mesh_cache(&mut self, _cache: iced_graphics::mesh::Cache) {
         log::warn!("iced_tiny_skia does not support drawing meshes");
-    }
-}
-
-#[cfg(feature = "image")]
-impl core::image::Renderer for Renderer {
-    type Handle = core::image::Handle;
-
-    fn load_image(
-        &self,
-        handle: &Self::Handle,
-    ) -> Result<core::image::Allocation, core::image::Error> {
-        self.engine.raster_pipeline.load(handle)
-    }
-
-    fn measure_image(
-        &self,
-        handle: &Self::Handle,
-    ) -> Option<crate::core::Size<u32>> {
-        self.engine.raster_pipeline.dimensions(handle)
-    }
-
-    fn draw_image(
-        &mut self,
-        image: core::Image,
-        bounds: Rectangle,
-        clip_bounds: Rectangle,
-    ) {
-        let (layer, transformation) = self.layers.current_mut();
-        layer.draw_raster(image, bounds, clip_bounds, transformation);
-    }
-}
-
-#[cfg(feature = "svg")]
-impl core::svg::Renderer for Renderer {
-    fn measure_svg(
-        &self,
-        handle: &core::svg::Handle,
-    ) -> crate::core::Size<u32> {
-        self.engine.vector_pipeline.viewport_dimensions(handle)
-    }
-
-    fn draw_svg(
-        &mut self,
-        svg: core::Svg,
-        bounds: Rectangle,
-        clip_bounds: Rectangle,
-    ) {
-        let (layer, transformation) = self.layers.current_mut();
-        layer.draw_svg(svg, bounds, clip_bounds, transformation);
     }
 }
 

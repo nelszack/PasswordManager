@@ -4,6 +4,14 @@ This is the crates.io `iced_tiny_skia` 0.14.1 source from Iced commit
 `0ecf60664df7b8ac7d7aef5f7279d5323027f693` (`tiny_skia/`), with its MIT license.
 The root manifest selects it through `[patch.crates-io]`.
 
+Canvas geometry (`geometry` feature), raster images (`image`) and SVG
+(`svg`, with its `resvg` dependency) were pruned; the application enables none
+of them. Only they produced path primitives, images, and grouped or cached text
+items, so layers now hold just quads and individual text items, and the
+primitive and image drawing paths are gone. Drawing order, damage and clipping
+for quads and text are unchanged. The feature names remain because
+`iced_renderer` forwards to them; enabling one is a compile error.
+
 ## Redraw fix
 
 `Renderer::draw` (`src/lib.rs`): damage rectangles round outward to physical
