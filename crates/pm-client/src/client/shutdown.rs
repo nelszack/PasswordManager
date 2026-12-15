@@ -13,15 +13,12 @@ use windows_sys::Win32::{
 pub(super) struct ShutdownWait(OwnedHandle);
 
 impl ShutdownWait {
-    // Called after authenticating the server, before sending Kill. Old servers
-    // have no PID sidecar; their acknowledgement must not promise process exit.
-    pub(super) fn capture(token_path: &Path) -> Result<Option<Self>, String> {
+    // Called after authenticating the server, before sending Kill. The server
+    // publishes its lock and PID sidecar before it accepts connections.
+    pub(super) fn capture(token_path: &Path) -> Result<Self, String> {
         let path = token_path.with_file_name(crate::file::SERVER_LOCK_FILE);
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("could not read server process ID: {error}")),
-        };
+        let file = File::open(path)
+            .map_err(|error| format!("could not read server process ID: {error}"))?;
         match file.try_lock() {
             Err(TryLockError::WouldBlock) => {}
             Ok(()) => return Err("Server exited before shutdown could be requested".into()),
@@ -29,11 +26,8 @@ impl ShutdownWait {
                 return Err(format!("could not verify server ownership: {error}"));
             }
         }
-        let pid_file = match File::open(token_path.with_file_name(crate::file::SERVER_PID_FILE)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("could not read server process ID: {error}")),
-        };
+        let pid_file = File::open(token_path.with_file_name(crate::file::SERVER_PID_FILE))
+            .map_err(|error| format!("could not read server process ID: {error}"))?;
         let mut pid = String::new();
         pid_file
             .take(32)
@@ -54,7 +48,7 @@ impl ShutdownWait {
                 std::io::Error::last_os_error()
             ));
         }
-        Ok(Some(Self(unsafe { OwnedHandle::from_raw_handle(handle) })))
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
     }
 
     pub(super) fn wait(self) -> Result<(), String> {

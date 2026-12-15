@@ -916,7 +916,7 @@ function withState(status) {
     return { ...status, state: classify(status) };
 }
 
-// The record's state; records from older versions, or built by hand, are classified.
+// The record's state; records without one (as tests build them) are classified.
 function stateOf(status) {
     return STATES.includes(status?.state) ? status.state : classify(status || {});
 }

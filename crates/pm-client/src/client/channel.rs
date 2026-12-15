@@ -205,7 +205,7 @@ impl Channel {
         {
             return Ok(None);
         }
-        // An older server cannot decode the request and closes the connection.
+        // A server that refuses channels closes the connection.
         let opened = read_record(&mut stream, &keys.response, 0, 64 * 1024)
             .and_then(|plaintext| decode_channel_frame(&plaintext));
         if !matches!(opened, Ok(ChannelFrame::Opened(_))) {

@@ -78,8 +78,8 @@ function create({
 }) {
     const STATUS_POLL_ALARM = "status-poll";
     const LIVE_STATUS_POLL_MS = 2000;
-    // A subscription that delivers nothing (an older native host, or the
-    // server's subscriber limit) is retried only this often.
+    // A subscription that delivers nothing (the server's subscriber limit)
+    // is retried only this often.
     const EVENTS_RETRY_MS = 30_000;
     // After the last view closes, native lanes and the subscription stay open
     // this long, so reopening the popup or the next picker skips process

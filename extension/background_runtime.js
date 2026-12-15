@@ -166,11 +166,6 @@ chrome.windows.onRemoved.addListener(windowId => {
     [duo, prompts, passkeys, pickers].some(service => service.windowRemoved(windowId));
 });
 status.start();
-// Per-site generator settings were retired; every site uses pmGenerator. Remove
-// the stale key once, when an older version is updated.
-chrome.runtime.onInstalled.addListener(details => {
-    if (details?.reason === "update") chrome.storage.local.remove?.("pmGeneratorsByOrigin");
-});
 
 // Browser tests reach these services from the worker console, as they did when
 // the worker ran as separate scripts. Only extension code shares this global.
@@ -1494,7 +1489,7 @@ module.exports.create = function create({
             port.onMessage.addListener(response => {
                 if (ended) return;
                 try {
-                    // An older host cannot parse this action and answers with ID 0.
+                    // A host that cannot parse the request answers with ID 0.
                     if (response?.id !== id) throw new Error("Native host does not support status events");
                     protocol.validateResponse(response, contract.protocolVersion);
                     if (!response.success) throw new Error(response.error);
@@ -1673,8 +1668,8 @@ function create({
 }) {
     const STATUS_POLL_ALARM = "status-poll";
     const LIVE_STATUS_POLL_MS = 2000;
-    // A subscription that delivers nothing (an older native host, or the
-    // server's subscriber limit) is retried only this often.
+    // A subscription that delivers nothing (the server's subscriber limit)
+    // is retried only this often.
     const EVENTS_RETRY_MS = 30_000;
     // After the last view closes, native lanes and the subscription stay open
     // this long, so reopening the popup or the next picker skips process
@@ -2004,7 +1999,7 @@ function withState(status) {
     return { ...status, state: classify(status) };
 }
 
-// The record's state; records from older versions, or built by hand, are classified.
+// The record's state; records without one (as tests build them) are classified.
 function stateOf(status) {
     return STATES.includes(status?.state) ? status.state : classify(status || {});
 }

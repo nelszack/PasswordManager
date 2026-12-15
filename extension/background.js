@@ -161,11 +161,6 @@ chrome.windows.onRemoved.addListener(windowId => {
     [duo, prompts, passkeys, pickers].some(service => service.windowRemoved(windowId));
 });
 status.start();
-// Per-site generator settings were retired; every site uses pmGenerator. Remove
-// the stale key once, when an older version is updated.
-chrome.runtime.onInstalled.addListener(details => {
-    if (details?.reason === "update") chrome.storage.local.remove?.("pmGeneratorsByOrigin");
-});
 
 // Browser tests reach these services from the worker console, as they did when
 // the worker ran as separate scripts. Only extension code shares this global.

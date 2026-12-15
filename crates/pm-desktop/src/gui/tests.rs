@@ -2217,7 +2217,7 @@ fn pushed_status_applies_without_requests_and_heartbeats_change_nothing() {
     assert!(app.polling());
     app.request_state = RequestState::Idle;
 
-    // When the stream ends (or an older server refuses it), polling resumes.
+    // When the stream ends (or the server refuses it), polling resumes.
     let _ = app.update(Message::StatusEvent(
         app.connection.endpoint,
         backend::StatusEvent::Ended,

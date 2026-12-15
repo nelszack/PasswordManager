@@ -338,7 +338,7 @@ module.exports.create = function create({
             port.onMessage.addListener(response => {
                 if (ended) return;
                 try {
-                    // An older host cannot parse this action and answers with ID 0.
+                    // A host that cannot parse the request answers with ID 0.
                     if (response?.id !== id) throw new Error("Native host does not support status events");
                     protocol.validateResponse(response, contract.protocolVersion);
                     if (!response.success) throw new Error(response.error);
