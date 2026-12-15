@@ -2,12 +2,12 @@ use zeroize::Zeroizing;
 
 /// Render untrusted metadata as one terminal-safe value. Stored data and raw
 /// secret/export APIs remain unchanged.
-pub(crate) fn metadata(value: &str) -> Zeroizing<String> {
+pub fn metadata(value: &str) -> Zeroizing<String> {
     escape(value, false)
 }
 
 /// Preserve our output's layout while neutralizing terminal control sequences.
-pub(crate) fn output(value: &str) -> Zeroizing<String> {
+pub fn output(value: &str) -> Zeroizing<String> {
     escape(value, true)
 }
 
