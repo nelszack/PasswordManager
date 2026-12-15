@@ -209,35 +209,32 @@ module.exports = { create };
 },
 "ui_transport.js": (module, exports, require) => {
 "use strict";
-var PasswordManagerUiTransport = (() => {
-    // Transport failures are data so every view can present its own recovery UI.
-    // Never retry: a disconnected mutation may already have committed.
-    function send(message) {
-        return new Promise(resolve => {
-            try {
-                chrome.runtime.sendMessage(message, response => {
-                    const error = chrome.runtime.lastError;
-                    resolve(
-                        error
-                            ? { success: false, error: error.message }
-                            : response || { success: false, error: "Could not contact the extension worker" }
-                    );
-                });
-            } catch (error) {
-                resolve({ success: false, error: error.message });
-            }
-        });
-    }
-    // The throwing form: a failure becomes an Error with the worker's message,
-    // keeping the response (for example `uncertain`) as error.response.
-    async function request(message, fallback) {
-        const response = await send(message);
-        if (!response.success) throw Object.assign(new Error(response.error || fallback), { response });
-        return response;
-    }
-    return { send, request };
-})();
-module.exports = PasswordManagerUiTransport;
+// Transport failures are data so every view can present its own recovery UI.
+// Never retry: a disconnected mutation may already have committed.
+function send(message) {
+    return new Promise(resolve => {
+        try {
+            chrome.runtime.sendMessage(message, response => {
+                const error = chrome.runtime.lastError;
+                resolve(
+                    error
+                        ? { success: false, error: error.message }
+                        : response || { success: false, error: "Could not contact the extension worker" }
+                );
+            });
+        } catch (error) {
+            resolve({ success: false, error: error.message });
+        }
+    });
+}
+// The throwing form: a failure becomes an Error with the worker's message,
+// keeping the response (for example `uncertain`) as error.response.
+async function request(message, fallback) {
+    const response = await send(message);
+    if (!response.success) throw Object.assign(new Error(response.error || fallback), { response });
+    return response;
+}
+module.exports = { send, request };
 
 },
 "background_state.js": (module, exports, require) => {
@@ -253,58 +250,54 @@ module.exports = PasswordManagerUiTransport;
 //                 may be locked or unlocked (`locked`)
 //   locked        the service runs with the vault locked
 //   unlocked      the service runs with the vault unlocked
-var PasswordManagerBackgroundState = (() => {
-    const STATES = Object.freeze(["missing", "incompatible", "stopped", "attention", "locked", "unlocked"]);
-    const INCOMPATIBLE = "Incompatible native protocol. Update the native host and extension together.";
+const STATES = Object.freeze(["missing", "incompatible", "stopped", "attention", "locked", "unlocked"]);
+const INCOMPATIBLE = "Incompatible native protocol. Update the native host and extension together.";
 
-    // The state of a record without one. A protocol mismatch is only known where
-    // it was caught (background_status.js), which sets "incompatible" itself.
-    function classify(status = {}) {
-        if (!status?.native) return "missing";
-        if (!status.running) return "stopped";
-        if (status.error) return "attention";
-        return status.locked ? "locked" : "unlocked";
-    }
+// The state of a record without one. A protocol mismatch is only known where
+// it was caught (background_status.js), which sets "incompatible" itself.
+function classify(status = {}) {
+    if (!status?.native) return "missing";
+    if (!status.running) return "stopped";
+    if (status.error) return "attention";
+    return status.locked ? "locked" : "unlocked";
+}
 
-    // The record with its state.
-    function withState(status) {
-        return { ...status, state: classify(status) };
-    }
+// The record with its state.
+function withState(status) {
+    return { ...status, state: classify(status) };
+}
 
-    // The record's state; records from older versions, or built by hand, are classified.
-    function stateOf(status) {
-        return STATES.includes(status?.state) ? status.state : classify(status || {});
-    }
+// The record's state; records from older versions, or built by hand, are classified.
+function stateOf(status) {
+    return STATES.includes(status?.state) ? status.state : classify(status || {});
+}
 
-    // The service answers requests (with or without a warning).
-    function serving(status) {
-        return ["attention", "locked", "unlocked"].includes(stateOf(status));
-    }
+// The service answers requests (with or without a warning).
+function serving(status) {
+    return ["attention", "locked", "unlocked"].includes(stateOf(status));
+}
 
-    // Vault actions are possible: unlocked, or unlocked with a warning.
-    function unlocked(status) {
-        const current = stateOf(status);
-        return current === "unlocked" || (current === "attention" && !status.locked);
-    }
+// Vault actions are possible: unlocked, or unlocked with a warning.
+function unlocked(status) {
+    const current = stateOf(status);
+    return current === "unlocked" || (current === "attention" && !status.locked);
+}
 
-    // Locked, with or without a warning: unlocking in the desktop app is the next step.
-    function locked(status) {
-        return serving(status) && Boolean(status.locked);
-    }
+// Locked, with or without a warning: unlocking in the desktop app is the next step.
+function locked(status) {
+    return serving(status) && Boolean(status.locked);
+}
 
-    return {
-        STATES,
-        INCOMPATIBLE,
-        classify,
-        withState,
-        stateOf,
-        serving,
-        unlocked,
-        locked,
-    };
-})();
-
-module.exports = PasswordManagerBackgroundState;
+module.exports = {
+    STATES,
+    INCOMPATIBLE,
+    classify,
+    withState,
+    stateOf,
+    serving,
+    unlocked,
+    locked,
+};
 
 },
 "ui_session.js": (module, exports, require) => {

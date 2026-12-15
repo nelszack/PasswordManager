@@ -4,292 +4,288 @@
 const vaultItems = require("./vault_items.js");
 const credentialFields = require("./credential_fields.js");
 const vaultState = require("./background_state.js");
-const PasswordManagerBackgroundPopup = {
-    create({
-        chrome,
-        security,
-        protocol,
-        nativeRequest,
-        crypto,
-        setTimeout,
-        rememberFilled = () => {},
-        // Status for popupOpen (background_status.js): current, and last known.
-        currentStatus = async () => ({}),
-        knownStatus = () => null,
-        pendingOperations = () => [],
-    }) {
-        const FILL_LIFETIME = 15_000;
-        const FIELDS = new Set(["username", "password", "totp"]);
-        const pendingFills = new Map();
-        let listing = null;
-        // The latest vault-wide search, so a copy names one of its results.
-        let found = null;
-        let generation = 0;
+module.exports.create = function create({
+    chrome,
+    security,
+    protocol,
+    nativeRequest,
+    crypto,
+    setTimeout,
+    rememberFilled = () => {},
+    // Status for popupOpen (background_status.js): current, and last known.
+    currentStatus = async () => ({}),
+    knownStatus = () => null,
+    pendingOperations = () => [],
+}) {
+    const FILL_LIFETIME = 15_000;
+    const FIELDS = new Set(["username", "password", "totp"]);
+    const pendingFills = new Map();
+    let listing = null;
+    // The latest vault-wide search, so a copy names one of its results.
+    let found = null;
+    let generation = 0;
 
-        // Every popup action must come from this extension's own popup page.
-        const fromPopup =
-            action =>
-            async (request, sender) => {
-                if (!security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL("popup.html")))
-                    throw new Error("Invalid popup request");
-                return action(request, sender);
-            };
-
-        // The listing's tab must still show the listed origin.
-        async function checkListing() {
-            const tab = await chrome.tabs.get(listing.tabId).catch(() => null);
-            if (!tab || security.urlOrigin(tab.url) !== listing.origin) {
-                listing = null;
-                throw new Error("The page changed; reopen the popup");
-            }
-        }
-
-        // A desktop-service reply as the popup's answer.
-        function reply(response, fallback) {
-            if (!response.success) throw new Error(response.error || fallback);
-            return { success: true, data: response.data };
-        }
-
-        async function activeTab() {
-            const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-            return tab;
-        }
-
-        // Only https pages receive the content script, so only they can be filled.
-        function siteOf(tab) {
-            const origin = security.urlOrigin(tab?.url);
-            if (!origin) return { origin: null, reason: "unsupported" };
-            if (!origin.startsWith("https://")) return { origin: null, reason: "insecure", host: origin };
-            return { origin, reason: null };
-        }
-
-        async function logins() {
-            const epoch = generation;
-            const tab = await activeTab();
-            const site = siteOf(tab);
-            if (!site.origin) {
-                listing = null;
-                return { success: true, site: null, reason: site.reason, host: site.host || null, items: [] };
-            }
-            const response = await nativeRequest("getLoginItems", { domain: site.origin });
-            if (epoch !== generation) throw new Error("The vault locked; try again");
-            const items = vaultItems.list(response);
-            listing = { tabId: tab.id, origin: site.origin, items, sessionId: protocol.sessionId(response) };
-            return {
-                success: true,
-                site: site.origin,
-                items: items.map(({ id, name, username, hasTotp }) => ({ id, name, username, hasTotp })),
-            };
-        }
-
-        // Everything the popup shows first, in one message: status and, while
-        // unlocked, this tab's logins. The tab lookup and listing start with the
-        // status request unless the vault is already known to be unavailable;
-        // the listing still binds to the session that answered it.
-        async function open() {
-            const known = knownStatus();
-            const listingFor = () =>
-                logins().catch(error => ({ success: false, error: error.message, items: [] }));
-            let site = known && !vaultState.unlocked(known) ? null : listingFor();
-            const status = await currentStatus().catch(error => ({
-                native: false,
-                running: false,
-                locked: false,
-                error: error.message,
-            }));
-            const unlocked = vaultState.unlocked(status);
-            // Unlocked meanwhile: list now. No longer unlocked: the listing is not shown.
-            if (unlocked && !site) site = listingFor();
-            return {
-                success: true,
-                status: { ...status, pendingOperations: pendingOperations() },
-                site: unlocked ? await site : null,
-            };
-        }
-
-        // The selection must come from the latest listing for the same tab and origin.
-        async function selected(request) {
-            if (!listing) throw new Error("Reopen the popup to see this site's logins");
-            const item = listing.items.find(candidate => candidate.id === request?.id);
-            if (!item) throw new Error("That login is no longer available");
-            await checkListing();
-            return { item, origin: listing.origin, tabId: listing.tabId, sessionId: listing.sessionId };
-        }
-
-        async function copy(request) {
-            if (!FIELDS.has(request?.field)) throw new Error("Invalid copy request");
-            const choice = await selected(request);
-            return reply(
-                await nativeRequest("copyLoginValue", {
-                    domain: choice.origin,
-                    entryId: choice.item.id,
-                    field: request.field,
-                    expectedRevision: choice.item.revision,
-                    expectedSession: choice.sessionId,
-                }),
-                "Could not copy"
-            );
-        }
-
-        // Vault-wide search over names, usernames, and addresses; no secrets.
-        async function search(request) {
-            const epoch = generation;
-            const result = await vaultItems.search(nativeRequest, request?.query, { limit: 50 });
-            if (epoch !== generation) throw new Error("The vault locked; try again");
-            if (!result) return { success: true, items: [], total: 0 };
-            found = { items: result.items, sessionId: protocol.sessionId(result) };
-            return {
-                success: true,
-                total: result.total,
-                items: result.items.map(({ id, name, username, kind, site, hasTotp }) => ({
-                    id,
-                    name,
-                    username,
-                    kind,
-                    site,
-                    hasTotp,
-                })),
-            };
-        }
-
-        // Copy a search result's main secret through the desktop service.
-        async function copyItem(request) {
-            const item = found?.items.find(candidate => candidate.id === request?.id);
-            if (!item) throw new Error("Search again to copy this item");
-            const field = request?.field || "password";
-            if (!FIELDS.has(field)) throw new Error("Invalid copy request");
-            return reply(
-                await nativeRequest("copyItem", {
-                    entryId: item.id,
-                    field,
-                    expectedRevision: item.revision,
-                    expectedSession: found.sessionId,
-                }),
-                "Could not copy"
-            );
-        }
-
-        async function copyGenerated(request) {
-            const value = request?.value;
-            // The command contract bounds the value.
-            if (typeof value !== "string" || !value) throw new Error("Invalid copy request");
-            return reply(await nativeRequest("copyGenerated", { password: value }), "Could not copy");
-        }
-
-        // Save a new login for the listed site with a password generated in the popup.
-        async function save(request) {
-            const name = typeof request?.name === "string" ? request.name.trim() : "";
-            const username = typeof request?.username === "string" ? request.username.trim() : "";
-            const password = request?.password;
-            if (!name) throw new Error("Enter a name for the login");
-            if (typeof password !== "string" || !password) throw new Error("Enter or generate a password");
-            // Limits are the command contract's; say which field breaks them.
-            const problem = credentialFields.problem({ name, username, password });
-            if (problem) throw new Error(problem);
-            if (!listing) throw new Error("Reopen the popup to add a login for this site");
-            await checkListing();
-            return reply(
-                await nativeRequest("saveCredentials", {
-                    domain: listing.origin,
-                    name,
-                    username,
-                    password,
-                    expectedSession: listing.sessionId,
-                }),
-                "Could not save"
-            );
-        }
-
-        async function fill(request) {
-            const choice = await selected(request);
-            const token = crypto.randomUUID();
-            const pending = { ...choice, expiresAt: Date.now() + FILL_LIFETIME, generation };
-            pendingFills.set(token, pending);
-            setTimeout(() => {
-                if (pendingFills.get(token) === pending) pendingFills.delete(token);
-            }, FILL_LIFETIME);
-            let answer;
-            try {
-                answer = await chrome.tabs.sendMessage(choice.tabId, { action: "pmPopupFill", token }, { frameId: 0 });
-                // Sign-in forms are often in an iframe. Same-origin frames with a
-                // login form answer; the claim still checks each frame's origin.
-                if (answer?.noForm) {
-                    answer =
-                        (await chrome.tabs
-                            .sendMessage(choice.tabId, {
-                                action: "pmPopupFill",
-                                token,
-                                embedded: true,
-                                origin: choice.origin,
-                            })
-                            .catch(() => null)) || answer;
-                }
-            } catch (_) {
-                answer = null;
-            }
-            if (!answer?.success) {
-                pendingFills.delete(token);
-                throw new Error(
-                    answer?.error ||
-                        "This page is not ready for filling. Reload it, or use the key button in the login field."
-                );
-            }
-            return { success: true };
-        }
-
-        // The page frame that holds the login form claims the fill it was asked
-        // to perform. Only one frame may claim it.
-        async function claim(request, sender) {
-            const pending = pendingFills.get(request?.token);
-            if (
-                !pending ||
-                pending.expiresAt <= Date.now() ||
-                pending.generation !== generation ||
-                sender?.tab?.id !== pending.tabId ||
-                !Number.isInteger(sender?.frameId) ||
-                security.senderOrigin(sender) !== pending.origin
-            ) {
-                throw new Error("Fill request expired");
-            }
-            if (pending.claimed) return { success: false, duplicate: true, error: "Already filled" };
-            pending.claimed = true;
-            const response = await nativeRequest("getLoginItem", {
-                domain: pending.origin,
-                entryId: pending.item.id,
-                expectedRevision: pending.item.revision,
-                expectedSession: pending.sessionId,
-            });
-            if (!response.success) throw new Error(response.error || "Login unavailable");
-            if (pending.generation !== generation) throw new Error("Fill request expired");
-            const payload = response.data;
-            await rememberFilled(
-                { tabId: pending.tabId, frameId: sender.frameId, domain: pending.origin },
-                payload.username ? String(payload.username).trim() : "",
-                payload.password
-            );
-            return { success: true, payload };
-        }
-
-        function invalidate() {
-            generation++;
-            pendingFills.clear();
-            listing = null;
-            found = null;
-        }
-
-        return {
-            open: fromPopup(open),
-            logins: fromPopup(logins),
-            search: fromPopup(search),
-            copyItem: fromPopup(copyItem),
-            copy: fromPopup(copy),
-            copyGenerated: fromPopup(copyGenerated),
-            save: fromPopup(save),
-            fill: fromPopup(fill),
-            claim,
-            invalidate,
+    // Every popup action must come from this extension's own popup page.
+    const fromPopup =
+        action =>
+        async (request, sender) => {
+            if (!security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL("popup.html")))
+                throw new Error("Invalid popup request");
+            return action(request, sender);
         };
-    },
-};
 
-module.exports = PasswordManagerBackgroundPopup;
+    // The listing's tab must still show the listed origin.
+    async function checkListing() {
+        const tab = await chrome.tabs.get(listing.tabId).catch(() => null);
+        if (!tab || security.urlOrigin(tab.url) !== listing.origin) {
+            listing = null;
+            throw new Error("The page changed; reopen the popup");
+        }
+    }
+
+    // A desktop-service reply as the popup's answer.
+    function reply(response, fallback) {
+        if (!response.success) throw new Error(response.error || fallback);
+        return { success: true, data: response.data };
+    }
+
+    async function activeTab() {
+        const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        return tab;
+    }
+
+    // Only https pages receive the content script, so only they can be filled.
+    function siteOf(tab) {
+        const origin = security.urlOrigin(tab?.url);
+        if (!origin) return { origin: null, reason: "unsupported" };
+        if (!origin.startsWith("https://")) return { origin: null, reason: "insecure", host: origin };
+        return { origin, reason: null };
+    }
+
+    async function logins() {
+        const epoch = generation;
+        const tab = await activeTab();
+        const site = siteOf(tab);
+        if (!site.origin) {
+            listing = null;
+            return { success: true, site: null, reason: site.reason, host: site.host || null, items: [] };
+        }
+        const response = await nativeRequest("getLoginItems", { domain: site.origin });
+        if (epoch !== generation) throw new Error("The vault locked; try again");
+        const items = vaultItems.list(response);
+        listing = { tabId: tab.id, origin: site.origin, items, sessionId: protocol.sessionId(response) };
+        return {
+            success: true,
+            site: site.origin,
+            items: items.map(({ id, name, username, hasTotp }) => ({ id, name, username, hasTotp })),
+        };
+    }
+
+    // Everything the popup shows first, in one message: status and, while
+    // unlocked, this tab's logins. The tab lookup and listing start with the
+    // status request unless the vault is already known to be unavailable;
+    // the listing still binds to the session that answered it.
+    async function open() {
+        const known = knownStatus();
+        const listingFor = () =>
+            logins().catch(error => ({ success: false, error: error.message, items: [] }));
+        let site = known && !vaultState.unlocked(known) ? null : listingFor();
+        const status = await currentStatus().catch(error => ({
+            native: false,
+            running: false,
+            locked: false,
+            error: error.message,
+        }));
+        const unlocked = vaultState.unlocked(status);
+        // Unlocked meanwhile: list now. No longer unlocked: the listing is not shown.
+        if (unlocked && !site) site = listingFor();
+        return {
+            success: true,
+            status: { ...status, pendingOperations: pendingOperations() },
+            site: unlocked ? await site : null,
+        };
+    }
+
+    // The selection must come from the latest listing for the same tab and origin.
+    async function selected(request) {
+        if (!listing) throw new Error("Reopen the popup to see this site's logins");
+        const item = listing.items.find(candidate => candidate.id === request?.id);
+        if (!item) throw new Error("That login is no longer available");
+        await checkListing();
+        return { item, origin: listing.origin, tabId: listing.tabId, sessionId: listing.sessionId };
+    }
+
+    async function copy(request) {
+        if (!FIELDS.has(request?.field)) throw new Error("Invalid copy request");
+        const choice = await selected(request);
+        return reply(
+            await nativeRequest("copyLoginValue", {
+                domain: choice.origin,
+                entryId: choice.item.id,
+                field: request.field,
+                expectedRevision: choice.item.revision,
+                expectedSession: choice.sessionId,
+            }),
+            "Could not copy"
+        );
+    }
+
+    // Vault-wide search over names, usernames, and addresses; no secrets.
+    async function search(request) {
+        const epoch = generation;
+        const result = await vaultItems.search(nativeRequest, request?.query, { limit: 50 });
+        if (epoch !== generation) throw new Error("The vault locked; try again");
+        if (!result) return { success: true, items: [], total: 0 };
+        found = { items: result.items, sessionId: protocol.sessionId(result) };
+        return {
+            success: true,
+            total: result.total,
+            items: result.items.map(({ id, name, username, kind, site, hasTotp }) => ({
+                id,
+                name,
+                username,
+                kind,
+                site,
+                hasTotp,
+            })),
+        };
+    }
+
+    // Copy a search result's main secret through the desktop service.
+    async function copyItem(request) {
+        const item = found?.items.find(candidate => candidate.id === request?.id);
+        if (!item) throw new Error("Search again to copy this item");
+        const field = request?.field || "password";
+        if (!FIELDS.has(field)) throw new Error("Invalid copy request");
+        return reply(
+            await nativeRequest("copyItem", {
+                entryId: item.id,
+                field,
+                expectedRevision: item.revision,
+                expectedSession: found.sessionId,
+            }),
+            "Could not copy"
+        );
+    }
+
+    async function copyGenerated(request) {
+        const value = request?.value;
+        // The command contract bounds the value.
+        if (typeof value !== "string" || !value) throw new Error("Invalid copy request");
+        return reply(await nativeRequest("copyGenerated", { password: value }), "Could not copy");
+    }
+
+    // Save a new login for the listed site with a password generated in the popup.
+    async function save(request) {
+        const name = typeof request?.name === "string" ? request.name.trim() : "";
+        const username = typeof request?.username === "string" ? request.username.trim() : "";
+        const password = request?.password;
+        if (!name) throw new Error("Enter a name for the login");
+        if (typeof password !== "string" || !password) throw new Error("Enter or generate a password");
+        // Limits are the command contract's; say which field breaks them.
+        const problem = credentialFields.problem({ name, username, password });
+        if (problem) throw new Error(problem);
+        if (!listing) throw new Error("Reopen the popup to add a login for this site");
+        await checkListing();
+        return reply(
+            await nativeRequest("saveCredentials", {
+                domain: listing.origin,
+                name,
+                username,
+                password,
+                expectedSession: listing.sessionId,
+            }),
+            "Could not save"
+        );
+    }
+
+    async function fill(request) {
+        const choice = await selected(request);
+        const token = crypto.randomUUID();
+        const pending = { ...choice, expiresAt: Date.now() + FILL_LIFETIME, generation };
+        pendingFills.set(token, pending);
+        setTimeout(() => {
+            if (pendingFills.get(token) === pending) pendingFills.delete(token);
+        }, FILL_LIFETIME);
+        let answer;
+        try {
+            answer = await chrome.tabs.sendMessage(choice.tabId, { action: "pmPopupFill", token }, { frameId: 0 });
+            // Sign-in forms are often in an iframe. Same-origin frames with a
+            // login form answer; the claim still checks each frame's origin.
+            if (answer?.noForm) {
+                answer =
+                    (await chrome.tabs
+                        .sendMessage(choice.tabId, {
+                            action: "pmPopupFill",
+                            token,
+                            embedded: true,
+                            origin: choice.origin,
+                        })
+                        .catch(() => null)) || answer;
+            }
+        } catch (_) {
+            answer = null;
+        }
+        if (!answer?.success) {
+            pendingFills.delete(token);
+            throw new Error(
+                answer?.error ||
+                    "This page is not ready for filling. Reload it, or use the key button in the login field."
+            );
+        }
+        return { success: true };
+    }
+
+    // The page frame that holds the login form claims the fill it was asked
+    // to perform. Only one frame may claim it.
+    async function claim(request, sender) {
+        const pending = pendingFills.get(request?.token);
+        if (
+            !pending ||
+            pending.expiresAt <= Date.now() ||
+            pending.generation !== generation ||
+            sender?.tab?.id !== pending.tabId ||
+            !Number.isInteger(sender?.frameId) ||
+            security.senderOrigin(sender) !== pending.origin
+        ) {
+            throw new Error("Fill request expired");
+        }
+        if (pending.claimed) return { success: false, duplicate: true, error: "Already filled" };
+        pending.claimed = true;
+        const response = await nativeRequest("getLoginItem", {
+            domain: pending.origin,
+            entryId: pending.item.id,
+            expectedRevision: pending.item.revision,
+            expectedSession: pending.sessionId,
+        });
+        if (!response.success) throw new Error(response.error || "Login unavailable");
+        if (pending.generation !== generation) throw new Error("Fill request expired");
+        const payload = response.data;
+        await rememberFilled(
+            { tabId: pending.tabId, frameId: sender.frameId, domain: pending.origin },
+            payload.username ? String(payload.username).trim() : "",
+            payload.password
+        );
+        return { success: true, payload };
+    }
+
+    function invalidate() {
+        generation++;
+        pendingFills.clear();
+        listing = null;
+        found = null;
+    }
+
+    return {
+        open: fromPopup(open),
+        logins: fromPopup(logins),
+        search: fromPopup(search),
+        copyItem: fromPopup(copyItem),
+        copy: fromPopup(copy),
+        copyGenerated: fromPopup(copyGenerated),
+        save: fromPopup(save),
+        fill: fromPopup(fill),
+        claim,
+        invalidate,
+    };
+};

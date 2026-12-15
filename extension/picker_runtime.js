@@ -339,175 +339,168 @@ load().catch(showError);
 },
 "picker_state.js": (module, exports, require) => {
 const { lockedError } = require("native_protocol.js");
-var PasswordManagerPickerState = (() => {
-    const TITLES = {
-        login: "Choose a login",
-        totp: "Choose an authenticator",
-        "payment-card": "Choose a payment card",
-        identity: "Choose an identity",
-    };
-    function title(kind) {
-        return TITLES[kind] || "Password Manager";
+const TITLES = {
+    login: "Choose a login",
+    totp: "Choose an authenticator",
+    "payment-card": "Choose a payment card",
+    identity: "Choose an identity",
+};
+function title(kind) {
+    return TITLES[kind] || "Password Manager";
+}
+function itemLabel(item = {}) {
+    return item.name || item.username || "Unnamed item";
+}
+function initial(item = {}) {
+    const match = itemLabel(item).match(/[\p{L}\p{N}]/u);
+    return match ? match[0].toUpperCase() : "•";
+}
+const EMPTY = {
+    login: "No saved login matches this site yet. Save it when you sign in, or add it from the toolbar popup.",
+    totp: "No login for this site has a one-time code. Add the code's setup key to the login in the desktop app.",
+    "payment-card": "No payment cards are saved yet. Add one in the desktop app (Add item → Payment card).",
+    identity: "No identities are saved yet. Add one in the desktop app (Add item → Identity).",
+};
+function status(items, kind = "login") {
+    return Array.isArray(items) && items.length
+        ? "Use ↑ ↓ and Enter, or click an item to fill it"
+        : EMPTY[kind] || EMPTY.login;
+}
+// Which recovery a failure needs: unlock, reconnect, or reopen from the page.
+function failure(message = "") {
+    if (lockedError(message)) return "locked";
+    if (/expired/i.test(message)) return "expired";
+    if (/native|connect|host|not running|worker/i.test(message)) return "disconnected";
+    return "other";
+}
+// Lowercase search keys, computed once per listing instead of per keystroke.
+// `key` is the item's position in the listing: stable across searches.
+function prepare(items = []) {
+    return (Array.isArray(items) ? items : []).map((item, key) => ({
+        item,
+        key,
+        name: itemLabel(item).toLowerCase(),
+        username: String(item?.username || "").toLowerCase(),
+    }));
+}
+// Filter by query, then rank: name prefix, name substring, username match.
+// Three buckets filled in listing order keep the ranking stable without sorting.
+function rankPrepared(entries = [], query = "") {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return entries.slice();
+    const prefix = [];
+    const inName = [];
+    const inUsername = [];
+    for (const entry of entries) {
+        const at = entry.name.indexOf(needle);
+        if (at === 0) prefix.push(entry);
+        else if (at > 0) inName.push(entry);
+        else if (entry.username.includes(needle)) inUsername.push(entry);
     }
-    function itemLabel(item = {}) {
-        return item.name || item.username || "Unnamed item";
-    }
-    function initial(item = {}) {
-        const match = itemLabel(item).match(/[\p{L}\p{N}]/u);
-        return match ? match[0].toUpperCase() : "•";
-    }
-    const EMPTY = {
-        login: "No saved login matches this site yet. Save it when you sign in, or add it from the toolbar popup.",
-        totp: "No login for this site has a one-time code. Add the code's setup key to the login in the desktop app.",
-        "payment-card": "No payment cards are saved yet. Add one in the desktop app (Add item → Payment card).",
-        identity: "No identities are saved yet. Add one in the desktop app (Add item → Identity).",
-    };
-    function status(items, kind = "login") {
-        return Array.isArray(items) && items.length
-            ? "Use ↑ ↓ and Enter, or click an item to fill it"
-            : EMPTY[kind] || EMPTY.login;
-    }
-    // Which recovery a failure needs: unlock, reconnect, or reopen from the page.
-    function failure(message = "") {
-        if (lockedError(message)) return "locked";
-        if (/expired/i.test(message)) return "expired";
-        if (/native|connect|host|not running|worker/i.test(message)) return "disconnected";
-        return "other";
-    }
-    // Lowercase search keys, computed once per listing instead of per keystroke.
-    // `key` is the item's position in the listing: stable across searches.
-    function prepare(items = []) {
-        return (Array.isArray(items) ? items : []).map((item, key) => ({
-            item,
-            key,
-            name: itemLabel(item).toLowerCase(),
-            username: String(item?.username || "").toLowerCase(),
-        }));
-    }
-    // Filter by query, then rank: name prefix, name substring, username match.
-    // Three buckets filled in listing order keep the ranking stable without sorting.
-    function rankPrepared(entries = [], query = "") {
-        const needle = query.trim().toLowerCase();
-        if (!needle) return entries.slice();
-        const prefix = [];
-        const inName = [];
-        const inUsername = [];
-        for (const entry of entries) {
-            const at = entry.name.indexOf(needle);
-            if (at === 0) prefix.push(entry);
-            else if (at > 0) inName.push(entry);
-            else if (entry.username.includes(needle)) inUsername.push(entry);
+    return prefix.concat(inName, inUsername);
+}
+function rank(items = [], query = "") {
+    return rankPrepared(prepare(items), query).map(entry => entry.item);
+}
+// Virtual list geometry. offsets[i] is row i's top; offsets[count] is one
+// gap past the last row's bottom, so the list is offsets[count] - gap + pad tall.
+function layout(count, heightOf, gap, pad) {
+    const offsets = new Float64Array(count + 1);
+    offsets[0] = pad;
+    for (let index = 0; index < count; index++) offsets[index + 1] = offsets[index] + heightOf(index) + gap;
+    return offsets;
+}
+// The rows [start, end) that intersect the pixel band [from, to).
+function windowRange(offsets, count, from, to) {
+    const firstAtOrAfter = (value, low) => {
+        let high = count;
+        while (low < high) {
+            const middle = (low + high) >> 1;
+            if (offsets[middle] < value) low = middle + 1;
+            else high = middle;
         }
-        return prefix.concat(inName, inUsername);
-    }
-    function rank(items = [], query = "") {
-        return rankPrepared(prepare(items), query).map(entry => entry.item);
-    }
-    // Virtual list geometry. offsets[i] is row i's top; offsets[count] is one
-    // gap past the last row's bottom, so the list is offsets[count] - gap + pad tall.
-    function layout(count, heightOf, gap, pad) {
-        const offsets = new Float64Array(count + 1);
-        offsets[0] = pad;
-        for (let index = 0; index < count; index++) offsets[index + 1] = offsets[index] + heightOf(index) + gap;
-        return offsets;
-    }
-    // The rows [start, end) that intersect the pixel band [from, to).
-    function windowRange(offsets, count, from, to) {
-        const firstAtOrAfter = (value, low) => {
-            let high = count;
-            while (low < high) {
-                const middle = (low + high) >> 1;
-                if (offsets[middle] < value) low = middle + 1;
-                else high = middle;
-            }
-            return low;
-        };
-        // A row starting before `from` still shows while its bottom is below it.
-        const start = Math.max(0, firstAtOrAfter(from, 0) - 1);
-        return { start, end: Math.max(start, firstAtOrAfter(to, start)) };
-    }
-    // Arrow-key movement that wraps; -1 means nothing is highlighted.
-    function move(index, count, key) {
-        if (!count) return -1;
-        if (key === "ArrowDown") return index < 0 ? 0 : (index + 1) % count;
-        if (key === "ArrowUp") return index <= 0 ? count - 1 : index - 1;
-        if (key === "Home") return 0;
-        if (key === "End") return count - 1;
-        return index;
-    }
-    return {
-        failure, title, itemLabel, initial, status, prepare, rankPrepared, rank, move, layout, windowRange };
-})();
-
-module.exports = PasswordManagerPickerState;
+        return low;
+    };
+    // A row starting before `from` still shows while its bottom is below it.
+    const start = Math.max(0, firstAtOrAfter(from, 0) - 1);
+    return { start, end: Math.max(start, firstAtOrAfter(to, start)) };
+}
+// Arrow-key movement that wraps; -1 means nothing is highlighted.
+function move(index, count, key) {
+    if (!count) return -1;
+    if (key === "ArrowDown") return index < 0 ? 0 : (index + 1) % count;
+    if (key === "ArrowUp") return index <= 0 ? count - 1 : index - 1;
+    if (key === "Home") return 0;
+    if (key === "End") return count - 1;
+    return index;
+}
+module.exports = {
+    failure, title, itemLabel, initial, status, prepare, rankPrepared, rank, move, layout, windowRange };
 
 },
 "native_protocol.js": (module, exports, require) => {
-module.exports = (function () {
-    "use strict";
-
-    function validateResponse(response, expectedProtocolVersion, expectedOperationId) {
-        if (expectedProtocolVersion !== undefined && response?.protocolVersion !== expectedProtocolVersion) {
-            // A reachable host of another version: status reports "Update needed".
-            throw Object.assign(
-                new Error("Incompatible native protocol. Update the native host and extension together."),
-                {
-                    code: "protocol_mismatch",
-                    protocolVersion: response?.protocolVersion,
-                    nativeVersion: response?.nativeVersion,
-                }
-            );
-        }
-        if (
-            !response ||
-            !Number.isSafeInteger(response.id) ||
-            response.id <= 0 ||
-            typeof response.success !== "boolean" ||
-            ("uncertain" in response && typeof response.uncertain !== "boolean") ||
-            (response.success && response.uncertain)
-        ) {
-            throw new Error("Invalid native host response");
-        }
-        if (response.sessionId != null) sessionId(response);
-        if (response.success) {
-            if (!("data" in response)) throw new Error("Invalid native host response");
-        } else if (typeof response.error !== "string" || !response.error.trim()) {
-            throw new Error("Invalid native host response");
-        }
-        if (expectedOperationId && response.success) {
-            const receipt = response.operation;
-            if (
-                !receipt ||
-                receipt.operationId !== expectedOperationId ||
-                receipt.state !== "committed" ||
-                !(receipt.revision === null || (Number.isSafeInteger(receipt.revision) && receipt.revision >= 0))
-            ) {
-                throw new Error("Invalid native mutation receipt");
+"use strict";
+function validateResponse(response, expectedProtocolVersion, expectedOperationId) {
+    if (expectedProtocolVersion !== undefined && response?.protocolVersion !== expectedProtocolVersion) {
+        // A reachable host of another version: status reports "Update needed".
+        throw Object.assign(
+            new Error("Incompatible native protocol. Update the native host and extension together."),
+            {
+                code: "protocol_mismatch",
+                protocolVersion: response?.protocolVersion,
+                nativeVersion: response?.nativeVersion,
             }
+        );
+    }
+    if (
+        !response ||
+        !Number.isSafeInteger(response.id) ||
+        response.id <= 0 ||
+        typeof response.success !== "boolean" ||
+        ("uncertain" in response && typeof response.uncertain !== "boolean") ||
+        (response.success && response.uncertain)
+    ) {
+        throw new Error("Invalid native host response");
+    }
+    if (response.sessionId != null) sessionId(response);
+    if (response.success) {
+        if (!("data" in response)) throw new Error("Invalid native host response");
+    } else if (typeof response.error !== "string" || !response.error.trim()) {
+        throw new Error("Invalid native host response");
+    }
+    if (expectedOperationId && response.success) {
+        const receipt = response.operation;
+        if (
+            !receipt ||
+            receipt.operationId !== expectedOperationId ||
+            receipt.state !== "committed" ||
+            !(receipt.revision === null || (Number.isSafeInteger(receipt.revision) && receipt.revision >= 0))
+        ) {
+            throw new Error("Invalid native mutation receipt");
         }
-        return response;
     }
+    return response;
+}
 
-    function parseItems(response) {
-        if (!response?.success) throw new Error(response?.error || "Vault items unavailable");
-        const items = response.data;
-        if (!Array.isArray(items)) throw new Error("Invalid vault item response");
-        return items;
-    }
+function parseItems(response) {
+    if (!response?.success) throw new Error(response?.error || "Vault items unavailable");
+    const items = response.data;
+    if (!Array.isArray(items)) throw new Error("Invalid vault item response");
+    return items;
+}
 
-    function sessionId(response) {
-        if (typeof response?.sessionId !== "string" || !/^[a-fA-F0-9]{64}$/.test(response.sessionId)) {
-            throw new Error("Unlock session unavailable; refresh and reopen the selection");
-        }
-        return response.sessionId;
+function sessionId(response) {
+    if (typeof response?.sessionId !== "string" || !/^[a-fA-F0-9]{64}$/.test(response.sessionId)) {
+        throw new Error("Unlock session unavailable; refresh and reopen the selection");
     }
-    // The one test for a failure that means "unlock the vault first", whether the
-    // native host or the worker reported it.
-    function lockedError(message) {
-        return /locked/i.test(String(message || ""));
-    }
-    return { validateResponse, parseItems, sessionId, lockedError };
-})();
+    return response.sessionId;
+}
+// The one test for a failure that means "unlock the vault first", whether the
+// native host or the worker reported it.
+function lockedError(message) {
+    return /locked/i.test(String(message || ""));
+}
+module.exports = { validateResponse, parseItems, sessionId, lockedError };
 
 },
 "decision_page.js": (module, exports, require) => {
@@ -567,35 +560,32 @@ module.exports = { create };
 },
 "ui_transport.js": (module, exports, require) => {
 "use strict";
-var PasswordManagerUiTransport = (() => {
-    // Transport failures are data so every view can present its own recovery UI.
-    // Never retry: a disconnected mutation may already have committed.
-    function send(message) {
-        return new Promise(resolve => {
-            try {
-                chrome.runtime.sendMessage(message, response => {
-                    const error = chrome.runtime.lastError;
-                    resolve(
-                        error
-                            ? { success: false, error: error.message }
-                            : response || { success: false, error: "Could not contact the extension worker" }
-                    );
-                });
-            } catch (error) {
-                resolve({ success: false, error: error.message });
-            }
-        });
-    }
-    // The throwing form: a failure becomes an Error with the worker's message,
-    // keeping the response (for example `uncertain`) as error.response.
-    async function request(message, fallback) {
-        const response = await send(message);
-        if (!response.success) throw Object.assign(new Error(response.error || fallback), { response });
-        return response;
-    }
-    return { send, request };
-})();
-module.exports = PasswordManagerUiTransport;
+// Transport failures are data so every view can present its own recovery UI.
+// Never retry: a disconnected mutation may already have committed.
+function send(message) {
+    return new Promise(resolve => {
+        try {
+            chrome.runtime.sendMessage(message, response => {
+                const error = chrome.runtime.lastError;
+                resolve(
+                    error
+                        ? { success: false, error: error.message }
+                        : response || { success: false, error: "Could not contact the extension worker" }
+                );
+            });
+        } catch (error) {
+            resolve({ success: false, error: error.message });
+        }
+    });
+}
+// The throwing form: a failure becomes an Error with the worker's message,
+// keeping the response (for example `uncertain`) as error.response.
+async function request(message, fallback) {
+    const response = await send(message);
+    if (!response.success) throw Object.assign(new Error(response.error || fallback), { response });
+    return response;
+}
+module.exports = { send, request };
 
 },
 "background_state.js": (module, exports, require) => {
@@ -611,58 +601,54 @@ module.exports = PasswordManagerUiTransport;
 //                 may be locked or unlocked (`locked`)
 //   locked        the service runs with the vault locked
 //   unlocked      the service runs with the vault unlocked
-var PasswordManagerBackgroundState = (() => {
-    const STATES = Object.freeze(["missing", "incompatible", "stopped", "attention", "locked", "unlocked"]);
-    const INCOMPATIBLE = "Incompatible native protocol. Update the native host and extension together.";
+const STATES = Object.freeze(["missing", "incompatible", "stopped", "attention", "locked", "unlocked"]);
+const INCOMPATIBLE = "Incompatible native protocol. Update the native host and extension together.";
 
-    // The state of a record without one. A protocol mismatch is only known where
-    // it was caught (background_status.js), which sets "incompatible" itself.
-    function classify(status = {}) {
-        if (!status?.native) return "missing";
-        if (!status.running) return "stopped";
-        if (status.error) return "attention";
-        return status.locked ? "locked" : "unlocked";
-    }
+// The state of a record without one. A protocol mismatch is only known where
+// it was caught (background_status.js), which sets "incompatible" itself.
+function classify(status = {}) {
+    if (!status?.native) return "missing";
+    if (!status.running) return "stopped";
+    if (status.error) return "attention";
+    return status.locked ? "locked" : "unlocked";
+}
 
-    // The record with its state.
-    function withState(status) {
-        return { ...status, state: classify(status) };
-    }
+// The record with its state.
+function withState(status) {
+    return { ...status, state: classify(status) };
+}
 
-    // The record's state; records from older versions, or built by hand, are classified.
-    function stateOf(status) {
-        return STATES.includes(status?.state) ? status.state : classify(status || {});
-    }
+// The record's state; records from older versions, or built by hand, are classified.
+function stateOf(status) {
+    return STATES.includes(status?.state) ? status.state : classify(status || {});
+}
 
-    // The service answers requests (with or without a warning).
-    function serving(status) {
-        return ["attention", "locked", "unlocked"].includes(stateOf(status));
-    }
+// The service answers requests (with or without a warning).
+function serving(status) {
+    return ["attention", "locked", "unlocked"].includes(stateOf(status));
+}
 
-    // Vault actions are possible: unlocked, or unlocked with a warning.
-    function unlocked(status) {
-        const current = stateOf(status);
-        return current === "unlocked" || (current === "attention" && !status.locked);
-    }
+// Vault actions are possible: unlocked, or unlocked with a warning.
+function unlocked(status) {
+    const current = stateOf(status);
+    return current === "unlocked" || (current === "attention" && !status.locked);
+}
 
-    // Locked, with or without a warning: unlocking in the desktop app is the next step.
-    function locked(status) {
-        return serving(status) && Boolean(status.locked);
-    }
+// Locked, with or without a warning: unlocking in the desktop app is the next step.
+function locked(status) {
+    return serving(status) && Boolean(status.locked);
+}
 
-    return {
-        STATES,
-        INCOMPATIBLE,
-        classify,
-        withState,
-        stateOf,
-        serving,
-        unlocked,
-        locked,
-    };
-})();
-
-module.exports = PasswordManagerBackgroundState;
+module.exports = {
+    STATES,
+    INCOMPATIBLE,
+    classify,
+    withState,
+    stateOf,
+    serving,
+    unlocked,
+    locked,
+};
 
 },
 "ui_session.js": (module, exports, require) => {

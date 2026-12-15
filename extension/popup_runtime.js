@@ -656,35 +656,32 @@ module.exports = { refreshStatus, searchVault, bootstrap };
 },
 "ui_transport.js": (module, exports, require) => {
 "use strict";
-var PasswordManagerUiTransport = (() => {
-    // Transport failures are data so every view can present its own recovery UI.
-    // Never retry: a disconnected mutation may already have committed.
-    function send(message) {
-        return new Promise(resolve => {
-            try {
-                chrome.runtime.sendMessage(message, response => {
-                    const error = chrome.runtime.lastError;
-                    resolve(
-                        error
-                            ? { success: false, error: error.message }
-                            : response || { success: false, error: "Could not contact the extension worker" }
-                    );
-                });
-            } catch (error) {
-                resolve({ success: false, error: error.message });
-            }
-        });
-    }
-    // The throwing form: a failure becomes an Error with the worker's message,
-    // keeping the response (for example `uncertain`) as error.response.
-    async function request(message, fallback) {
-        const response = await send(message);
-        if (!response.success) throw Object.assign(new Error(response.error || fallback), { response });
-        return response;
-    }
-    return { send, request };
-})();
-module.exports = PasswordManagerUiTransport;
+// Transport failures are data so every view can present its own recovery UI.
+// Never retry: a disconnected mutation may already have committed.
+function send(message) {
+    return new Promise(resolve => {
+        try {
+            chrome.runtime.sendMessage(message, response => {
+                const error = chrome.runtime.lastError;
+                resolve(
+                    error
+                        ? { success: false, error: error.message }
+                        : response || { success: false, error: "Could not contact the extension worker" }
+                );
+            });
+        } catch (error) {
+            resolve({ success: false, error: error.message });
+        }
+    });
+}
+// The throwing form: a failure becomes an Error with the worker's message,
+// keeping the response (for example `uncertain`) as error.response.
+async function request(message, fallback) {
+    const response = await send(message);
+    if (!response.success) throw Object.assign(new Error(response.error || fallback), { response });
+    return response;
+}
+module.exports = { send, request };
 
 },
 "ui_session.js": (module, exports, require) => {
@@ -730,141 +727,137 @@ module.exports = PasswordManagerUiTransport;
 "popup_state.js": (module, exports, require) => {
 const siteNames = require("site_names.js");
 const vaultStatus = require("background_state.js");
-var PasswordManagerPopupState = (() => {
-    // The worker's status state (background_state.js), with the popup's own
-    // "lost the worker" case in front of it.
-    function stateOf(status = {}) {
-        return status.transportError ? "transport" : vaultStatus.stateOf(status);
+// The worker's status state (background_state.js), with the popup's own
+// "lost the worker" case in front of it.
+function stateOf(status = {}) {
+    return status.transportError ? "transport" : vaultStatus.stateOf(status);
+}
+// `tone` selects a theme colour and dot shape in popup.css.
+function presentation(status = {}) {
+    switch (stateOf(status)) {
+        case "transport":
+            return { tone: "warning", text: "Reconnecting…", canLock: false };
+        case "missing":
+            return { tone: "warning", text: "Not connected", canLock: false };
+        case "incompatible":
+            return { tone: "warning", text: "Update needed", canLock: false };
+        case "stopped":
+            return { tone: "muted", text: "Service stopped", canLock: false };
+        case "attention":
+            return { tone: "warning", text: "Needs attention", canLock: !status.locked };
+        // Locked is a normal state, not a problem.
+        case "locked":
+            return { tone: "locked", text: "Locked", canLock: false };
+        default:
+            return { tone: "success", text: "Unlocked", canLock: true };
     }
-    // `tone` selects a theme colour and dot shape in popup.css.
-    function presentation(status = {}) {
-        switch (stateOf(status)) {
-            case "transport":
-                return { tone: "warning", text: "Reconnecting…", canLock: false };
-            case "missing":
-                return { tone: "warning", text: "Not connected", canLock: false };
-            case "incompatible":
-                return { tone: "warning", text: "Update needed", canLock: false };
-            case "stopped":
-                return { tone: "muted", text: "Service stopped", canLock: false };
-            case "attention":
-                return { tone: "warning", text: "Needs attention", canLock: !status.locked };
-            // Locked is a normal state, not a problem.
-            case "locked":
-                return { tone: "locked", text: "Locked", canLock: false };
-            default:
-                return { tone: "success", text: "Unlocked", canLock: true };
-        }
+}
+// One sentence naming the next step; known problems in plain language.
+function hint(status = {}) {
+    switch (stateOf(status)) {
+        case "transport":
+            return "The extension restarted; reconnecting automatically. Choose Reconnect if this persists.";
+        case "missing":
+            return "Connect this browser to the desktop app to fill and save logins.";
+        case "incompatible":
+            return `${vaultStatus.INCOMPATIBLE} Update the desktop app or this extension so their versions match.`;
+        case "stopped":
+            return "The background service isn't running. Open the desktop app to start it and unlock your vault.";
+        case "attention":
+            return `The desktop app reported: ${status.error}`;
+        case "locked":
+            return "Unlock your vault in the desktop app; this popup updates by itself.";
+        default:
+            return "";
     }
-    // One sentence naming the next step; known problems in plain language.
-    function hint(status = {}) {
-        switch (stateOf(status)) {
-            case "transport":
-                return "The extension restarted; reconnecting automatically. Choose Reconnect if this persists.";
-            case "missing":
-                return "Connect this browser to the desktop app to fill and save logins.";
-            case "incompatible":
-                return `${vaultStatus.INCOMPATIBLE} Update the desktop app or this extension so their versions match.`;
-            case "stopped":
-                return "The background service isn't running. Open the desktop app to start it and unlock your vault.";
-            case "attention":
-                return `The desktop app reported: ${status.error}`;
-            case "locked":
-                return "Unlock your vault in the desktop app; this popup updates by itself.";
-            default:
-                return "";
-        }
+}
+const ACTIONS = {
+    saveCredentials: "A login save may not have finished",
+    updateCredentials: "A login update may not have finished",
+    lockVault: "Locking may not have finished",
+};
+// Plain-language label; the short ID suffix still distinguishes repeats.
+function operationLabel(record = {}) {
+    const action =
+        ACTIONS[record.action] ||
+        String(record.action || "Change")
+            .replace(/([a-z])([A-Z])/g, "$1 $2")
+            .replace(/^./, c => c.toUpperCase());
+    return `${action} (#${String(record.operationId || "").slice(-6)})`;
+}
+// Popup controls cover the common choices; everything else keeps its saved value.
+function generatorSettings(stored, changes = {}) {
+    const settings = { ...(stored && typeof stored === "object" ? stored : {}), ...changes };
+    if ("passphrase" in changes) {
+        settings.mode = changes.passphrase ? "passphrase" : "password";
+        delete settings.passphrase;
     }
-    const ACTIONS = {
-        saveCredentials: "A login save may not have finished",
-        updateCredentials: "A login update may not have finished",
-        lockVault: "Locking may not have finished",
-    };
-    // Plain-language label; the short ID suffix still distinguishes repeats.
-    function operationLabel(record = {}) {
-        const action =
-            ACTIONS[record.action] ||
-            String(record.action || "Change")
-                .replace(/([a-z])([A-Z])/g, "$1 $2")
-                .replace(/^./, c => c.toUpperCase());
-        return `${action} (#${String(record.operationId || "").slice(-6)})`;
-    }
-    // Popup controls cover the common choices; everything else keeps its saved value.
-    function generatorSettings(stored, changes = {}) {
-        const settings = { ...(stored && typeof stored === "object" ? stored : {}), ...changes };
-        if ("passphrase" in changes) {
-            settings.mode = changes.passphrase ? "passphrase" : "password";
-            delete settings.passphrase;
-        }
-        return settings;
-    }
-    // While locked, the desktop app is where you unlock.
-    function desktopLabel(status = {}) {
-        return vaultStatus.locked(status) ? "Unlock in desktop app" : "Open desktop app";
-    }
-    // The registration command for this browser family.
-    function setupCommand(userAgent = "") {
-        if (/Firefox\//.test(userAgent)) return "pm native-host install --browser firefox";
-        if (/Chromium\//.test(userAgent)) return "pm native-host install --browser chromium";
-        return "pm native-host install --browser chrome";
-    }
-    // Why a page has no logins listed, with what to do about it.
-    function siteMessage(site = {}) {
-        if (site.reason === "insecure")
-            return `Autofill is off on ${site.host} because the page is not encrypted (http).`;
-        if (site.reason === "unsupported") return "Open a website to see the logins saved for it.";
-        if (site.error) return site.error;
-        if (!site.items?.length)
-            return `No logins are saved for ${hostOf(site.site)} yet. Use Add above, or search all items below.`;
-        return "";
-    }
-    const hostOf = siteNames.hostOf;
-    function filterLogins(items = [], query = "") {
-        const needle = query.trim().toLowerCase();
-        if (!needle) return items;
-        return items.filter(item => `${item.name} ${item.username}`.toLowerCase().includes(needle));
-    }
-    // Whether every vault action is usable: connected, running, unlocked, current.
-    function usable(status = {}) {
-        return !status.transportError && vaultStatus.unlocked(status);
-    }
-    // Copying without the desktop service cannot clear the clipboard, so only an
-    // unreachable service (never a refusal such as "copying is off") allows it.
-    function canCopyLocally(status = {}) {
-        return Boolean(status.transportError) || !vaultStatus.serving(status);
-    }
-    // Whether the worker reached the native host.
-    function connected(status = {}) {
-        return !["missing", "transport"].includes(stateOf(status));
-    }
-    // A readable shortcut list from chrome.commands.getAll().
-    function shortcutText(commands = []) {
-        const labels = { _execute_action: "Open", "fill-login": "Fill login" };
-        const parts = commands
-            .filter(command => labels[command.name] && command.shortcut)
-            .map(command => `${labels[command.name]}: ${command.shortcut}`);
-        return parts.length ? `Shortcuts — ${parts.join(" · ")}` : "";
-    }
-    return {
-        stateOf,
-        connected,
-        presentation,
-        hint,
-        operationLabel,
-        generatorSettings,
-        neverSaveSites: siteNames.neverSaveSites,
-        desktopLabel,
-        setupCommand,
-        siteMessage,
-        hostOf,
-        filterLogins,
-        shortcutText,
-        usable,
-        canCopyLocally,
-    };
-})();
-
-module.exports = PasswordManagerPopupState;
+    return settings;
+}
+// While locked, the desktop app is where you unlock.
+function desktopLabel(status = {}) {
+    return vaultStatus.locked(status) ? "Unlock in desktop app" : "Open desktop app";
+}
+// The registration command for this browser family.
+function setupCommand(userAgent = "") {
+    if (/Firefox\//.test(userAgent)) return "pm native-host install --browser firefox";
+    if (/Chromium\//.test(userAgent)) return "pm native-host install --browser chromium";
+    return "pm native-host install --browser chrome";
+}
+// Why a page has no logins listed, with what to do about it.
+function siteMessage(site = {}) {
+    if (site.reason === "insecure")
+        return `Autofill is off on ${site.host} because the page is not encrypted (http).`;
+    if (site.reason === "unsupported") return "Open a website to see the logins saved for it.";
+    if (site.error) return site.error;
+    if (!site.items?.length)
+        return `No logins are saved for ${hostOf(site.site)} yet. Use Add above, or search all items below.`;
+    return "";
+}
+const hostOf = siteNames.hostOf;
+function filterLogins(items = [], query = "") {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return items;
+    return items.filter(item => `${item.name} ${item.username}`.toLowerCase().includes(needle));
+}
+// Whether every vault action is usable: connected, running, unlocked, current.
+function usable(status = {}) {
+    return !status.transportError && vaultStatus.unlocked(status);
+}
+// Copying without the desktop service cannot clear the clipboard, so only an
+// unreachable service (never a refusal such as "copying is off") allows it.
+function canCopyLocally(status = {}) {
+    return Boolean(status.transportError) || !vaultStatus.serving(status);
+}
+// Whether the worker reached the native host.
+function connected(status = {}) {
+    return !["missing", "transport"].includes(stateOf(status));
+}
+// A readable shortcut list from chrome.commands.getAll().
+function shortcutText(commands = []) {
+    const labels = { _execute_action: "Open", "fill-login": "Fill login" };
+    const parts = commands
+        .filter(command => labels[command.name] && command.shortcut)
+        .map(command => `${labels[command.name]}: ${command.shortcut}`);
+    return parts.length ? `Shortcuts — ${parts.join(" · ")}` : "";
+}
+module.exports = {
+    stateOf,
+    connected,
+    presentation,
+    hint,
+    operationLabel,
+    generatorSettings,
+    neverSaveSites: siteNames.neverSaveSites,
+    desktopLabel,
+    setupCommand,
+    siteMessage,
+    hostOf,
+    filterLogins,
+    shortcutText,
+    usable,
+    canCopyLocally,
+};
 
 },
 "site_names.js": (module, exports, require) => {
@@ -906,58 +899,54 @@ module.exports = { hostOf, NEVER_SAVE_KEY, neverSaveSites, withNeverSave };
 //                 may be locked or unlocked (`locked`)
 //   locked        the service runs with the vault locked
 //   unlocked      the service runs with the vault unlocked
-var PasswordManagerBackgroundState = (() => {
-    const STATES = Object.freeze(["missing", "incompatible", "stopped", "attention", "locked", "unlocked"]);
-    const INCOMPATIBLE = "Incompatible native protocol. Update the native host and extension together.";
+const STATES = Object.freeze(["missing", "incompatible", "stopped", "attention", "locked", "unlocked"]);
+const INCOMPATIBLE = "Incompatible native protocol. Update the native host and extension together.";
 
-    // The state of a record without one. A protocol mismatch is only known where
-    // it was caught (background_status.js), which sets "incompatible" itself.
-    function classify(status = {}) {
-        if (!status?.native) return "missing";
-        if (!status.running) return "stopped";
-        if (status.error) return "attention";
-        return status.locked ? "locked" : "unlocked";
-    }
+// The state of a record without one. A protocol mismatch is only known where
+// it was caught (background_status.js), which sets "incompatible" itself.
+function classify(status = {}) {
+    if (!status?.native) return "missing";
+    if (!status.running) return "stopped";
+    if (status.error) return "attention";
+    return status.locked ? "locked" : "unlocked";
+}
 
-    // The record with its state.
-    function withState(status) {
-        return { ...status, state: classify(status) };
-    }
+// The record with its state.
+function withState(status) {
+    return { ...status, state: classify(status) };
+}
 
-    // The record's state; records from older versions, or built by hand, are classified.
-    function stateOf(status) {
-        return STATES.includes(status?.state) ? status.state : classify(status || {});
-    }
+// The record's state; records from older versions, or built by hand, are classified.
+function stateOf(status) {
+    return STATES.includes(status?.state) ? status.state : classify(status || {});
+}
 
-    // The service answers requests (with or without a warning).
-    function serving(status) {
-        return ["attention", "locked", "unlocked"].includes(stateOf(status));
-    }
+// The service answers requests (with or without a warning).
+function serving(status) {
+    return ["attention", "locked", "unlocked"].includes(stateOf(status));
+}
 
-    // Vault actions are possible: unlocked, or unlocked with a warning.
-    function unlocked(status) {
-        const current = stateOf(status);
-        return current === "unlocked" || (current === "attention" && !status.locked);
-    }
+// Vault actions are possible: unlocked, or unlocked with a warning.
+function unlocked(status) {
+    const current = stateOf(status);
+    return current === "unlocked" || (current === "attention" && !status.locked);
+}
 
-    // Locked, with or without a warning: unlocking in the desktop app is the next step.
-    function locked(status) {
-        return serving(status) && Boolean(status.locked);
-    }
+// Locked, with or without a warning: unlocking in the desktop app is the next step.
+function locked(status) {
+    return serving(status) && Boolean(status.locked);
+}
 
-    return {
-        STATES,
-        INCOMPATIBLE,
-        classify,
-        withState,
-        stateOf,
-        serving,
-        unlocked,
-        locked,
-    };
-})();
-
-module.exports = PasswordManagerBackgroundState;
+module.exports = {
+    STATES,
+    INCOMPATIBLE,
+    classify,
+    withState,
+    stateOf,
+    serving,
+    unlocked,
+    locked,
+};
 
 },
 "password_generator.js": (module, exports, require) => {
@@ -965,104 +954,101 @@ const { generator: policy } = require("shared_rules.js");
 
 // Generation runs in the page, but every limit, default and word list comes
 // from the shared Rust policy (generator.rs) through generated shared rules.
-const PasswordManagerGenerator = (() => {
-    const defaults = Object.freeze({
-        mode: "password",
-        length: policy.length.default,
-        uppercase: true,
-        lowercase: true,
-        digits: true,
-        symbols: true,
-        symbolSet: policy.symbols.default,
-        excludeAmbiguous: policy.excludeAmbiguous,
-        words: policy.words.default,
-        separator: policy.separator.default,
-    });
-    const within = (value, { min, max }) => Number.isInteger(value) && value >= min && value <= max;
-    // UTF-8 length, matching the Rust byte limits.
-    const bytes = value =>
-        [...value].reduce((total, c) => {
-            const point = c.codePointAt(0);
-            return total + (point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4);
-        }, 0);
-    function groups(settings) {
-        const ambiguous = new Set(policy.ambiguous);
-        return [
-            [settings.uppercase, policy.uppercase],
-            [settings.lowercase, policy.lowercase],
-            [settings.digits, policy.digits],
-            [settings.symbols, settings.symbolSet],
-        ]
-            .filter(([enabled]) => enabled)
-            .map(([, value]) =>
-                [...new Set(value)].filter(c => !settings.excludeAmbiguous || !ambiguous.has(c)).join("")
-            )
-            .filter(Boolean);
+const defaults = Object.freeze({
+    mode: "password",
+    length: policy.length.default,
+    uppercase: true,
+    lowercase: true,
+    digits: true,
+    symbols: true,
+    symbolSet: policy.symbols.default,
+    excludeAmbiguous: policy.excludeAmbiguous,
+    words: policy.words.default,
+    separator: policy.separator.default,
+});
+const within = (value, { min, max }) => Number.isInteger(value) && value >= min && value <= max;
+// UTF-8 length, matching the Rust byte limits.
+const bytes = value =>
+    [...value].reduce((total, c) => {
+        const point = c.codePointAt(0);
+        return total + (point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4);
+    }, 0);
+function groups(settings) {
+    const ambiguous = new Set(policy.ambiguous);
+    return [
+        [settings.uppercase, policy.uppercase],
+        [settings.lowercase, policy.lowercase],
+        [settings.digits, policy.digits],
+        [settings.symbols, settings.symbolSet],
+    ]
+        .filter(([enabled]) => enabled)
+        .map(([, value]) =>
+            [...new Set(value)].filter(c => !settings.excludeAmbiguous || !ambiguous.has(c)).join("")
+        )
+        .filter(Boolean);
+}
+function validate(input = {}) {
+    const settings = { ...defaults, ...input };
+    if (
+        !["password", "passphrase"].includes(settings.mode) ||
+        !within(settings.length, policy.length) ||
+        !within(settings.words, policy.words) ||
+        typeof settings.separator !== "string" ||
+        bytes(settings.separator) > policy.separator.maxBytes ||
+        /[\x00-\x1f\x7f-\x9f]/.test(settings.separator) ||
+        typeof settings.symbolSet !== "string" ||
+        settings.symbolSet.length > policy.symbols.maxBytes ||
+        /[^\x21-\x7e]/.test(settings.symbolSet) ||
+        ["uppercase", "lowercase", "digits", "symbols", "excludeAmbiguous"].some(
+            key => typeof settings[key] !== "boolean"
+        )
+    ) {
+        throw new Error("Invalid generator settings");
     }
-    function validate(input = {}) {
-        const settings = { ...defaults, ...input };
-        if (
-            !["password", "passphrase"].includes(settings.mode) ||
-            !within(settings.length, policy.length) ||
-            !within(settings.words, policy.words) ||
-            typeof settings.separator !== "string" ||
-            bytes(settings.separator) > policy.separator.maxBytes ||
-            /[\x00-\x1f\x7f-\x9f]/.test(settings.separator) ||
-            typeof settings.symbolSet !== "string" ||
-            settings.symbolSet.length > policy.symbols.maxBytes ||
-            /[^\x21-\x7e]/.test(settings.symbolSet) ||
-            ["uppercase", "lowercase", "digits", "symbols", "excludeAmbiguous"].some(
-                key => typeof settings[key] !== "boolean"
-            )
-        ) {
-            throw new Error("Invalid generator settings");
-        }
-        if (settings.mode === "password" && groups(settings).length === 0)
-            throw new Error("Enable at least one non-empty character set");
-        return settings;
+    if (settings.mode === "password" && groups(settings).length === 0)
+        throw new Error("Enable at least one non-empty character set");
+    return settings;
+}
+function randomIndex(limit) {
+    const ceiling = Math.floor(0x100000000 / limit) * limit;
+    const value = new Uint32Array(1);
+    do {
+        crypto.getRandomValues(value);
+    } while (value[0] >= ceiling);
+    return value[0] % limit;
+}
+function generate(input = {}) {
+    const settings = validate(input);
+    if (settings.mode === "passphrase") {
+        return Array.from(
+            { length: settings.words },
+            () =>
+                policy.adjectives[randomIndex(policy.adjectives.length)] +
+                policy.nouns[randomIndex(policy.nouns.length)]
+        ).join(settings.separator);
     }
-    function randomIndex(limit) {
-        const ceiling = Math.floor(0x100000000 / limit) * limit;
-        const value = new Uint32Array(1);
-        do {
-            crypto.getRandomValues(value);
-        } while (value[0] >= ceiling);
-        return value[0] % limit;
+    const classes = groups(settings),
+        all = classes.join("");
+    const characters =
+        settings.length >= classes.length ? classes.map(group => group[randomIndex(group.length)]) : [];
+    while (characters.length < settings.length) characters.push(all[randomIndex(all.length)]);
+    for (let i = characters.length - 1; i > 0; i--) {
+        const j = randomIndex(i + 1);
+        [characters[i], characters[j]] = [characters[j], characters[i]];
     }
-    function generate(input = {}) {
-        const settings = validate(input);
-        if (settings.mode === "passphrase") {
-            return Array.from(
-                { length: settings.words },
-                () =>
-                    policy.adjectives[randomIndex(policy.adjectives.length)] +
-                    policy.nouns[randomIndex(policy.nouns.length)]
-            ).join(settings.separator);
-        }
-        const classes = groups(settings),
-            all = classes.join("");
-        const characters =
-            settings.length >= classes.length ? classes.map(group => group[randomIndex(group.length)]) : [];
-        while (characters.length < settings.length) characters.push(all[randomIndex(all.length)]);
-        for (let i = characters.length - 1; i > 0; i--) {
-            const j = randomIndex(i + 1);
-            [characters[i], characters[j]] = [characters[j], characters[i]];
-        }
-        return characters.join("");
+    return characters.join("");
+}
+// The one stored setting (pmGenerator), shared by the popup and the in-page
+// ✨ button. Invalid stored settings (from an older version or manual edits)
+// fall back to the defaults.
+function stored(value) {
+    try {
+        return validate(value && typeof value === "object" ? value : {});
+    } catch (_) {
+        return defaults;
     }
-    // The one stored setting (pmGenerator), shared by the popup and the in-page
-    // ✨ button. Invalid stored settings (from an older version or manual edits)
-    // fall back to the defaults.
-    function stored(value) {
-        try {
-            return validate(value && typeof value === "object" ? value : {});
-        } catch (_) {
-            return defaults;
-        }
-    }
-    return { defaults, validate, generate, stored };
-})();
-module.exports = PasswordManagerGenerator;
+}
+module.exports = { defaults, validate, generate, stored };
 
 },
 "shared_rules.js": (module, exports, require) => {
