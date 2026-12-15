@@ -98,34 +98,48 @@ func TestCommitAcknowledgementWaitsForEachBarrier(t *testing.T) {
 	}
 }
 
+// Both snapshot and delta commits use the same barriers. Restore explicitly
+// before restarting, and through Cleanup even when an assertion aborts the case.
+func injectCommitFault(t *testing.T, phase string) func() {
+	t.Helper()
+	flush, rename, dirSync := syncFile, renameSnapshot, syncDirectory
+	restore := func() { syncFile, renameSnapshot, syncDirectory = flush, rename, dirSync }
+	t.Cleanup(restore)
+	switch phase {
+	case "sync-enospc", "sync-eio":
+		syncFile = func(*os.File) error {
+			if phase == "sync-enospc" {
+				return syscall.ENOSPC
+			}
+			return syscall.EIO
+		}
+	case "directory-sync":
+		syncDirectory = func(string) error { return syscall.EIO }
+	case "snapshot-rename", "delta-rename", "head-rename":
+		renameSnapshot = func(from, to string) error {
+			if (phase == "head-rename") == strings.HasSuffix(to, "head.json") {
+				return syscall.ENOSPC
+			}
+			return rename(from, to)
+		}
+	default:
+		t.Fatalf("unknown commit fault: %s", phase)
+	}
+	return restore
+}
+
 func TestRecordCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 	for _, phase := range []string{"sync-enospc", "sync-eio", "snapshot-rename", "head-rename"} {
 		t.Run(phase, func(t *testing.T) {
 			s, _, token := fixture(t)
 			id := strings.Repeat("3", 32)
 			first := localPut(s, token, id, "*", "acknowledged")
-			flush, rename := syncFile, renameSnapshot
-			if strings.HasPrefix(phase, "sync-") {
-				syncFile = func(*os.File) error {
-					if phase == "sync-enospc" {
-						return syscall.ENOSPC
-					}
-					return syscall.EIO
-				}
-			} else {
-				renameSnapshot = func(from, to string) error {
-					if (phase == "head-rename") == strings.HasSuffix(to, "head.json") {
-						return syscall.ENOSPC
-					}
-					return rename(from, to)
-				}
-			}
-			t.Cleanup(func() { syncFile, renameSnapshot = flush, rename })
+			restore := injectCommitFault(t, phase)
 			w := localPut(s, token, id, first.Header().Get("ETag"), "unacknowledged")
 			if w.Code != 500 {
 				t.Fatalf("failure returned %d", w.Code)
 			}
-			syncFile, renameSnapshot = flush, rename
+			restore()
 			if err := removeAbandoned(s.root); err != nil {
 				t.Fatal(err)
 			}

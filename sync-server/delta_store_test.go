@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -63,7 +62,7 @@ func parseChain(t *testing.T, w *httptest.ResponseRecorder) []chainPart {
 }
 
 func etag(w *httptest.ResponseRecorder) string { return w.Header().Get("ETag") }
-func unquote(tag string) string                  { return strings.Trim(tag, `"`) }
+func unquote(tag string) string                { return strings.Trim(tag, `"`) }
 
 // A chain grows by compare-and-swap; a client gets exactly the records after
 // the version it has, or the anchor and every delta when that version is not
@@ -279,31 +278,12 @@ func TestDeltaCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 			id := strings.Repeat("3", 32)
 			base := etag(localPut(s, token, id, "*", strings.Repeat("s", 100)))
 			acked := etag(deltaPut(s, token, id, base, "acknowledged"))
-			flush, rename, dirSync := syncFile, renameSnapshot, syncDirectory
-			t.Cleanup(func() { syncFile, renameSnapshot, syncDirectory = flush, rename, dirSync })
-			switch phase {
-			case "sync-enospc", "sync-eio":
-				syncFile = func(*os.File) error {
-					if phase == "sync-enospc" {
-						return syscall.ENOSPC
-					}
-					return syscall.EIO
-				}
-			case "directory-sync":
-				syncDirectory = func(string) error { return syscall.EIO }
-			default:
-				renameSnapshot = func(from, to string) error {
-					if (phase == "head-rename") == strings.HasSuffix(to, "head.json") {
-						return syscall.ENOSPC
-					}
-					return rename(from, to)
-				}
-			}
+			restore := injectCommitFault(t, phase)
 			w := deltaPut(s, token, id, acked, "unacknowledged")
 			if w.Code != 500 {
 				t.Fatalf("failure returned %d", w.Code)
 			}
-			syncFile, renameSnapshot, syncDirectory = flush, rename, dirSync
+			restore()
 			if err := removeAbandoned(s.root); err != nil {
 				t.Fatal(err)
 			}
