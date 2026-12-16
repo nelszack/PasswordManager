@@ -27,11 +27,17 @@ class VaultCredentialService : CredentialProviderService() {
             callback.onError(CreateCredentialUnsupportedException("Unsupported credential type"))
             return
         }
-        callback.onResult(
-            BeginCreateCredentialResponse(
-                listOf(CreateEntry("Encrypted vault", pending(this, "create")))
-            )
-        )
+        // The allow-list check reads the caller's signer and preferences: not on the main thread.
+        Vault.services.execute {
+            if (signal.isCanceled) return@execute
+            val response =
+                if (!allowed(this, request.callingAppInfo)) BeginCreateCredentialResponse()
+                else
+                    BeginCreateCredentialResponse(
+                        listOf(CreateEntry("Encrypted vault", pending(this, "create")))
+                    )
+            if (!signal.isCanceled) callback.onResult(response)
+        }
     }
 
     override fun onBeginGetCredentialRequest(
@@ -42,7 +48,9 @@ class VaultCredentialService : CredentialProviderService() {
         Vault.services.execute {
             if (signal.isCanceled) return@execute
             runCatching {
-                    if (!Vault.json("status").getBoolean("unlocked"))
+                    // A refused app gets no entries, not even an unlock prompt.
+                    if (!allowed(this, request.callingAppInfo)) BeginGetCredentialResponse()
+                    else if (!Vault.json("status").getBoolean("unlocked"))
                         BeginGetCredentialResponse(
                             authenticationActions =
                                 listOf(
@@ -76,6 +84,10 @@ class VaultCredentialService : CredentialProviderService() {
     }
 
     companion object {
+        /** Only apps on the allow list may use the provider; an unidentified caller never may. */
+        fun allowed(context: Context, caller: CallingAppInfo?): Boolean =
+            caller != null && AppAccess.allows(context, caller.packageName)
+
         fun pending(context: Context, mode: String, id: Long? = null): PendingIntent =
             PendingIntent.getActivity(
                 context,
@@ -92,6 +104,7 @@ class VaultCredentialService : CredentialProviderService() {
             context: Context,
             request: BeginGetCredentialRequest,
         ): BeginGetCredentialResponse {
+            if (!allowed(context, request.callingAppInfo)) return BeginGetCredentialResponse()
             val entries = mutableListOf<CredentialEntry>()
             for (option in request.beginGetCredentialOptions) {
                 when (option) {

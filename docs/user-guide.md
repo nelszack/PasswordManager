@@ -502,6 +502,16 @@ Android's settings. Chrome may also need its autofill preference changed to use
 other providers. On Android 14+, use **Enable password and passkey provider**
 for Credential Manager. These are separate system settings.
 
+Only apps you allow can use autofill, save prompts, passwords and passkeys. Every
+other app (browsers included) gets nothing, not even an unlock chip. An app shows
+up in **Settings → Allowed apps** the first time it asks. Open its sign-in screen
+once, then unlock and allow it there. An allowed app can fill the logins saved
+for it, and your logins for any website it shows, such as a sign-in page inside
+the app. The app can read what is filled, so only allow apps you trust. An
+approval belongs to the signing key the app had when it asked: if the app is
+reinstalled signed by someone else, it shows **Signing key changed** and must be
+allowed again. The list stays on the phone and is never synced.
+
 On Android 11+, supported keyboards receive inline suggestions, with Android's
 dropdown as fallback. A locked vault exposes only an **Unlock** chip. It opens
 a secure, height-limited bottom sheet and automatically offers the selected

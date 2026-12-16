@@ -16,6 +16,7 @@ abstract class ManagementActivity : VaultActivity() {
     // Screens with their own controllers; this activity hosts them and their shared widgets.
     private val duoScreens = DuoScreens(this)
     private val preferenceScreens = PreferenceScreens(this)
+    private val appAccessScreens = AppAccessScreens(this)
     private val fileScreens = FileScreens(this)
     private val credentialScreens = CredentialScreens(this)
     private var workCount = 0
@@ -66,7 +67,14 @@ abstract class ManagementActivity : VaultActivity() {
     /** The root tab the person last chose; Back from a page returns there. */
     private var rootTab = "Vault"
 
+    /**
+     * Rebuilds the current page when the person returns to the app, for pages that show what
+     * happened elsewhere (such as Allowed apps). Any page change or lock clears it.
+     */
+    internal var reloadOnResume: (() -> Unit)? = null
+
     override fun onPageChanged(title: String) {
+        reloadOnResume = null
         scaffold.page(title)
         val tab = rootTab
         pageBack = { navigate(tab) }
@@ -92,6 +100,7 @@ abstract class ManagementActivity : VaultActivity() {
         super.clearSecrets()
         workCount = 0
         pageBack = null
+        reloadOnResume = null
         dialogs.toList().forEach { it.dismiss() }
         dialogs.clear()
         if (::scaffold.isInitialized) scaffold.clear()
@@ -963,6 +972,8 @@ abstract class ManagementActivity : VaultActivity() {
     }
 
     protected fun preferences(back: (() -> Unit)? = null) = preferenceScreens.show(back)
+
+    protected fun allowedApps(back: () -> Unit) = appAccessScreens.show(back)
 
     private fun syncControls() {
         task({ Vault.json("sync_status") }) { state ->

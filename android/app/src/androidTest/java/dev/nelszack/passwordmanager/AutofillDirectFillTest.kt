@@ -72,11 +72,21 @@ class AutofillDirectFillTest {
     private fun withSyntheticForm(
         signup: Boolean,
         isSuggestion: (AccessibilityNodeInfo) -> Boolean,
+        allowed: Boolean = true,
         check: () -> Unit,
     ) {
         val context = vault.context
         val originalServiceInfo = automation.serviceInfo
         val client = vault.instrumentation.context.packageName
+        // The test APK is a separate app: it is served only once it is on the allow list.
+        AppAccess.allows(context, client)
+        assertTrue(
+            AppAccess.setAllowed(
+                context,
+                AppAccess.list(context).single { it.packageName == client },
+                allowed,
+            )
+        )
         try {
             automation.serviceInfo =
                 automation.serviceInfo.apply {
@@ -97,7 +107,7 @@ class AutofillDirectFillTest {
             // keyboard can finish appearing after the one fill request, leaving
             // nothing to show; ask again, as a person taps the field again.
             var suggestion: AccessibilityNodeInfo? = null
-            for (attempt in 1..3) {
+            for (attempt in 1..(if (allowed) 3 else 1)) {
                 click(
                     requireNotNull(
                         waitFor {
@@ -108,10 +118,16 @@ class AutofillDirectFillTest {
                 suggestion = waitFor(timeoutMs = 10_000, predicate = isSuggestion)
                 if (suggestion != null) break
             }
+            if (!allowed) {
+                assertNull("An app that is not allowed must get no suggestion", suggestion)
+                check()
+                return
+            }
             assertNotNull("The synthetic suggestion must appear", suggestion)
             click(requireNotNull(suggestion))
             check()
         } finally {
+            AppAccess.forget(context, client)
             // Restore the accessibility configuration even if closing the test client fails.
             try {
                 context.sendBroadcast(
@@ -211,6 +227,25 @@ class AutofillDirectFillTest {
                 3,
                 mask,
             )
+        }
+    }
+
+    @Test
+    fun appsThatAreNotAllowedGetNoSuggestions() {
+        val title = AutofillSuggestions.GENERATED_TITLE
+        val client = vault.instrumentation.context.packageName
+        withSyntheticForm(
+            signup = true,
+            allowed = false,
+            isSuggestion = { node ->
+                node.text?.toString() == title ||
+                    node.contentDescription?.toString()?.startsWith("$title,") == true ||
+                    node.text?.toString()?.startsWith("$title\n") == true
+            },
+        ) {
+            assertEquals("Nothing may be filled", 0, clientCheck() and 1)
+            val entry = AppAccess.list(vault.context).single { it.packageName == client }
+            assertFalse("The app stays listed as not allowed", entry.allowed)
         }
     }
 }

@@ -240,11 +240,20 @@ devices. A phone enrolled this way can unlock without presenting the external
 key file again, which is the intended opt-in convenience policy.
 
 The Android system controls access to the autofill and credential-provider
-services. Browser-delegated origins require a matching release certificate in
+services. On top of that, the app serves only callers on its device-local allow
+list (package name bound to the signing certificates seen when the app first
+asked); every other caller receives no datasets, save prompts or credential
+entries, and the final credential request is checked again after unlock.
+Changing the list requires unlocking the vault. Browser-delegated origins require a matching release certificate in
 the bundled privileged-browser allowlist. Native password entries bind to the
 app package and signing certificate. Native passkey requests additionally require
-a matching Digital Asset Link served over HTTPS by the relying party. Ambiguous
-or untrusted form origins are rejected. The adapter obtains the final credential
+a matching Digital Asset Link served over HTTPS by the relying party. An
+allowed app that is not a trusted browser may autofill logins for the HTTPS
+website its web content (such as a WebView sign-in page) reports. This is the
+owner's choice in allowing the app: such an app controls that content and can
+read filled values, so it can obtain any website login the person chooses to
+fill there. Its drawn address bars are ignored and the site matches by hostname
+only. Ambiguous origins are rejected. The adapter obtains the final credential
 request from Android before consent and signing, rather than trusting an earlier
 query or a page-supplied origin.
 

@@ -117,6 +117,32 @@ object CallerIdentity {
             fingerprints(context, packageName).all { hex(it) in signatures }
     }
 
+    /** The app's signing certificates as sorted SHA-256 digests; changes if it is re-signed. */
+    fun signerKey(context: Context, packageName: String): String =
+        fingerprints(context, packageName).map(::hex).sorted().joinToString(",").also {
+            check(it.isNotEmpty()) { "Unsigned application" }
+        }
+
+    /**
+     * Whether Android shows [packageName] was signed by every certificate in [signerKey] (a
+     * [signerKey] value), including past keys in its rotation lineage.
+     */
+    fun signedInLineage(context: Context, packageName: String, signerKey: String): Boolean =
+        signerKey.split(',').all { cert ->
+            val bytes =
+                cert.split(':').takeIf { parts -> parts.all { it.length == 2 } }?.map {
+                    it.toInt(16).toByte()
+                } ?: return false
+            runCatching {
+                    context.packageManager.hasSigningCertificate(
+                        packageName,
+                        bytes.toByteArray(),
+                        PackageManager.CERT_INPUT_SHA256,
+                    )
+                }
+                .getOrDefault(false)
+        }
+
     fun appOrigin(context: Context, packageName: String): String {
         val certs = fingerprints(context, packageName)
         check(certs.size == 1) { "Multiple-signature apps require explicit support" }

@@ -117,7 +117,7 @@ open class MainActivity : ManagementActivity() {
         if (Vault.unlockedFor == UnlockedFor.Autofill) Vault.lock()
         if (layout.childCount == 0 && listScreen?.recycler?.parent == null) home()
         // Returning from Android's autofill settings shows whether it is now on.
-        else settingsShown?.let(::settingsHome)
+        else settingsShown?.let(::settingsHome) ?: reloadOnResume?.invoke()
     }
 
     private class ListScreen(
@@ -341,6 +341,22 @@ open class MainActivity : ManagementActivity() {
                 )
             )
         }
+        val allowedCount = AppAccess.count(this)
+        actionRow(
+            "Allowed apps",
+            when (allowedCount) {
+                0 -> "No apps allowed yet. Choose which apps may use autofill and passkeys."
+                1 -> "1 app may use autofill and passkeys"
+                else -> "$allowedCount apps may use autofill and passkeys"
+            },
+            "key",
+        ) {
+            // Changing who may read the vault needs the vault, as biometric setup does.
+            unlock({
+                rootNavigation("Settings", true)
+                allowedApps { navigate("Settings") }
+            })
+        }
         if (android.os.Build.VERSION.SDK_INT >= 34)
             actionRow(
                 "Enable password and passkey provider",
@@ -384,7 +400,7 @@ open class MainActivity : ManagementActivity() {
                 "Copy without opening an item" to
                     "Long-press an item in your vault list to copy its username, password or one-time code.",
                 "Autofill in apps and browsers" to
-                    "In Settings, choose “Turn on password autofill” and pick Password Manager (the row then reads “Password autofill: on”). When you sign in, tap the suggestion above the keyboard. If nothing matches, add the website or app to the login.",
+                    "In Settings, choose “Turn on password autofill” and pick Password Manager (the row then reads “Password autofill: on”). Only apps you allow can use it: open the app's sign-in screen once, then allow it in Settings → Allowed apps. When you sign in, tap the suggestion above the keyboard. If nothing matches, add the website or app to the login.",
                 "Switching apps" to
                     "The vault stays unlocked briefly after you leave the app (Mobile settings → Lock after leaving the app), so you can paste a code and come back. Turning off the screen always locks it.",
                 "Clipboard" to
