@@ -214,10 +214,14 @@ object Forms {
             typedForm(context, packageName, typedFields, addresses)
     }
 
-    /** Null for the app's own windows, which are never autofilled. */
+    /**
+     * Null for the app's own windows, which are never autofilled. Apps not on the allow list are
+     * refused before any field is read, for filling and saving alike.
+     */
     fun scan(context: Context, structure: AssistStructure): Scan? {
         val packageName = structure.activityComponent.packageName
         if (packageName == context.packageName) return null
+        if (!AppAccess.allows(context, packageName)) throw Rejected("app_not_allowed")
         val logins = mutableListOf<LoginField>()
         val unhinted = mutableListOf<LoginField>()
         val typed = mutableListOf<Described>()
@@ -350,7 +354,13 @@ object Forms {
         return TypedForm(origin, hostnameOnly, kind, chosen.associate { it.field.id to it.role })
     }
 
-    /** The app, or the single trusted-browser website, that owns every field. */
+    /**
+     * The app, or the single HTTPS website, that owns every field. Every caller here is already
+     * on the allow list ([scan]). A trusted browser's website is confirmed by its native address
+     * bar where possible. Any other allowed app showing web content (such as a sign-in page in a
+     * WebView) may fill that website's logins by the person's choice: it can read what is filled,
+     * and nothing it draws is trusted as an address, so the site matches by hostname only.
+     */
     private fun siteOrigin(
         context: Context,
         packageName: String,
@@ -361,9 +371,10 @@ object Forms {
         if (domains.isEmpty()) return CallerIdentity.appOrigin(context, packageName) to false
         if (domains.size != 1 || origins.any { it != domains.single() })
             throw Rejected("ambiguous_website_origin")
-        if (!CallerIdentity.trustedBrowser(context, packageName)) throw Rejected("untrusted_browser")
-        val site = CallerIdentity.browserSite(domains.single(), addresses)
-        if (site.hostnameOnly && packageName != "com.android.chrome")
+        val browser = CallerIdentity.trustedBrowser(context, packageName)
+        val site =
+            CallerIdentity.browserSite(domains.single(), if (browser) addresses else emptyList())
+        if (browser && site.hostnameOnly && packageName != "com.android.chrome")
             throw Rejected("missing_full_website_address")
         return site.origin to site.hostnameOnly
     }
@@ -396,20 +407,8 @@ object Forms {
             "Parsed fields=${fields.size} inferred_username=${inferred != null} " +
                 "web_origins=${domains.size} native_addresses=${addresses.size}",
         )
-        var hostnameOnly = false
-        val origin =
-            if (domains.isEmpty()) CallerIdentity.appOrigin(context, packageName)
-            else {
-                if (domains.size != 1 || fields.any { it.origin != domains.single() })
-                    throw Rejected("ambiguous_website_origin")
-                if (!CallerIdentity.trustedBrowser(context, packageName))
-                    throw Rejected("untrusted_browser")
-                val site = CallerIdentity.browserSite(domains.single(), addresses)
-                if (site.hostnameOnly && packageName != "com.android.chrome")
-                    throw Rejected("missing_full_website_address")
-                hostnameOnly = site.hostnameOnly
-                site.origin
-            }
+        val (origin, hostnameOnly) =
+            siteOrigin(context, packageName, fields.map { it.origin }, addresses)
         val passwords =
             loginPasswordFields(
                 passwordFields.filter { !it.newPassword }.map { it.id to it.value },

@@ -90,11 +90,26 @@ class CredentialActivity : VaultActivity() {
                     finish()
                 }
             }
-            "create" -> create()
-            "get" -> get()
+            "create" -> {
+                checkCaller(
+                    PendingIntentHandler.retrieveProviderCreateCredentialRequest(intent)
+                        ?.callingAppInfo
+                )
+                create()
+            }
+            "get" -> {
+                checkCaller(
+                    PendingIntentHandler.retrieveProviderGetCredentialRequest(intent)?.callingAppInfo
+                )
+                get()
+            }
             else -> finish()
         }
     }
+
+    /** The allow list may change while the person unlocks; the provider's error path reports it. */
+    private fun checkCaller(caller: androidx.credentials.provider.CallingAppInfo?) =
+        check(VaultCredentialService.allowed(this, caller)) { "App not allowed" }
 
     override fun showFailure(error: Throwable) {
         if (!handlingCredential) {

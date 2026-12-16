@@ -261,6 +261,11 @@ class FillActivity : VaultActivity() {
     }
 
     private fun returnToSite(scope: AutofillScope, response: Dataset? = null) {
+        // The allow list may have changed while the person unlocked.
+        if (response != null && !AppAccess.allows(this, scope.caller)) {
+            finish()
+            return
+        }
         completedScope = scope
         Vault.grantAutofill(shownSession, scope)
         Vault.touch()
