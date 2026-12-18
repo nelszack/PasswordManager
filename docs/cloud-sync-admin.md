@@ -226,8 +226,13 @@ fails. Quota and disk errors leave existing committed vaults intact.
 
 Files live under `vaults/VAULT_ID/VERSION.vault`; `head.json` is the authoritative
 current version. Device records live under `devices/`. Only one server process
-can own a storage directory. Administrators can recover retained snapshots from
-the filesystem; there is no network history/restore API yet.
+can own a storage directory. At startup the server reads every vault's head and
+chain, verifies each record header, and then answers requests from that
+in-memory index, updating it on each commit; change files under `vaults/` only
+while the server is stopped. A vault that fails verification is logged at
+startup and is neither served nor overwritten (listing vaults fails) until it
+is repaired. Administrators can recover retained snapshots from the
+filesystem; there is no network history/restore API yet.
 
 Current servers store each snapshot as a v2 record: a 20-byte header (`PMS2`
 and a SHA-256 digest of the version and length, which detects torn or

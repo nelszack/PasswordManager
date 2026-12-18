@@ -203,6 +203,17 @@ func fixture(t testing.TB) (*server, *httptest.Server, string) {
 	t.Cleanup(h.Close)
 	return s, h, token
 }
+
+// restart serves s's storage from a new server, as after a process restart.
+func restart(t testing.TB, s *server) *server {
+	t.Helper()
+	restarted, err := newServer(s.root, s.budget, s.keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return restarted
+}
+
 func requestHeaders(req *http.Request, token, base string) {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -274,13 +285,10 @@ func TestConditionalUploadsAndRetention(t *testing.T) {
 		t.Fatalf("retention: %v %v", files, e)
 	}
 	// Restarting must retain the durable head/version.
-	restarted, e := newServer(s.root, s.budget, s.keep)
-	if e != nil {
-		t.Fatal(e)
-	}
-	head, e := restarted.head(strings.Repeat("b", 32))
-	if e != nil || `"`+head.Version+`"` != version {
-		t.Fatalf("restart lost head: %+v %v", head, e)
+	restarted := restart(t, s)
+	state := restarted.state(strings.Repeat("b", 32))
+	if state == nil || state.err != nil || `"`+state.head().Version+`"` != version {
+		t.Fatalf("restart lost head: %+v", state)
 	}
 }
 func TestAuthenticationRevocationAndPaths(t *testing.T) {
@@ -447,10 +455,7 @@ func TestStorageAccountingMatchesRetentionAndRestart(t *testing.T) {
 			t.Fatalf("accounted %d, actual %d, reserved %d", used, actual, reserved)
 		}
 	}
-	restarted, err := newServer(s.root, s.budget, s.keep)
-	if err != nil {
-		t.Fatal(err)
-	}
+	restarted := restart(t, s)
 	if restarted.used != s.used {
 		t.Fatal("restart did not reconstruct usage")
 	}
@@ -809,6 +814,7 @@ func TestVisibleButUnflushedHeadStillNotifiesListeners(t *testing.T) {
 	if reserved != 0 {
 		t.Fatalf("reservation kept: %d", reserved)
 	}
+	checkIndex(t, s)
 }
 
 func TestReservationSettlesOnce(t *testing.T) {

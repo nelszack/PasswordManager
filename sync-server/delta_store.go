@@ -65,14 +65,6 @@ func deltaHeader(version, prev, anchor string, seq uint32, total uint64, size in
 	return append(header, fixed[:]...)
 }
 
-// anchor is the version of the full snapshot a head's chain starts from.
-func (h snapshot) anchor() string {
-	if h.delta {
-		return h.base
-	}
-	return h.Version
-}
-
 // deltaHead reads and authenticates a delta record's server header.
 func deltaHead(dir, target string) (snapshot, error) {
 	if !strings.HasSuffix(target, ".delta") || !validID(strings.TrimSuffix(target, ".delta"), 16) {
@@ -107,8 +99,9 @@ func deltaHead(dir, target string) (snapshot, error) {
 }
 
 // chain lists a head's records, anchor first. Every link is checked: the
-// predecessor's position, anchor and cumulative size must line up.
-func (s *server) chain(dir string, h snapshot) ([]snapshot, error) {
+// predecessor's position, anchor and cumulative size must line up. Only
+// startup reads chains from disk; commits extend the index instead.
+func chain(dir string, h snapshot) ([]snapshot, error) {
 	records := []snapshot{h}
 	for current := h; current.delta; {
 		var previous snapshot
@@ -117,7 +110,7 @@ func (s *server) chain(dir string, h snapshot) ([]snapshot, error) {
 			if current.prev != current.base {
 				return nil, errors.New("delta chain does not start at its anchor")
 			}
-			previous, err = s.recordHead(dir, current.base+".vault")
+			previous, err = recordHead(dir, current.base+".vault")
 		} else {
 			previous, err = deltaHead(dir, current.prev+".delta")
 			if err == nil && (previous.seq != current.seq-1 || previous.base != current.base ||
@@ -146,31 +139,17 @@ func acceptsChain(r *http.Request) bool {
 	return false
 }
 
-// anchorSize is the ciphertext size of a head's anchor snapshot.
-func (s *server) anchorSize(dir string, h snapshot) (int64, error) {
-	if !h.delta {
-		return h.Size, nil
-	}
-	anchor, err := s.recordHead(dir, h.base+".vault")
-	return anchor.Size, err
-}
-
-// deltaRefusal explains why a delta cannot follow head h (empty if it can).
-// size < 0 checks everything except the body size.
-func (s *server) deltaRefusal(dir string, h snapshot, size int64) (string, error) {
+// deltaRefusal explains why a delta of size bytes cannot follow the
+// committed state v (empty if it can).
+func deltaRefusal(v *vaultState, size int64) string {
+	h := v.head()
 	if h.seq+1 > maxChain {
-		return "a full snapshot is required (chain is full)", nil
+		return "a full snapshot is required (chain is full)"
 	}
-	if size >= 0 {
-		anchor, err := s.anchorSize(dir, h)
-		if err != nil {
-			return "", err
-		}
-		if h.total+uint64(size) > uint64(anchor) {
-			return "a full snapshot is required (deltas exceed the snapshot)", nil
-		}
+	if h.total+uint64(size) > uint64(v.anchor().Size) {
+		return "a full snapshot is required (deltas exceed the snapshot)"
 	}
-	return "", nil
+	return ""
 }
 
 // pruneDeltas removes delta records whose anchor snapshot no longer exists
@@ -206,21 +185,14 @@ func pruneDeltas(dir string) {
 func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequest) {
 	rc := http.NewResponseController(w)
 	dir := filepath.Join(s.root, "vaults", v.id)
-	h := v.head
+	h := v.state.head()
 	w.Header().Set("ETag", `"`+h.Version+`"`)
 	since := strings.TrimSuffix(strings.TrimPrefix(r.Header.Get("If-None-Match"), `"`), `"`)
 	if since == h.Version {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	records := []snapshot{h}
-	if h.delta {
-		var err error
-		if records, err = s.chain(dir, h); err != nil {
-			http.Error(w, "invalid delta chain", 500)
-			return
-		}
-	}
+	records := v.state.records
 	start := 0
 	for i, record := range records {
 		if record.Version == since && validID(since, 16) {

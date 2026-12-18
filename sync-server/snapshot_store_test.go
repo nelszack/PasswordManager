@@ -2,10 +2,11 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -32,6 +33,26 @@ func checkAccounting(t *testing.T, s *server) {
 	if err != nil || restarted.used != actual {
 		t.Fatalf("restart usage: %+v %v", restarted, err)
 	}
+	checkIndex(t, s)
+}
+
+// checkIndex compares the in-memory index with what a restart reads from disk.
+func checkIndex(t *testing.T, s *server) {
+	t.Helper()
+	fromDisk, err := loadIndex(s.root)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil || !reflect.DeepEqual(fromDisk, s.vaults) {
+		t.Fatalf("index differs from disk (%v):\nmemory %s\ndisk   %s", err, describeIndex(s.vaults), describeIndex(fromDisk))
+	}
+}
+
+func describeIndex(index map[string]*vaultState) string {
+	var b strings.Builder
+	for id, state := range index {
+		fmt.Fprintf(&b, "%s: %+v err=%v; ", id, state.records, state.err)
+	}
+	return b.String()
 }
 
 func TestRecordCommitBarriersAndWireRepresentation(t *testing.T) {
@@ -139,10 +160,7 @@ func TestRecordCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkAccounting(t, s)
-			restarted, err := newServer(s.root, s.budget, s.keep)
-			if err != nil {
-				t.Fatal(err)
-			}
+			restarted := restart(t, s)
 			// Read through the handler directly; changing the httptest Server's live
 			// Handler is unnecessary and would race on a real concurrent connection.
 			r := httptest.NewRequest("GET", "/v1/vaults/"+id, nil)
@@ -201,8 +219,8 @@ func TestRecordHeadRejectsTearsTamperingAndMissingTargets(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.head(id); err == nil || errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("corrupt head treated as valid/absent: %v", err)
+			if state := loadVault(dir); state == nil || state.err == nil {
+				t.Fatalf("corrupt head treated as valid/absent: %+v", state)
 			}
 			// Startup cleanup must retain evidence of corruption and all other records.
 			if err := removeAbandoned(s.root); err != nil {
@@ -211,8 +229,21 @@ func TestRecordHeadRejectsTearsTamperingAndMissingTargets(t *testing.T) {
 			if _, err := os.Lstat(headPath); err != nil {
 				t.Fatal(err)
 			}
+			// The index is verified once, at startup: after a restart the
+			// vault is neither served, listed nor overwritten.
+			s = restart(t, s)
 			if w := localPut(s, token, id, "*", "overwrite-corruption"); w.Code != 500 {
 				t.Fatalf("corruption overwritten: %d", w.Code)
+			}
+			if w := chainGet(s, token, id, ""); w.Code != 500 {
+				t.Fatalf("corruption served: %d", w.Code)
+			}
+			r := httptest.NewRequest("GET", "/v1/vaults", nil)
+			requestHeaders(r, token, "")
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != 500 {
+				t.Fatalf("corruption listed: %d", w.Code)
 			}
 		})
 	}

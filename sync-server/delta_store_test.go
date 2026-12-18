@@ -222,9 +222,16 @@ func TestTamperedOrBrokenDeltaChainsAreNeverServed(t *testing.T) {
 				os.Remove(filepath.Join(dir, "head.json"))
 				os.Symlink("../"+strings.Repeat("0", 32)+".delta", filepath.Join(dir, "head.json"))
 			}
-			w := chainGet(s, token, id, "")
+			// A missing or truncated record is caught when it is opened;
+			// every header and link is verified when the server starts.
+			if attack == "truncate" || attack == "drop" {
+				if w := chainGet(s, token, id, ""); w.Code != 500 || strings.Contains(w.Body.String(), "second") {
+					t.Fatalf("served a broken chain: %d", w.Code)
+				}
+			}
+			w := chainGet(restart(t, s), token, id, "")
 			if w.Code != 500 || strings.Contains(w.Body.String(), "second") {
-				t.Fatalf("served a broken chain: %d", w.Code)
+				t.Fatalf("served a broken chain after a restart: %d", w.Code)
 			}
 		})
 	}
@@ -249,10 +256,7 @@ func TestDeltaCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkAccounting(t, s)
-			restarted, err := newServer(s.root, s.budget, s.keep)
-			if err != nil {
-				t.Fatal(err)
-			}
+			restarted := restart(t, s)
 			got := chainGet(restarted, token, id, base)
 			if phase == "directory-sync" {
 				// Visible but not confirmed durable: the client was told the
@@ -319,5 +323,39 @@ func TestStartupRemovesDeltasWithoutAnchors(t *testing.T) {
 	}
 	if w := chainGet(s, token, id, ""); w.Code != 200 || etag(w) != head {
 		t.Fatal(w.Code)
+	}
+}
+
+// The index answers every request from memory and always equals what a
+// restart reads back from disk: snapshots, deltas, a new chain, pruning,
+// and several vaults.
+func TestIndexMatchesDiskAfterEveryCommitAndRestart(t *testing.T) {
+	s, _, token := fixture(t)
+	s.keep = 2
+	ids := []string{strings.Repeat("1", 32), strings.Repeat("2", 32)}
+	heads := map[string]string{}
+	for round := 0; round < 3; round++ {
+		for _, id := range ids {
+			base := heads[id]
+			if base == "" {
+				base = "*"
+			}
+			heads[id] = etag(localPut(s, token, id, base, strings.Repeat("s", 100+round)))
+			checkIndex(t, s)
+			for i := 0; i < 3; i++ {
+				heads[id] = etag(deltaPut(s, token, id, heads[id], "delta"))
+				checkIndex(t, s)
+			}
+		}
+	}
+	restarted := restart(t, s)
+	for _, id := range ids {
+		state := restarted.state(id)
+		if state == nil || `"`+state.head().Version+`"` != heads[id] || len(state.records) != 4 {
+			t.Fatalf("restart: %+v", state)
+		}
+		if parts := parseChain(t, chainGet(restarted, token, id, "")); len(parts) != 4 {
+			t.Fatalf("chain after restart: %d records", len(parts))
+		}
 	}
 }
