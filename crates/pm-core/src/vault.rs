@@ -665,7 +665,10 @@ impl Drop for AuditSnapshot {
 const PORTABLE_FORMAT: &str = "password-manager-portable";
 const PORTABLE_VERSION: u8 = 1;
 
-#[derive(Serialize, Deserialize, zeroize::Zeroize)]
+/// The portable export document, for tests that build one; imports stream
+/// its items (`vault/import/json.rs`) and exports write `PortableExportRef`.
+#[cfg(test)]
+#[derive(Serialize, zeroize::Zeroize)]
 struct PortableExport {
     format: String,
     version: u8,

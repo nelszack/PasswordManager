@@ -985,13 +985,17 @@ each item revision's labels (`AuditLabels`) instead of copying them; the last
 owner wipes them. Exports stage plaintext in one fixed 64 KiB wiped buffer that
 never reallocates.
 
-Portable imports decode the document once with direct typed decoding (keeping
-duplicate-field errors), gated by a substring check so other JSON never pays for
-the attempt. Plain external login exports (generic arrays and unencrypted
-Bitwarden logins) decode into secret-owning strings without a generic JSON tree;
-any property, type, or non-null value that path does not model exactly sends the
-document to the full `Value` decoder, which stays the definition of import
-semantics and loss reporting. Differential tests compare both paths.
+JSON imports never build a tree of the whole document
+(`crates/pm-core/src/vault/import/json.rs`). A first pass checks every budget
+without building anything: at most 100,000 items (each counted before it is
+read), 32 nesting levels, 16,384 JSON values per item, strings no longer than a
+maximum-size attachment in base64, and no repeated property at any level. It
+also collects the root facts conversion needs wherever they appear (portable
+format and version, Bitwarden encryption flags and folders). A second pass
+streams the items one at a time into a bounded `Value` that is wiped on drop,
+and converts each before reading the next; portable attachments are counted
+against the per-vault attachment budget before each is decoded. Tests compare
+the streamed result with whole-document conversion of the same records.
 
 The desktop list requests its first page (200 items with the global tag facets)
 and shows it at once, then reads the whole list in one background request that
