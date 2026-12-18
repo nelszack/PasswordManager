@@ -113,7 +113,7 @@ func TestDeltaChainCommitsAndServesOnlyMissingRecords(t *testing.T) {
 	if len(parts) != 1 || parts[0].kind != 1 || parts[0].body != "compacted" {
 		t.Fatalf("new chain: %+v", parts)
 	}
-	checkAccounting(t, s)
+	checkStorage(t, s)
 }
 
 // HEAD reports the current version and its anchor's size; downloads must ask
@@ -144,7 +144,7 @@ func TestHeadReportsTheAnchorAndDownloadsRequireChains(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"features":"chain-v1"`) {
 		t.Fatalf("health: %s", w.Body)
 	}
-	checkAccounting(t, s)
+	checkStorage(t, s)
 }
 
 func TestDeltaLimitsRequireSnapshots(t *testing.T) {
@@ -190,7 +190,7 @@ func TestSnapshotsStartNewChainsAndPruneDeltasWithTheirAnchor(t *testing.T) {
 	if snapshots, _ := filepath.Glob(filepath.Join(dir, "*.vault")); len(snapshots) != 3 || countDeltas() != 4 {
 		t.Fatalf("retained %d snapshots %d deltas", len(snapshots), countDeltas())
 	}
-	checkAccounting(t, s)
+	checkStorage(t, s)
 }
 
 func TestTamperedOrBrokenDeltaChainsAreNeverServed(t *testing.T) {
@@ -255,7 +255,7 @@ func TestDeltaCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 			if err := removeAbandoned(s.root); err != nil {
 				t.Fatal(err)
 			}
-			checkAccounting(t, s)
+			checkStorage(t, s)
 			restarted := restart(t, s)
 			got := chainGet(restarted, token, id, base)
 			if phase == "directory-sync" {
@@ -300,7 +300,7 @@ func TestOnlyOneDeltaWriterCommitsTheSameBase(t *testing.T) {
 	if committed != 1 {
 		t.Fatalf("%d writers committed one base", committed)
 	}
-	checkAccounting(t, s)
+	checkStorage(t, s)
 }
 
 func TestStartupRemovesDeltasWithoutAnchors(t *testing.T) {
@@ -331,7 +331,7 @@ func TestStartupRemovesDeltasWithoutAnchors(t *testing.T) {
 // and several vaults.
 func TestIndexMatchesDiskAfterEveryCommitAndRestart(t *testing.T) {
 	s, _, token := fixture(t)
-	s.keep = 2
+	s.limits.keep = 2
 	ids := []string{strings.Repeat("1", 32), strings.Repeat("2", 32)}
 	heads := map[string]string{}
 	for round := 0; round < 3; round++ {

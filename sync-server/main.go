@@ -38,10 +38,6 @@ func versionInfo() serverVersion { return serverVersion{1, version, buildID, cha
 
 const maxVault = 128 << 20
 
-// Upload overhead bound: the 20-byte v2 metadata header plus its 38-byte head
-// symlink. Retained metadata is included in actual usage.
-const maxHeadBytes = 64
-
 // Requests get a short deadline; vault transfers instead fail only after a
 // period without progress (or a size-based cap), so large vaults on slow
 // links complete while stalled clients are still disconnected.
@@ -119,37 +115,28 @@ type vaultInfo struct {
 }
 type server struct {
 	root       string
-	budget     int64
-	keep       int
+	limits     limits
 	mu         sync.Mutex
 	changed    chan struct{}
 	generation string
-	reserved   int64 // Upload space reserved while request bodies stream without mu.
-	used       int64
-	vaults     map[string]*vaultState // The vault index (index.go), under mu.
+	pending    int64                  // Free space held for admitted uploads (storage.go).
+	vaults     map[string]*vaultState // The vault index (index.go); nil marks a claimed new vault.
 	vaultLocks map[string]*vaultLock
 	slots      chan struct{}
 	mux        *http.ServeMux
 }
 
-// newServer serves the storage under root. Storage usage is reconstructed
-// here, once: reservations then cover all in-flight disk work.
-func newServer(root string, budget int64, keep int) (*server, error) {
-	used, err := directoryUsage(filepath.Join(root, "vaults"))
-	if err != nil {
-		return nil, err
-	}
+// newServer serves the storage under root, reading its vault index.
+func newServer(root string, l limits) (*server, error) {
 	vaults, err := loadIndex(root)
 	if err != nil {
 		return nil, err
 	}
 	s := &server{
 		root:       root,
-		budget:     budget,
-		keep:       keep,
+		limits:     l,
 		changed:    make(chan struct{}),
 		generation: randomID(),
-		used:       used,
 		vaults:     vaults,
 		vaultLocks: make(map[string]*vaultLock),
 		slots:      make(chan struct{}, 16),
@@ -184,26 +171,6 @@ func (s *server) lockVault(id string) func() {
 		s.mu.Unlock()
 	}
 }
-func directoryUsage(root string) (int64, error) {
-	var used int64
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() {
-			info, err := d.Info()
-			if err != nil {
-				return err
-			}
-			used += info.Size()
-		}
-		return nil
-	})
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
-	return used, err
-}
 
 // notifyChanged wakes event long-polls: some vault's head changed.
 func (s *server) notifyChanged() {
@@ -214,58 +181,6 @@ func (s *server) notifyChanged() {
 	s.mu.Unlock()
 }
 
-// reservation is upload quota held while a body streams without s.mu. It is
-// settled exactly once: released unused, or, once a commit has started
-// (track), converted into the bytes the commit actually left in its vault
-// directory. Both run idempotently, so one deferred settle covers every
-// early return.
-type reservation struct {
-	s      *server
-	bytes  int64
-	dir    string
-	before int64
-	track  bool
-	done   bool
-}
-
-// reserve takes bytes of quota; the caller holds s.mu.
-func (s *server) reserve(bytes int64) *reservation {
-	s.reserved += bytes
-	return &reservation{s: s, bytes: bytes}
-}
-
-// tracking records dir's usage before a commit writes to it. The caller
-// holds the vault lock until settle.
-func (r *reservation) tracking(dir string) error {
-	before, err := directoryUsage(dir)
-	if err != nil {
-		return err
-	}
-	r.dir, r.before, r.track = dir, before, true
-	return nil
-}
-
-// settle releases the reservation and accounts what a tracked commit wrote,
-// including partially committed or failed writes and orphan snapshots. If
-// the directory cannot be scanned, the whole reservation stays counted.
-func (r *reservation) settle() {
-	if r.done {
-		return
-	}
-	r.done = true
-	var used int64
-	if r.track {
-		if after, err := directoryUsage(r.dir); err != nil {
-			used = r.bytes
-		} else {
-			used = after - r.before
-		}
-	}
-	r.s.mu.Lock()
-	r.s.reserved -= r.bytes
-	r.s.used += used
-	r.s.mu.Unlock()
-}
 func validID(s string, size int) bool {
 	if len(s) != size*2 {
 		return false
@@ -338,55 +253,6 @@ func atomicWrite(path string, data []byte) error {
 		return fmt.Errorf("%w: %w", errNotDurable, err)
 	}
 	return nil
-}
-
-// history lists a vault's snapshots other than current, oldest first.
-// Commits are serialized per vault, so modification order is commit order.
-func history(dir, current string) []os.FileInfo {
-	files, _ := os.ReadDir(dir)
-	var previous []os.FileInfo
-	for _, e := range files {
-		if strings.HasSuffix(e.Name(), ".vault") && e.Name() != current+".vault" {
-			if i, err := e.Info(); err == nil {
-				previous = append(previous, i)
-			}
-		}
-	}
-	sort.Slice(previous, func(i, j int) bool { return previous[i].ModTime().Before(previous[j].ModTime()) })
-	return previous
-}
-
-// reclaimHistory removes this vault's previous snapshots, oldest first, until
-// an upload of need bytes fits the budget. Pruning normally runs only after a
-// commit, so without this a vault whose retained copies fill the budget could
-// never upload again. The current snapshot is never removed. The caller holds
-// the vault lock and not s.mu.
-func (s *server) reclaimHistory(id string, current *vaultState, need int64) {
-	dir := filepath.Join(s.root, "vaults", id)
-	keepName := ""
-	if current != nil {
-		keepName = current.anchor().Version
-	}
-	removed := false
-	for _, old := range history(dir, keepName) {
-		s.mu.Lock()
-		fits := s.budget-s.used-s.reserved-maxHeadBytes >= need
-		s.mu.Unlock()
-		if fits {
-			break
-		}
-		if removeSnapshot(filepath.Join(dir, old.Name())) != nil {
-			break
-		}
-		removed = true
-		s.mu.Lock()
-		s.used -= old.Size()
-		s.mu.Unlock()
-	}
-	if removed {
-		_ = syncDirectory(dir)
-		pruneDeltas(dir)
-	}
 }
 
 // removeAbandoned deletes what interrupted commits leave inside vault
@@ -571,6 +437,9 @@ func (s *server) listVaults(w http.ResponseWriter, r *http.Request) {
 	vaults := []vaultInfo{}
 	s.mu.Lock()
 	for id, state := range s.vaults {
+		if state == nil {
+			continue // A first commit in progress.
+		}
 		if state.err != nil {
 			s.mu.Unlock()
 			http.Error(w, "invalid vault metadata", 500)
@@ -624,45 +493,46 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		http.Error(w, "vault changed; reconcile both copies", 412)
 		return
 	}
-	if delta {
-		if reason := deltaRefusal(state, max(r.ContentLength, 0)); reason != "" {
-			http.Error(w, reason, 409)
-			return
-		}
-	}
-	// Reserve quota without holding any lock during the network transfer.
-	s.mu.Lock()
 	sizeLimit := int64(maxVault)
 	if delta {
 		sizeLimit = maxDelta
 	}
-	if r.ContentLength > sizeLimit {
-		s.mu.Unlock()
+	// Space is admitted, and later the transfer timed, by the declared size.
+	size := r.ContentLength
+	switch {
+	case size < 0:
+		http.Error(w, "uploads must declare Content-Length", 411)
+		return
+	case size == 0:
+		http.Error(w, "empty upload", 400)
+		return
+	case size > sizeLimit:
 		http.Error(w, "upload exceeds the vault size limit", 413)
 		return
 	}
-	if r.ContentLength > 0 && s.budget-s.used-s.reserved-maxHeadBytes < r.ContentLength {
-		// Retained history must not lock a growing vault out of the quota.
-		s.mu.Unlock()
-		s.reclaimHistory(id, state, r.ContentLength)
-		s.mu.Lock()
+	if delta {
+		if reason := deltaRefusal(state, size); reason != "" {
+			http.Error(w, reason, 409)
+			return
+		}
 	}
-	limit := min(sizeLimit, s.budget-s.used-s.reserved-maxHeadBytes)
-	if limit <= 0 || r.ContentLength > limit {
-		s.mu.Unlock()
-		http.Error(w, "storage quota reached", 507)
+	if state == nil && !s.roomForVault() {
+		http.Error(w, "vault limit reached", 507)
 		return
 	}
-	available := limit
-	if r.ContentLength > 0 {
-		available = r.ContentLength
-	}
-	quota := s.reserve(available + maxHeadBytes)
-	s.mu.Unlock()
-	// Runs before the vault wrapper's unlock, so a tracked commit is
-	// measured while this vault is still locked.
-	defer quota.settle()
+	// Neither admission, which may prune other vaults' history, nor the
+	// network transfer holds this vault.
 	v.unlock()
+	release, err := s.admit(size + maxHeadBytes)
+	if err != nil {
+		http.Error(w, "storage unavailable", 500)
+		return
+	}
+	if release == nil {
+		http.Error(w, "server storage is full", 507)
+		return
+	}
+	defer release()
 	// Stage outside vault directories so an interrupted first upload is never listed.
 	f, err := os.CreateTemp(s.root, ".upload-")
 	if err != nil {
@@ -679,28 +549,21 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	finish := transferDeadline(maxVault)
 	_ = rc.SetWriteDeadline(finish)
 	disk := &diskWriter{f: f}
-	n, err := copyCiphertext(disk, io.LimitReader(progressReader{r.Body, rc, finish}, available+1))
+	n, err := copyCiphertext(disk, io.LimitReader(progressReader{r.Body, rc, finish}, size+1))
 	// The reply itself gets an ordinary deadline from here on.
-	_ = rc.SetReadDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
 	if err != nil {
 		f.Close()
+		// Never wait for the rest of a failed body: drop the connection.
+		w.Header().Set("Connection", "close")
 		code, message := uploadFailure(disk.err, err)
 		http.Error(w, message, code)
 		return
 	}
-	if n == 0 {
+	_ = rc.SetReadDeadline(time.Time{})
+	if n != size {
 		f.Close()
-		http.Error(w, "empty upload", 400)
-		return
-	}
-	if n > available {
-		f.Close()
-		if limit >= sizeLimit {
-			http.Error(w, "upload exceeds the vault size limit", 413)
-		} else {
-			http.Error(w, "storage quota reached", 507)
-		}
+		http.Error(w, "upload does not match its Content-Length", 400)
 		return
 	}
 	// Keep the staged descriptor until the commit-time CAS check, so losing
@@ -720,10 +583,13 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 			return
 		}
 	}
-	// Only this vault is scanned; unrelated commits continue concurrently.
-	if err = quota.tracking(dir); err != nil {
-		http.Error(w, "storage unavailable", 500)
-		return
+	if current == nil {
+		// Counted against the vault limit until the commit fails or publishes.
+		if !s.claimVault(id) {
+			http.Error(w, "vault limit reached", 507)
+			return
+		}
+		defer s.unclaimVault(id)
 	}
 	// A visible head proves an earlier commit flushed this directory's entry
 	// in its parent before publishing; only a headless directory (new, or
@@ -774,7 +640,7 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	// Keep current plus a small number of previous versions. Never delete current.
 	if !delta {
 		previous := history(dir, version)
-		for i := 0; i < len(previous)-max(s.keep-1, 0); i++ {
+		for i := 0; i < len(previous)-max(s.limits.keep-1, 0); i++ {
 			_ = removeSnapshot(filepath.Join(dir, previous[i].Name()))
 		}
 		pruneDeltas(dir)
@@ -782,8 +648,8 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	s.publish(id, current.advance(next))
 	s.notifyChanged()
 	w.Header().Set("ETag", `"`+version+`"`)
-	// Release accounting and this vault before a slow client reads its reply.
-	quota.settle()
+	// Release free space and this vault before a slow client reads its reply.
+	release()
 	v.unlock()
 	writeJSON(w, next)
 }
@@ -793,7 +659,8 @@ func main() {
 	healthCheck := flag.String("health-check", "", "Verify a running local server matches this executable")
 	root := flag.String("data", "./sync-data", "Private storage directory")
 	listen := flag.String("listen", "127.0.0.1:8788", "Listen address; use an HTTPS reverse proxy such as Tailscale Serve")
-	budget := flag.Int64("max-storage", 256<<20, "Maximum vault storage bytes, including upload headroom")
+	minFree := flag.Int64("min-free", 200<<20, "Bytes to keep free on the storage filesystem; older snapshots are pruned, then uploads refused")
+	maxVaults := flag.Int("max-vaults", 64, "Maximum number of vaults")
 	keep := flag.Int("keep", 3, "Snapshots retained per vault, including current")
 	add := flag.String("add-device", "", "Create a device credential with this label, then exit")
 	credential := flag.String("credential-file", "", "New private file receiving the device token")
@@ -820,8 +687,8 @@ func main() {
 		}
 		return
 	}
-	if *budget < maxVault || *keep < 1 {
-		log.Fatal("max-storage must be at least 128 MiB and keep at least 1")
+	if *minFree < 0 || *maxVaults < 1 || *keep < 1 {
+		log.Fatal("min-free must not be negative, and max-vaults and keep must be at least 1")
 	}
 	for _, dir := range []string{*root, filepath.Join(*root, "devices"), filepath.Join(*root, "vaults")} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
@@ -881,7 +748,7 @@ func main() {
 	if err := removeAbandoned(*root); err != nil {
 		log.Fatal(err)
 	}
-	s, err := newServer(*root, *budget, *keep)
+	s, err := newServer(*root, limits{keep: *keep, minFree: *minFree, maxVaults: *maxVaults})
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -20,18 +20,15 @@ func localPut(s *server, token, id, base, body string) *httptest.ResponseRecorde
 	return w
 }
 
-func checkAccounting(t *testing.T, s *server) {
+// checkStorage checks that no upload still holds free space and that the
+// index matches the disk.
+func checkStorage(t *testing.T, s *server) {
 	t.Helper()
-	actual, err := directoryUsage(filepath.Join(s.root, "vaults"))
 	s.mu.Lock()
-	used, reserved := s.used, s.reserved
+	pending := s.pending
 	s.mu.Unlock()
-	if err != nil || actual != used || reserved != 0 {
-		t.Fatalf("used %d actual %d reserved %d: %v", used, actual, reserved, err)
-	}
-	restarted, err := newServer(s.root, s.budget, s.keep)
-	if err != nil || restarted.used != actual {
-		t.Fatalf("restart usage: %+v %v", restarted, err)
+	if pending != 0 {
+		t.Fatalf("free space still held: %d", pending)
 	}
 	checkIndex(t, s)
 }
@@ -77,7 +74,7 @@ func TestRecordCommitBarriersAndWireRepresentation(t *testing.T) {
 	if err := json.Unmarshal(next.Body.Bytes(), &wire); err != nil || len(wire) != 2 || wire["size"] != float64(len("next-ciphertext")) {
 		t.Fatalf("HTTP shape: %s %v", next.Body, err)
 	}
-	checkAccounting(t, s)
+	checkStorage(t, s)
 }
 
 func TestCommitAcknowledgementWaitsForEachBarrier(t *testing.T) {
@@ -159,7 +156,7 @@ func TestRecordCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 			if err := removeAbandoned(s.root); err != nil {
 				t.Fatal(err)
 			}
-			checkAccounting(t, s)
+			checkStorage(t, s)
 			restarted := restart(t, s)
 			// Read through the handler directly; changing the httptest Server's live
 			// Handler is unnecessary and would race on a real concurrent connection.
@@ -249,9 +246,9 @@ func TestRecordHeadRejectsTearsTamperingAndMissingTargets(t *testing.T) {
 	}
 }
 
-func TestRecordRetentionFailureRemainsAccountedAndRestartSafe(t *testing.T) {
+func TestRecordRetentionFailureIsRetriedAndRestartSafe(t *testing.T) {
 	s, _, token := fixture(t)
-	s.keep = 1
+	s.limits.keep = 1
 	id := strings.Repeat("6", 32)
 	first := localPut(s, token, id, "*", "old")
 	remove := removeSnapshot
@@ -261,13 +258,13 @@ func TestRecordRetentionFailureRemainsAccountedAndRestartSafe(t *testing.T) {
 	if next.Code != 200 {
 		t.Fatal(next.Code)
 	}
-	checkAccounting(t, s)
+	checkStorage(t, s)
 	removeSnapshot = remove
 	last := localPut(s, token, id, next.Header().Get("ETag"), "newest")
 	if last.Code != 200 {
 		t.Fatal(last.Code)
 	}
-	checkAccounting(t, s)
+	checkStorage(t, s)
 	files, err := filepath.Glob(filepath.Join(s.root, "vaults", id, "*.vault"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("prune retry: %v %v", files, err)
@@ -281,6 +278,7 @@ func TestLosingCASWriterDoesNotSyncItsStagedBody(t *testing.T) {
 	reader := &gatedReader{Reader: strings.NewReader("loser"), entered: make(chan struct{}), release: make(chan struct{})}
 	defer close(reader.release)
 	r := httptest.NewRequest("PUT", "/v1/vaults/"+id, reader)
+	r.ContentLength = int64(len("loser"))
 	requestHeaders(r, token, base)
 	result := httptest.NewRecorder()
 	done := make(chan struct{})
@@ -297,5 +295,5 @@ func TestLosingCASWriterDoesNotSyncItsStagedBody(t *testing.T) {
 	if result.Code != 412 {
 		t.Fatal(result.Code)
 	}
-	checkAccounting(t, s)
+	checkStorage(t, s)
 }

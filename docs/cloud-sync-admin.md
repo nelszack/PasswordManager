@@ -212,17 +212,25 @@ seconds without progress (or after a size-based limit that assumes at least
 32 KiB/s), so large vaults work over slow links. Clients apply the same rule:
 small requests have a 35-second limit, transfers a 35-second idle limit.
 A failed upload reports its cause: `413` for a vault over the 128 MiB limit,
-`507` when the quota or the server's disk is full, `408` when the client
-stopped sending, and `400` for an interrupted or empty body.
+`507` when the server's disk is full or the vault limit is reached, `408` when
+the client stopped sending, `411` when it did not declare `Content-Length`, and
+`400` for an interrupted or empty body.
 
 ## Storage and recovery
 
-The default quota is 256 MiB across vault files, retained snapshots, and upload
-headroom. The service retains three snapshots per vault, including the current
-one. Individual encrypted vaults are limited to 128 MiB. Set `--max-storage BYTES`
-and `--keep COUNT` to change these limits. A new upload must fit before old
-versions are pruned; this keeps the previous current version available if saving
-fails. Quota and disk errors leave existing committed vaults intact.
+The server keeps the filesystem holding its data directory from filling up:
+an upload is accepted only if it leaves at least `--min-free BYTES` free
+(default 200 MiB), counting the uploads already in progress. When an upload
+does not fit, the server first deletes retained snapshots (and the deltas
+chained to them), oldest first across all vaults, and refuses the upload with
+`507` only if it still does not fit; current copies are never deleted. The
+service retains three snapshots per vault, including the current one
+(`--keep COUNT`), stores at most 64 vaults (`--max-vaults COUNT`), and limits
+each encrypted vault to 128 MiB and each delta to 16 MiB. A new upload is
+complete before old versions are pruned; this keeps the previous current
+version available if saving fails. Disk and limit errors leave existing
+committed vaults intact. The `--max-storage` byte quota of earlier servers no
+longer exists; remove it from service units before updating.
 
 Files live under `vaults/VAULT_ID/VERSION.vault`; `head.json` is the authoritative
 current version. Device records live under `devices/`. Only one server process

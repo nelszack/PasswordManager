@@ -24,6 +24,9 @@ func TestInterleavedDeviceTransfersNeverExposePooledCiphertext(t *testing.T) {
 	secondBody := []byte("B") // A short read must never expose the other buffer's tail.
 	put := func(token, id, base string, body io.Reader) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("PUT", "/v1/vaults/"+id, body)
+		if gate, ok := body.(*gatedReader); ok {
+			r.ContentLength = int64(gate.Reader.(*bytes.Reader).Len())
+		}
 		requestHeaders(r, token, base)
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, r)
