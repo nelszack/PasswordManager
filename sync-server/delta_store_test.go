@@ -130,6 +130,14 @@ func TestHeadReportsTheAnchorAndDownloadsRequireChains(t *testing.T) {
 	if w.Code != 200 || etag(w) != head || w.Header().Get("Content-Length") != "50" {
 		t.Fatalf("HEAD: %d %s %s", w.Code, etag(w), w.Header().Get("Content-Length"))
 	}
+	// Listing agrees with HEAD: the head version and the anchor's size.
+	r = httptest.NewRequest("GET", "/v1/vaults", nil)
+	requestHeaders(r, token, "")
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if want := `[{"id":"` + id + `","version":"` + unquote(head) + `","size":50}]` + "\n"; w.Code != 200 || w.Body.String() != want {
+		t.Fatalf("list: %d %s, want %s", w.Code, w.Body, want)
+	}
 	r = httptest.NewRequest("GET", "/v1/vaults/"+id, nil)
 	requestHeaders(r, token, "")
 	r.Header.Del(chainAccept)

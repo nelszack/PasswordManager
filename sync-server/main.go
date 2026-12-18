@@ -80,9 +80,12 @@ type snapshot struct {
 	total uint64
 }
 
+// vaultInfo lists a vault: its head version and, as HEAD reports, the size
+// of the snapshot its chain starts from.
 type vaultInfo struct {
-	ID string `json:"id"`
-	snapshot
+	ID      string `json:"id"`
+	Version string `json:"version"`
+	Size    int64  `json:"size"`
 }
 type server struct {
 	root       string
@@ -432,7 +435,7 @@ func (s *server) listVaults(w http.ResponseWriter, r *http.Request, _ string) {
 			http.Error(w, "invalid vault metadata", 500)
 			return
 		}
-		vaults = append(vaults, vaultInfo{id, state.head()})
+		vaults = append(vaults, vaultInfo{id, state.head().Version, state.anchor().Size})
 	}
 	s.mu.Unlock()
 	sort.Slice(vaults, func(i, j int) bool { return vaults[i].ID < vaults[j].ID })
