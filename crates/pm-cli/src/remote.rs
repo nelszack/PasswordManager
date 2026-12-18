@@ -1,8 +1,8 @@
 use super::output::Output;
+use crate::prompt::{PromptFailure, try_prompt_for_confirmed_password};
 use pm_service::{
     cli::{AttachmentCommands, BackupCommands, CliCommands, DeleteArgs, EntryArgs, TotpCommands},
     client, config,
-    encryption::{PromptFailure, try_prompt_for_confirmed_password},
     file::{resolve_key_path, resolve_new_key_path},
     password::generate_password as make_password,
     types::{
@@ -27,7 +27,7 @@ pub(super) fn confirmed_password(console: &Output, label: &str, require_minimum:
 }
 
 fn hidden(console: &Output, prompt: &str, what: &str) -> String {
-    pm_service::prompt::hidden(prompt, what).unwrap_or_else(|error| console.exit_error(&error, 1))
+    crate::prompt::hidden(prompt, what).unwrap_or_else(|error| console.exit_error(&error, 1))
 }
 
 /// The mid-sentence name of an item type's main secret, for prompts.
@@ -70,8 +70,7 @@ fn custom_fields(
         if name.is_empty() {
             return Err("custom field names cannot be empty".to_string());
         }
-        let value =
-            pm_service::prompt::hidden(&format!("{name}: "), &format!("custom field {name:?}"))?;
+        let value = crate::prompt::hidden(&format!("{name}: "), &format!("custom field {name:?}"))?;
         parsed.retain(|existing| !existing.name.eq_ignore_ascii_case(name));
         parsed.push(CustomField {
             name: name.to_string(),
@@ -786,7 +785,7 @@ fn confirm_export(yes: bool, path: &str, console: &Output) {
     if yes {
         return;
     }
-    if !console.can_prompt() || pm_service::prompt::from_stdin() {
+    if !console.can_prompt() || crate::prompt::from_stdin() {
         console.exit_error(
             "A plaintext export contains every password. Rerun with --yes to confirm.",
             2,
@@ -892,7 +891,7 @@ fn confirm_irreversible(yes: bool, prompt: &str, canceled: &str, console: &Outpu
     if yes {
         return;
     }
-    if !console.can_prompt() || pm_service::prompt::from_stdin() {
+    if !console.can_prompt() || crate::prompt::from_stdin() {
         console.exit_error(
             "This change cannot be undone and requires confirmation. Rerun with --yes to confirm.",
             2,
@@ -911,7 +910,7 @@ fn confirm_permanent(yes: bool, prompt: &str, console: &Output) {
     if yes {
         return;
     }
-    if !console.can_prompt() || pm_service::prompt::from_stdin() {
+    if !console.can_prompt() || crate::prompt::from_stdin() {
         console.exit_error(
             "Permanent deletion requires confirmation. Rerun with --yes to confirm.",
             2,

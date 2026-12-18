@@ -97,7 +97,7 @@ pub(super) fn create(
                 console.exit_error(&format!("invalid key path: {error}"), 2)
             })),
             None => {
-                if !pm_service::prompt::from_stdin() {
+                if !crate::prompt::from_stdin() {
                     console.print_note(
                         "There is no password reset. Choose a master password you will remember, \
                      or store it somewhere safe.",

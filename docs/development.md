@@ -89,7 +89,8 @@ on Debian/Ubuntu). CLI-only builds exclude these desktop dependencies.
 The Rust workspace separates reusable contracts and client infrastructure:
 
 - `pm-contracts` owns command/response types, secret wrappers, generated native
-  contracts, and authenticated wire records. It has no storage, HTTP, or GUI
+  contracts, authenticated wire records, and the terminal-safe escaping of
+  untrusted text (`terminal`). It has no storage, HTTP, or GUI
   implementation. Its optional `cli` feature supplies Clap enum adapters only.
 - `pm-platform` owns filesystem paths/permissions and the clipboard helper.
   Clipboard integration is an optional feature enabled by the application;
@@ -101,8 +102,11 @@ The Rust workspace separates reusable contracts and client infrastructure:
   Duo, password generation and strength, configuration, the outbound HTTP
   policy, and the host-neutral operations layer (`operations`, `cloud::engine`)
   that both the desktop service and Android run. It re-exports the extracted
-  crates under their historical module names (`client`, `file`, `protocol`,
-  `secret`, `types`). It has no CLI parsing, local server, or renderer.
+  crates under their historical module names (`file`, `protocol`, `secret`,
+  `terminal`, `types`). It has no CLI parsing, terminal prompts, local client
+  transport, local server, or renderer: front ends pass credentials in as
+  values, and `scripts/check_dependency_boundaries.py` rejects `pm-client`,
+  `rpassword`, Clap and the service layers in its (and `pm-mobile`'s) tree.
   Its `fixtures` feature, enabled only as a `pm-service` dev-dependency, lets
   the service's tests build vaults directly and inject write faults; `cargo
   build` never enables it, so shipped binaries do not contain them.
@@ -110,12 +114,13 @@ The Rust workspace separates reusable contracts and client infrastructure:
   owner, the browser native host, Clap command definitions, the command
   reference, and desktop integration shared by the CLI and the app (launcher
   installation, Duo alerts). It re-exports the `pm-core` modules, so
-  `pm_service::vault` is `pm_core::vault`.
+  `pm_service::vault` is `pm_core::vault`, and `pm-client` as `client`.
 - `pm-desktop` is the Iced app (`gui::run`). It reaches the vault only through
   `AuthenticatedClient` and the shared types; flow tests start a real service
   in-process.
-- `pm-cli` is the CLI command dispatch (output, prompts, local commands, and
-  conversion to server requests). It depends on `pm-service` and never on the
+- `pm-cli` is the CLI command dispatch (output, hidden terminal and
+  `--password-stdin` prompts in `prompt`, local commands, and conversion to
+  server requests). It depends on `pm-service` and never on the
   desktop app, so a desktop edit doesn't rebuild it, and after a core or
   service change it builds in parallel with `pm-desktop`.
 - `password_manager` (the root package) is the `pm` executable: a thin

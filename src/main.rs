@@ -84,7 +84,7 @@ fn run(invoked_as_native_host: bool) {
     }
     let cli = cli.expect("native host returned before CLI dispatch");
     let output = Output::new(cli.json, cli.quiet);
-    password_manager::prompt::use_stdin(cli.password_stdin);
+    pm_cli::prompt::use_stdin(cli.password_stdin);
     if let Some(error) = output_error(&cli) {
         output.exit_error(error, 2);
     }

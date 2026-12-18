@@ -3170,7 +3170,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
- "base64 0.23.1",
+ "base64 0.22.1",
  "blake3",
  "chacha20poly1305",
  "csv",
@@ -3187,7 +3187,6 @@ dependencies = [
  "rand",
  "reqwest",
  "rmp-serde",
- "rpassword",
  "serde",
  "serde_json",
  "sha1",
@@ -3254,7 +3253,7 @@ dependencies = [
 name = "pm-service"
 version = "0.1.0"
 dependencies = [
- "base64 0.23.1",
+ "base64 0.22.1",
  "blake3",
  "block2 0.6.2",
  "clap",
