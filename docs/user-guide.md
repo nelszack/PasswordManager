@@ -1922,10 +1922,15 @@ user activation do not request account information.
 Terminal displays escape control characters in entry metadata. Explicit raw
 secret output to a pipe and plaintext exports preserve the stored values.
 
-The badge and any open popup track native-host, server, and vault lock state
-continuously, including changes made through the CLI and automatic locking.
-While a popup or manager window is open, the service pushes each change as it
-happens; if the live connection is refused, it checks every two seconds instead.
+The badge and any open popup show native-host, server, and vault lock state.
+The extension checks it when you open the popup, a login chooser or another
+extension window, and when a page needs it (a passkey or Duo request, saving a
+login). While one of its windows is open the service pushes each change as it
+happens, including changes made through the CLI and automatic locking; if the
+live connection is refused, it checks every two seconds instead. When none is
+open the extension stops following status, so an idle browser starts no
+native host: the badge keeps the last known state in grey ("last known" in its
+tooltip) until you open the popup again. It is empty after the browser starts.
 They also show a warning when the extension release, installed native host,
 and running password-manager server are not the same version. Restart the
 server and reinstall/reload the extension after an upgrade to clear it.

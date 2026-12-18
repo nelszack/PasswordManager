@@ -24,7 +24,23 @@ function parseServerStatus(value) {
     throw new Error("Invalid server status");
 }
 
-function badge(status) {
+// What the badge says about a status record. `live` is whether the worker is
+// following status (an open extension view or a live subscription); otherwise
+// the badge is the last known state, greyed, and nothing refreshes it until the
+// user opens the popup, a picker or another extension view.
+const CACHED_COLOR = "#9ca3af";
+function badge(status, { live = true } = {}) {
+    const current = liveBadge(status);
+    if (live) return current;
+    const known = current.title.replace(/^Password Manager: /, "");
+    return {
+        text: current.text,
+        color: CACHED_COLOR,
+        title: `Password Manager: last known: ${known}. Open Password Manager to check again.`,
+    };
+}
+
+function liveBadge(status) {
     switch (vaultState.stateOf(status)) {
         case "missing":
             return { text: "?", color: "#f59e0b", title: "Password Manager: native messaging host not installed" };
@@ -64,7 +80,6 @@ function create({
     subscribeStatus = null,
     version,
     invalidate,
-    cleanupExpired,
     setInterval,
     clearInterval = globalThis.clearInterval,
     closeIdle = () => {},
@@ -76,7 +91,6 @@ function create({
     pendingOperations = () => [],
     now = Date.now,
 }) {
-    const STATUS_POLL_ALARM = "status-poll";
     const LIVE_STATUS_POLL_MS = 2000;
     // A subscription that delivers nothing (the server's subscriber limit)
     // is retried only this often.
@@ -119,6 +133,7 @@ function create({
             views.delete(port);
             if (views.size) return;
             stopPolling();
+            renderBadge();
             clearTimeout(graceTimer);
             graceTimer = setTimeout(() => {
                 graceTimer = null;
@@ -127,6 +142,7 @@ function create({
                 subscription = null;
                 live = false;
                 settleFirst(null);
+                renderBadge();
                 closeIdle();
             }, LANE_GRACE_MS);
         });
@@ -161,11 +177,13 @@ function create({
             onStatus: response => {
                 pushes++;
                 try {
-                    publishStatus(statusFrom(response));
+                    const status = statusFrom(response);
                     live = true;
+                    publishStatus(status);
                     settleFirst(lastStatus);
                 } catch (_) {
                     live = false;
+                    renderBadge();
                     settleFirst(null);
                     refreshStatus();
                 }
@@ -174,6 +192,7 @@ function create({
                 subscription = null;
                 live = false;
                 settleFirst(null);
+                renderBadge();
                 if (!received) retryEventsAt = now() + EVENTS_RETRY_MS;
                 if (!views.size) return;
                 // The server may have stopped: show that now, then poll until it returns.
@@ -197,40 +216,19 @@ function create({
             if (subscribeStatus && now() >= retryEventsAt) startLive();
         });
     }
-    chrome.runtime.onInstalled.addListener(() => {
-        startStatusMonitoring();
-    });
-
-    chrome.runtime.onStartup.addListener(() => {
-        startStatusMonitoring();
-    });
-
-    function startStatusMonitoring() {
-        // Re-creating an existing alarm restarts its period, so a worker that
-        // restarts more often than once a minute would never reach the alarm.
-        const create = () => chrome.alarms.create(STATUS_POLL_ALARM, { periodInMinutes: 1 });
-        if (typeof chrome.alarms.get !== "function") create();
-        else
-            chrome.alarms.get(STATUS_POLL_ALARM, alarm => {
-                void chrome.runtime.lastError;
-                if (alarm?.periodInMinutes !== 1) create();
-            });
-        refreshStatus();
-    }
-
-    chrome.alarms.onAlarm.addListener(alarm => {
-        if (alarm.name === STATUS_POLL_ALARM) {
-            cleanupExpired();
-            // A live subscription already reports every change.
-            if (!live) refreshStatus();
-        }
-    });
-
-    function setBadge(status) {
-        const { text, color, title } = badge(status);
-        chrome.action.setBadgeText({ text });
-        chrome.action.setBadgeBackgroundColor({ color });
-        chrome.action.setTitle({ title });
+    // Status is followed while a view is open or a subscription is live;
+    // otherwise the badge shows the last known state as such.
+    const following = () => views.size > 0 || live;
+    let shownBadge = null;
+    function renderBadge() {
+        if (!cachedStatus) return;
+        const next = badge(cachedStatus, { live: following() });
+        const same = ["text", "color", "title"].every(key => shownBadge?.[key] === next[key]);
+        if (same) return;
+        shownBadge = next;
+        chrome.action.setBadgeText({ text: next.text });
+        chrome.action.setBadgeBackgroundColor({ color: next.color });
+        chrome.action.setTitle({ title: next.title });
     }
 
     const available = status => vaultState.unlocked(status);
@@ -255,10 +253,10 @@ function create({
         ) {
             invalidate();
         }
-        if (equal(previous, status)) return;
-
+        const changed = !equal(previous, status);
         cachedStatus = status;
-        setBadge(status);
+        renderBadge();
+        if (!changed) return;
         chrome.storage.local.set({ pmStatus: status });
         broadcast(status);
     }
@@ -331,11 +329,6 @@ function create({
         return statusRefresh;
     }
 
-    function start() {
-        // Quiet browsers wake only for an alarm; open extension views opt into live updates.
-        startStatusMonitoring();
-    }
-
     // Reuse a recent result for frequent background checks, such as Duo page polls.
     function recentStatus(maxAgeMs) {
         if (lastStatus && (live || now() - lastStatusAt < maxAgeMs)) return Promise.resolve(lastStatus);
@@ -372,7 +365,6 @@ function create({
         current: currentStatus,
         known: knownStatus,
         operationsChanged,
-        start,
     };
 }
 

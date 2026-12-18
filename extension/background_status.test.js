@@ -38,6 +38,17 @@ test("every server state has stable badge semantics", () => {
     });
 });
 
+test("an unfollowed status keeps its state letter but reads as last known", () => {
+    for (const record of [{ native: false }, { native: true, running: true, locked: true }, { native: true, running: true, locked: false }]) {
+        const cached = badge(record, { live: false });
+        assert.equal(cached.text, badge(record).text);
+        assert.equal(cached.color, "#9ca3af");
+        assert.match(cached.title, /^Password Manager: last known: .+\. Open Password Manager to check again\.$/);
+    }
+    assert.equal(badge({ native: true, running: true, locked: true }, { live: false }).title,
+        "Password Manager: last known: vault locked. Open Password Manager to check again.");
+});
+
 test("status equality includes user-visible errors, the state and passkey confirmation", () => {
     const status = { native: true, running: false, locked: false, error: "offline" };
     assert.equal(equal(status, { ...status }), true);
@@ -48,26 +59,34 @@ test("status equality includes user-visible errors, the state and passkey confir
     assert.equal(equal(null, null), true);
 });
 
-test("idle browsers use alarms; overlapping extension views share a live monitor and release it", async () => {
-    let onConnect, onAlarm, refreshes = 0, closes = 0, cleanups = 0;
-    const intervals = new Map(), timers = [];
+test("idle browsers ask nothing; overlapping extension views share a live monitor and release it", async () => {
+    let onConnect, refreshes = 0, closes = 0;
+    const intervals = new Map(), timers = [], badges = [];
     const event = capture => ({ addListener: capture || (() => {}) });
     const service = status.create({ chrome: {
-        runtime: { onInstalled: event(), onStartup: event(), onConnect: event(fn => onConnect = fn), sendMessage() {} },
-        alarms: { create() {}, onAlarm: event(fn => onAlarm = fn) },
-        action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} }, storage: { local: { set() {} } }
+        runtime: { onConnect: event(fn => onConnect = fn), sendMessage() {} },
+        action: { setBadgeText({ text }) { badges.push({ text }); }, setBadgeBackgroundColor({ color }) { badges.at(-1).color = color; }, setTitle() {} },
+        storage: { local: { set() {} } }
     }, nativeRequest: async () => { refreshes++; return { success: true, nativeVersion: "0.1.0", protocolVersion: 1, data: { locked: true, version: "0.1.0", warning: null } }; },
-        version: "0.1.0", protocolVersion: 1, invalidate() {}, cleanupExpired() { cleanups++; }, closeIdle() { closes++; },
+        version: "0.1.0", protocolVersion: 1, invalidate() {}, closeIdle() { closes++; },
         setInterval(fn, ms) { assert.equal(ms, 2000); intervals.set(1, fn); return 1; }, clearInterval(id) { intervals.delete(id); },
         setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; }, clearTimeout(id) { if (timers[id - 1]) timers[id - 1].fn = () => {}; }
     });
-    service.start(); await service.refresh();
+    // Creating the service (a worker start) asks the native host nothing and sets no timer.
+    await new Promise(setImmediate);
+    assert.equal(refreshes, 0);
     assert.equal(intervals.size, 0);
+    assert.equal(timers.length, 0);
+    assert.equal(service.known(), null);
     const port = () => { let disconnect; return { name: "pm-ui", onDisconnect: event(fn => disconnect = fn), close() { disconnect(); } }; };
     const first = port(), second = port(); onConnect(first); onConnect(second);
     assert.equal(intervals.size, 1);
+    await new Promise(setImmediate);
+    assert.equal(refreshes, 1, "opening a view checks status once");
+    assert.deepEqual(badges.at(-1), { text: "L", color: "#ef4444" }, "a followed status has its live colour");
     first.close(); assert.equal(intervals.size, 1);
     second.close(); assert.equal(intervals.size, 0);
+    assert.deepEqual(badges.at(-1), { text: "L", color: "#9ca3af" }, "unfollowed status is shown as last known");
     // Native lanes stay warm for a short grace period after the last view closes.
     assert.equal(closes, 0);
     assert.equal(timers.at(-1).ms, 10_000);
@@ -76,8 +95,13 @@ test("idle browsers use alarms; overlapping extension views share a live monitor
     assert.equal(closes, 0);
     third.close(); timers.at(-1).fn();
     assert.equal(closes, 1);
-    onAlarm({ name: "status-poll" }); await service.refresh();
-    assert.equal(cleanups, 1); assert.ok(refreshes >= 2);
+    // With no view open nothing polls; a one-off refresh stays "last known".
+    await new Promise(setImmediate);
+    const asked = refreshes;
+    await service.refresh();
+    assert.equal(refreshes, asked + 1);
+    assert.equal(badges.at(-1).color, "#9ca3af");
+    assert.equal(intervals.size, 0);
 });
 
 test("an unlocked-to-unlocked session change invalidates old decisions and publishes new status", async () => {
@@ -85,11 +109,10 @@ test("an unlocked-to-unlocked session change invalidates old decisions and publi
     const messages = [];
     const event = { addListener() {} };
     const service = status.create({ chrome: {
-        runtime: { onInstalled: event, onStartup: event, onConnect: event, sendMessage(message) { messages.push(message); } },
-        alarms: { create() {}, onAlarm: event },
+        runtime: { onConnect: event, sendMessage(message) { messages.push(message); } },
         action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} }, storage: { local: { set() {} } }
     }, nativeRequest: async () => ({ success: true, sessionId, nativeVersion: "0.1.0", protocolVersion: 2, data: { locked: false, version: "0.1.0", warning: null } }),
-        version: "0.1.0", protocolVersion: 2, invalidate() { invalidations++; }, cleanupExpired() {}, setInterval() {} });
+        version: "0.1.0", protocolVersion: 2, invalidate() { invalidations++; }, setInterval() {} });
     await service.refresh();
     assert.equal(invalidations, 0);
     sessionId = "b".repeat(64);
@@ -99,29 +122,17 @@ test("an unlocked-to-unlocked session change invalidates old decisions and publi
     assert.equal(messages.length, 2);
 });
 
-function statusService({ alarm = null, responses, now = () => 0 } = {}) {
-    const calls = { invalidations: 0, badges: 0, alarmsCreated: [], messages: [], requests: 0 };
+function statusService({ responses, now = () => 0 } = {}) {
+    const calls = { invalidations: 0, badges: 0, messages: [], requests: 0 };
     const event = { addListener() {} };
     let index = 0;
     const service = status.create({
         chrome: {
             runtime: {
-                onInstalled: event,
-                onStartup: event,
                 onConnect: event,
                 sendMessage(message) {
                     calls.messages.push(message);
                 },
-            },
-            alarms: {
-                get(name, callback) {
-                    assert.equal(name, "status-poll");
-                    callback(alarm);
-                },
-                create(name, options) {
-                    calls.alarmsCreated.push([name, options]);
-                },
-                onAlarm: event,
             },
             action: {
                 setBadgeText() {
@@ -143,7 +154,6 @@ function statusService({ alarm = null, responses, now = () => 0 } = {}) {
         invalidate() {
             calls.invalidations++;
         },
-        cleanupExpired() {},
         setInterval() {},
         now,
     });
@@ -219,17 +229,6 @@ test("a host of another protocol version is reported as needing an update, not a
     assert.equal(missing.state, "missing");
 });
 
-test("worker restarts keep an existing status alarm instead of restarting its period", () => {
-    const existing = statusService({ alarm: { name: "status-poll", periodInMinutes: 1 }, responses: [statusResponse(true)] });
-    existing.service.start();
-    assert.deepEqual(existing.calls.alarmsCreated, []);
-    for (const alarm of [null, undefined, { name: "status-poll", periodInMinutes: 5 }]) {
-        const missing = statusService({ alarm, responses: [statusResponse(true)] });
-        missing.service.start();
-        assert.deepEqual(missing.calls.alarmsCreated, [["status-poll", { periodInMinutes: 1 }]]);
-    }
-});
-
 test("recent status reuses a fresh result and refreshes a stale one", async () => {
     let time = 1000;
     const { service, calls } = statusService({ responses: [statusResponse(false)], now: () => time });
@@ -248,12 +247,11 @@ test("open views follow pushed status, fall back to polling, and retry a failed 
     const intervals = new Map(), messages = [];
     const event = capture => ({ addListener: capture || (() => {}) });
     const service = status.create({ chrome: {
-        runtime: { onInstalled: event(), onStartup: event(), onConnect: event(fn => onConnect = fn), sendMessage(m) { messages.push(m); } },
-        alarms: { create() {}, onAlarm: event() },
+        runtime: { onConnect: event(fn => onConnect = fn), sendMessage(m) { messages.push(m); } },
         action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} }, storage: { local: { set() {} } }
     }, nativeRequest: async () => { polled++; return { success: true, nativeVersion: "0.1.0", protocolVersion: 1, data: { locked, version: "0.1.0", warning: null } }; },
         subscribeStatus(handlers) { const s = { ...handlers, closed: false, close() { s.closed = true; } }; subscriptions.push(s); return s; },
-        version: "0.1.0", protocolVersion: 1, now: () => clock, invalidate() {}, cleanupExpired() {},
+        version: "0.1.0", protocolVersion: 1, now: () => clock, invalidate() {},
         setInterval(fn) { intervals.set(1, fn); return 1; }, clearInterval(id) { intervals.delete(id); },
         setTimeout(fn) { grace = fn; return 1; }, clearTimeout() {}
     });
@@ -288,8 +286,8 @@ test("open views follow pushed status, fall back to polling, and retry a failed 
     assert.ok(subscriptions[2].closed);
 });
 
-test("a live subscription answers status and alarms without asking the service again", async () => {
-    let onConnect, onAlarm, requests = 0, cleanups = 0;
+test("a live subscription answers status without asking the service again", async () => {
+    let onConnect, requests = 0;
     const subscriptions = [], messages = [];
     const event = capture => ({ addListener: capture || (() => {}) });
     let operations = [];
@@ -298,22 +296,19 @@ test("a live subscription answers status and alarms without asking the service a
         data: { locked, version: "0.1.0", warning: null, ...extra },
     });
     const service = status.create({ chrome: {
-        runtime: { onInstalled: event(), onStartup: event(), onConnect: event(fn => onConnect = fn), sendMessage(m) { messages.push(m); } },
-        alarms: { create() {}, onAlarm: event(fn => onAlarm = fn) },
+        runtime: { onConnect: event(fn => onConnect = fn), sendMessage(m) { messages.push(m); } },
         action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} }, storage: { local: { set() {} } }
     }, nativeRequest: async () => { requests++; return response(true); },
         subscribeStatus(handlers) { const s = { ...handlers, close() {} }; subscriptions.push(s); return s; },
         pendingOperations: () => operations,
-        version: "0.1.0", protocolVersion: 1, invalidate() {}, cleanupExpired() { cleanups++; },
+        version: "0.1.0", protocolVersion: 1, invalidate() {},
         setInterval() { return 1; }, clearInterval() {},
         setTimeout(fn) { timers.push(fn); return timers.length; }, clearTimeout() {}
     });
     const timers = [];
-    // No view, no stream: status asks the service, and so does the alarm.
+    // No view, no stream: status asks the service.
     await service.current();
     assert.equal(requests, 1);
-    onAlarm({ name: "status-poll" }); await new Promise(setImmediate);
-    assert.equal(requests, 2);
     let disconnect;
     onConnect({ name: "pm-ui", onDisconnect: event(fn => disconnect = fn) });
     await new Promise(setImmediate);
@@ -327,9 +322,7 @@ test("a live subscription answers status and alarms without asking the service a
     assert.equal(current.state, "unlocked");
     assert.equal(current.passkeyVerification, true, "passkey confirmation is part of the status record");
     assert.equal(await service.recent(0), current);
-    onAlarm({ name: "status-poll" }); await new Promise(setImmediate);
     assert.equal(requests, asked, "the pushed record answers; no native status request");
-    assert.equal(cleanups, 2, "the alarm still expires stored credentials");
     // Broadcasts carry the operations to review, and a change to them is broadcast too.
     assert.deepEqual(messages.at(-1).status.pendingOperations, []);
     operations = [{ operationId: "op-1", action: "saveCredentials" }];
@@ -374,11 +367,10 @@ test("operation changes before any status are not broadcast", () => {
     const messages = [];
     const event = { addListener() {} };
     const service = status.create({ chrome: {
-        runtime: { onInstalled: event, onStartup: event, onConnect: event, sendMessage(m) { messages.push(m); } },
-        alarms: { create() {}, onAlarm: event },
+        runtime: { onConnect: event, sendMessage(m) { messages.push(m); } },
         action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} }, storage: { local: { set() {} } }
     }, nativeRequest: async () => ({ success: false, error: "x" }), version: "0.1.0", protocolVersion: 1,
-        invalidate() {}, cleanupExpired() {}, setInterval() {} });
+        invalidate() {}, setInterval() {} });
     service.operationsChanged();
     assert.equal(messages.length, 0);
 });

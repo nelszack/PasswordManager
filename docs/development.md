@@ -867,9 +867,15 @@ The extension keeps dependency-injected background services for native requests,
 status, navigation context, pickers, prompts and message routing. Only trusted
 extension decisions authorize saves and selected-secret release. Nonsecret
 username navigation context and unresolved operation IDs/actions use session
-storage; secret decision windows are invalidated on worker restart. Idle status
-uses a one-minute alarm, with two-second polling while extension UI is open.
-Native lanes close when idle and reconnect after a bounded silent-port deadline.
+storage; secret decision windows are invalidated on worker restart. The worker
+never asks for status on its own: starting it touches only storage (it expires
+pending-username records a stopped worker left behind) and there is no alarm.
+Status is checked when an extension view opens (popup, picker, prompts), which
+subscribes to pushed status until ten seconds after the last view closes (with
+two-second polling if the subscription is refused), and when a page flow needs
+it (passkeys, Duo, saves). While nothing follows it, the badge keeps the last
+known state in grey. Native lanes close when idle and reconnect after a bounded
+silent-port deadline.
 
 Each extension rule has one home. `background_windows.js` registers every
 extension page with its command-contract sender role (the router enforces the
