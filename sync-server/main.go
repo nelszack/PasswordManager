@@ -38,37 +38,6 @@ func versionInfo() serverVersion { return serverVersion{1, version, buildID, cha
 
 const maxVault = 128 << 20
 
-// Requests get a short deadline; vault transfers instead fail only after a
-// period without progress (or a size-based cap), so large vaults on slow
-// links complete while stalled clients are still disconnected.
-// Variables only so tests can shorten them.
-var (
-	requestTimeout = 60 * time.Second
-	transferIdle   = 60 * time.Second
-)
-
-const minTransferRate = 32 << 10 // bytes per second assumed for absolute caps
-
-func transferDeadline(size int64) time.Time {
-	return time.Now().Add(requestTimeout + time.Duration(size/minTransferRate)*time.Second)
-}
-
-// progressReader extends the read deadline after each read that makes progress.
-type progressReader struct {
-	io.Reader
-	rc  *http.ResponseController
-	cap time.Time
-}
-
-func (r progressReader) Read(p []byte) (int, error) {
-	deadline := time.Now().Add(transferIdle)
-	if deadline.After(r.cap) {
-		deadline = r.cap
-	}
-	_ = r.rc.SetReadDeadline(deadline)
-	return r.Reader.Read(p)
-}
-
 // diskWriter records write failures so they are not reported as client errors.
 type diskWriter struct {
 	f   *os.File
@@ -122,8 +91,12 @@ type server struct {
 	pending    int64                  // Free space held for admitted uploads (storage.go).
 	vaults     map[string]*vaultState // The vault index (index.go); nil marks a claimed new vault.
 	vaultLocks map[string]*vaultLock
-	slots      chan struct{}
-	mux        *http.ServeMux
+	// Admission (admission.go), under mu. Fields so tests can change them.
+	slots           chan struct{}
+	devices         map[string]*deviceUse
+	deviceTransfers int
+	deviceWaits     int
+	mux             *http.ServeMux
 }
 
 // newServer serves the storage under root, reading its vault index.
@@ -139,7 +112,10 @@ func newServer(root string, l limits) (*server, error) {
 		generation: randomID(),
 		vaults:     vaults,
 		vaultLocks: make(map[string]*vaultLock),
-		slots:      make(chan struct{}, 16),
+		slots:           make(chan struct{}, transferSlots),
+		devices:         make(map[string]*deviceUse),
+		deviceTransfers: deviceTransfers,
+		deviceWaits:     deviceWaits,
 	}
 	s.routes()
 	return s, nil
@@ -296,26 +272,31 @@ func removeAbandoned(root string) error {
 	}
 	return syncDirectory(vaults)
 }
-func (s *server) authorized(r *http.Request) bool {
+// authorized returns the request's device credential ID (the token's
+// SHA-256, also its revocation ID), or "" if it has no registered token.
+func (s *server) authorized(r *http.Request) string {
 	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-		return false
+		return ""
 	}
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !validID(token, 32) {
-		return false
+		return ""
 	}
 	digest := sha256.Sum256([]byte(token))
-	f, err := os.Open(filepath.Join(s.root, "devices", hex.EncodeToString(digest[:])+".json"))
+	device := hex.EncodeToString(digest[:])
+	f, err := os.Open(filepath.Join(s.root, "devices", device+".json"))
 	if err != nil {
-		return false
+		return ""
 	}
 	defer f.Close()
 	// Device metadata is never decoded for authorization: registration is a
 	// readable, nonempty file. Read one byte instead of allocating/statting the
 	// whole document. Reopen on every request so revocation takes effect now.
 	var expected [1]byte
-	n, err := f.Read(expected[:])
-	return err == nil && n == 1
+	if n, err := f.Read(expected[:]); err != nil || n != 1 {
+		return ""
+	}
+	return device
 }
 func writeJSON(w http.ResponseWriter, value any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -323,8 +304,8 @@ func writeJSON(w http.ResponseWriter, value any) {
 }
 
 // Every request gets its own deadlines (there are no fixed body timeouts) and
-// is never cached. Routing, authentication, and the transfer-slot limit are
-// layered on per route in routes.
+// is never cached. Routing and authentication are layered on per route in
+// routes; handlers that transfer vault data take a transfer slot.
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Errors mean the writer does not support deadlines (as in tests).
 	rc := http.NewResponseController(w)
@@ -340,45 +321,36 @@ func (s *server) routes() {
 		writeJSON(w, versionInfo())
 	})
 	mux.Handle("GET /v1/events", s.auth(s.events))
-	mux.Handle("GET /v1/vaults", s.auth(s.limited(s.listVaults)))
+	mux.Handle("GET /v1/vaults", s.auth(s.listVaults))
 	// GET patterns also serve HEAD.
-	mux.Handle("GET /v1/vaults/{id}", s.auth(s.limited(s.vault(s.getVault))))
-	mux.Handle("PUT /v1/vaults/{id}", s.auth(s.limited(s.vault(s.putVault))))
-	mux.Handle("PUT /v1/vaults/{id}/delta", s.auth(s.limited(s.vault(s.putDelta))))
+	mux.Handle("GET /v1/vaults/{id}", s.auth(s.vault(s.getVault)))
+	mux.Handle("PUT /v1/vaults/{id}", s.auth(s.vault(s.putVault)))
+	mux.Handle("PUT /v1/vaults/{id}/delta", s.auth(s.vault(s.putDelta)))
 	// Unknown paths still require a device credential before answering 404.
-	mux.Handle("/", s.auth(http.NotFound))
+	mux.Handle("/", s.auth(func(w http.ResponseWriter, r *http.Request, _ string) { http.NotFound(w, r) }))
 	s.mux = mux
 }
 
+// deviceHandler serves a request from the device credential it names.
+type deviceHandler func(w http.ResponseWriter, r *http.Request, device string)
+
 // auth refuses requests without a registered device token.
-func (s *server) auth(next http.HandlerFunc) http.Handler {
+func (s *server) auth(next deviceHandler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.authorized(r) {
+		device := s.authorized(r)
+		if device == "" {
 			http.Error(w, "unauthorized", 401)
 			return
 		}
-		next(w, r)
+		next(w, r, device)
 	})
-}
-
-// limited bounds concurrent storage work; extra requests are refused, not queued.
-func (s *server) limited(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case s.slots <- struct{}{}:
-			defer func() { <-s.slots }()
-		default:
-			http.Error(w, "busy", 503)
-			return
-		}
-		next(w, r)
-	}
 }
 
 // vaultRequest is one request for a vault, holding its per-vault lock until
 // unlock (which is idempotent and also runs when the handler returns).
 type vaultRequest struct {
 	id      string
+	device  string
 	state   *vaultState // Committed state; nil for a vault without one.
 	release func()
 	locked  bool
@@ -392,14 +364,14 @@ func (v *vaultRequest) unlock() {
 }
 
 // vault validates the vault ID, locks it, and looks up its committed state.
-func (s *server) vault(next func(http.ResponseWriter, *http.Request, *vaultRequest)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+func (s *server) vault(next func(http.ResponseWriter, *http.Request, *vaultRequest)) deviceHandler {
+	return func(w http.ResponseWriter, r *http.Request, device string) {
 		id := r.PathValue("id")
 		if !validID(id, 16) {
 			http.NotFound(w, r)
 			return
 		}
-		v := &vaultRequest{id: id, release: s.lockVault(id), locked: true}
+		v := &vaultRequest{id: id, device: device, release: s.lockVault(id), locked: true}
 		defer v.unlock()
 		v.state = s.state(id)
 		if v.state != nil && v.state.err != nil {
@@ -411,11 +383,17 @@ func (s *server) vault(next func(http.ResponseWriter, *http.Request, *vaultReque
 }
 
 // events long-polls until the change generation differs from `since`.
-func (s *server) events(w http.ResponseWriter, r *http.Request) {
+func (s *server) events(w http.ResponseWriter, r *http.Request, device string) {
 	s.mu.Lock()
 	generation, changed := s.generation, s.changed
 	s.mu.Unlock()
 	if r.URL.Query().Get("since") == generation {
+		release, status := s.admitDevice(device, true)
+		if release == nil {
+			refuse(w, status)
+			return
+		}
+		defer release()
 		// Clients give up after 35 s (REQUEST_TIMEOUT in src/cloud.rs); keep
 		// this wait shorter so an idle long-poll ends normally.
 		timer := time.NewTimer(25 * time.Second)
@@ -433,7 +411,7 @@ func (s *server) events(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"generation": generation})
 }
 
-func (s *server) listVaults(w http.ResponseWriter, r *http.Request) {
+func (s *server) listVaults(w http.ResponseWriter, r *http.Request, _ string) {
 	vaults := []vaultInfo{}
 	s.mu.Lock()
 	for id, state := range s.vaults {
@@ -520,6 +498,12 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		http.Error(w, "vault limit reached", 507)
 		return
 	}
+	slot, status := s.admitDevice(v.device, false)
+	if slot == nil {
+		refuse(w, status)
+		return
+	}
+	defer slot()
 	// Neither admission, which may prune other vaults' history, nor the
 	// network transfer holds this vault.
 	v.unlock()
@@ -546,10 +530,9 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		http.Error(w, "could not save upload", 500)
 		return
 	}
-	finish := transferDeadline(maxVault)
-	_ = rc.SetWriteDeadline(finish)
+	_ = rc.SetWriteDeadline(transferDeadline(size))
 	disk := &diskWriter{f: f}
-	n, err := copyCiphertext(disk, io.LimitReader(progressReader{r.Body, rc, finish}, size+1))
+	n, err := copyCiphertext(disk, io.LimitReader(&rateReader{body: r.Body, rc: rc, start: time.Now()}, size+1))
 	// The reply itself gets an ordinary deadline from here on.
 	_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
 	if err != nil {
@@ -648,8 +631,10 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	s.publish(id, current.advance(next))
 	s.notifyChanged()
 	w.Header().Set("ETag", `"`+version+`"`)
-	// Release free space and this vault before a slow client reads its reply.
+	// Release free space, the transfer slot and this vault before a slow
+	// client reads its reply.
 	release()
+	slot()
 	v.unlock()
 	writeJSON(w, next)
 }

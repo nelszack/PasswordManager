@@ -192,6 +192,12 @@ func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequ
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
+	slot, status := s.admitDevice(v.device, false)
+	if slot == nil {
+		refuse(w, status)
+		return
+	}
+	defer slot()
 	records := v.state.records
 	start := 0
 	for i, record := range records {

@@ -90,20 +90,20 @@ func TestAuthorizationRequiresReadableNonemptyRegistrationOnEveryRequest(t *test
 		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if got := s.authorized(r); got != (content != "") {
+		if got := s.authorized(r) != ""; got != (content != "") {
 			t.Fatalf("authorization for %d-byte registration = %v", len(content), got)
 		}
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if s.authorized(r) {
+	if s.authorized(r) != "" {
 		t.Fatal("revoked device authorized")
 	}
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if s.authorized(r) {
+	if s.authorized(r) != "" {
 		t.Fatal("directory authorized as a device")
 	}
 }

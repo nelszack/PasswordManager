@@ -207,10 +207,19 @@ the client downloads the current version to compare. Uploads larger than
 192 KiB first check the cloud version, so a stale upload is not transferred.
 
 Request headers must arrive within 10 seconds and ordinary requests finish
-within 60 seconds. Vault uploads and downloads instead fail only after 60
-seconds without progress (or after a size-based limit that assumes at least
-32 KiB/s), so large vaults work over slow links. Clients apply the same rule:
-small requests have a 35-second limit, transfers a 35-second idle limit.
+within 60 seconds. A vault transfer instead gets a budget from its size: 60
+seconds to get going, then an average of at least 32 KiB/s, and never more
+than 60 seconds without progress, so large vaults work over slow links while
+a client that trickles bytes is cut off after about a minute. Uploads must
+declare their size (`Content-Length`). Clients apply a similar rule: small
+requests have a 35-second limit, transfers a 35-second idle limit.
+
+The server runs at most 16 vault transfers (uploads and downloads with a
+body) at once and refuses more with `503`. One device credential may hold at
+most two of them and two waiting change notifications (`/v1/events`); beyond
+that it gets `429` with `Retry-After`, so a misbehaving or stolen credential
+cannot starve other devices. Version checks (`HEAD`, `304` answers) and vault
+listings take no transfer slot.
 A failed upload reports its cause: `413` for a vault over the 128 MiB limit,
 `507` when the server's disk is full or the vault limit is reached, `408` when
 the client stopped sending, `411` when it did not declare `Content-Length`, and

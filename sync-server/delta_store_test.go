@@ -292,7 +292,7 @@ func TestOnlyOneDeltaWriterCommitsTheSameBase(t *testing.T) {
 		switch code := <-results; code {
 		case 200:
 			committed++
-		case 412, 503:
+		case 412, 429: // Losers, and racers past this device's transfer limit.
 		default:
 			t.Fatalf("racer: %d", code)
 		}

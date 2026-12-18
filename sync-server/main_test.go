@@ -418,6 +418,7 @@ func BenchmarkConcurrentSync(b *testing.B) {
 			s = restart(b, s) // Startup reads every stored vault into the index.
 			s.limits.maxVaults = 1 << 20
 			s.slots = make(chan struct{}, 4096)
+			s.deviceTransfers = 4096
 			b.ReportAllocs()
 			b.ResetTimer()
 			b.RunParallel(func(pb *testing.PB) {
@@ -572,9 +573,10 @@ func trickle(w *io.PipeWriter, chunks int, pause time.Duration, stall <-chan str
 }
 
 func TestTransfersExtendDeadlinesOnlyWhileMakingProgress(t *testing.T) {
-	previous, previousIdle := requestTimeout, transferIdle
-	requestTimeout, transferIdle = 300*time.Millisecond, 300*time.Millisecond
-	t.Cleanup(func() { requestTimeout, transferIdle = previous, previousIdle })
+	// Trickling 50 bytes/s keeps a 10 bytes/s floor.
+	previous, previousIdle, previousRate := requestTimeout, transferIdle, minTransferRate
+	requestTimeout, transferIdle, minTransferRate = 300*time.Millisecond, 300*time.Millisecond, 10
+	t.Cleanup(func() { requestTimeout, transferIdle, minTransferRate = previous, previousIdle, previousRate })
 	s, h, token := fixture(t)
 	put := func(id string, body io.Reader) (*http.Response, error) {
 		req, _ := http.NewRequest("PUT", h.URL+"/v1/vaults/"+strings.Repeat(id, 32), body)

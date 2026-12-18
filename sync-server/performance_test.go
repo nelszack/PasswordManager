@@ -25,6 +25,7 @@ func BenchmarkUploadV2(b *testing.B) {
 
 func benchmarkUploadV2(b *testing.B, size int, mode string) {
 	s, _, token := fixture(b)
+	s.deviceTransfers = transferSlots // One credential stands in for 16 devices.
 	payload := bytes.Repeat([]byte("x"), size)
 	put := func(path, base string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("PUT", path, bytes.NewReader(payload))
