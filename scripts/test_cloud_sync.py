@@ -114,7 +114,7 @@ def main():
             laptop, desktop = devices
             version = json.loads(subprocess.run([str(server_binary), "--version"], check=True, capture_output=True, text=True).stdout)
             assert version["protocol"] == 1
-            subprocess.run([str(server_binary), "--health-check", url], check=True, capture_output=True)
+            subprocess.run([str(server_binary), "--data", str(storage), "--health-check", url], check=True, capture_output=True)
             laptop.run("sync", "connect", url, "--token-file", str(token))
             desktop.run("sync", "connect", url, "--token-file", str(token))
             local_token = desktop.root / "config" / "sync-token"

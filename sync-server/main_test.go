@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -356,22 +357,91 @@ func TestOnlyOneConcurrentWriterCanCommitTheSameBase(t *testing.T) {
 	}
 }
 
-func TestHealthReportsProtocolAndBuildWithoutExposingVaults(t *testing.T) {
-	_, h, _ := fixture(t)
-	res := request(t, h, "", "GET", "/v1/health", "", "")
-	if res.StatusCode != 200 {
-		t.Fatal(res.Status)
+// Anyone may check the protocol and features; only registered devices see
+// the exact build.
+func TestHealthRevealsTheBuildOnlyToDevices(t *testing.T) {
+	_, h, token := fixture(t)
+	health := func(token string) (info serverVersion, raw string) {
+		t.Helper()
+		res := request(t, h, token, "GET", "/v1/health", "", "")
+		body, _ := io.ReadAll(res.Body)
+		if res.StatusCode != 200 || json.Unmarshal(body, &info) != nil {
+			t.Fatalf("health: %s %s", res.Status, body)
+		}
+		return info, string(body)
 	}
-	var info serverVersion
-	if err := json.NewDecoder(res.Body).Decode(&info); err != nil {
+	anonymous, raw := health("")
+	if anonymous != (serverVersion{Protocol: 1, Features: chainFeature}) || strings.Contains(raw, "build") || strings.Contains(raw, "version") {
+		t.Fatalf("anonymous health response: %s", raw)
+	}
+	if device, _ := health(token); device != versionInfo() {
+		t.Fatalf("device health response: %+v", device)
+	}
+	if info, _ := health(strings.Repeat("f", 64)); info != anonymous {
+		t.Fatalf("unregistered token saw: %+v", info)
+	}
+	if res := request(t, h, "", "GET", "/v1/vaults", "", ""); res.StatusCode != 401 {
+		t.Fatal("health endpoint bypassed vault authorization")
+	}
+}
+
+// --health-check reads the running build from the data directory's lock,
+// which only the owning server holds, and checks that it answers at the URL.
+func TestHealthCheckIdentifiesTheServerOwningTheDataDirectory(t *testing.T) {
+	s, h, _ := fixture(t)
+	if err := healthCheck(s.root, h.URL); err == nil || !strings.Contains(err.Error(), "no sync server data") {
+		t.Fatalf("without a server lock: %v", err)
+	}
+	lock, err := claimDataDir(s.root)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if info != versionInfo() {
-		t.Fatalf("unexpected health response: %+v", info)
+	if err := healthCheck(s.root, h.URL); err != nil {
+		t.Fatalf("running server: %v", err)
 	}
-	res = request(t, h, "", "GET", "/v1/vaults", "", "")
-	if res.StatusCode != 401 {
-		t.Fatal("health endpoint bypassed vault authorization")
+	if _, err := claimDataDir(s.root); err == nil {
+		t.Fatal("a second server claimed the data directory")
+	}
+	if err := healthCheck(s.root, "http://example.com"); err == nil {
+		t.Fatal("non-loopback health check")
+	}
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, serverVersion{Protocol: 2})
+	}))
+	defer other.Close()
+	if err := healthCheck(s.root, other.URL); err == nil {
+		t.Fatal("accepted a different server at the URL")
+	}
+	previous := buildID
+	buildID = "other"
+	err = healthCheck(s.root, h.URL)
+	buildID = previous
+	if err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("different build: %v", err)
+	}
+	lock.Close() // The server stopped.
+	if err := healthCheck(s.root, h.URL); err == nil || !strings.Contains(err.Error(), "no running sync server") {
+		t.Fatalf("stopped server: %v", err)
+	}
+}
+
+// Every commit is logged with the device credential that made it.
+func TestCommitsLogTheirDevice(t *testing.T) {
+	s, _, token := fixture(t)
+	var buffer bytes.Buffer
+	log.SetOutput(&buffer)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	id := strings.Repeat("c", 32)
+	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 100)))
+	head := etag(deltaPut(s, token, id, base, "delta"))
+	device := deviceID(token)
+	for _, want := range []string{
+		"commit vault=" + id + " version=" + unquote(base) + " snapshot bytes=100 device=" + device,
+		"commit vault=" + id + " version=" + unquote(head) + " delta bytes=5 device=" + device,
+	} {
+		if !strings.Contains(buffer.String(), want) {
+			t.Fatalf("log lacks %q:\n%s", want, buffer.String())
+		}
 	}
 }
 

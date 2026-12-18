@@ -65,7 +65,22 @@ systemctl --user enable --now pm-sync.service
 
 This starts with the user's systemd session. Configure unattended startup on
 the host if the server must run without an active login. Service logs contain
-startup/errors, not vault contents or tokens.
+startup and errors, and one line per commit with the vault ID, new version,
+record kind and size, and the committing device's credential ID (the ID
+`--revoke-device` takes); never vault contents or tokens.
+
+To confirm that the service running on a data directory is the installed
+executable (for example after an update), run on the server:
+
+```bash
+~/.local/bin/pm-sync --data ~/.local/share/pm-sync --health-check http://127.0.0.1:8788
+```
+
+It reads the running build from the data directory's lock file, which only
+the running server holds, and checks that the server answers at that
+address. `GET /v1/health` itself reports the protocol and features to anyone,
+and the exact version and build only to requests with a registered device
+token.
 
 The unit is sandboxed: the filesystem is read-only except `~/.local/share/pm-sync`
 (change `ReadWritePaths` together with `--data` if you store vaults elsewhere),
