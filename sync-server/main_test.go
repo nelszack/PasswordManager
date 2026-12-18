@@ -20,6 +20,12 @@ import (
 	"time"
 )
 
+// Commit and startup logs would drown test and benchmark output.
+func TestMain(m *testing.M) {
+	log.SetOutput(io.Discard)
+	os.Exit(m.Run())
+}
+
 type gatedReader struct {
 	io.Reader
 	entered chan struct{}
@@ -281,7 +287,7 @@ func TestAuthenticationRevocationAndPaths(t *testing.T) {
 		t.Fatal(res.Status)
 	}
 }
-func TestNotificationsAndQuota(t *testing.T) {
+func TestNotificationsAndFullDisk(t *testing.T) {
 	s, h, token := fixture(t)
 	s.mu.Lock()
 	generation := s.generation
@@ -325,7 +331,7 @@ func TestNotificationsAndQuota(t *testing.T) {
 	}
 	res = request(t, h, token, "GET", "/v1/vaults/"+strings.Repeat("b", 32), "", "")
 	if res.StatusCode != 200 {
-		t.Fatal("quota damaged existing vault")
+		t.Fatal("full disk damaged existing vault")
 	}
 }
 
@@ -429,8 +435,9 @@ func TestHealthCheckIdentifiesTheServerOwningTheDataDirectory(t *testing.T) {
 func TestCommitsLogTheirDevice(t *testing.T) {
 	s, _, token := fixture(t)
 	var buffer bytes.Buffer
+	previous := log.Writer()
 	log.SetOutput(&buffer)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	t.Cleanup(func() { log.SetOutput(previous) })
 	id := strings.Repeat("c", 32)
 	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 100)))
 	head := etag(deltaPut(s, token, id, base, "delta"))
@@ -521,7 +528,7 @@ func (w *gatedResponse) Write(p []byte) (int, error) {
 	<-w.release
 	return w.ResponseRecorder.Write(p)
 }
-func TestSlowCommitResponseDoesNotHoldVaultOrQuota(t *testing.T) {
+func TestSlowCommitResponseDoesNotHoldVaultOrSpace(t *testing.T) {
 	s, _, token := fixture(t)
 	path := "/v1/vaults/" + strings.Repeat("f", 32)
 	w := &gatedResponse{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
@@ -544,10 +551,10 @@ func TestSlowCommitResponseDoesNotHoldVaultOrQuota(t *testing.T) {
 	}()
 	await(t, readDone)
 	s.mu.Lock()
-	reserved := s.pending
+	pending := s.pending
 	s.mu.Unlock()
-	if reserved != 0 {
-		t.Fatalf("response retains quota: %d", reserved)
+	if pending != 0 {
+		t.Fatalf("response holds free space: %d", pending)
 	}
 	w.release <- struct{}{}
 	await(t, done)
@@ -761,10 +768,10 @@ func TestVisibleButUnflushedHeadStillNotifiesListeners(t *testing.T) {
 		t.Fatalf("listeners not notified: %v %v", reply, err)
 	}
 	s.mu.Lock()
-	reserved := s.pending
+	pending := s.pending
 	s.mu.Unlock()
-	if reserved != 0 {
-		t.Fatalf("reservation kept: %d", reserved)
+	if pending != 0 {
+		t.Fatalf("free space still held: %d", pending)
 	}
 	checkIndex(t, s)
 }

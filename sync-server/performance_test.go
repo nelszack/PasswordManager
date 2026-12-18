@@ -10,9 +10,9 @@ import (
 	"time"
 )
 
-// Version 2 adds realistic ciphertext sizes, production admission (16), CAS
-// collisions, quota reclamation and individual request latency. Keep the legacy
-// BenchmarkConcurrentSync unchanged so its older results remain comparable.
+// Version 2 adds realistic ciphertext sizes, production admission (16 slots;
+// one credential stands in for 16 devices), CAS collisions and individual
+// request latency.
 func BenchmarkUploadV2(b *testing.B) {
 	for _, size := range []int{64 << 10, 1 << 20, 8 << 20} {
 		b.Run(fmt.Sprintf("bytes-%d", size), func(b *testing.B) {
