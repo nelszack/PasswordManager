@@ -30,6 +30,42 @@ module.exports.create = function create({ chrome, security, protocol, detection,
     const requestKey = r => JSON.stringify([r.entryId, r.id, r.fingerprint]);
     const trusted = windows.owns;
 
+    // Content scripts watch for a challenge only in Duo-hosted documents and in
+    // documents armed here (content_duo.js). A Duo-enrolled login selected or
+    // submitted in a tab arms that tab's top-level document now and after each
+    // page load for five minutes. The page-load listener exists only while a tab
+    // is armed, so ordinary browsing never wakes the worker for it.
+    const ARM_RETRIES = 4,
+        ARM_RETRY_MS = 500;
+    function arm(tabId, retries = ARM_RETRIES) {
+        if (!(recentLogins.get(tabId)?.expiresAt > Date.now())) return;
+        Promise.resolve()
+            .then(() => chrome.tabs.sendMessage(tabId, { action: "pmDuoArm" }))
+            .then(answer => {
+                if (answer?.success !== true) throw new Error("Not armed");
+            })
+            // A page that just loaded may not have its content script yet.
+            .catch(() => {
+                if (retries > 0) setTimeout(() => arm(tabId, retries - 1), ARM_RETRY_MS);
+            });
+    }
+    function tabUpdated(tabId, change) {
+        if (change?.status === "complete" && recentLogins.has(tabId)) arm(tabId);
+    }
+    let following = false;
+    function followArmedTabs() {
+        const wanted = recentLogins.size > 0;
+        if (wanted === following || !chrome.tabs.onUpdated) return;
+        following = wanted;
+        if (wanted) chrome.tabs.onUpdated.addListener(tabUpdated);
+        else chrome.tabs.onUpdated.removeListener(tabUpdated);
+    }
+    function forgetLogin(tabId, record) {
+        if (record && recentLogins.get(tabId) !== record) return;
+        recentLogins.delete(tabId);
+        followArmedTabs();
+    }
+
     // Accounts are vault_items.js summaries with the session that listed them.
     function rememberLogin({ sender, accounts }) {
         const items = accounts
@@ -39,14 +75,15 @@ module.exports.create = function create({ chrome, security, protocol, detection,
         // A new login context can enroll a Duo-hosted page in this tab.
         for (const key of unenrolled.keys()) if (JSON.parse(key)[0] === sender.tab.id) unenrolled.delete(key);
         if (!items.length) {
-            recentLogins.delete(sender.tab.id);
+            forgetLogin(sender.tab.id);
             return;
         }
         const record = { origin: security.senderOrigin(sender), items, expiresAt: Date.now() + lifetime };
         recentLogins.set(sender.tab.id, record);
-        setTimeout(() => {
-            if (recentLogins.get(sender.tab.id) === record) recentLogins.delete(sender.tab.id);
-        }, lifetime);
+        followArmedTabs();
+        setTimeout(() => forgetLogin(sender.tab.id, record), lifetime);
+        // A sign-in that shows its Duo step without a page load.
+        arm(sender.tab.id);
     }
     function dismiss(session) {
         for (const r of session.requests) session.dismissed.add(requestKey(r));
@@ -61,6 +98,7 @@ module.exports.create = function create({ chrome, security, protocol, detection,
         for (const session of sessions.values()) dismiss(session);
         sessions.clear();
         recentLogins.clear();
+        followArmedTabs();
         windows.invalidate();
         unenrolled.clear();
     }

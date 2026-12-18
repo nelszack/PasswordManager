@@ -3,10 +3,11 @@ const assert = require("node:assert/strict");
 const { loadScript } = require("./test_harness.cjs");
 
 function environment({ text = "Ordinary page", href = "https://example.com/", top = true } = {}) {
-    const state = { text, innerReads: 0, textReads: 0, sent: 0, flushes: 0, listener: null, removed: false };
+    const state = { text, innerReads: 0, textReads: 0, sent: 0, listener: null, removed: false, observers: [] };
     const timers = new Map(),
         events = {};
-    let nextTimer = 0;
+    let nextTimer = 0,
+        now = 1_000_000;
     const document = {
         visibilityState: "visible",
         body: {
@@ -34,17 +35,33 @@ function environment({ text = "Ordinary page", href = "https://example.com/", to
         document,
         window,
         location: { href },
+        MutationObserver: class {
+            constructor(callback) {
+                this.callback = callback;
+                this.connected = false;
+                state.observers.push(this);
+            }
+            observe(target, options) {
+                assert.equal(target, document);
+                assert.equal(JSON.stringify(options), JSON.stringify({ childList: true, subtree: true, characterData: true }));
+                this.connected = true;
+            }
+            disconnect() {
+                this.connected = false;
+            }
+        },
         setTimeout(handler, delay) {
             const id = ++nextTimer;
-            timers.set(id, { handler, delay });
+            timers.set(id, { handler, delay, at: now + delay });
             return id;
         },
         clearTimeout(id) {
             timers.delete(id);
         },
-        Date,
+        Date: { now: () => now },
         chrome: {
             runtime: {
+                id: "extension-id",
                 onMessage: {
                     addListener(handler) {
                         state.listener = handler;
@@ -62,105 +79,179 @@ function environment({ text = "Ordinary page", href = "https://example.com/", to
         },
     };
     loadScript("content_duo.js", context);
+    const observer = () => state.observers.find(o => o.connected);
     return {
         state,
         timers,
         events,
         document,
         context,
-        create: options => context.module.exports.create({ flushMutations: () => state.flushes++, ...options }),
-        tick() {
-            const [id, { handler }] = timers.entries().next().value;
-            timers.delete(id);
-            handler();
+        observer,
+        create: options => context.module.exports.create(options),
+        // Run every timer due within `ms`, in order.
+        advance(ms) {
+            const until = now + ms;
+            for (;;) {
+                const due = [...timers.entries()].filter(([, t]) => t.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
+                if (!due) break;
+                timers.delete(due[0]);
+                now = Math.max(now, due[1].at);
+                due[1].handler();
+            }
+            now = until;
+        },
+        mutate(next) {
+            if (next !== undefined) state.text = next;
+            observer()?.callback([{ type: "characterData" }]);
         },
         ask() {
             let result;
             state.listener({ action: "getDuoChallengeState" }, {}, response => (result = response));
             return result;
         },
+        arm(message = {}, sender = { id: "extension-id" }) {
+            let result;
+            state.listener({ action: "pmDuoArm", ...message }, sender, response => (result = response));
+            return result;
+        },
     };
 }
 
-test("Duo polls cache unchanged text while authorization always checks live content", () => {
-    const env = environment();
+test("ordinary pages register a listener and nothing else", () => {
+    const env = environment({ text: "Duo Push: Check your phone" });
     const duo = env.create();
-    assert.equal(duo.enabled, true);
-    assert.equal(env.state.textReads, 1);
-    assert.equal(env.state.innerReads, 0, "pages that never mention Duo skip the rendered-text read");
-    env.tick();
-    env.tick();
-    assert.equal(env.state.textReads, 1, "unchanged ordinary pages avoid repeated reads");
-    assert.equal(env.state.flushes, 3, "each read first takes queued mutation records");
-    env.state.text = "Duo Push: Check your phone";
-    duo.mutated();
-    duo.mutated();
-    duo.mutated();
-    env.tick();
-    assert.equal(env.state.innerReads, 1, "mutation bursts coalesce into one scan");
-    assert.equal(env.state.sent, 1);
-    env.state.text = "Ordinary page";
-    assert.equal(env.ask().active, false, "authorization does not reuse a cached challenge");
+    assert.equal(env.state.observers.length, 0, "no observer");
+    assert.equal(env.timers.size, 0, "no timer");
+    assert.equal(env.state.textReads + env.state.innerReads, 0, "no text read");
+    assert.equal(env.ask().active, false, "an unarmed page reports no challenge");
+    assert.equal(env.state.textReads + env.state.innerReads, 0);
+    // Only the extension can arm a page.
+    assert.equal(env.arm({}, { id: "another-extension" }), undefined);
+    assert.equal(env.state.observers.length, 0);
     duo.dispose();
     assert.equal(env.state.removed, true);
+
+    const embedded = environment({ top: false });
+    embedded.create();
+    assert.equal(embedded.state.listener, null, "embedded non-Duo frames do not even listen");
+});
+
+test("an armed page scans coalesced mutations and polls remote state only while a challenge shows", () => {
+    const env = environment();
+    env.create();
+    assert.equal(env.arm().success, true);
+    assert.equal(env.state.textReads, 1, "arming scans once");
+    assert.equal(env.state.innerReads, 0, "pages that never mention Duo skip the rendered-text read");
+    assert.equal(env.timers.size, 1, "only the armed watch's expiry is pending");
+    env.mutate();
+    env.mutate();
+    env.mutate();
+    env.advance(300);
+    assert.equal(env.state.textReads, 2, "a mutation burst coalesces into one scan");
+    env.advance(60_000);
+    assert.equal(env.state.textReads, 2, "a quiet page is not scanned on a timer");
+    assert.equal(env.state.sent, 0);
+    env.mutate("Duo Push: Check your phone");
+    env.advance(300);
+    assert.equal(env.state.innerReads, 1);
+    assert.equal(env.state.sent, 1, "a challenge is reported at once");
+    env.advance(5000);
+    assert.equal(env.state.sent, 2, "and polled while it shows");
+    assert.equal(env.ask().active, true);
+    env.mutate("Signed in");
+    env.advance(300);
+    env.advance(30_000);
+    assert.equal(env.state.sent, 2, "remote polling stops with the challenge");
+    assert.equal(env.ask().active, false, "authorization reads the live page");
+});
+
+test("an armed watch ends after five minutes", () => {
+    const env = environment({ text: "Duo Push: Check your phone" });
+    const duo = env.create();
+    env.arm();
+    assert.equal(env.state.sent, 1);
+    env.advance(5 * 60_000);
+    const sent = env.state.sent;
+    assert.ok(sent > 1);
+    assert.equal(env.observer(), undefined, "the observer is released");
     assert.equal(env.timers.size, 0);
     assert.equal(env.events.visibilitychange, undefined);
-});
-
-test("hidden pages stop polling until they become visible again", () => {
-    const env = environment({ text: "Duo Push: Check your phone" });
-    env.create();
-    assert.equal(env.state.sent, 1);
-    assert.equal(env.timers.size, 1);
-    env.document.visibilityState = "hidden";
-    env.events.visibilitychange();
-    assert.equal(env.timers.size, 0, "no timer runs while hidden");
     assert.equal(env.ask().active, false);
-    const reads = env.state.innerReads;
-    env.document.visibilityState = "visible";
-    env.events.visibilitychange();
-    assert.equal(env.state.innerReads, reads + 1);
-    assert.equal(env.state.sent, 2);
-    assert.equal(env.timers.size, 1);
+    env.mutate();
+    env.advance(60_000);
+    assert.equal(env.state.sent, sent);
+    // A new arm starts a new watch; disposal releases everything.
+    env.arm();
+    assert.ok(env.observer());
+    duo.dispose();
+    assert.equal(env.observer(), undefined);
+    assert.equal(env.timers.size, 0);
 });
 
-test("only the top frame and Duo-hosted frames watch for challenges", () => {
-    const embedded = environment({ top: false });
-    const inactive = embedded.create();
-    assert.equal(inactive.enabled, false);
-    assert.equal(embedded.state.listener, null);
-    assert.equal(embedded.timers.size, 0);
-    assert.equal(embedded.state.textReads, 0);
-    inactive.mutated();
-    inactive.dispose();
-
-    const duoFrame = environment({ top: false, href: "https://api-test.duosecurity.com/frame", text: "Push sent" });
-    const duo = duoFrame.create();
-    assert.equal(duo.enabled, true);
-    assert.equal(duoFrame.state.textReads, 0, "Duo's own pages skip the Duo-name prefilter");
-    assert.equal(duoFrame.state.innerReads, 1);
-    assert.equal(duoFrame.state.sent, 1);
+test("Duo-hosted frames watch from the start without a prefilter", () => {
+    const frame = environment({ top: false, href: "https://api-test.duosecurity.com/frame", text: "Loading" });
+    const duo = frame.create();
+    assert.ok(frame.observer());
+    assert.equal(frame.state.textReads, 0, "Duo's own pages skip the Duo-name prefilter");
+    assert.equal(frame.state.innerReads, 1);
+    assert.equal(frame.state.sent, 0);
+    frame.mutate("Push sent");
+    frame.advance(300);
+    assert.equal(frame.state.sent, 1);
+    // A Duo frame does not answer arming, so the top frame's answer is the one heard.
+    assert.equal(frame.arm(), undefined);
+    // A challenge stays reported for at most five minutes on the same page.
+    frame.advance(5 * 60_000);
+    const sent = frame.state.sent;
+    frame.advance(60_000);
+    assert.equal(frame.state.sent, sent);
+    assert.ok(frame.observer(), "the frame still watches for a new challenge");
     duo.dispose();
 });
 
-test("a script left behind by an extension reload stops polling", () => {
+test("a manual check reports a custom integration the text rules miss, for two minutes", () => {
+    const env = environment({ text: "Approve the sign-in on your phone" });
+    env.create();
+    env.arm();
+    assert.equal(env.state.sent, 0, "the text rules do not recognize this page");
+    // Embedded frames ignore the manual flag; the top frame honours it.
+    assert.equal(env.arm({ manual: true }).success, true);
+    assert.equal(env.state.sent, 1);
+    assert.equal(env.ask().active, true);
+    env.advance(2 * 60_000);
+    assert.equal(env.ask().active, false, "the manual window ends");
+    const sent = env.state.sent;
+    env.advance(60_000);
+    assert.equal(env.state.sent, sent, "and so does remote polling, though the armed watch continues");
+    assert.ok(env.observer());
+});
+
+test("hidden pages stop reporting until they become visible again", () => {
+    const env = environment({ text: "Duo Push: Check your phone" });
+    env.create();
+    env.arm();
+    assert.equal(env.state.sent, 1);
+    env.document.visibilityState = "hidden";
+    env.events.visibilitychange();
+    env.advance(30_000);
+    assert.equal(env.state.sent, 1, "no remote poll while hidden");
+    assert.equal(env.ask().active, false);
+    env.document.visibilityState = "visible";
+    env.events.visibilitychange();
+    assert.equal(env.state.sent, 2);
+});
+
+test("a script left behind by an extension reload stops watching", () => {
     const env = environment({ text: "Duo Push: Check your phone" });
     let valid = true;
     env.create({ alive: () => valid });
+    env.arm();
     assert.equal(env.state.sent, 1);
     valid = false;
-    env.tick();
+    env.advance(5000);
     assert.equal(env.state.sent, 1);
-    assert.equal(env.timers.size, 0);
-});
-
-test("a challenge stops being reported after five minutes on the same page", () => {
-    const env = environment({ text: "Duo Push: Check your phone" });
-    let now = Date.now();
-    env.context.Date = { now: () => now };
-    env.create();
-    now += 5 * 60_000;
-    env.tick();
-    assert.equal(env.state.sent, 1);
-    assert.equal(env.timers.size, 0);
+    env.mutate();
+    env.advance(300);
+    assert.equal(env.observer(), undefined);
+    assert.equal(env.arm(), undefined, "a stale script ignores arming");
 });

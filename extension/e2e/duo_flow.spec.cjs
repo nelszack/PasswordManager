@@ -26,7 +26,20 @@ function decisions(browser) {
     return readNativeRequests(browser.nativeLog).filter(r => r.action === "duoRespond");
 }
 
+// Choosing the Duo-enrolled login arms its tab: the site's own Duo step is
+// watched for the next five minutes, as after a real sign-in.
+async function signIn(browser, page) {
+    await page.goto(`${origin}/login`);
+    const picking = browser.context.waitForEvent("page", p => p.url().includes("picker.html"));
+    await page.getByRole("button", { name: "Choose saved credentials" }).first().click();
+    const picker = await picking;
+    await picker.getByRole("option", { name: "Work" }).click();
+    await expect(page.locator("#password")).toHaveValue("saved-secret");
+}
+
 async function openDuoWindow(browser, page, url = `${origin}/duo`, sourceOrigin = origin) {
+    // Duo-hosted pages are watched by themselves; a site's own page after a sign-in.
+    if (!url.startsWith("https://api-test.duosecurity.com/") && !url.endsWith("/embedded")) await signIn(browser, page);
     const opened = browser.context.waitForEvent("page", p => p.url().includes("duo_prompt.html"));
     await page.goto(url);
     const popup = await opened;
@@ -115,12 +128,7 @@ test("embedded challenges and Duo redirects retain the original login site", asy
         } else if (scenario === "Universal Prompt without remembered login") {
             url = "https://api-test.duosecurity.com/push";
         } else {
-            await page.goto(`${origin}/login`);
-            const picking = browser.context.waitForEvent("page", p => p.url().includes("picker.html"));
-            await page.getByRole("button", { name: "Choose saved credentials" }).first().click();
-            const picker = await picking;
-            await picker.getByRole("option", { name: "Work" }).click();
-            await expect(page.locator("#password")).toHaveValue("saved-secret");
+            await signIn(browser, page);
             url = "https://api-test.duosecurity.com/push";
         }
         const sourceOrigin = scenario === "Universal Prompt without remembered login" ? "https://api-test.duosecurity.com" : origin;
@@ -130,7 +138,28 @@ test("embedded challenges and Duo redirects retain the original login site", asy
     }));
 });
 
+test("a site's own Duo text is watched only after a Duo-enrolled sign-in or a manual check", () => withBrowser({}, async ({ browser, page }) => {
+    const duoActivity = () => readNativeRequests(browser.nativeLog).filter(r => ["duoRequests", "getLoginItems", "getDuoItems"].includes(r.action));
+    await page.goto(`${origin}/duo`);
+    const worker = browser.context.serviceWorkers()[0];
+    const tabId = await worker.evaluate(async () => (await chrome.tabs.query({ url: "https://login.example/*" }))[0].id);
+    // Unarmed, the page is not watched: it reports nothing and has no challenge to authorize.
+    expect(await worker.evaluate(id => chrome.tabs.sendMessage(id, { action: "getDuoChallengeState" }, { frameId: 0 }), tabId))
+        .toEqual({ active: false });
+    await page.waitForTimeout(6000);
+    expect(duoActivity()).toEqual([]);
+    expect(browser.context.pages().filter(p => p.url().includes("duo_prompt.html"))).toHaveLength(0);
+    // The popup's "Check this page for a Duo request" arms it by hand.
+    const opened = browser.context.waitForEvent("page", p => p.url().includes("duo_prompt.html"));
+    expect(await worker.evaluate(id => chrome.tabs.sendMessage(id, { action: "pmDuoArm", manual: true }, { frameId: 0 }), tabId))
+        .toEqual({ success: true });
+    const popup = await opened;
+    await expect(popup.locator("#requests")).toContainText("Example VPN");
+    expect(decisions(browser)).toEqual([]);
+}));
+
 test("no request produces no automatic window", () => withBrowser({ noRequest: true }, async ({ browser, page }) => {
+    await signIn(browser, page);
     await page.goto(`${origin}/duo`);
     await waitForNativeRequest(browser.nativeLog, r => r.action === "duoRequests");
     expect(browser.context.pages().filter(p => p.url().includes("duo_prompt.html"))).toHaveLength(0);

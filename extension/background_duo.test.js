@@ -6,7 +6,8 @@ const detection = require("./duo_detection.js");
 function environment() {
     const sender = { url: "https://login.example/duo", origin: "https://login.example", tab: { id: 7 }, frameId: 0, documentId: "doc-one" };
     const popup = { id: "extension", url: "chrome-extension://extension/duo_prompt.html" };
-    const created = [], removed = [], calls = [], timers = [];
+    const created = [], removed = [], calls = [], timers = [], arms = [], updateListeners = new Set();
+    let armAnswer = { success: true };
     let active = true, origin = "https://login.example", locked = false, holdPoll, holdDecision, decisionError, holdTab;
     let items = [{ id: 1, name: "Work", has_duo: true }];
     let issuerItems = [];
@@ -14,10 +15,15 @@ function environment() {
         summary: "Login", expires_at: Math.floor(Date.now() / 1000) + 300,
         code_digits: null, unsupported: null, fingerprint: "a".repeat(128) }];
     const chrome = { runtime: { id: "extension", getURL: path => `chrome-extension://extension/${path}` },
-        tabs: { get: async () => { if (holdTab) await holdTab; return { url: origin }; }, sendMessage: async (_tab, _message, options) => {
+        tabs: { get: async () => { if (holdTab) await holdTab; return { url: origin }; }, sendMessage: async (tab, message, options) => {
+            if (message.action === "pmDuoArm") {
+                arms.push(tab);
+                if (armAnswer instanceof Error) throw armAnswer;
+                return armAnswer;
+            }
             assert.equal(options.documentId, sender.documentId);
             return { active };
-        } }, windows: {
+        }, onUpdated: { addListener: fn => updateListeners.add(fn), removeListener: fn => updateListeners.delete(fn) } }, windows: {
             create: (options, callback) => { created.push(options); callback({ id: 42 }); },
             remove: (id, callback) => { removed.push(id); callback?.(); }
         } };
@@ -41,7 +47,9 @@ function environment() {
             throw new Error("unexpected native action");
         }
     });
-    return { duo, sender, popup, calls, created, removed, timers,
+    return { duo, sender, popup, calls, created, removed, timers, arms, updateListeners,
+        setArmAnswer: value => armAnswer = value,
+        tabUpdated: (tabId, change) => { for (const fn of updateListeners) fn(tabId, change); },
         setPending: value => pending = value, setItems: value => items = value,
         setIssuerItems: value => issuerItems = value,
         setActive: value => active = value, setOrigin: value => origin = value, setLocked: value => locked = value,
@@ -182,6 +190,41 @@ test("a new login without Duo clears a previous account's redirect context", asy
     await env.duo.observe({}, env.sender);
     assert.equal(env.created.length, 0);
     assert.equal(env.calls.some(call => call.action === "duoRequests"), false);
+});
+
+test("a Duo-enrolled login arms its tab now and after each page load until it expires", async () => {
+    const env = environment();
+    env.duo.rememberLogin({ sender: env.sender, accounts: [{ id: 2, has_duo: false }] });
+    await flush();
+    assert.deepEqual(env.arms, [], "a login without Duo arms nothing");
+    assert.equal(env.updateListeners.size, 0, "and listens to no page loads");
+    env.duo.rememberLogin({ sender: env.sender, accounts: [{ id: 1, name: "Work", hasDuo: true, sessionId: "a".repeat(64) }] });
+    await flush();
+    assert.deepEqual(env.arms, [7], "the current document is armed for a step without a page load");
+    assert.equal(env.updateListeners.size, 1);
+    env.tabUpdated(8, { status: "complete" });
+    env.tabUpdated(7, { status: "loading" });
+    await flush();
+    assert.deepEqual(env.arms, [7], "other tabs and unfinished loads are ignored");
+    // A page whose content script is not ready yet is retried a few times.
+    env.setArmAnswer(new Error("Receiving end does not exist"));
+    env.tabUpdated(7, { status: "complete" });
+    await flush();
+    for (let i = 0; i < 4; i++) {
+        const retry = env.timers.findLast(timer => timer.delay === 500);
+        env.timers.splice(env.timers.indexOf(retry), 1);
+        retry.callback(); await flush();
+    }
+    assert.equal(env.arms.length, 6);
+    assert.equal(env.timers.some(timer => timer.delay === 500), false, "retries are bounded");
+    // Expiry stops arming and removes the page-load listener.
+    env.setArmAnswer({ success: true });
+    env.timers.find(timer => timer.delay === 5 * 60_000).callback();
+    assert.equal(env.updateListeners.size, 0);
+    env.duo.rememberLogin({ sender: env.sender, accounts: [{ id: 1, name: "Work", hasDuo: true, sessionId: "a".repeat(64) }] });
+    assert.equal(env.updateListeners.size, 1);
+    env.duo.invalidate();
+    assert.equal(env.updateListeners.size, 0, "locking forgets armed tabs");
 });
 
 test("an uncertain decision preserves an error window and blocks retries until a fresh page review", async () => {

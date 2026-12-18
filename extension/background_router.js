@@ -101,6 +101,7 @@ module.exports.create = function create({
         popupCopyItem: { handle: (request, sender) => popup.copyItem(request, sender) },
         popupCopyGenerated: { handle: (request, sender) => popup.copyGenerated(request, sender) },
         popupFill: { handle: (request, sender) => popup.fill(request, sender) },
+        popupDuoCheck: { handle: (request, sender) => popup.duoCheck(request, sender) },
         popupSave: {
             handle: (request, sender) => popup.save(request, sender),
             failure: operationFailure,

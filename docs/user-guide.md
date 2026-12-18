@@ -1184,7 +1184,13 @@ may have consumed the link; check device enrollment before retrying.
 
 Select this device at login, then check or monitor requests. In the browser
 extension, a detected Duo challenge opens a separate **Duo Push** window when a
-pending request is available. Review the application, account and location, then
+pending request is available. The extension looks for a challenge only on Duo's
+own pages (including embedded Duo frames), for five minutes in a tab where you
+chose or submitted a login that has Duo Push enrolled, and when you ask: if a
+site shows its own Duo step and no window opens, click **Check this page for a
+Duo request** in the popup (shown for sites with a Duo-enrolled login). That
+treats the page as showing a challenge for two minutes. Other pages are never
+scanned for Duo text. Review the application, account and location, then
 click **Approve** or **Deny** once. Verified Push requires typing the code from
 the login page into the window; the extension never extracts or supplies that code.
 **Dismiss** closes the window without answering and suppresses that same request

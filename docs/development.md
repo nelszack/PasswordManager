@@ -1023,7 +1023,16 @@ they come from one per-tree index of labels with `for` plus ancestors, filtered
 by each label's live `control` (`HTMLInputElement.labels` walks the whole tree
 for every field whose cached list a structural change invalidated). Picker controls, the generator and the
 extension-page bridge load only when a frame first shows a control or opens a
-prompt; credential capture listeners and Duo detection start immediately.
+prompt; credential capture listeners start immediately. Duo detection
+(`content_duo.js`) runs only in Duo-hosted documents, in a top-level document
+the worker arms for five minutes after a Duo-enrolled login was selected or
+submitted in its tab (the worker listens for that tab's page loads only while
+one is armed), and in a page the popup's "Check this page for a Duo request"
+arms for two minutes. A watching document has its own text observer, scans
+after a 300 ms coalescing delay and asks the worker to check remote requests
+every five seconds only while a challenge is shown. Other documents register
+one message listener and nothing else; the form-control observer never watches
+text.
 Controls are positioned only while their field is near the viewport
 (IntersectionObserver). After page mutations, a field's site-icon hit test
 (`elementsFromPoint`) repeats only when the field moved or resized, an ancestor
