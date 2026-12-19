@@ -196,7 +196,9 @@ mod tests {
                 field: "name".into(),
                 side: crate::cloud::Side::Remote,
             }];
-            let prepared = vault.merge_cloud(&credentials, &bytes, &choices).unwrap();
+            let prepared = vault
+                .merge_cloud(&credentials, &bytes, &choices, false)
+                .unwrap();
             let mut expected = prepared.data.clone();
             assert!(
                 expected.items[&ItemId(2)]

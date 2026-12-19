@@ -498,6 +498,19 @@ impl Vault {
         .seal(credentials, &self.data.vault_id)
     }
 
+    /// Whether this session's key block is the one this device last
+    /// synchronized: the sealed sync base `base_file` binds the key block, so
+    /// it opens only until a local credential change. Without a base the
+    /// answer is `false`, so a merge keeps the local credentials.
+    pub(crate) fn key_block_synced(
+        &self,
+        credentials: &VaultCredentials,
+        base_file: Option<&[u8]>,
+    ) -> bool {
+        base_file
+            .is_some_and(|file| SyncBase::open(credentials, &self.data.vault_id, file).is_some())
+    }
+
     /// Prepares the upload of this (committed, changed) state. `base_file`
     /// is the sealed sync base, `checkpoint` the binding's version and
     /// digest, and `local` the digest and size of the local snapshot that
@@ -666,13 +679,17 @@ impl Vault {
     }
 
     /// Decrypts a full chain (anchor snapshot and every delta) into the
-    /// state it describes and its position.
+    /// state it describes, its position, and the session credentials with
+    /// the anchor's key block adopted. A credential change travels only in
+    /// the anchor (deltas carry no key block), so whatever persists or
+    /// re-encrypts this state must use the returned credentials, exactly as
+    /// [`Vault::apply_cloud`] does for a bare snapshot.
     fn open_chain(
         &self,
         credentials: &VaultCredentials,
         snapshot: &[u8],
         records: &[Vec<u8>],
-    ) -> Result<(VaultData, Position), String> {
+    ) -> Result<(VaultData, Position, VaultCredentials), String> {
         let mut key = credentials.clone();
         let plaintext = decrypt_file(&mut key, snapshot).map_err(|_| sync::ROTATED_ELSEWHERE)?;
         let mut data = persistence::decode_document(&plaintext).map_err(|e| e.to_string())?;
@@ -691,7 +708,7 @@ impl Vault {
                 ChainError::Rejected(message) => message,
             })?;
         adopt(&mut data, overlay, revision, next_item_id);
-        Ok((data, position))
+        Ok((data, position, key))
     }
 
     /// The cloud state of a full chain as one portable encrypted snapshot,
@@ -705,7 +722,7 @@ impl Vault {
         if records.is_empty() {
             return Ok(snapshot.to_vec());
         }
-        let (data, _) = self.open_chain(credentials, snapshot, records)?;
+        let (data, _, mut key) = self.open_chain(credentials, snapshot, records)?;
         let mut plaintext = persistence::encode_document(&data, None).map_err(|e| e.to_string())?;
         persistence::validate_encrypted_size(
             plaintext.len(),
@@ -714,7 +731,7 @@ impl Vault {
             "vault",
         )
         .map_err(|e| e.to_string())?;
-        try_encrypt_file_in_place(&mut credentials.clone(), std::mem::take(&mut *plaintext))
+        try_encrypt_file_in_place(&mut key, std::mem::take(&mut *plaintext))
             .map_err(|e| e.to_string())
     }
 
@@ -734,7 +751,7 @@ impl Vault {
                 .expect("a BLAKE3 digest");
             return Ok(Applied { digest, base });
         }
-        let (data, position) = self.open_chain(credentials, snapshot, records)?;
+        let (data, position, mut key) = self.open_chain(credentials, snapshot, records)?;
         sync::check_fresh(&self.data, &data)?;
         let mut plaintext = persistence::encode_document(&data, None).map_err(|e| e.to_string())?;
         persistence::validate_encrypted_size(
@@ -744,7 +761,6 @@ impl Vault {
             "vault",
         )
         .map_err(|e| e.to_string())?;
-        let mut key = credentials.clone();
         let bytes = try_encrypt_file_in_place(&mut key, std::mem::take(&mut *plaintext))
             .map_err(|e| e.to_string())?;
         self.persist_cloud_data(credentials, data, key, &bytes)

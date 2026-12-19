@@ -351,11 +351,13 @@ fn merge(local: &VaultData, remote: &VaultData, choices: &[Choice]) -> Result<Va
     Ok(data)
 }
 impl Vault {
+    /// The cloud copy's state, and the session credentials with the cloud
+    /// copy's key block adopted.
     fn conflict_data(
         &self,
         credentials: &VaultCredentials,
         bytes: &[u8],
-    ) -> Result<VaultData, String> {
+    ) -> Result<(VaultData, VaultCredentials), String> {
         let mut key = credentials.clone();
         let plaintext = decrypt_file(&mut key, bytes).map_err(|_|
             "Cannot decrypt cloud copy with this session's data key. Download a comparison copy and unlock with its current credentials; both copies preserved.")?;
@@ -363,7 +365,7 @@ impl Vault {
         if data.vault_id != self.vault_id() {
             return Err("Cloud copy has the wrong vault identity".into());
         }
-        Ok(data)
+        Ok((data, key))
     }
     pub(crate) fn cloud_conflicts(
         &self,
@@ -372,20 +374,25 @@ impl Vault {
     ) -> Result<Vec<ConflictItem>, String> {
         Ok(compare(
             &self.data,
-            &self.conflict_data(credentials, bytes)?,
+            &self.conflict_data(credentials, bytes)?.0,
         ))
     }
+    /// Merges the cloud copy into this vault by `choices`. Items merge field
+    /// by field, but the credential cannot: the merged vault keeps the cloud
+    /// copy's key block when `local_key_block_synced` (this device's key
+    /// block is still the one it last synchronized, so only the cloud side
+    /// changed credentials), and this vault's own key block otherwise (a
+    /// credential change made here since the last sync wins).
     pub(crate) fn merge_cloud(
         &self,
         credentials: &VaultCredentials,
         bytes: &[u8],
         choices: &[Choice],
+        local_key_block_synced: bool,
     ) -> Result<sync::PreparedCloud, String> {
-        let data = merge(
-            &self.data,
-            &self.conflict_data(credentials, bytes)?,
-            choices,
-        )?;
+        let (cloud, cloud_key) = self.conflict_data(credentials, bytes)?;
+        let data = merge(&self.data, &cloud, choices)?;
+        drop(cloud);
         let mut plaintext = persistence::encode_document(&data, None).map_err(|e| e.to_string())?;
         // The same encrypted-size limit as every local save.
         persistence::validate_encrypted_size(
@@ -395,7 +402,11 @@ impl Vault {
             "merged vault",
         )
         .map_err(|e| e.to_string())?;
-        let mut key = credentials.clone();
+        let mut key = if local_key_block_synced {
+            cloud_key
+        } else {
+            credentials.clone()
+        };
         let encrypted = try_encrypt_file_in_place(&mut key, std::mem::take(&mut *plaintext))
             .map_err(|e| e.to_string())?;
         Ok(sync::PreparedCloud {
@@ -669,8 +680,10 @@ mod tests {
         };
         let bytes = encrypt(&remote.data);
         let selected = choices(&local.data, &remote.data, Side::Remote);
-        let merged = local.merge_cloud(&credentials, &bytes, &selected).unwrap();
-        let data = local.conflict_data(&credentials, &merged.bytes).unwrap();
+        let merged = local
+            .merge_cloud(&credentials, &bytes, &selected, false)
+            .unwrap();
+        let data = local.conflict_data(&credentials, &merged.bytes).unwrap().0;
         assert_eq!(
             data.items[&ItemId(1)].entry.password.expose(),
             "cloud-secret"
@@ -687,7 +700,7 @@ mod tests {
         *corrupt.last_mut().unwrap() ^= 1;
         assert!(
             local
-                .merge_cloud(&credentials, &corrupt, &selected)
+                .merge_cloud(&credentials, &corrupt, &selected, false)
                 .is_err()
         );
     }
