@@ -21,8 +21,8 @@ abstract class VaultActivity : SecureActivity() {
     protected open fun onPageChanged(title: String) {}
 
     private var picked: ((ByteArray) -> Unit)? = null
-    /** A chosen key file waiting for an unlock to finish (see [holdKey]). */
-    private var heldKey: ByteArray? = null
+    /** The latest unlock that owns key material (see [unlockWithKey]); wiped when it ends. */
+    private var keyedUnlock: UnlockRequest? = null
     private var pickedLimit = 1024 * 1024
     /** The unlock the form on screen belongs to; cleared on cancel, completion and page changes. */
     private var pendingUnlock: UnlockRequest? = null
@@ -78,6 +78,8 @@ abstract class VaultActivity : SecureActivity() {
     internal fun page(title: String) {
         screenRevision++
         replacePageScope()
+        // Leaving an unlock form abandons it, with any key it holds.
+        pendingUnlock?.wipeKey()
         pendingUnlock = null
         layout.removeAllViews()
         if (modernUi) {
@@ -144,7 +146,31 @@ abstract class VaultActivity : SecureActivity() {
         else "Biometric unlock: Disabled on this device"
 
     /** Unlocks again with the original password or key file only (never biometrics). */
-    internal fun unlockOriginal(done: () -> Unit) = unlock(done, fresh = true, originalOnly = true)
+    internal fun unlockOriginal(done: () -> Unit) {
+        unlock(done, fresh = true, originalOnly = true)
+    }
+
+    /**
+     * [unlock] for an operation that already has its key material, such as a key file chosen
+     * before reauthenticating. The unlock request owns [key] across its own lock and form, and
+     * hands it to [done], which must wipe it; cancelling, leaving the form, a lock, or closing the
+     * screen wipes it instead.
+     */
+    internal fun unlockWithKey(
+        key: ByteArray,
+        fresh: Boolean = false,
+        originalOnly: Boolean = false,
+        done: (ByteArray) -> Unit,
+    ) {
+        lateinit var request: UnlockRequest
+        request =
+            unlock(
+                { done(checkNotNull(request.takeKey()) { "Choose the key file again" }) },
+                fresh = fresh,
+                originalOnly = originalOnly,
+                key = key,
+            )
+    }
 
     /**
      * Runs [done] once the vault is unlocked, showing the unlock form if needed. [fresh] locks
@@ -156,8 +182,9 @@ abstract class VaultActivity : SecureActivity() {
         fresh: Boolean = false,
         autoBiometric: Boolean = false,
         originalOnly: Boolean = false,
-    ) {
-        val request = UnlockRequest(done, originalOnly, autoBiometric)
+        key: ByteArray? = null,
+    ): UnlockRequest {
+        val request = UnlockRequest(done, originalOnly, autoBiometric, key)
         val relock =
             fresh ||
                 (!acceptsAutofillUnlock() &&
@@ -166,8 +193,15 @@ abstract class VaultActivity : SecureActivity() {
             if (unlocked) complete(request) else unlockForm(request)
         }
         if (relock) {
-            // This screen ends the session itself; its own lock must not tear it down.
+            // This screen ends the session itself; its own lock must not tear it down. Clearing
+            // the screen for it wipes keys held by earlier requests, never this one's.
             releaseSession()
+        }
+        if (key != null) {
+            keyedUnlock?.wipeKey()
+            keyedUnlock = request
+        }
+        if (relock) {
             sessionChangingTask(
                 {
                     Vault.request("lock")
@@ -176,6 +210,7 @@ abstract class VaultActivity : SecureActivity() {
                 after,
             )
         } else task({ Vault.json("status").getBoolean("unlocked") }, after)
+        return request
     }
 
     private fun complete(request: UnlockRequest) {
@@ -185,6 +220,8 @@ abstract class VaultActivity : SecureActivity() {
 
     private fun unlockForm(request: UnlockRequest) {
         task({ Vault.request("vaults") as JSONArray }) { vaults ->
+            // Showing this request's form again keeps its key.
+            if (pendingUnlock === request) pendingUnlock = null
             page("Unlock vault")
             pendingUnlock = request
             if (request.originalOnly)
@@ -281,6 +318,7 @@ abstract class VaultActivity : SecureActivity() {
             refreshBiometricStatus()
             button("Cancel") {
                 pendingUnlock = null
+                request.wipeKey()
                 onUnlockCancelled()
             }
             if (
@@ -295,21 +333,10 @@ abstract class VaultActivity : SecureActivity() {
         }
     }
 
-    /**
-     * Keeps a chosen key file while an unlock runs before it is used, replacing (and wiping) any
-     * held before. It is wiped when the screen clears or closes, unless [takeHeldKey] took it.
-     */
-    internal fun holdKey(key: ByteArray) {
-        heldKey?.fill(0)
-        heldKey = key
-    }
-
-    /** The key [holdKey] kept, now the caller's to wipe; null if it was already wiped. */
-    internal fun takeHeldKey(): ByteArray? = heldKey.also { heldKey = null }
-
-    private fun dropHeldKey() {
-        heldKey?.fill(0)
-        heldKey = null
+    private fun wipeUnlockKeys() {
+        pendingUnlock?.wipeKey()
+        keyedUnlock?.wipeKey()
+        keyedUnlock = null
     }
 
     internal fun pickFile(maxBytes: Int = 1024 * 1024, done: (ByteArray) -> Unit) {
@@ -405,13 +432,13 @@ abstract class VaultActivity : SecureActivity() {
 
     override fun onDestroy() {
         picked = null
+        wipeUnlockKeys()
         pendingUnlock = null
-        dropHeldKey()
         super.onDestroy()
     }
 
     override fun clearSecrets() {
-        dropHeldKey()
+        wipeUnlockKeys()
         screenRevision++
         replacePageScope()
         pendingUnlock = null

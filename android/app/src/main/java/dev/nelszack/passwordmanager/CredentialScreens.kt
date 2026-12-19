@@ -17,10 +17,10 @@ internal class CredentialScreens(private val host: ManagementActivity) {
                     )
                     button("Choose replacement key file") {
                         pickFile { bytes ->
-                            // Reauthenticate after returning from the key picker.
-                            holdKey(bytes)
-                            unlockOriginal {
-                                rekey("key_file", checkNotNull(takeHeldKey()) { KEY_AGAIN })
+                            // Reauthenticate after returning from the key picker; the unlock
+                            // owns the chosen key until the rekey takes it.
+                            unlockWithKey(bytes, fresh = true, originalOnly = true) { key ->
+                                rekey("key_file", key)
                             }
                         }
                     }
@@ -146,6 +146,5 @@ internal class CredentialScreens(private val host: ManagementActivity) {
     private companion object {
         /** Preference naming the vault whose next primary unlock offers cleanup. */
         const val RECOVERY_PROMPT = "rekey_recovery_prompt"
-        const val KEY_AGAIN = "Choose the key file again"
     }
 }

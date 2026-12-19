@@ -132,7 +132,8 @@ invalidation, HTTPS passkeys, and installation/upgrades.
 The JNI adapter caches its first storage directory for the process lifetime.
 Run each isolated class in a separate instrumentation process with the target
 app force-stopped first. Cache-only classes prime JNI before launching UI;
-`MobileIntegrationTest` uses normal app storage and is **emulator-only**.
+`MobileIntegrationTest` and `CredentialEntryTest` use normal app storage and
+settings and are **emulator-only**.
 Never run the complete instrumentation suite against a personal phone.
 
 The JNI integration tests create and remove synthetic vaults. Run them only on
