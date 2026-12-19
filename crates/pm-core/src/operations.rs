@@ -921,7 +921,10 @@ fn recovery_command(
             reply,
         ),
         ServerCommand::Rekey(new_key) => match vault.rekey(server_info, new_key) {
-            Ok(()) => respond("Vault re-encrypted with the new key.", reply),
+            Ok(()) => respond(
+                "Vault credentials changed; the data key was rewrapped and no stored data was rewritten.",
+                reply,
+            ),
             Err(error) => respond_failed(
                 if error.committed() {
                     "Rekey committed with uncertain durability"
