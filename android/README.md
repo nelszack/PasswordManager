@@ -133,9 +133,12 @@ for the process lifetime, and the app makes such a call as it starts. The test
 APK therefore runs under `SyntheticTestRunner`, which binds a fresh
 `cache/synthetic-storage-*` directory before the application is created.
 `SyntheticStorage.verify` then refuses to run any test unless a uniquely named
-probe file in that directory is what native storage lists: instrumentation
-tests can never read or write the real `files/vaults`. `StorageIsolationTest`
-proves this, including for requests app code makes with the real directory.
+probe file in that directory is what native storage lists, so native requests
+from tests and from app code (which names the real `files/vaults`) stay in
+synthetic storage. Test cleanup (`SyntheticStorage.remove`) deletes only inside
+the app's cache and never follows a symbolic link. `StorageIsolationTest` checks
+both. Tests that open files themselves are outside this guard; keep test code
+away from `files/`.
 Run each isolated class in a separate instrumentation process with the target
 app force-stopped first. `MobileIntegrationTest` is **emulator-only**.
 Never run the complete instrumentation suite against a personal phone.

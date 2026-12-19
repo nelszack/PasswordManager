@@ -2,6 +2,13 @@ package dev.nelszack.passwordmanager
 
 import android.content.Context
 import java.io.File
+import java.io.IOException
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
@@ -27,10 +34,7 @@ object SyntheticStorage {
     /** Makes a fresh directory the native storage root. Call before any other native call. */
     fun bind(context: Context) {
         check(bound == null) { "Synthetic storage is already bound" }
-        // One instrumentation process runs at a time; earlier ones may have left theirs.
-        context.cacheDir.listFiles { file -> file.name.startsWith(PREFIX) }?.forEach {
-            it.deleteRecursively()
-        }
+        sweep(context)
         val directory = context.cacheDir.resolve(PREFIX + UUID.randomUUID())
         check(directory.mkdirs()) { "Could not create synthetic storage" }
         bound = directory
@@ -64,6 +68,67 @@ object SyntheticStorage {
         } finally {
             probe.delete()
         }
+    }
+
+    /**
+     * Removes synthetic storage earlier processes left in the cache (one instrumentation process
+     * runs at a time), never the directory bound now. See [remove].
+     */
+    fun sweep(context: Context) {
+        val current = bound
+        context.cacheDir.listFiles { file -> file.name.startsWith(PREFIX) }?.forEach {
+            if (it != current) remove(context, it)
+        }
+    }
+
+    /**
+     * Deletes [target] and everything under it without following a symbolic link: a link,
+     * wherever it is, is deleted as a link and its target is left alone. [target] must be inside
+     * the app's cache, and so must every directory the walk enters (checked on its real path), so
+     * no cleanup can reach the vaults in `files`. A missing [target] is fine.
+     */
+    fun remove(context: Context, target: File) {
+        val cache = context.cacheDir.canonicalFile.toPath()
+        val path = target.absoluteFile.toPath()
+        fun inside(real: Path) = real.startsWith(cache) && real != cache
+        // The entry's own location, whatever it is, must be in the cache.
+        check(inside(path.parent.toRealPath().resolve(path.fileName))) {
+            "Refusing to delete $target: it is not inside $cache"
+        }
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return
+        if (Files.isSymbolicLink(path) || !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+            Files.delete(path)
+            return
+        }
+        // walkFileTree does not follow links by default: they arrive in visitFile as links.
+        Files.walkFileTree(
+            path,
+            object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(
+                    directory: Path,
+                    attributes: BasicFileAttributes,
+                ): FileVisitResult {
+                    check(!attributes.isSymbolicLink && inside(directory.toRealPath())) {
+                        "Refusing to delete $directory: it is not inside $cache"
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
+                    check(inside(file.parent.toRealPath().resolve(file.fileName))) {
+                        "Refusing to delete $file: it is not inside $cache"
+                    }
+                    Files.delete(file)
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun postVisitDirectory(directory: Path, error: IOException?): FileVisitResult {
+                    if (error != null) throw error
+                    Files.delete(directory)
+                    return FileVisitResult.CONTINUE
+                }
+            },
+        )
     }
 
     /** The guard itself: [listed] (the bound root's vaults) must include [probe]. */

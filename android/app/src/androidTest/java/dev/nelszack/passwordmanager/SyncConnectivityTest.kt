@@ -41,7 +41,7 @@ class SyncConnectivityTest {
                 reply.optString("error"),
             )
         } finally {
-            directory.deleteRecursively()
+            SyntheticStorage.remove(context, directory)
         }
     }
 }

@@ -86,7 +86,7 @@ class SyntheticVaultRule(private val label: String) : ExternalResource() {
         clean { drain() }
         clean { Vault.request("lock") }
         clean {
-            check(directory.deleteRecursively()) { "Could not remove synthetic cache storage" }
+            SyntheticStorage.remove(context, directory)
         }
         errors.firstOrNull()?.let { first ->
             errors.drop(1).forEach(first::addSuppressed)

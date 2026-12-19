@@ -1,6 +1,8 @@
 package dev.nelszack.passwordmanager
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,6 +31,47 @@ class StorageIsolationTest {
         } finally {
             Vault.request("lock")
             SyntheticStorage.directory.resolve(name).delete()
+        }
+    }
+
+    @Test
+    fun cleanupNeverFollowsSymbolicLinksOutOfTheCache() {
+        val context = vault.context
+        val id = java.util.UUID.randomUUID()
+        // A stand-in for the vault directory, outside the cache (and away from files/).
+        val standIn =
+            context.getDir("isolation-stand-in", android.content.Context.MODE_PRIVATE)
+                .resolve("$id")
+        val kept = standIn.resolve("0123456789abcdef.enc")
+        val rootLink = context.cacheDir.resolve("synthetic-storage-link-$id")
+        val stale = context.cacheDir.resolve("synthetic-storage-stale-$id")
+        try {
+            assertTrue(standIn.mkdirs())
+            kept.writeText("stand-in vault")
+            android.system.Os.symlink(standIn.path, rootLink.path)
+            assertTrue(stale.resolve("nested").mkdirs())
+            android.system.Os.symlink(standIn.path, stale.resolve("nested/vaults").path)
+            stale.resolve("nested/file.enc").writeText("synthetic")
+            // The startup sweep removes both stale entries but only the links, not their target.
+            SyntheticStorage.sweep(context)
+            assertFalse(Files.exists(rootLink.toPath(), LinkOption.NOFOLLOW_LINKS))
+            assertFalse(Files.exists(stale.toPath(), LinkOption.NOFOLLOW_LINKS))
+            assertEquals("stand-in vault", kept.readText())
+            // The process's own storage survives the sweep.
+            assertTrue(SyntheticStorage.directory.isDirectory)
+            // Nothing outside the cache may be removed, even when named directly.
+            assertThrows(IllegalStateException::class.java) {
+                SyntheticStorage.remove(context, standIn)
+            }
+            assertThrows(IllegalStateException::class.java) {
+                SyntheticStorage.remove(context, context.cacheDir)
+            }
+            assertEquals("stand-in vault", kept.readText())
+        } finally {
+            Files.deleteIfExists(rootLink.toPath())
+            kept.delete()
+            standIn.delete()
+            standIn.parentFile?.delete()
         }
     }
 
