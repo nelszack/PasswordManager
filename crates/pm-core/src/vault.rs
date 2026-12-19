@@ -849,18 +849,22 @@ impl Vault {
             item.revision = 1;
             vault.data.items.insert(id, item);
         }
-        // A named fixture is saved in the data directory under the synthetic
-        // session `crate::encryption::synthetic_session(42, true)`.
         if let Some(filename) = filename {
-            vault
-                .install_new(
-                    &data_dir(),
-                    &filename,
-                    &mut crate::encryption::synthetic_session(42, true),
-                )
-                .expect("fixture vault saves");
+            vault.install_test_fixture(&filename);
         }
         vault
+    }
+    /// Save this fixture as a new vault `filename` in the data directory under
+    /// the synthetic session `crate::encryption::synthetic_session(42, true)`.
+    /// Edit an unsaved fixture (`from_entries(.., None)`) first: saved state
+    /// changes only through transactions.
+    pub fn install_test_fixture(&mut self, filename: &str) {
+        self.install_new(
+            &data_dir(),
+            filename,
+            &mut crate::encryption::synthetic_session(42, true),
+        )
+        .expect("fixture vault saves");
     }
     pub fn set_test_totp(&mut self, id: usize, value: &str) {
         self.item_mut(id).unwrap().authenticator = Some(Box::new(

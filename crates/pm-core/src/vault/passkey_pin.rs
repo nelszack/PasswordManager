@@ -83,15 +83,20 @@ pub(crate) fn matches(dir: &Path, vault_id: &[u8; 16], pin_subkey: &[u8; 32], pi
 pub static TEST_FILE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// [`set`] for the service crate's tests, which write a PIN record directly
-/// with a synthetic key to exercise its PIN-state cache.
+/// for a synthetic session to exercise its PIN-state cache.
 #[cfg(feature = "fixtures")]
 pub fn set_for_tests(
     dir: &Path,
     vault_id: &[u8; 16],
-    pin_subkey: &[u8; 32],
+    credentials: &crate::vault::VaultCredentials,
     pin: Option<&str>,
 ) -> Result<(), String> {
-    set(dir, vault_id, pin_subkey, pin)
+    let key = crate::encryption::subkey(
+        credentials,
+        crate::encryption::Purpose::PasskeyPin,
+        vault_id,
+    )?;
+    set(dir, vault_id, &key, pin)
 }
 
 /// Set, replace, or (with `None`) remove the PIN for this vault.

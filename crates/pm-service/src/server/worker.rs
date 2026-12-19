@@ -881,7 +881,10 @@ mod tests {
         let dir = crate::file::data_dir();
         let mut owner = Owner::new(live());
         assert!(!owner.published(None).pin_set);
-        let (id, key) = (owner.session.vault().unwrap().vault_id(), [42u8; 32]);
+        let (id, key) = (
+            owner.session.vault().unwrap().vault_id(),
+            crate::encryption::synthetic_session(42, true),
+        );
         // Written behind the cache's back: still the cached answer.
         crate::vault::passkey_pin::set_for_tests(&dir, &id, &key, Some("246810")).unwrap();
         let cached = owner.published(None);

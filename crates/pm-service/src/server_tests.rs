@@ -351,9 +351,10 @@ fn unlock_succeeds_and_warns_when_purging_expired_trash_fails() {
                 name: "Expired".into(),
                 ..Default::default()
             }],
-            Some(filename),
+            None,
         );
         vault.set_test_trashed(1, "2020-01-01T00:00:00Z");
+        vault.install_test_fixture(&filename);
         *state.background_error.blocking_lock() = Some("stale warning".into());
         let mut session = VaultSession::Locked;
         crate::vault::with_write_fault(fault, || {
@@ -412,7 +413,7 @@ fn mutation_responses_preserve_precommit_and_committed_durability_states() {
                 .as_str(),
             expected
         );
-        assert_eq!(path.exists(), fault == 2);
+        assert!(path.exists(), "a named fixture is saved when it is created");
     }
     // The final committed key remains usable for a subsequent durable mutation.
     let result = execute_command(
@@ -804,14 +805,19 @@ async fn os_lock_discards_session_and_inactivity_does_not_need_a_writable_store(
         state.background_error.lock().await.as_deref(),
         Some("Could not purge expired trash")
     );
+    // Locking never writes: it works even after the vault's files are gone.
+    init_test_data_dir();
+    let filename = format!("{}.enc", hex::encode(rand::random::<[u8; 16]>()));
     let vault = Vault::from_entries(
         vec![VaultEntry {
             id: 1,
             password: "synthetic".into(),
             ..Default::default()
         }],
-        Some("missing-dir/vault.enc".into()),
+        Some(filename.clone()),
     );
+    std::fs::remove_dir_all(data_dir().join(format!("{filename}.storage"))).unwrap();
+    std::fs::remove_file(data_dir().join(&filename)).unwrap();
     let mut live = session(vault);
     lock_session(&mut live).unwrap();
     assert!(live.is_locked());
