@@ -17,25 +17,40 @@ pub fn detach_private_console() {
     }
 }
 
-/// Whether these arguments (after the program name) open the desktop app:
-/// no command, or `gui`. Startup failures then need a dialog, because a GUI
-/// launch has no terminal to show stderr.
+/// Whether this command line (program name first) opens the desktop app, as
+/// `main` dispatches it: no command or `gui`, without `--json`, `--quiet` or
+/// `--install-shortcut`. Help, version and invalid input print to the terminal.
+/// Startup failures of a desktop launch need a dialog, because it has no
+/// terminal to show stderr.
 pub fn opens_desktop_app(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        if arg == "--port" {
-            args.next();
-        } else if !arg.to_string_lossy().starts_with('-') {
-            return arg == "gui";
+    use crate::cli::{Cli, CliCommands};
+    use clap::Parser;
+    match Cli::try_parse_from(args) {
+        Ok(cli) => {
+            !cli.json
+                && !cli.quiet
+                && matches!(
+                    cli.command,
+                    None | Some(CliCommands::Gui {
+                        install_shortcut: false,
+                        ..
+                    })
+                )
         }
+        Err(_) => false,
     }
-    true
 }
 
-/// Show a startup error in a dialog, for launches without a terminal.
+/// Show a startup error in a dialog when this process runs on the user's
+/// visible desktop. A scheduled task or service has no one to dismiss the
+/// modal dialog, which would keep the refused process waiting; it gets stderr
+/// only.
 #[cfg(target_os = "windows")]
 pub fn show_startup_error(message: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    if !on_interactive_desktop() {
+        return;
+    }
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (text, caption) = (wide(message), wide("Password Manager"));
     // SAFETY: both strings are NUL-terminated and outlive the modal call; a
@@ -48,6 +63,40 @@ pub fn show_startup_error(message: &str) {
             MB_OK | MB_ICONERROR,
         )
     };
+}
+
+/// Outside session 0 (services) and on a window station shown to the user.
+#[cfg(target_os = "windows")]
+fn on_interactive_desktop() -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::WSF_VISIBLE;
+
+    let mut session = 0_u32;
+    // SAFETY: the out pointer is valid for the call.
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 || session == 0 {
+        return false;
+    }
+    // SAFETY: the station handle is owned by the process and must not be
+    // closed; the buffer is a USEROBJECTFLAGS of the size passed.
+    let station = unsafe { GetProcessWindowStation() };
+    if station.is_null() {
+        return false;
+    }
+    let mut flags = USEROBJECTFLAGS::default();
+    let mut needed = 0_u32;
+    let read = unsafe {
+        GetUserObjectInformationW(
+            station,
+            UOI_FLAGS,
+            (&raw mut flags).cast(),
+            size_of::<USEROBJECTFLAGS>() as u32,
+            &mut needed,
+        )
+    };
+    read != 0 && flags.dwFlags & WSF_VISIBLE as u32 != 0
 }
 
 pub fn install_shortcut() -> Result<PathBuf, String> {
@@ -116,10 +165,35 @@ mod tests {
 mod launch_tests {
     #[test]
     fn only_desktop_launches_get_a_startup_dialog() {
-        let opens = |args: &[&str]| super::opens_desktop_app(args.iter().map(Into::into));
+        let opens = |args: &[&str]| {
+            super::opens_desktop_app(
+                std::iter::once("pm")
+                    .chain(args.iter().copied())
+                    .map(Into::into),
+            )
+        };
         assert!(opens(&[]));
         assert!(opens(&["gui", "--search"]));
+        assert!(opens(&["gui", "--open", "3"]));
         assert!(opens(&["--port", "9000", "gui"]));
+        assert!(opens(&["--password-stdin"]));
+        // Help, version and errors print to the terminal.
+        for args in [
+            &["--help"][..],
+            &["-h"],
+            &["--version"],
+            &["-V"],
+            &["gui", "--help"],
+            &["help"],
+            &["--bogus"],
+            &["gui", "--open", "x"],
+        ] {
+            assert!(!opens(args), "{args:?}");
+        }
+        // Commands that never open a window.
+        assert!(!opens(&["gui", "--install-shortcut"]));
+        assert!(!opens(&["--json"]));
+        assert!(!opens(&["--quiet", "gui"]));
         assert!(!opens(&["--port", "9000", "list"]));
         assert!(!opens(&["--json", "status"]));
         assert!(!opens(&["native-host", "run"]));
