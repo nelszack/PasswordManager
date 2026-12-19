@@ -18,3 +18,4 @@
 /android/app/libs/*.jar
 *.jks
 *.keystore
+/sync-server/sync-server

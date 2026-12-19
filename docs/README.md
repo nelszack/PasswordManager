@@ -10,7 +10,7 @@
 | [CLI/desktop/Android feature map](gui-cli-parity.md) | Routes for shared operations and platform-specific differences. |
 | [Cloud sync setup](cloud-sync.md) | Connect desktop/phone clients, enable/download vaults and troubleshoot credentials/connectivity. |
 | [Cloud CLI walkthrough](cloud-sync-cli.md) | Terminal connection, download, status and conflict resolution. |
-| [Cloud administration](cloud-sync-admin.md) | Server deployment, device enrollment/revocation, quotas, updates and recovery. |
+| [Cloud administration](cloud-sync-admin.md) | Server deployment, device enrollment/revocation, storage limits, updates and recovery. |
 | [Security policy](../SECURITY.md) | Threat model, Android trust boundaries, known limits and vulnerability reporting. |
 | [Contributor guide](development.md) | Architecture, build/testing, CI, Android development, releases and benchmarks. |
 | [Fuzzing](../fuzz/README.md) | Parser targets, pinned toolchain, synthetic seeds and reproductions. |
