@@ -3279,7 +3279,16 @@ module.exports.create = function create({ chrome, security, protocol, detection,
     function arm(tabId, retries = ARM_RETRIES) {
         if (!armed(tabId)) return;
         Promise.resolve()
-            .then(() => chrome.tabs.sendMessage(tabId, { action: "pmDuoArm" }))
+            // The document checks the login's origin itself: the tab may have
+            // moved on to another site since the sign-in.
+            .then(() => {
+                const record = recentLogins.get(tabId);
+                return chrome.tabs.sendMessage(tabId, {
+                    action: "pmDuoArm",
+                    origin: record.origin,
+                    remainingMs: record.expiresAt - Date.now(),
+                });
+            })
             .then(answer => {
                 if (answer?.success !== true) throw new Error("Not armed");
             })
@@ -3336,10 +3345,17 @@ module.exports.create = function create({ chrome, security, protocol, detection,
     // Runs a change to the armed tabs after the stored ones are read, in call
     // order, unless the vault locked in the meantime.
     function afterRestore(change) {
-        if (!restoring) return change();
+        const run = () => {
+            try {
+                change();
+            } catch (error) {
+                console.error("Password Manager: Duo sign-in state change failed:", error);
+            }
+        };
+        if (!restoring) return run();
         const epoch = generation;
         return restored.then(() => {
-            if (epoch === generation) change();
+            if (epoch === generation) run();
         });
     }
     function forgetLogin(tabId, record) {
@@ -3363,12 +3379,17 @@ module.exports.create = function create({ chrome, security, protocol, detection,
         afterRestore(() => forgetLogin(tabId));
     });
     // A top-level document asks when it starts whether its tab is armed.
+    // Only a document of the sign-in's own origin is armed; another site the tab
+    // moved on to, or an opaque origin, is not (a Duo-hosted page watches by
+    // itself). A prerendered page asks once it is shown, as frame 0.
     async function armState(_request, sender) {
         const tabId = sender?.tab?.id;
-        if (!Number.isInteger(tabId) || sender.frameId !== 0) return { armed: false };
+        const origin = security.senderOrigin(sender);
+        if (!Number.isInteger(tabId) || sender.frameId !== 0 || !origin) return { armed: false };
         await restored;
         const record = recentLogins.get(tabId);
-        return armed(tabId) ? { armed: true, remainingMs: record.expiresAt - Date.now() } : { armed: false };
+        if (!armed(tabId) || record.origin !== origin) return { armed: false };
+        return { armed: true, remainingMs: record.expiresAt - Date.now() };
     }
     // Arming recorded in another unlock session (a previous worker's) ends at
     // the first status that names the current session; the native checks would

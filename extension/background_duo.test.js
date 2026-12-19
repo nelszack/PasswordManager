@@ -3,11 +3,12 @@ const assert = require("node:assert/strict");
 const service = require("./background_duo.js");
 const detection = require("./duo_detection.js");
 
-function environment({ sessionStore = null, deferRead = null, storageError = null } = {}) {
+function environment({ sessionStore = null, deferRead = null, storageError = null, throwOnSet = 0 } = {}) {
     const sender = { url: "https://login.example/duo", origin: "https://login.example", tab: { id: 7 }, frameId: 0, documentId: "doc-one" };
     const popup = { id: "extension", url: "chrome-extension://extension/duo_prompt.html" };
     const created = [], removed = [], calls = [], timers = [], arms = [], tabEvents = { replaced: [], removed: [] };
     let armAnswer = { success: true };
+    const pushed = [];
     // Calls back as the browser does, with runtime.lastError set during the call on failure.
     const withError = callback => {
         chrome.runtime.lastError = storageError ? { message: storageError } : null;
@@ -26,11 +27,12 @@ function environment({ sessionStore = null, deferRead = null, storageError = nul
                 const read = () => withError(() => callback({ [key]: sessionStore[key] && JSON.parse(JSON.stringify(sessionStore[key])) }));
                 if (deferRead) deferRead.push(read); else read();
             },
-            set(value, callback) { if (!storageError) Object.assign(sessionStore, JSON.parse(JSON.stringify(value))); withError(() => callback?.()); },
+            set(value, callback) { if (throwOnSet-- > 0) throw new Error("storage unavailable"); if (!storageError) Object.assign(sessionStore, JSON.parse(JSON.stringify(value))); withError(() => callback?.()); },
         } } } : {}),
         tabs: { get: async () => { if (holdTab) await holdTab; return { url: origin }; }, sendMessage: async (tab, message, options) => {
             if (message.action === "pmDuoArm") {
                 arms.push(tab);
+                pushed.push(message);
                 if (armAnswer instanceof Error) throw armAnswer;
                 return armAnswer;
             }
@@ -65,7 +67,9 @@ function environment({ sessionStore = null, deferRead = null, storageError = nul
         tabReplaced: (added, removedId) => { for (const fn of tabEvents.replaced) fn(added, removedId); },
         tabRemoved: tabId => { for (const fn of tabEvents.removed) fn(tabId); },
         // What a top-level document of the tab hears when it starts and asks.
-        asks: tabId => duo.armState({}, { tab: { id: tabId }, frameId: 0, documentId: "next-document" }),
+        asks: (tabId, origin = "https://login.example") =>
+            duo.armState({}, { tab: { id: tabId }, frameId: 0, documentId: "next-document", origin }),
+        pushes: () => pushed,
         setPending: value => pending = value, setItems: value => items = value,
         setIssuerItems: value => issuerItems = value,
         setActive: value => active = value, setOrigin: value => origin = value, setLocked: value => locked = value,
@@ -227,6 +231,12 @@ test("a Duo-enrolled login arms its tab's documents until it expires", async () 
     assert.deepEqual(await env.asks(8), { armed: false }, "other tabs are not");
     assert.deepEqual(await env.duo.armState({}, { tab: { id: 7 }, frameId: 3 }), { armed: false }, "nor are subframes");
     assert.deepEqual(await env.duo.armState({}, {}), { armed: false });
+    for (const origin of ["https://unrelated.example", "null"])
+        assert.deepEqual(await env.asks(7, origin), { armed: false }, `a ${origin} document in the armed tab is not armed`);
+    assert.deepEqual(await env.duo.armState({}, { tab: { id: 7 }, frameId: 0 }), { armed: false }, "nor one without an origin");
+    const push = env.pushes()[0];
+    assert.equal(push.origin, "https://login.example", "a push names the sign-in's origin for the document to check");
+    assert.ok(push.remainingMs > 0 && push.remainingMs <= 5 * 60_000);
     // A document that is going away is retried a few times, then left to ask for itself.
     env.setArmAnswer(new Error("Receiving end does not exist"));
     duoLogin(env);
@@ -259,6 +269,7 @@ test("replaced and closed tabs carry or drop their arming", async () => {
     assert.deepEqual(env.arms, [7, 17], "the replacement document is armed at once");
     assert.deepEqual(await env.asks(7), { armed: false });
     assert.ok((await env.asks(17)).remainingMs <= before, "with the original expiry");
+    assert.ok(env.pushes().at(-1).remainingMs <= before, "and the replacement is told the time left, not five new minutes");
     assert.deepEqual(Object.keys(store.pmDuoArmedTabs), ["17"]);
     env.tabReplaced(18, 99);
     await flush();
@@ -342,6 +353,19 @@ test("arming from another unlock session ends at the first status naming the cur
     assert.deepEqual(await env.asks(7), { armed: false });
     assert.equal((await env.asks(8)).armed, true);
     assert.deepEqual(Object.keys(store.pmDuoArmedTabs), ["8"]);
+});
+
+test("a failing change to the armed tabs is logged and does not stop later changes", async t => {
+    const errors = [];
+    t.mock.method(console, "error", (...args) => errors.push(args.join(" ")));
+    const reads = [];
+    const env = environment({ sessionStore: {}, deferRead: reads, throwOnSet: 1 });
+    duoLogin(env, 7);
+    duoLogin(env, 8);
+    reads.shift()(); await flush();
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /Duo sign-in state change failed/);
+    assert.equal((await env.asks(8)).armed, true, "the next queued change still runs");
 });
 
 test("session storage failures are logged, not hidden", async t => {

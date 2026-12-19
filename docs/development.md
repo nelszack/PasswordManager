@@ -1029,7 +1029,9 @@ the worker arms for five minutes after a Duo-enrolled login was selected or
 submitted in its tab, and in a page the popup's "Check this page for a Duo
 request" arms for two minutes. The worker tells the current document at once,
 and each later top-level document asks once when it starts (`duoArmState`: one
-message, no native request). That is used instead of `tabs.onUpdated`, which
+message, no native request; a prerendered page asks when it is activated). Only
+a document of the sign-in's own origin is armed, never an opaque origin, and
+only for the arming's remaining time. That is used instead of `tabs.onUpdated`, which
 fires for every title, favicon and audio change in any tab, and
 `webNavigation`, which needs another permission and cannot leave out subframes
 when it registers. Armed tabs are kept in `storage.session` (trusted contexts

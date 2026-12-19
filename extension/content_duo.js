@@ -124,6 +124,17 @@ module.exports.create = function create({
         }
         scan();
     }
+    function armFor(remainingMs) {
+        const ms = Math.min(ARMED_MS, Math.max(0, Number(remainingMs) || 0));
+        if (ms > 0) watch(Date.now() + ms);
+    }
+    function askArmed() {
+        if (!alive()) return;
+        chrome.runtime.sendMessage({ action: "duoArmState" }, response => {
+            void chrome.runtime.lastError;
+            if (response?.armed === true && alive()) armFor(response.remainingMs);
+        });
+    }
     const listener = (message, sender, respond) => {
         if (message?.action === "getDuoChallengeState") {
             // Authorization always reads the live page, never a cached result.
@@ -136,24 +147,27 @@ module.exports.create = function create({
             manualUntil = Date.now() + MANUAL_MS;
             challengeSince = 0;
             watch(Date.now() + MANUAL_MS);
-        } else watch(Date.now() + ARMED_MS);
+        } else if (message.origin === location.origin) {
+            // A sign-in arms only its own site's document (an opaque origin never
+            // matches), and only for the rest of the tab's arming.
+            armFor(message.remainingMs);
+        }
         // The top frame answers, so the background knows the page was reached.
         if (top) respond({ success: true });
     };
     chrome.runtime.onMessage.addListener(listener);
     if (duoFrame) watch(Infinity);
     // A top-level document asks once whether a Duo-enrolled sign-in armed its
-    // tab; the answer survives a worker restart and needs no native request.
-    else
-        chrome.runtime.sendMessage({ action: "duoArmState" }, response => {
-            void chrome.runtime.lastError;
-            if (response?.armed === true && alive())
-                watch(Date.now() + Math.min(ARMED_MS, Math.max(0, Number(response.remainingMs) || 0)));
-        });
+    // tab; the answer survives a worker restart and needs no native request. A
+    // prerendered page is not yet the tab's top-level document (frame 0), so it
+    // asks when it is shown.
+    else if (document.prerendering) document.addEventListener("prerenderingchange", askArmed, { once: true });
+    else askArmed();
     return {
         dispose() {
             disposed = true;
             stop();
+            document.removeEventListener("prerenderingchange", askArmed);
             chrome.runtime.onMessage.removeListener(listener);
         },
     };

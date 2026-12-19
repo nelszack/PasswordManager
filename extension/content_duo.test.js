@@ -35,7 +35,7 @@ function environment({ text = "Ordinary page", href = "https://example.com/", to
         require: () => require("./duo_detection.js"),
         document,
         window,
-        location: { href },
+        location: { href, origin: new URL(href).origin },
         MutationObserver: class {
             constructor(callback) {
                 this.callback = callback;
@@ -116,9 +116,11 @@ function environment({ text = "Ordinary page", href = "https://example.com/", to
             state.listener({ action: "getDuoChallengeState" }, {}, response => (result = response));
             return result;
         },
+        // An automatic arm names the sign-in's origin and the time left.
         arm(message = {}, sender = { id: "extension-id" }) {
             let result;
-            state.listener({ action: "pmDuoArm", ...message }, sender, response => (result = response));
+            const automatic = message.manual ? {} : { origin: context.location.origin, remainingMs: 5 * 60_000 };
+            state.listener({ action: "pmDuoArm", ...automatic, ...message }, sender, response => (result = response));
             return result;
         },
     };
@@ -143,6 +145,37 @@ test("ordinary pages register a listener and nothing else", () => {
     embedded.create();
     assert.equal(embedded.state.listener, null, "embedded non-Duo frames do not even listen");
     assert.equal(embedded.state.asks, 0);
+});
+
+test("automatic arming applies only to the sign-in's origin and for the time left", () => {
+    const env = environment({ text: "Duo Push: Check your phone" });
+    env.create();
+    for (const origin of ["https://elsewhere.example", "null", undefined]) {
+        assert.equal(env.arm({ origin }).success, true, "the top frame still answers, so nothing retries");
+        assert.equal(env.observer(), undefined, `${origin} does not arm https://example.com`);
+    }
+    env.arm({ remainingMs: 0 });
+    assert.equal(env.observer(), undefined, "an expired arming does not watch");
+    // A replaced tab's arming keeps its expiry rather than starting five minutes again.
+    env.arm({ remainingMs: 30_000 });
+    assert.equal(env.state.sent, 1);
+    env.advance(30_000);
+    assert.equal(env.observer(), undefined);
+});
+
+test("a prerendered page asks once it is shown", () => {
+    const env = environment({ text: "Duo Push: Check your phone" });
+    env.state.armAnswer = { armed: true, remainingMs: 60_000 };
+    env.document.prerendering = true;
+    const duo = env.create();
+    assert.equal(env.state.asks, 0, "a prerendered page is not yet the tab's top-level document");
+    assert.equal(typeof env.events.prerenderingchange, "function");
+    env.document.prerendering = false;
+    env.events.prerenderingchange();
+    assert.equal(env.state.asks, 1);
+    assert.equal(env.state.sent, 1, "the activated page watches");
+    duo.dispose();
+    assert.equal(env.events.prerenderingchange, undefined);
 });
 
 test("a top-level document of an armed tab watches for the rest of the arming", () => {
