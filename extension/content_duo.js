@@ -20,6 +20,15 @@ const ARMED_MS = 5 * 60_000;
 const MANUAL_MS = 2 * 60_000;
 // One shown challenge is reported for at most this long.
 const CHALLENGE_MS = 5 * 60_000;
+// A challenge can be in the page already and revealed by a visibility change
+// alone; those attribute changes share the same coalesced scan.
+const OBSERVED = {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ["class", "style", "hidden", "aria-hidden", "open"],
+};
 const inactive = { dispose() {} };
 module.exports.create = function create({
     alive = () => true,
@@ -109,7 +118,7 @@ module.exports.create = function create({
         }
         if (!observer) {
             observer = new MutationObserver(scheduleScan);
-            observer.observe(document, { childList: true, subtree: true, characterData: true });
+            observer.observe(document, OBSERVED);
             document.addEventListener("visibilitychange", visibilityChanged);
         }
         scan();

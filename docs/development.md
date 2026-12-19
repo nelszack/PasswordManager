@@ -1026,10 +1026,13 @@ extension-page bridge load only when a frame first shows a control or opens a
 prompt; credential capture listeners start immediately. Duo detection
 (`content_duo.js`) runs only in Duo-hosted documents, in a top-level document
 the worker arms for five minutes after a Duo-enrolled login was selected or
-submitted in its tab (the worker listens for that tab's page loads only while
-one is armed), and in a page the popup's "Check this page for a Duo request"
-arms for two minutes. A watching document has its own text observer, scans
-after a 300 ms coalescing delay and asks the worker to check remote requests
+submitted in its tab, and in a page the popup's "Check this page for a Duo
+request" arms for two minutes. Armed tabs are kept in `storage.session` (trusted
+contexts only), so a worker restarted between the sign-in and the Duo step still
+arms the next page load; its page-load listener returns at once while nothing
+is armed. A watching document has its own observer (text, children and the
+`class`/`style`/`hidden`/`aria-hidden`/`open` attributes that reveal existing
+markup), scans after a 300 ms coalescing delay and asks the worker to check remote requests
 every five seconds only while a challenge is shown. Other documents register
 one message listener and nothing else; the form-control observer never watches
 text.

@@ -13,7 +13,8 @@ function environment({ text = "Ordinary page", href = "https://example.com/", to
         body: {
             get innerText() {
                 state.innerReads++;
-                return state.text;
+                // Hidden markup is in textContent but not in the rendered text.
+                return state.rendered ?? state.text;
             },
             get textContent() {
                 state.textReads++;
@@ -43,7 +44,8 @@ function environment({ text = "Ordinary page", href = "https://example.com/", to
             }
             observe(target, options) {
                 assert.equal(target, document);
-                assert.equal(JSON.stringify(options), JSON.stringify({ childList: true, subtree: true, characterData: true }));
+                assert.equal(JSON.stringify(options), JSON.stringify({ childList: true, subtree: true, characterData: true,
+                    attributes: true, attributeFilter: ["class", "style", "hidden", "aria-hidden", "open"] }));
                 this.connected = true;
             }
             disconnect() {
@@ -163,6 +165,20 @@ test("an armed page scans coalesced mutations and polls remote state only while 
     env.advance(30_000);
     assert.equal(env.state.sent, 2, "remote polling stops with the challenge");
     assert.equal(env.ask().active, false, "authorization reads the live page");
+});
+
+test("an armed page notices hidden challenge markup revealed by an attribute change alone", () => {
+    const env = environment({ text: "Duo Push: Check your phone" });
+    env.state.rendered = "Sign in";
+    env.create();
+    env.arm();
+    assert.equal(env.state.sent, 0, "hidden markup is not a shown challenge");
+    // The site removes `hidden`: no text or child change, only an attribute.
+    env.state.rendered = env.state.text;
+    env.observer().callback([{ type: "attributes", attributeName: "hidden" }]);
+    env.observer().callback([{ type: "attributes", attributeName: "class" }]);
+    env.advance(300);
+    assert.equal(env.state.sent, 1, "the reveal is scanned once and reported");
 });
 
 test("an armed watch ends after five minutes", () => {
