@@ -33,9 +33,9 @@ module.exports.create = function create({ chrome, security, protocol, detection,
     // Content scripts watch for a challenge only in Duo-hosted documents and in
     // documents armed here (content_duo.js). A Duo-enrolled login selected or
     // submitted in a tab arms that tab's top-level document for five minutes:
-    // the current document at once ("pmDuoArm"), and every later top-level
-    // document of the tab when it starts and asks (armState). Asking costs one
-    // message per top-level document and no native request; it replaces a
+    // the current document is notified at once ("pmDuoArm") and asks back, and
+    // every later top-level document asks when it starts (armState). Asking
+    // costs one message per top-level document and no native request; it replaces a
     // tabs.onUpdated listener, which woke the worker for every title, favicon
     // and audio change in any tab, and webNavigation, which needs another
     // permission and cannot leave out subframes when it registers.
@@ -53,16 +53,9 @@ module.exports.create = function create({ chrome, security, protocol, detection,
     function arm(tabId, retries = ARM_RETRIES) {
         if (!armed(tabId)) return;
         Promise.resolve()
-            // The document checks the login's origin itself: the tab may have
-            // moved on to another site since the sign-in.
-            .then(() => {
-                const record = recentLogins.get(tabId);
-                return chrome.tabs.sendMessage(tabId, {
-                    action: "pmDuoArm",
-                    origin: record.origin,
-                    remainingMs: record.expiresAt - Date.now(),
-                });
-            })
+            // Only a notice: the document asks back (armState), which checks its
+            // browser-reported origin, since the tab may have moved on to another site.
+            .then(() => chrome.tabs.sendMessage(tabId, { action: "pmDuoArm" }))
             .then(answer => {
                 if (answer?.success !== true) throw new Error("Not armed");
             })

@@ -116,11 +116,12 @@ function environment({ text = "Ordinary page", href = "https://example.com/", to
             state.listener({ action: "getDuoChallengeState" }, {}, response => (result = response));
             return result;
         },
-        // An automatic arm names the sign-in's origin and the time left.
-        arm(message = {}, sender = { id: "extension-id" }) {
+        // An automatic arm is a notice; the page asks back, and `answer` is
+        // what the background tells it (armed, by default).
+        arm(message = {}, sender = { id: "extension-id" }, answer = { armed: true, remainingMs: 5 * 60_000 }) {
             let result;
-            const automatic = message.manual ? {} : { origin: context.location.origin, remainingMs: 5 * 60_000 };
-            state.listener({ action: "pmDuoArm", ...automatic, ...message }, sender, response => (result = response));
+            if (!message.manual) state.armAnswer = answer;
+            state.listener({ action: "pmDuoArm", ...message }, sender, response => (result = response));
             return result;
         },
     };
@@ -147,20 +148,29 @@ test("ordinary pages register a listener and nothing else", () => {
     assert.equal(embedded.state.asks, 0);
 });
 
-test("automatic arming applies only to the sign-in's origin and for the time left", () => {
-    const env = environment({ text: "Duo Push: Check your phone" });
-    env.create();
-    for (const origin of ["https://elsewhere.example", "null", undefined]) {
-        assert.equal(env.arm({ origin }).success, true, "the top frame still answers, so nothing retries");
-        assert.equal(env.observer(), undefined, `${origin} does not arm https://example.com`);
+test("a pushed arm is only a notice: the background's answer to the page's question decides", () => {
+    // The background refuses an origin that is not the sign-in's (it compares
+    // the browser-reported origins, so a trailing dot or an opaque origin is
+    // judged there, not here).
+    for (const href of ["https://example.com./login", "https://sandboxed.example/"]) {
+        const env = environment({ href, text: "Duo Push: Check your phone" });
+        env.create();
+        const asked = env.state.asks;
+        assert.equal(env.arm({ origin: "https://example.com", remainingMs: 5 * 60_000 }, undefined, { armed: false }).success, true,
+            "the top frame still answers, so nothing retries");
+        assert.equal(env.state.asks, asked + 1, "the notice makes the page ask");
+        assert.equal(env.observer(), undefined, "a refused page does not watch, whatever the notice said");
+        // Accepted, it watches only for the time left (a replaced tab keeps its expiry).
+        env.arm({}, undefined, { armed: true, remainingMs: 30_000 });
+        assert.equal(env.state.sent, 1);
+        env.advance(30_000);
+        assert.equal(env.observer(), undefined);
     }
-    env.arm({ remainingMs: 0 });
-    assert.equal(env.observer(), undefined, "an expired arming does not watch");
-    // A replaced tab's arming keeps its expiry rather than starting five minutes again.
-    env.arm({ remainingMs: 30_000 });
-    assert.equal(env.state.sent, 1);
-    env.advance(30_000);
-    assert.equal(env.observer(), undefined);
+    // Embedded Duo frames do not ask; they watch by themselves.
+    const frame = environment({ top: false, href: "https://api-test.duosecurity.com/frame" });
+    frame.create();
+    frame.arm();
+    assert.equal(frame.state.asks, 0);
 });
 
 test("a prerendered page asks once it is shown", () => {

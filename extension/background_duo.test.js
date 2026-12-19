@@ -234,9 +234,10 @@ test("a Duo-enrolled login arms its tab's documents until it expires", async () 
     for (const origin of ["https://unrelated.example", "null"])
         assert.deepEqual(await env.asks(7, origin), { armed: false }, `a ${origin} document in the armed tab is not armed`);
     assert.deepEqual(await env.duo.armState({}, { tab: { id: 7 }, frameId: 0 }), { armed: false }, "nor one without an origin");
-    const push = env.pushes()[0];
-    assert.equal(push.origin, "https://login.example", "a push names the sign-in's origin for the document to check");
-    assert.ok(push.remainingMs > 0 && push.remainingMs <= 5 * 60_000);
+    assert.deepEqual(JSON.parse(JSON.stringify(env.pushes()[0])), { action: "pmDuoArm" },
+        "a push is only a notice; the document asks back and is checked like any other");
+    // Origins are compared as the browser reports them, normalized: a trailing dot is the same site.
+    assert.equal((await env.asks(7, "https://login.example.")).armed, true);
     // A document that is going away is retried a few times, then left to ask for itself.
     env.setArmAnswer(new Error("Receiving end does not exist"));
     duoLogin(env);
@@ -258,6 +259,17 @@ test("a Duo-enrolled login arms its tab's documents until it expires", async () 
     assert.deepEqual(await env.asks(7), { armed: false }, "locking forgets armed tabs");
 });
 
+test("a sign-in at a trailing-dot host arms the document that asks back", async () => {
+    const env = environment();
+    env.duo.rememberLogin({ sender: { ...env.sender, origin: "https://login.example." },
+        accounts: [{ id: 1, name: "Work", hasDuo: true, sessionId: "a".repeat(64) }] });
+    await flush();
+    assert.deepEqual(env.arms, [7]);
+    // The notified document asks with the browser-reported origin it really has.
+    assert.equal((await env.asks(7, "https://login.example.")).armed, true);
+    assert.deepEqual(await env.asks(7, "null"), { armed: false }, "an opaque sender in that tab is refused");
+});
+
 test("replaced and closed tabs carry or drop their arming", async () => {
     const store = {};
     const env = environment({ sessionStore: store });
@@ -269,7 +281,7 @@ test("replaced and closed tabs carry or drop their arming", async () => {
     assert.deepEqual(env.arms, [7, 17], "the replacement document is armed at once");
     assert.deepEqual(await env.asks(7), { armed: false });
     assert.ok((await env.asks(17)).remainingMs <= before, "with the original expiry");
-    assert.ok(env.pushes().at(-1).remainingMs <= before, "and the replacement is told the time left, not five new minutes");
+    assert.deepEqual(JSON.parse(JSON.stringify(env.pushes().at(-1))), { action: "pmDuoArm" });
     assert.deepEqual(Object.keys(store.pmDuoArmedTabs), ["17"]);
     env.tabReplaced(18, 99);
     await flush();

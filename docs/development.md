@@ -1027,11 +1027,12 @@ prompt; credential capture listeners start immediately. Duo detection
 (`content_duo.js`) runs only in Duo-hosted documents, in a top-level document
 the worker arms for five minutes after a Duo-enrolled login was selected or
 submitted in its tab, and in a page the popup's "Check this page for a Duo
-request" arms for two minutes. The worker tells the current document at once,
-and each later top-level document asks once when it starts (`duoArmState`: one
-message, no native request; a prerendered page asks when it is activated). Only
-a document of the sign-in's own origin is armed, never an opaque origin, and
-only for the arming's remaining time. That is used instead of `tabs.onUpdated`, which
+request" arms for two minutes. Each later top-level document asks once when it
+starts (`duoArmState`: one message, no native request; a prerendered page asks
+when it is activated), and the current document asks when the worker notifies
+it (`pmDuoArm`, a notice with no data). The worker answers yes only for a
+document whose browser-reported origin is the sign-in's (never an opaque one),
+with the arming's remaining time. That is used instead of `tabs.onUpdated`, which
 fires for every title, favicon and audio change in any tab, and
 `webNavigation`, which needs another permission and cannot leave out subframes
 when it registers. Armed tabs are kept in `storage.session` (trusted contexts

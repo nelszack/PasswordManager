@@ -1645,8 +1645,9 @@ module.exports.create = function create({
 //  - Duo-hosted (*.duosecurity.com: the Universal Prompt or an embedded Duo
 //    frame), for as long as it is open;
 //  - the top-level document of a tab the background armed after a Duo-enrolled
-//    login was selected or submitted there, for five minutes: told at once
-//    ("pmDuoArm"), or answered when it starts and asks ("duoArmState");
+//    login was selected or submitted there, for five minutes. It asks
+//    ("duoArmState") when it starts and again when the background notifies it
+//    ("pmDuoArm"); the background checks its origin each time;
 //  - the top-level document the user asked to check from the popup ("pmDuoArm"
 //    with manual: true). That covers custom Duo integrations the text rules
 //    miss: the page counts as showing a challenge for two minutes.
@@ -1785,10 +1786,11 @@ module.exports.create = function create({
             manualUntil = Date.now() + MANUAL_MS;
             challengeSince = 0;
             watch(Date.now() + MANUAL_MS);
-        } else if (message.origin === location.origin) {
-            // A sign-in arms only its own site's document (an opaque origin never
-            // matches), and only for the rest of the tab's arming.
-            armFor(message.remainingMs);
+        } else if (top) {
+            // A sign-in's notice: ask, as at start, so the background checks this
+            // document's browser-reported origin and gives the time left. One
+            // rule for both ways in, with no origin comparison here.
+            askArmed();
         }
         // The top frame answers, so the background knows the page was reached.
         if (top) respond({ success: true });
