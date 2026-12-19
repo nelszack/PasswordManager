@@ -24,7 +24,8 @@ python3 scripts/build_android.py
 ```
 
 The result is `android/app/build/outputs/apk/debug/app-debug.apk`. To build only
-the ABI your device uses (most phones are ARM64), use `--abi arm64-v8a`. The script builds JNI libraries first, then
+the ABI your device uses (most phones are ARM64), use `--abi arm64-v8a`; x86_64 is
+for emulators. Release builds are arm64-v8a only. The script builds JNI libraries first, then
 assembles the APK and runs Android unit tests and lint. Signing-key environment
 values are consumed by Gradle and never passed as command-line arguments.
 
@@ -87,7 +88,7 @@ Set `PM_ANDROID_KEYSTORE`, `PM_ANDROID_STORE_PASSWORD`, `PM_ANDROID_KEY_ALIAS`, 
 `PM_ANDROID_KEY_PASSWORD` in your local environment, then run:
 
 ```sh
-python3 scripts/build_android.py --release --abi arm64-v8a
+python3 scripts/build_android.py --release
 ```
 
 The debug and release signatures differ. Use release signing from your first

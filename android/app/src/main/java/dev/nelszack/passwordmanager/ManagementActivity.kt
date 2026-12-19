@@ -809,8 +809,9 @@ abstract class ManagementActivity : VaultActivity() {
             applyMode()
             generateNow()
             button("Check this password's strength") {
-                val supplied = result.text.toString()
-                task({ Vault.json("passcheck", "password" to supplied) }) {
+                keyTask(KeyMaterial.utf8(result.text), {
+                    Vault.requestWithKey("passcheck", it) as JSONObject
+                }) {
                     assessment.text = it.getString("assessment")
                 }
             }

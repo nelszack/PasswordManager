@@ -11,7 +11,7 @@ mod android {
         errors::ThrowRuntimeExAndDefault,
         objects::{JByteArray, JClass, JObject, JString},
     };
-    use pm_core::mobile::{Cancellation, MobileVault};
+    use pm_core::mobile::{Binary, Cancellation, MobileVault};
     use std::{
         path::PathBuf,
         sync::{Mutex, OnceLock},
@@ -57,6 +57,11 @@ mod android {
     /// `data` (may be null) is the request's content, and the reply is one
     /// array holding a 4-byte big-endian JSON length, the JSON envelope, and
     /// then any file content the operation returned.
+    ///
+    /// `key` (may be null) is key material: a password's UTF-8 bytes, a key
+    /// file, or biometric material. It is the only way key material reaches
+    /// Rust, and key material Rust returns comes back as the reply content.
+    /// Both copies made here are wiped when dropped; the app wipes its own.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_nelszack_passwordmanager_NativeBridge_callBytes<'local>(
         mut unowned: EnvUnowned<'local>,
@@ -65,19 +70,26 @@ mod android {
         directory: JString<'local>,
         request: JString<'local>,
         data: JByteArray<'local>,
+        key: JByteArray<'local>,
     ) -> JByteArray<'local> {
         unowned
             .with_env(|env| -> jni::errors::Result<JByteArray<'local>> {
                 rustls_platform_verifier::android::init_with_env(env, context)?;
                 let directory = directory.try_to_string(env)?;
                 let request = Zeroizing::new(request.try_to_string(env)?);
-                let data = if data.is_null() {
-                    None
-                } else {
-                    Some(Zeroizing::new(env.convert_byte_array(&data)?))
+                let bytes = |array: &JByteArray<'local>| -> jni::errors::Result<_> {
+                    Ok(if array.is_null() {
+                        None
+                    } else {
+                        Some(Zeroizing::new(env.convert_byte_array(array)?))
+                    })
+                };
+                let binary = Binary {
+                    data: bytes(&data)?,
+                    key: bytes(&key)?,
                 };
                 let (result, content) =
-                    match vault(directory).and_then(|vault| vault.call_binary(&request, data)) {
+                    match vault(directory).and_then(|vault| vault.call_binary(&request, binary)) {
                         Ok((value, content)) => (Ok(value), content),
                         Err(error) => (Err(error), None),
                     };

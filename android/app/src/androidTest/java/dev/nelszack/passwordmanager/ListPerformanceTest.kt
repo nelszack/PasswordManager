@@ -17,8 +17,7 @@ class ListPerformanceTest {
     }
 
     private fun fixture(size: Int) {
-        val key = Vault.json("new_key_file").getString("data")
-        Vault.json("create_key", "key_file" to key)
+        Vault.requestWithKey("create_key", Vault.keyReply("new_key_file").second)
         val entries = JSONArray()
         for (id in 1..size) entries.put(
             JSONObject()

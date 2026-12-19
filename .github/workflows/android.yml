@@ -86,8 +86,10 @@ jobs:
             gradle-v2-${{ runner.os }}-
       - name: Build APK, unit tests, lint, and instrumentation APK
         # A single invocation shares configuration and task execution. Both APKs
-        # use this job's debug key, so they still install together.
-        run: python3 scripts/build_android.py --instrumentation
+        # use this job's debug key, so they still install together. Only the
+        # emulator's x86_64 library is built; arm64-v8a (phones) is type-checked
+        # and linted with Clippy so it still compiles.
+        run: python3 scripts/build_android.py --instrumentation --abi x86_64 --lint-abi arm64-v8a
       - name: Save Gradle dependencies and build cache
         # PR saves stay scoped to their merge ref; main warms the shared scope.
         if: steps.gradle-cache.outputs.cache-hit != 'true'

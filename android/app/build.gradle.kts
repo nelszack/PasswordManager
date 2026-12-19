@@ -141,6 +141,12 @@ androidComponents.onVariants { variant ->
     variant.sources.res?.addGeneratedSourceDirectory(revocationPolicy, RevocationPolicy::output)
 }
 
+// Release APKs are for phones only: x86_64 is for emulators and debug builds, and
+// scripts/build_android.py builds release libraries for arm64-v8a alone.
+androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
+    variant.packaging.jniLibs.excludes.add("lib/x86_64/**")
+}
+
 val nativeLibraries =
     providers.gradleProperty("pmAbis").orElse("arm64-v8a,x86_64").get().split(',').map { abi ->
         layout.projectDirectory.file("src/main/jniLibs/$abi/libpm_mobile.so").asFile
