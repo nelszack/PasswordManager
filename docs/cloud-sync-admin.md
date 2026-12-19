@@ -76,11 +76,12 @@ executable (for example after an update), run on the server:
 ~/.local/bin/pm-sync --data ~/.local/share/pm-sync --health-check http://127.0.0.1:8788
 ```
 
-It reads the running build from the data directory's lock file, which only
-the running server holds, and checks that the server answers at that
-address. `GET /v1/health` itself reports the protocol and features to anyone,
-and the exact version and build only to requests with a registered device
-token.
+It reads the running build and a random per-process instance ID from the
+data directory's lock file, which only the running server holds, and checks
+that the server answering at that address reports the same instance ID, so
+another process on the port cannot pass for it. `GET /v1/health` itself
+reports the protocol, features and instance ID to anyone, and the exact
+version and build only to requests with a registered device token.
 
 The unit is sandboxed: the filesystem is read-only except `~/.local/share/pm-sync`
 (change `ReadWritePaths` together with `--data` if you store vaults elsewhere),

@@ -34,9 +34,14 @@ type serverVersion struct {
 	Build   string `json:"build,omitempty"`
 	// Features lists optional protocol capabilities (comma-separated).
 	Features string `json:"features"`
+	// Instance is a random ID of the running process, also recorded in the
+	// data directory's lock: --health-check matches the two. It says
+	// nothing about the build.
+	Instance string `json:"instance,omitempty"`
 }
 
-func versionInfo() serverVersion { return serverVersion{1, version, buildID, chainFeature} }
+// versionInfo describes this executable (without an instance).
+func versionInfo() serverVersion { return serverVersion{1, version, buildID, chainFeature, ""} }
 
 const maxVault = 128 << 20
 
@@ -94,6 +99,7 @@ type server struct {
 	mu         sync.Mutex
 	changed    chan struct{}
 	generation string
+	instance   string                 // This process's ID, as /v1/health and server.lock report it.
 	pending    int64                  // Free space held for admitted uploads (storage.go).
 	vaults     map[string]*vaultState // The vault index (index.go); nil marks a claimed new vault.
 	vaultLocks map[string]*vaultLock
@@ -116,6 +122,7 @@ func newServer(root string, l limits) (*server, error) {
 		limits:          l,
 		changed:         make(chan struct{}),
 		generation:      randomID(),
+		instance:        randomID(),
 		vaults:          vaults,
 		vaultLocks:      make(map[string]*vaultLock),
 		slots:           make(chan struct{}, transferSlots),
@@ -354,6 +361,7 @@ func (s *server) routes() {
 		// The exact build helps an attacker more than a client: only
 		// registered devices see it.
 		info := versionInfo()
+		info.Instance = s.instance
 		if s.authorized(r) == "" {
 			info.Version, info.Build = "", ""
 		}
@@ -686,8 +694,9 @@ func logCommit(id string, record snapshot, device, note string) {
 }
 
 // claimDataDir takes the data directory's lock, held for the process's
-// lifetime, and records this build in it for --health-check.
-func claimDataDir(root string) (*os.File, error) {
+// lifetime, and records this build and the server's instance ID in it for
+// --health-check.
+func claimDataDir(root, instance string) (*os.File, error) {
 	lock, err := os.OpenFile(filepath.Join(root, "server.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
@@ -696,7 +705,9 @@ func claimDataDir(root string) (*os.File, error) {
 		lock.Close()
 		return nil, errors.New("another sync server owns this data directory")
 	}
-	info, _ := json.Marshal(versionInfo())
+	running := versionInfo()
+	running.Instance = instance
+	info, _ := json.Marshal(running)
 	if err = lock.Truncate(0); err == nil {
 		_, err = lock.WriteAt(info, 0)
 	}
@@ -708,8 +719,9 @@ func claimDataDir(root string) (*os.File, error) {
 }
 
 // healthCheck verifies that a running server owns root, is this build, and
-// answers at url. The build is read from the data directory's lock file,
-// since /v1/health reveals it only to registered devices.
+// is the server answering at url. The build is read from the data
+// directory's lock file, since /v1/health reveals it only to registered
+// devices; the instance ID in both proves they are the same process.
 func healthCheck(root, url string) error {
 	if !strings.HasPrefix(url, "http://127.0.0.1:") {
 		return errors.New("health check must use a loopback HTTP endpoint")
@@ -723,7 +735,12 @@ func healthCheck(root, url string) error {
 		return fmt.Errorf("no running sync server owns %s", root)
 	}
 	var running serverVersion
-	if json.NewDecoder(io.LimitReader(lock, 4096)).Decode(&running) != nil || running != versionInfo() {
+	if json.NewDecoder(io.LimitReader(lock, 4096)).Decode(&running) != nil || !validID(running.Instance, 16) {
+		return errors.New("the running sync server did not record its build")
+	}
+	instance := running.Instance
+	running.Instance = ""
+	if running != versionInfo() {
 		return errors.New("running sync server does not match the installed binary")
 	}
 	client := &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
@@ -734,8 +751,8 @@ func healthCheck(root, url string) error {
 	defer res.Body.Close()
 	var remote serverVersion
 	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&remote) != nil ||
-		remote.Protocol != running.Protocol || remote.Features != running.Features {
-		return errors.New("the server at this address does not match the installed binary")
+		remote.Instance != instance || remote.Protocol != running.Protocol || remote.Features != running.Features {
+		return errors.New("the server at this address is not the one running on this data directory")
 	}
 	return nil
 }
@@ -808,7 +825,8 @@ func main() {
 		}
 		return
 	}
-	lock, err := claimDataDir(*root)
+	instance := randomID()
+	lock, err := claimDataDir(*root, instance)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -825,6 +843,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	s.instance = instance
 	// Body deadlines are per request (see ServeHTTP); headers stay short.
 	srv := &http.Server{Addr: *listen, Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
 	log.Printf("Encrypted vault sync listening on %s", *listen)

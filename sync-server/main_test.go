@@ -367,7 +367,7 @@ func TestOnlyOneConcurrentWriterCanCommitTheSameBase(t *testing.T) {
 // Anyone may check the protocol and features; only registered devices see
 // the exact build.
 func TestHealthRevealsTheBuildOnlyToDevices(t *testing.T) {
-	_, h, token := fixture(t)
+	s, h, token := fixture(t)
 	health := func(token string) (info serverVersion, raw string) {
 		t.Helper()
 		res := request(t, h, token, "GET", "/v1/health", "", "")
@@ -378,10 +378,13 @@ func TestHealthRevealsTheBuildOnlyToDevices(t *testing.T) {
 		return info, string(body)
 	}
 	anonymous, raw := health("")
-	if anonymous != (serverVersion{Protocol: 1, Features: chainFeature}) || strings.Contains(raw, "build") || strings.Contains(raw, "version") {
+	// The random instance ID ties the listener to --health-check's lock file.
+	if anonymous != (serverVersion{Protocol: 1, Features: chainFeature, Instance: s.instance}) || strings.Contains(raw, "build") || strings.Contains(raw, "version") {
 		t.Fatalf("anonymous health response: %s", raw)
 	}
-	if device, _ := health(token); device != versionInfo() {
+	want := versionInfo()
+	want.Instance = s.instance
+	if device, _ := health(token); device != want {
 		t.Fatalf("device health response: %+v", device)
 	}
 	if info, _ := health(strings.Repeat("f", 64)); info != anonymous {
@@ -399,14 +402,14 @@ func TestHealthCheckIdentifiesTheServerOwningTheDataDirectory(t *testing.T) {
 	if err := healthCheck(s.root, h.URL); err == nil || !strings.Contains(err.Error(), "no sync server data") {
 		t.Fatalf("without a server lock: %v", err)
 	}
-	lock, err := claimDataDir(s.root)
+	lock, err := claimDataDir(s.root, s.instance)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := healthCheck(s.root, h.URL); err != nil {
 		t.Fatalf("running server: %v", err)
 	}
-	if _, err := claimDataDir(s.root); err == nil {
+	if _, err := claimDataDir(s.root, randomID()); err == nil {
 		t.Fatal("a second server claimed the data directory")
 	}
 	if err := healthCheck(s.root, "http://example.com"); err == nil {
@@ -418,6 +421,19 @@ func TestHealthCheckIdentifiesTheServerOwningTheDataDirectory(t *testing.T) {
 	defer other.Close()
 	if err := healthCheck(s.root, other.URL); err == nil {
 		t.Fatal("accepted a different server at the URL")
+	}
+	// Another listener of the same build and protocol (say, an old process
+	// still bound to the port) is not the server owning this directory.
+	_, elsewhere, _ := fixture(t)
+	if err := healthCheck(s.root, elsewhere.URL); err == nil || !strings.Contains(err.Error(), "not the one running") {
+		t.Fatalf("accepted another listener of the same build: %v", err)
+	}
+	impostor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, versionInfo())
+	}))
+	defer impostor.Close()
+	if err := healthCheck(s.root, impostor.URL); err == nil {
+		t.Fatal("accepted a listener without this process's instance ID")
 	}
 	previous := buildID
 	buildID = "other"
