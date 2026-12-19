@@ -13,11 +13,13 @@
 //! Every limit is checked before the value it guards is allocated, so a small
 //! file (a million `{}`, a deep nest, one huge string) cannot demand memory out
 //! of proportion to what an import may legitimately produce. Repeated
-//! properties are rejected rather than silently resolved.
+//! properties are rejected at every level, in pass 1, rather than silently
+//! resolved; each object remembers only hashes of its property names.
 use super::*;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::cell::{Cell, RefCell};
+use std::hash::{BuildHasher, RandomState};
 
 /// Nesting levels below the document root (the root's item array is level 1,
 /// each item level 2). Real exports use fewer than ten.
@@ -30,6 +32,11 @@ pub(super) const MAX_RECORD_VALUES: usize = 16_384;
 pub(super) const MAX_STRING_BYTES: usize = attachments::MAX_ATTACHMENT_BYTES.div_ceil(3) * 4;
 /// The longest property name.
 pub(super) const MAX_KEY_BYTES: usize = item_rules::MAX_NAME_BYTES;
+/// Properties of the root object. Exports use a handful.
+pub(super) const MAX_ROOT_PROPERTIES: usize = 256;
+/// Root metadata kept across the read (folder identifiers and names, the
+/// format name), in bytes.
+pub(super) const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn too_many_items() -> String {
     format!("import contains more than the {MAX_IMPORT_ITEMS} item limit")
@@ -39,15 +46,31 @@ pub(super) fn too_many_items() -> String {
 /// here and reported in place of the parser's positional error.
 struct Limits {
     remaining: Cell<usize>,
+    retained: Cell<usize>,
     failure: RefCell<Option<String>>,
+    /// Randomly keyed, so no input can be built to collide property names.
+    names: RandomState,
 }
 
 impl Limits {
     fn new() -> Self {
         Self {
             remaining: Cell::new(MAX_RECORD_VALUES),
+            retained: Cell::new(0),
             failure: RefCell::new(None),
+            names: RandomState::new(),
         }
+    }
+    /// Charge `bytes` of root metadata kept until the read ends.
+    fn retain(&self, bytes: usize) -> Result<(), String> {
+        let retained = self.retained.get().saturating_add(bytes);
+        if retained > MAX_RETAINED_BYTES {
+            return Err(format!(
+                "import folder and format metadata exceeds {MAX_RETAINED_BYTES} bytes"
+            ));
+        }
+        self.retained.set(retained);
+        Ok(())
     }
     fn start_record(&self) {
         self.remaining.set(MAX_RECORD_VALUES);
@@ -176,12 +199,11 @@ impl<'de> Visitor<'de> for Node<'_> {
         self.limits.value()?;
         let child = self.child()?;
         let mut object = SensitiveJson(Value::Object(Map::new()));
-        while let Some(key) = map.next_key_seed(Key(self))? {
-            if let Value::Object(values) = &object.0
-                && values.contains_key(&key)
-            {
-                return Err(self.limits.fail(duplicate(&key)));
-            }
+        let mut names = HashSet::new();
+        while let Some(key) = map.next_key_seed(Key {
+            node: self,
+            names: &mut names,
+        })? {
             let value = map.next_value_seed(child)?;
             if let Value::Object(values) = &mut object.0
                 && self.build
@@ -199,27 +221,36 @@ fn duplicate(key: &str) -> String {
 }
 
 /// A property name, checked before it is copied (and only copied when built).
-struct Key<'a>(Node<'a>);
+/// `names` holds the hashes of the object's earlier names, which is how a
+/// repeat is found whether or not the object is being built.
+struct Key<'a, 'n> {
+    node: Node<'a>,
+    names: &'n mut HashSet<u64>,
+}
 
-impl<'de> DeserializeSeed<'de> for Key<'_> {
+impl<'de> DeserializeSeed<'de> for Key<'_, '_> {
     type Value = String;
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
         deserializer.deserialize_str(self)
     }
 }
 
-impl<'de> Visitor<'de> for Key<'_> {
+impl<'de> Visitor<'de> for Key<'_, '_> {
     type Value = String;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a property name")
     }
     fn visit_str<E: de::Error>(self, key: &str) -> Result<String, E> {
+        let limits = self.node.limits;
         if key.len() > MAX_KEY_BYTES {
-            return Err(self.0.limits.fail(format!(
+            return Err(limits.fail(format!(
                 "an import property name exceeds {MAX_KEY_BYTES} bytes"
             )));
         }
-        Ok(if self.0.build {
+        if !self.names.insert(limits.names.hash_one(key)) {
+            return Err(limits.fail(duplicate(key)));
+        }
+        Ok(if self.node.build {
             key.to_owned()
         } else {
             String::new()
@@ -369,10 +400,16 @@ impl<'de> Visitor<'de> for OutlineVisitor<'_> {
             depth: 0,
             build: true,
         };
-        let mut seen = HashSet::new();
-        while let Some(key) = map.next_key_seed(Key(root))? {
-            if !seen.insert(key.clone()) {
-                return Err(limits.fail(duplicate(&key)));
+        // Names are copied one at a time to be matched; only hashes are kept.
+        let mut names = HashSet::new();
+        while let Some(key) = map.next_key_seed(Key {
+            node: root,
+            names: &mut names,
+        })? {
+            if names.len() > MAX_ROOT_PROPERTIES {
+                return Err(limits.fail(format!(
+                    "an import document has more than {MAX_ROOT_PROPERTIES} top-level properties"
+                )));
             }
             let is_array = Cell::new(false);
             let records = Records {
@@ -395,6 +432,7 @@ impl<'de> Visitor<'de> for OutlineVisitor<'_> {
                                 folder.get("id").and_then(Value::as_str),
                                 folder.get("name").and_then(Value::as_str),
                             ) {
+                                limits.retain(id.len() + name.len())?;
                                 folders.insert(id.to_owned(), name.to_owned());
                             }
                             Ok(())
@@ -409,7 +447,13 @@ impl<'de> Visitor<'de> for OutlineVisitor<'_> {
                     limits.start_record();
                     let value = SensitiveJson(map.next_value_seed(root.child()?)?);
                     match key.as_str() {
-                        "format" => self.outline.format = value.as_str().map(str::to_owned),
+                        "format" => {
+                            let format = value.as_str().unwrap_or_default();
+                            limits
+                                .retain(format.len())
+                                .map_err(|message| limits.fail(message))?;
+                            self.outline.format = value.as_str().map(str::to_owned);
+                        }
                         "version" => {
                             self.outline.has_version = true;
                             self.outline.version = value.as_u64();
@@ -577,12 +621,20 @@ mod tests {
 
     #[test]
     fn repeated_properties_are_rejected_at_every_level() {
+        // Pass 1 finds repeats it never builds: in items, nested records and
+        // root metadata that conversion ignores.
         for document in [
             r#"{"items": [], "items": []}"#,
             r#"{"encrypted": false, "encrypted": true, "items": []}"#,
+            r#"[{"name": "a", "name": "b"}]"#,
+            r#"[{"login": {"uris": [{"uri": "x", "uri": "y"}]}}]"#,
+            r#"{"meta": {"x": 1, "x": 1}, "items": []}"#,
+            r#"{"folders": [{"id": "f", "id": "g"}], "items": []}"#,
         ] {
             assert!(rejected(document).contains("repeats"), "{document}");
         }
+        // The same name in different objects is not a repeat.
+        assert!(outline(r#"[{"a": {"a": 1}}, {"a": 2}]"#, "t.json").is_ok());
         let mut items = Vec::new();
         let error = for_each_item(r#"[{"name":"a","name":"b"}]"#, "t.json", |record| {
             items.push(record.to_string());
@@ -594,6 +646,32 @@ mod tests {
             "{error}"
         );
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn root_properties_and_retained_metadata_are_bounded() {
+        let properties = |count: usize| {
+            let keys: Vec<_> = (0..count).map(|i| format!(r#""k{i}": 0"#)).collect();
+            format!(r#"{{{}, "items": []}}"#, keys.join(","))
+        };
+        assert!(outline(&properties(MAX_ROOT_PROPERTIES - 1), "t.json").is_ok());
+        assert!(rejected(&properties(MAX_ROOT_PROPERTIES)).contains("top-level properties"));
+        // Folder names are kept for the whole read, so their total is capped.
+        let name = "f".repeat(MAX_STRING_BYTES);
+        let count = MAX_RETAINED_BYTES / MAX_STRING_BYTES + 1;
+        let folders: Vec<_> = (0..count)
+            .map(|i| format!(r#"{{"id": "{i}", "name": "{name}"}}"#))
+            .collect();
+        let document = format!(r#"{{"folders": [{}], "items": []}}"#, folders.join(","));
+        assert!(rejected(&document).contains("metadata exceeds"));
+        let document = format!(
+            r#"{{"folders": [{}], "items": []}}"#,
+            folders[..count - 1].join(",")
+        );
+        assert_eq!(
+            outline(&document, "t.json").unwrap().folders.len(),
+            count - 1
+        );
     }
 
     #[test]

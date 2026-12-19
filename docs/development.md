@@ -1017,9 +1017,11 @@ JSON imports never build a tree of the whole document
 (`crates/pm-core/src/vault/import/json.rs`). A first pass checks every budget
 without building anything: at most 100,000 items (each counted before it is
 read), 32 nesting levels, 16,384 JSON values per item, strings no longer than a
-maximum-size attachment in base64, and no repeated property at any level. It
+maximum-size attachment in base64, at most 256 root properties, and no
+repeated property at any level (each object keeps only hashes of its names). It
 also collects the root facts conversion needs wherever they appear (portable
-format and version, Bitwarden encryption flags and folders). A second pass
+format and version, Bitwarden encryption flags and folders), keeping at most 16
+MiB of that metadata. A second pass
 streams the items one at a time into a bounded `Value` that is wiped on drop,
 and converts each before reading the next; portable attachments are counted
 against the per-vault attachment budget before each is decoded. Tests compare
