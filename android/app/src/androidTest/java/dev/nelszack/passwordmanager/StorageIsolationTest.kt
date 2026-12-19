@@ -15,6 +15,12 @@ class StorageIsolationTest {
     }
 
     @Test
+    fun storageIsBoundOffTheMainThread() {
+        // On the main thread, a slow cold-boot library load fails app startup (an ANR).
+        assertEquals(false, SyntheticStorage.boundOnMainThread)
+    }
+
+    @Test
     fun appRequestsAfterStartupStayInSyntheticStorage() {
         // The app's own startup native call has run by now.
         vault.drain()

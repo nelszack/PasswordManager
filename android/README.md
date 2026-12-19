@@ -131,7 +131,11 @@ invalidation, HTTPS passkeys, and installation/upgrades.
 The JNI adapter fixes its storage root at the first native call and keeps it
 for the process lifetime, and the app makes such a call as it starts. The test
 APK therefore runs under `SyntheticTestRunner`, which binds a fresh
-`cache/synthetic-storage-*` directory before the application is created.
+`cache/synthetic-storage-*` directory as the first task on the app's worker,
+queued before the application is created (the app's startup call waits behind
+it). The binding stays off the main thread: on a cold emulator, loading the
+native library can outlast the process start timeout. Tests start only once it
+is verified.
 `SyntheticStorage.verify` then refuses to run any test unless a uniquely named
 probe file in that directory is what native storage lists, so native requests
 from tests and from app code (which names the real `files/vaults`) stay in

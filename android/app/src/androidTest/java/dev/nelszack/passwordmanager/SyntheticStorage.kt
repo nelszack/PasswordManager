@@ -1,6 +1,7 @@
 package dev.nelszack.passwordmanager
 
 import android.content.Context
+import android.util.Log
 import java.io.File
 import java.io.IOException
 import java.nio.file.FileVisitResult
@@ -10,6 +11,8 @@ import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -17,36 +20,79 @@ import org.json.JSONObject
  * The native storage root of a test process. JNI fixes its storage root at the first native call
  * and keeps it for the life of the process, and the app makes such a call as it starts (and
  * passes the real `files/vaults` with every request). So [SyntheticTestRunner] binds this cache
- * directory before the application is created, and [verify] refuses to go on unless the bound
- * root is provably this directory. Instrumentation tests can never reach the app's real vaults.
+ * directory before the application's own native work can run, and [verify] refuses to go on
+ * unless the bound root is provably this directory.
  */
 object SyntheticStorage {
     private const val PREFIX = "synthetic-storage-"
+    private const val TAG = "SyntheticStorage"
     @Volatile private var bound: File? = null
+    @Volatile private var started = false
+    private val ready = CountDownLatch(1)
 
-    /** This process's storage root; only [SyntheticTestRunner] sets it. */
+    /** Whether the binding ran on the main thread; it must not (see [bindFirst]). */
+    @Volatile
+    var boundOnMainThread: Boolean? = null
+        private set
+
+    /**
+     * This process's storage root, once [bindFirst] has bound and verified it. Waits for that;
+     * a failed binding has already ended the process.
+     */
     val directory: File
-        get() =
-            checkNotNull(bound) {
-                "Run instrumentation tests with ${SyntheticTestRunner::class.java.name}"
-            }
+        get() {
+            check(started) { "Run instrumentation tests with ${SyntheticTestRunner::class.java.name}" }
+            check(ready.await(5, TimeUnit.MINUTES)) { "Synthetic storage was not bound in time" }
+            return checkNotNull(bound) { "Synthetic storage was not bound" }
+        }
 
-    /** Makes a fresh directory the native storage root. Call before any other native call. */
-    fun bind(context: Context) {
-        check(bound == null) { "Synthetic storage is already bound" }
+    /**
+     * Binds synthetic storage as the first task on [Vault.worker], before the application is
+     * created. Loading the native library can outlast the process start timeout on a cold,
+     * IO-bound boot, so this must not run on the main thread. The worker runs one task at a time
+     * in order, so the app's startup native call queues behind this one. If the binding cannot
+     * be verified, the process is killed at once, before anything else runs on the worker.
+     */
+    fun bindFirst(context: Context) {
+        check(!started) { "Synthetic storage is already bound" }
+        started = true
+        Vault.worker.execute {
+            try {
+                bind(context)
+                ready.countDown()
+            } catch (error: Throwable) {
+                Log.e(TAG, "Refusing to run instrumentation tests", error)
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }
+        }
+    }
+
+    /**
+     * Waits until [bindFirst] finished; tests must not start before. The runner may call this
+     * before [bindFirst] has even been called (its start runs beside application creation).
+     */
+    fun awaitBound() {
+        check(ready.await(5, TimeUnit.MINUTES)) { "Synthetic storage was not bound in time" }
+    }
+
+    /** Makes a fresh directory the native storage root. The process's first native call. */
+    private fun bind(context: Context) {
+        boundOnMainThread = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
         sweep(context)
         val directory = context.cacheDir.resolve(PREFIX + UUID.randomUUID())
         check(directory.mkdirs()) { "Could not create synthetic storage" }
         bound = directory
-        verify(context)
+        verifyRoot(context, directory)
     }
 
     /**
      * Throws unless the native storage root is [directory]: a uniquely named probe file placed
      * there must be listed by the native `vaults` request. Lists names only; opens nothing.
      */
-    fun verify(context: Context) {
-        val directory = directory.canonicalFile
+    fun verify(context: Context) = verifyRoot(context, directory)
+
+    private fun verifyRoot(context: Context, root: File) {
+        val directory = root.canonicalFile
         val real = context.filesDir.canonicalFile
         check(!directory.startsWith(real)) { "Synthetic storage must not be inside $real" }
         val probe = directory.resolve("isolation-probe-${UUID.randomUUID()}.enc")
