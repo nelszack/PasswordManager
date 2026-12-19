@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io/fs"
 	"net/http/httptest"
 	"os"
@@ -174,6 +175,42 @@ func TestVaultLimitCountsFirstCommits(t *testing.T) {
 	// Existing vaults keep working at the limit.
 	if w := localPut(s, token, existing, base, "second"); w.Code != 200 {
 		t.Fatalf("existing vault at the limit: %d", w.Code)
+	}
+	checkStorage(t, s)
+}
+
+// History that a busy vault holds is not proof of a full disk: the upload
+// is told to retry (503), and fits once that vault is free.
+func TestReclaimBehindABusyVaultAsksToRetry(t *testing.T) {
+	s, _, token := fixture(t)
+	busy, other := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	body := strings.Repeat("x", 1000)
+	head := etag(localPut(s, token, busy, "*", body))
+	time.Sleep(10 * time.Millisecond)
+	head = etag(localPut(s, token, busy, head, body)) // Leaves one reclaimable snapshot.
+	simulateDisk(t, s, 1<<20)
+	free, err := diskFree(s.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.limits.minFree = free - int64(len(body)+maxHeadBytes) + 500
+	unlock, err := s.lockVault(context.Background(), busy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := requestTimeout
+	requestTimeout = 50 * time.Millisecond
+	w := localPut(s, token, other, "*", body)
+	requestTimeout = previous
+	if w.Code != 503 || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("upload behind a busy vault: %d %s", w.Code, w.Body)
+	}
+	unlock()
+	if w := localPut(s, token, other, "*", body); w.Code != 200 {
+		t.Fatalf("upload after the vault was released: %d", w.Code)
+	}
+	if got := vaultFiles(t, s, busy, "*.vault"); len(got) != 1 || got[0] != unquote(head)+".vault" {
+		t.Fatalf("busy vault kept %v", got)
 	}
 	checkStorage(t, s)
 }

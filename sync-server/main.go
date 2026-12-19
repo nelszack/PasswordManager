@@ -545,6 +545,10 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	// Neither admission, which may prune other vaults' history, nor the
 	// network transfer holds this vault.
 	release, err := s.admit(r.Context(), size+maxHeadBytes)
+	if errors.Is(err, errVaultBusy) || r.Context().Err() != nil {
+		lockRefused(w)
+		return
+	}
 	if err != nil {
 		http.Error(w, "storage unavailable", 500)
 		return

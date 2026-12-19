@@ -72,7 +72,16 @@ func (s *server) admit(ctx context.Context, need int64) (release func(), err err
 				s.pending -= need
 				s.mu.Unlock()
 			}), nil
-		case attempt > 0 || !s.reclaim(ctx, need):
+		case attempt > 0:
+			return nil, nil
+		}
+		// A vault that stays locked hides history that may be reclaimable:
+		// report that (not a full disk) unless enough was freed anyway.
+		removed, err := s.reclaim(ctx, need)
+		if err != nil && !s.fits(need) {
+			return nil, err
+		}
+		if err == nil && !removed {
 			return nil, nil
 		}
 	}
@@ -100,8 +109,9 @@ func servable(state *vaultState) bool { return state != nil && state.err == nil 
 // reclaim removes retained snapshots (and the deltas chained to them), the
 // oldest first across all vaults, until need bytes fit above the floor.
 // Current chains and vaults that failed verification are never touched. It
-// reports whether anything was removed. The caller holds no vault lock.
-func (s *server) reclaim(ctx context.Context, need int64) bool {
+// reports whether anything was removed, and the lock error (errVaultBusy or
+// the request's) that stopped it early. The caller holds no vault lock.
+func (s *server) reclaim(ctx context.Context, need int64) (removed bool, err error) {
 	type retained struct {
 		id   string
 		file os.FileInfo
@@ -118,7 +128,7 @@ func (s *server) reclaim(ctx context.Context, need int64) bool {
 	for _, id := range ids {
 		release, err := s.lockVault(ctx, id)
 		if err != nil {
-			return false
+			return false, err
 		}
 		if state := s.state(id); servable(state) {
 			for _, file := range history(filepath.Join(s.root, "vaults", id), state.anchor().Version) {
@@ -128,7 +138,6 @@ func (s *server) reclaim(ctx context.Context, need int64) bool {
 		release()
 	}
 	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].file.ModTime().Before(candidates[j].file.ModTime()) })
-	removed := false
 	for _, old := range candidates {
 		if s.fits(need) {
 			break
@@ -136,7 +145,7 @@ func (s *server) reclaim(ctx context.Context, need int64) bool {
 		dir := filepath.Join(s.root, "vaults", old.id)
 		release, err := s.lockVault(ctx, old.id)
 		if err != nil {
-			break
+			return removed, err
 		}
 		// Retention, another reclaim or a commit may have run since the
 		// scan: recheck that this is still history, never the anchor.
@@ -148,7 +157,7 @@ func (s *server) reclaim(ctx context.Context, need int64) bool {
 		}
 		release()
 	}
-	return removed
+	return removed, nil
 }
 
 // claimVault counts a vault that is about to get its first head against the
