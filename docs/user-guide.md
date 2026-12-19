@@ -477,7 +477,9 @@ the app does not silently choose a winner. Use **Review sync conflicts** to choo
 local/cloud values per field, or use the desktop conflict review workflow. Reviews
 are bound to the local revision and remote version; stale reviews are rejected.
 Both original snapshots are saved before applying a merge. The server token is encrypted using a separate Android Keystore
-key. Android backup/device-transfer of this app's files is disabled.
+key that works only while the phone is unlocked, so a sync queued while it is
+locked waits for the next sync after you unlock. Android backup/device-transfer
+of this app's files is disabled.
 
 Saving a connection clears the credential field before testing the server. New
 credentials are saved only after a successful test; paste them again after a

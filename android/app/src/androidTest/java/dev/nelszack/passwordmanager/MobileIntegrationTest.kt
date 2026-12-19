@@ -66,6 +66,58 @@ class MobileIntegrationTest {
         assertFalse("Stopped activities must not run late authentication work", ran.get())
     }
 
+    /** Uses the app's real device-key storage, so it runs on an emulator only. */
+    @Test
+    fun syncCredentialKeyNeedsAnUnlockedDeviceAndLegacyKeysAreRetired() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val legacyPrefs = java.io.File(context.dataDir, "shared_prefs/device-keys.xml")
+        try {
+            // What an earlier version left: a key without the unlocked-device rule, and its data.
+            javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
+                init(
+                    android.security.keystore.KeyGenParameterSpec.Builder(
+                            "pm.sync-token",
+                            android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or
+                                android.security.keystore.KeyProperties.PURPOSE_DECRYPT,
+                        )
+                        .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(
+                            android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE
+                        )
+                        .build()
+                )
+                generateKey()
+            }
+            check(
+                context
+                    .getSharedPreferences("device-keys", android.content.Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("sync-token", "legacy.data")
+                    .commit()
+            )
+            assertTrue(store.containsAlias("pm.sync-token") && legacyPrefs.exists())
+            DeviceKeys.retireLegacy(context)
+            assertFalse(store.containsAlias("pm.sync-token"))
+            assertFalse(legacyPrefs.exists())
+            // The new key works while the device is unlocked (as during this test).
+            assertFalse(
+                context.getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked
+            )
+            DeviceKeys.saveToken(context, "synthetic-device-credential")
+            assertTrue(store.containsAlias("pm.v2.sync-token"))
+            assertEquals("synthetic-device-credential", DeviceKeys.token(context))
+        } finally {
+            context
+                .getSharedPreferences("device-keys-v2", android.content.Context.MODE_PRIVATE)
+                .edit()
+                .remove("pm.v2.sync-token")
+                .commit()
+            for (alias in listOf("pm.sync-token", "pm.v2.sync-token"))
+                if (store.containsAlias(alias)) store.deleteEntry(alias)
+        }
+    }
+
     @Test
     fun jniVaultAndPasskeySurviveLockAndVerifyWithAndroidCrypto() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext

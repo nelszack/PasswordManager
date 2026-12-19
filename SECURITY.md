@@ -231,7 +231,8 @@ host a web vault. Screenshot capture and Android cloud/device-transfer backups
 are disabled. Explicit encrypted vault exports remain available.
 
 Optional biometric unlock stores a vault encryption key wrapped by an Android
-Keystore key requiring strong biometric authentication for each use. The prompt
+Keystore key requiring strong biometric authentication for each use and an
+unlocked device, backed by StrongBox where the phone has one. The prompt
 uses a CryptoObject; authentication authorizes the decryption itself. The wrapped
 key is bound to the local vault filename and its encryption header. It is not
 synchronized, and biometric enrollment changes invalidate its protecting key.

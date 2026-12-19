@@ -416,6 +416,7 @@ class VaultApplication : Application() {
         Vault.context = applicationContext
         // Load the fixed Rust policy off the main thread, so screens read it from memory.
         Vault.worker.execute { runCatching { Vault.mobilePolicy() } }
+        Vault.worker.execute { runCatching { DeviceKeys.retireLegacy(applicationContext) } }
         val receiver =
             object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) {
