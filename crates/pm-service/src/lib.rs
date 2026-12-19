@@ -8,6 +8,7 @@ pub use pm_core::{
     clipboard, clock, cloud, config, encryption, file, item_profile, mobile, passkey, password,
     protocol, secret, types, vault, vault_names,
 };
+pub use pm_platform::process;
 pub mod desktop;
 pub mod docs;
 pub mod duo_notify;

@@ -35,8 +35,9 @@ pub(super) fn start(watch: Watch) {
     // Standalone Wayland/X11 lockers do not all publish D-Bus lock hints.
     // Observe only same-user, known locker executables as a conservative fallback.
     std::thread::spawn(move || {
-        use std::os::unix::fs::MetadataExt;
-        let uid = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
+        // Not the owner of /proc/self: a hardened (non-dumpable) process's
+        // /proc entries belong to root.
+        let uid = Some(rustix::process::getuid().as_raw());
         while !watch.stopped() {
             locker_tick(&watch, || locker_running(uid));
             std::thread::sleep(Duration::from_millis(250));
