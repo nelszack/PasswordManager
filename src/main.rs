@@ -19,8 +19,7 @@ fn main() {
         eprintln!("Error: {message}");
         // A GUI launch has no terminal; the native host and helpers keep stderr.
         #[cfg(target_os = "windows")]
-        if !native_messaging::invoked_directly()
-            && desktop::opens_desktop_app(std::env::args_os().skip(1))
+        if !native_messaging::invoked_directly() && desktop::opens_desktop_app(std::env::args_os())
         {
             desktop::show_startup_error(&format!("Password Manager cannot start: {message}"));
         }
