@@ -19,7 +19,7 @@ pub(super) fn acquire_server_lock(directory: &Path) -> Result<File, String> {
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Err(
-            "A password manager server already owns this data directory. Stop it before starting another server, even on a different port.".into()
+            "A password manager server already owns this data directory. Stop it before starting another server for it.".into()
         ),
         Err(TryLockError::Error(error)) => return Err(format!("could not lock server data directory: {error}")),
     }

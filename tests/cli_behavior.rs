@@ -764,11 +764,12 @@ fn kill_exits_during_stalled_cloud_headers_and_body() {
 fn a_second_server_cannot_share_a_data_directory_or_its_endpoint() {
     let root = tempfile::tempdir().unwrap();
     let _first = ServerGuard::start(root.path());
-    // Starting again finds the running server.
+    // Starting again finds the running server; a second `run` cannot take
+    // the directory lock (`instance_lock.rs`) and says one is running.
     assert!(run(root.path(), &["start"]).status.success());
-    let rejected = run(root.path(), &["run"]);
-    assert!(!rejected.status.success(), "{rejected:?}");
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("already owns this data directory"));
+    let second = run(root.path(), &["run"]);
+    assert!(second.status.success(), "{second:?}");
+    assert!(String::from_utf8_lossy(&second.stdout).contains("already running"));
     // The refused server never touched the endpoint the first one serves.
     assert!(run(root.path(), &["status"]).status.success());
 
