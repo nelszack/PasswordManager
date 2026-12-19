@@ -1,10 +1,21 @@
 use super::totp::normalize_totp_configuration;
 use super::*;
 mod formats;
+mod json;
 
 /// Third-party JSON has no secret-typed fields. Erase its transient strings too
 /// after conversion, including validation/error paths.
 struct SensitiveJson(serde_json::Value);
+impl SensitiveJson {
+    /// Move the value out, leaving `null` behind.
+    fn take(&mut self) -> serde_json::Value {
+        std::mem::take(&mut self.0)
+    }
+    /// The wrapped object; only ever called on wrappers built as objects.
+    fn object(&mut self) -> &mut serde_json::Map<String, serde_json::Value> {
+        self.0.as_object_mut().expect("wraps a JSON object")
+    }
+}
 impl std::ops::Deref for SensitiveJson {
     type Target = serde_json::Value;
     fn deref(&self) -> &Self::Target {
@@ -82,105 +93,51 @@ pub(super) fn import_json(contents: &str, path: &str) -> Result<Vec<ImportedItem
     import_json_with_losses(contents, path).map(|(items, _)| items)
 }
 
+/// Read a JSON import: a portable export, or a third-party array or Bitwarden
+/// export. The whole document is checked against the import budgets before
+/// any item is built, then items are converted one at a time
+/// (`import/json.rs`).
 fn import_json_with_losses(
     contents: &str,
     path: &str,
 ) -> Result<(Vec<ImportedItem>, ImportLosses), String> {
-    // Portable exports decode directly, once, on the successful path; typed
-    // decoding keeps duplicate-field errors. The substring gate keeps this
-    // attempt off external imports, and escaped format names still reach
-    // the portable decoder through the `Value` check below.
-    if contents.contains(PORTABLE_FORMAT)
-        && let Ok(mut portable) = serde_json::from_str::<PortableExport>(contents)
-    {
-        if portable.format == PORTABLE_FORMAT {
-            return import_portable(portable, path);
-        }
-        portable.zeroize();
+    let outline = json::outline(contents, path)?;
+    if outline.format.as_deref() == Some(PORTABLE_FORMAT) {
+        return import_portable(contents, &outline, path);
     }
-    if let Some(imported) = formats::simple_json(contents, path)? {
-        return Ok(imported);
-    }
-    let mut root = SensitiveJson(
-        serde_json::from_str(contents).map_err(|e| format!("invalid JSON in {path:?}: {e}"))?,
-    );
-    if root.get("format").and_then(serde_json::Value::as_str) == Some(PORTABLE_FORMAT) {
-        drop(root);
-        let portable = serde_json::from_str(contents)
-            .map_err(|e| format!("invalid portable JSON in {path:?}: {e}"))?;
-        return import_portable(portable, path);
-    }
-    formats::external_json(std::mem::take(&mut root.0), path)
+    formats::external(contents, outline, path)
 }
+
 fn import_portable(
-    portable: PortableExport,
+    contents: &str,
+    outline: &json::Outline,
     path: &str,
 ) -> Result<(Vec<ImportedItem>, ImportLosses), String> {
-    if portable.version != PORTABLE_VERSION {
-        return Err(format!(
-            "unsupported portable JSON version {} in {path:?}",
-            portable.version
-        ));
+    let invalid = |detail: &str| format!("invalid portable JSON in {path:?}: {detail}");
+    match outline.version {
+        Some(version) if version == u64::from(PORTABLE_VERSION) => {}
+        Some(version) if version <= u64::from(u8::MAX) => {
+            return Err(format!(
+                "unsupported portable JSON version {version} in {path:?}"
+            ));
+        }
+        _ if outline.has_version => return Err(invalid("invalid version")),
+        _ => return Err(invalid("missing field `version`")),
     }
-    let items = portable
-        .items
-        .into_iter()
-        .map(|mut item| {
-            if item.name.trim().is_empty() {
-                return Err(format!("a portable JSON item in {path:?} has no name"));
-            }
-            if let Some(configuration) = item.totp.as_deref() {
-                let (normalized, _) =
-                    normalize_totp_configuration(configuration).map_err(|error| {
-                        format!("invalid TOTP configuration for {:?}: {error}", item.name)
-                    })?;
-                item.totp = Some(normalized.into());
-            }
-            if let Some(credentials) = &item.duo {
-                crate::duo::validate_credentials(credentials).map_err(|e| e.to_string())?;
-            }
-            let attachments = std::mem::take(&mut item.attachments)
-                .into_iter()
-                .map(|mut attachment| {
-                    use base64::{Engine, engine::general_purpose::STANDARD};
-                    let data = STANDARD
-                        .decode(attachment.data.expose())
-                        .map_err(|_| format!("invalid attachment data for {:?}", item.name));
-                    attachment.data.zeroize();
-                    Ok(Attachment {
-                        name: std::mem::take(&mut attachment.name),
-                        added: attachment.added.clone(),
-                        data: data?.into(),
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            attachments::check_stored(&attachments)
-                .map_err(|error| format!("invalid attachments for {:?}: {error}", item.name))?;
-            Ok(ImportedItem {
-                portable: true,
-                entry: VaultEntry {
-                    id: 0,
-                    name: item.name,
-                    username: item.username,
-                    password: item.password,
-                    url: item.url,
-                    notes: item.notes,
-                    created: item.created,
-                    modified: item.modified,
-                },
-                kind: item.kind,
-                additional_urls: item.additional_urls,
-                custom_fields: item.custom_fields,
-                password_changed: item.password_changed,
-                password_history: item.password_history,
-                totp: item.totp,
-                duo: item.duo,
-                tags: std::mem::take(&mut item.tags),
-                favorite: item.favorite,
-                attachments,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    if !outline.exported_at {
+        return Err(invalid("missing or invalid field `exported_at`"));
+    }
+    if outline.items != Some(true) {
+        return Err(invalid("missing or invalid field `items`"));
+    }
+    let mut items = Vec::new();
+    let mut attachment_bytes = 0;
+    json::for_each_item(contents, path, |record| {
+        let item = PortableItem::deserialize(&*record)
+            .map_err(|error| invalid(&format!("item {}: {error}", items.len() + 1)))?;
+        items.push(portable_item(item, path, &mut attachment_bytes)?);
+        Ok(())
+    })?;
     Ok((
         items,
         ImportLosses {
@@ -188,6 +145,81 @@ fn import_portable(
             ..Default::default()
         },
     ))
+}
+
+/// Convert one portable item. `attachment_bytes` totals the attachments read
+/// so far, and is checked against the per-vault budget before each one is
+/// decoded.
+fn portable_item(
+    mut item: PortableItem,
+    path: &str,
+    attachment_bytes: &mut usize,
+) -> Result<ImportedItem, String> {
+    if item.name.trim().is_empty() {
+        return Err(format!("a portable JSON item in {path:?} has no name"));
+    }
+    if let Some(configuration) = item.totp.as_deref() {
+        let (normalized, _) = normalize_totp_configuration(configuration)
+            .map_err(|error| format!("invalid TOTP configuration for {:?}: {error}", item.name))?;
+        item.totp = Some(normalized.into());
+    }
+    if let Some(credentials) = &item.duo {
+        crate::duo::validate_credentials(credentials).map_err(|e| e.to_string())?;
+    }
+    if item.attachments.len() > attachments::MAX_ATTACHMENTS_PER_ITEM {
+        return Err(format!(
+            "invalid attachments for {:?}: too many attachments",
+            item.name
+        ));
+    }
+    let attachments = std::mem::take(&mut item.attachments)
+        .into_iter()
+        .map(|mut attachment| {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            *attachment_bytes += attachment.data.expose().len() / 4 * 3;
+            if *attachment_bytes > attachments::MAX_VAULT_ATTACHMENT_BYTES {
+                attachment.data.zeroize();
+                return Err(format!(
+                    "Imported attachments would exceed the {} MiB per-vault limit",
+                    attachments::MAX_VAULT_ATTACHMENT_BYTES / (1024 * 1024)
+                ));
+            }
+            let data = STANDARD
+                .decode(attachment.data.expose())
+                .map_err(|_| format!("invalid attachment data for {:?}", item.name));
+            attachment.data.zeroize();
+            Ok(Attachment {
+                name: std::mem::take(&mut attachment.name),
+                added: attachment.added.clone(),
+                data: data?.into(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    attachments::check_stored(&attachments)
+        .map_err(|error| format!("invalid attachments for {:?}: {error}", item.name))?;
+    Ok(ImportedItem {
+        portable: true,
+        entry: VaultEntry {
+            id: 0,
+            name: item.name,
+            username: item.username,
+            password: item.password,
+            url: item.url,
+            notes: item.notes,
+            created: item.created,
+            modified: item.modified,
+        },
+        kind: item.kind,
+        additional_urls: item.additional_urls,
+        custom_fields: item.custom_fields,
+        password_changed: item.password_changed,
+        password_history: item.password_history,
+        totp: item.totp,
+        duo: item.duo,
+        tags: item.tags,
+        favorite: item.favorite,
+        attachments,
+    })
 }
 
 /// Ties an import to the preview the user reviewed: the same file contents,
@@ -381,11 +413,6 @@ impl Vault {
                     .unwrap_or(position + 1);
                 VaultError::InvalidInput(format!("Source item {source_item}: {error}"))
             })?;
-        }
-        if imported.len() + losses.unsupported > MAX_IMPORT_ITEMS {
-            return Err(
-                (format!("import contains more than the {MAX_IMPORT_ITEMS} item limit")).into(),
-            );
         }
         for (position, item) in imported.iter().enumerate() {
             if item.password_history.len() > password_history_limit {

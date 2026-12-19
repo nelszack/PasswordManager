@@ -3,10 +3,12 @@
 //! (launcher, Duo alerts) shared by the CLI and the desktop app. The vault core
 //! lives in `pm-core` and is re-exported here under its historical paths.
 pub mod cli;
+pub use pm_client as client;
 pub use pm_core::{
-    client, clipboard, clock, cloud, config, encryption, file, item_profile, mobile, passkey,
-    password, prompt, protocol, secret, types, vault, vault_names,
+    clipboard, clock, cloud, config, encryption, file, item_profile, mobile, passkey, password,
+    protocol, secret, types, vault, vault_names,
 };
+pub use pm_platform::process;
 pub mod desktop;
 pub mod docs;
 pub mod duo_notify;

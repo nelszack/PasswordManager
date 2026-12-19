@@ -198,7 +198,7 @@ pub(super) async fn run(
         }
         CliCommands::Passcheck { password } => {
             let password = zeroize::Zeroizing::new(password.unwrap_or_else(|| {
-                pm_service::prompt::hidden("Password to check: ", "password")
+                crate::prompt::hidden("Password to check: ", "password")
                     .unwrap_or_else(|error| console.exit_error(&error, 1))
             }));
             let assessment = pm_service::password::assess(&password);

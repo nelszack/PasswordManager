@@ -1,4 +1,9 @@
 //! Thin Android adapter; all vault rules live in the shared Rust implementation.
+
+// Every request catches panics before they cross JNI; under `panic = "abort"`
+// one would kill the app instead. Build with the dev or `android` profile.
+#[cfg(all(target_os = "android", panic = "abort"))]
+compile_error!("pm-mobile must unwind on Android; build it with the `android` profile");
 #[cfg(target_os = "android")]
 mod android {
     use jni::{

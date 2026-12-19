@@ -89,7 +89,8 @@ on Debian/Ubuntu). CLI-only builds exclude these desktop dependencies.
 The Rust workspace separates reusable contracts and client infrastructure:
 
 - `pm-contracts` owns command/response types, secret wrappers, generated native
-  contracts, and authenticated wire records. It has no storage, HTTP, or GUI
+  contracts, authenticated wire records, and the terminal-safe escaping of
+  untrusted text (`terminal`). It has no storage, HTTP, or GUI
   implementation. Its optional `cli` feature supplies Clap enum adapters only.
 - `pm-platform` owns filesystem paths/permissions and the clipboard helper.
   Clipboard integration is an optional feature enabled by the application;
@@ -101,8 +102,11 @@ The Rust workspace separates reusable contracts and client infrastructure:
   Duo, password generation and strength, configuration, the outbound HTTP
   policy, and the host-neutral operations layer (`operations`, `cloud::engine`)
   that both the desktop service and Android run. It re-exports the extracted
-  crates under their historical module names (`client`, `file`, `protocol`,
-  `secret`, `types`). It has no CLI parsing, local server, or renderer.
+  crates under their historical module names (`file`, `protocol`, `secret`,
+  `terminal`, `types`). It has no CLI parsing, terminal prompts, local client
+  transport, local server, or renderer: front ends pass credentials in as
+  values, and `scripts/check_dependency_boundaries.py` rejects `pm-client`,
+  `rpassword`, Clap and the service layers in its (and `pm-mobile`'s) tree.
   Its `fixtures` feature, enabled only as a `pm-service` dev-dependency, lets
   the service's tests build vaults directly and inject write faults; `cargo
   build` never enables it, so shipped binaries do not contain them.
@@ -110,12 +114,13 @@ The Rust workspace separates reusable contracts and client infrastructure:
   owner, the browser native host, Clap command definitions, the command
   reference, and desktop integration shared by the CLI and the app (launcher
   installation, Duo alerts). It re-exports the `pm-core` modules, so
-  `pm_service::vault` is `pm_core::vault`.
+  `pm_service::vault` is `pm_core::vault`, and `pm-client` as `client`.
 - `pm-desktop` is the Iced app (`gui::run`). It reaches the vault only through
   `AuthenticatedClient` and the shared types; flow tests start a real service
   in-process.
-- `pm-cli` is the CLI command dispatch (output, prompts, local commands, and
-  conversion to server requests). It depends on `pm-service` and never on the
+- `pm-cli` is the CLI command dispatch (output, hidden terminal and
+  `--password-stdin` prompts in `prompt`, local commands, and conversion to
+  server requests). It depends on `pm-service` and never on the
   desktop app, so a desktop edit doesn't rebuild it, and after a core or
   service change it builds in parallel with `pm-desktop`.
 - `password_manager` (the root package) is the `pm` executable: a thin
@@ -695,15 +700,38 @@ publish them.
 
 ### Release builds
 
-Shipped artifacts (the release workflow's archives and `scripts/build_android.py
---release`) use the `dist` profile in `Cargo.toml`: the release profile with
-whole-program (fat) LTO. The release profile itself, used by everyday
-`cargo build --release`, `npm run bench` and fuzzing, keeps thin LTO so those
-builds stay fast. Both use one codegen unit, keep `panic = "unwind"` (drop-time
-secret wiping depends on it) and integer overflow checks, and strip symbols. To
-build the same binary locally that a release ships, use
+Shipped desktop archives (the release workflow) use the `dist` profile in
+`Cargo.toml`: the release profile with whole-program (fat) LTO. The release
+profile itself, used by everyday `cargo build --release`, `npm run bench` and
+fuzzing, keeps thin LTO so those builds stay fast. Both use one codegen unit,
+keep integer overflow checks, strip symbols, and set `panic = "abort"`, which
+drops about 2.5 MB of unwind tables from `pm`. Test harnesses unwind
+regardless. To build the same binary locally that a release ships, use
 `cargo build --profile dist --locked`; the output is in `target/dist/` (or
 `target/<triple>/dist/` with `--target`).
+
+Aborting is safe for secrets because `pm` hardens itself before anything else
+(`crates/pm-platform/src/process.rs`): on Linux it is non-dumpable (no core
+dump, and same-user processes cannot `ptrace` it or read `/proc/<pid>/mem`) with
+a zero core-size limit; on macOS the core limit is zero and release builds deny
+debugger attachment; on Windows, Windows Error Reporting collects no heap and
+shows no dialog, and a panic or unhandled exception terminates the process
+directly. The OS clears an ended process's memory, so nothing remains for
+unwinding to wipe. Set `PM_DEV_ALLOW_DEBUGGING=1` to skip hardening in a debug
+build (for a debugger, `strace` or a core dump); release builds ignore it.
+
+A panic in the daemon therefore ends it, where unwinding used to lock only the
+session. Clients treat that exactly like `pm stop`: the desktop app's status
+subscription ends and it returns to the start and unlock screen, the extension
+shows the "server not running" badge and fails pending requests, and the CLI
+reports that the server is not running. Vault files are replaced atomically, so
+the vault on disk is the last committed state. Start the server and unlock again.
+
+Android libraries (`scripts/build_android.py --release`) use the `android`
+profile: `dist` with `panic = "unwind"`, because `MobileVault::request` catches
+a panic before it would cross JNI and locks the vault instead of killing the
+app. `pm-mobile` refuses to compile for Android under `panic = "abort"`, and
+debug Android builds use the unwinding dev profile.
 
 Dependencies whose code runs once per window, command, connection or file are
 built with `opt-level = "s"`: the D-Bus/AT-SPI accessibility stack, windowing,
@@ -937,7 +965,8 @@ cloud HTTP API, and Android APK versions are independent.
 
 Session lifecycle commands run before unlocked dispatch. Other commands borrow a
 complete vault and its cached credentials through `with_unlocked`; ordinary errors
-retain the same session epoch, while a panic leaves the session locked. Desktop
+retain the same session epoch, while a panic leaves the session locked (in a debug
+build or on Android; release desktop builds abort, see [Release builds](#release-builds)). Desktop
 request activity is one `RequestState`; edit/view refreshes share an `ItemIntent`.
 The persistence encoder streams ordered item references with the existing schema.
 
@@ -986,13 +1015,17 @@ each item revision's labels (`AuditLabels`) instead of copying them; the last
 owner wipes them. Exports stage plaintext in one fixed 64 KiB wiped buffer that
 never reallocates.
 
-Portable imports decode the document once with direct typed decoding (keeping
-duplicate-field errors), gated by a substring check so other JSON never pays for
-the attempt. Plain external login exports (generic arrays and unencrypted
-Bitwarden logins) decode into secret-owning strings without a generic JSON tree;
-any property, type, or non-null value that path does not model exactly sends the
-document to the full `Value` decoder, which stays the definition of import
-semantics and loss reporting. Differential tests compare both paths.
+JSON imports never build a tree of the whole document
+(`crates/pm-core/src/vault/import/json.rs`). A first pass checks every budget
+without building anything: at most 100,000 items (each counted before it is
+read), 32 nesting levels, 16,384 JSON values per item, strings no longer than a
+maximum-size attachment in base64, and no repeated property at any level. It
+also collects the root facts conversion needs wherever they appear (portable
+format and version, Bitwarden encryption flags and folders). A second pass
+streams the items one at a time into a bounded `Value` that is wiped on drop,
+and converts each before reading the next; portable attachments are counted
+against the per-vault attachment budget before each is decoded. Tests compare
+the streamed result with whole-document conversion of the same records.
 
 The desktop list requests its first page (200 items with the global tag facets)
 and shows it at once, then reads the whole list in one background request that

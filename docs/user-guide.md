@@ -1493,7 +1493,11 @@ the server's vault is locked. Previews require a running server but do not promp
 for a new vault password or change the current lock state. A completed `--new`
 import leaves the new vault locked.
 `--key` is used only with `--new`, where it creates the new vault's external key.
-Import files are limited to 128 MiB and 100,000 items.
+Import files are limited to 128 MiB and 100,000 items. JSON imports are also
+refused when an item nests more than 32 levels deep, holds more than 16,384 JSON
+values, contains a string longer than a 5 MiB attachment in base64, or repeats a
+property (for example two `password` values), since which one counts would be
+ambiguous.
 
 `replace` preserves the existing stable ID and records a changed password in
 history, resetting its password age. `keep-both` adds a new stable ID and appends
