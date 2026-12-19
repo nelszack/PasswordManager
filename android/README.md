@@ -128,11 +128,24 @@ See [the acceptance checklist](../docs/mobile-implementation.md). A successful A
 build is distinct from physical-phone verification of autofill, biometric
 invalidation, HTTPS passkeys, and installation/upgrades.
 
-The JNI adapter caches its first storage directory for the process lifetime.
+The JNI adapter fixes its storage root at the first native call and keeps it
+for the process lifetime, and the app makes such a call as it starts. The test
+APK therefore runs under `SyntheticTestRunner`, which binds a fresh
+`cache/synthetic-storage-*` directory before the application is created.
+`SyntheticStorage.verify` then refuses to run any test unless a uniquely named
+probe file in that directory is what native storage lists: instrumentation
+tests can never read or write the real `files/vaults`. `StorageIsolationTest`
+proves this, including for requests app code makes with the real directory.
 Run each isolated class in a separate instrumentation process with the target
-app force-stopped first. Cache-only classes prime JNI before launching UI;
-`MobileIntegrationTest` uses normal app storage and is **emulator-only**.
+app force-stopped first. `MobileIntegrationTest` is **emulator-only**.
 Never run the complete instrumentation suite against a personal phone.
+
+Test APKs built before `SyntheticTestRunner` existed (they name
+`androidx.test.runner.AndroidJUnitRunner`) did **not** isolate storage: their
+"cache-only" classes ran against the app's real vault directory. Never run
+those on a phone. Phone-safe class lists only apply to test APKs with this
+runner; an instrumentation command that still names the old runner fails to
+start instead of running.
 
 The JNI integration tests create and remove synthetic vaults. Run them only on
 an isolated emulator after building the app. Set `ANDROID_SERIAL` to that emulator:
@@ -146,7 +159,7 @@ adb -s "$ANDROID_SERIAL" install -r android/app/build/outputs/apk/debug/app-debu
 adb -s "$ANDROID_SERIAL" install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 adb -s "$ANDROID_SERIAL" shell am instrument -w \
   -e class dev.nelszack.passwordmanager.MobileIntegrationTest \
-  dev.nelszack.passwordmanager.test/androidx.test.runner.AndroidJUnitRunner
+  dev.nelszack.passwordmanager.test/dev.nelszack.passwordmanager.SyntheticTestRunner
 ```
 
 These tests verify the packaged Rust library, encrypted persistence, cached-key
@@ -163,7 +176,7 @@ server returned the expected unauthorized response through the app's Rust stack.
 adb shell am instrument -w \
   -e class dev.nelszack.passwordmanager.SyncConnectivityTest \
   -e syncServer https://YOUR-SERVER:8443 \
-  dev.nelszack.passwordmanager.test/androidx.test.runner.AndroidJUnitRunner
+  dev.nelszack.passwordmanager.test/dev.nelszack.passwordmanager.SyntheticTestRunner
 ```
 
 Run `BiometricUnlockTest` alone in a fresh instrumentation process to check
@@ -177,7 +190,7 @@ against a synthetic vault. The test removes only its temporary biometric key.
 adb shell am instrument -w \
   -e class dev.nelszack.passwordmanager.BiometricUnlockTest \
   -e interactiveBiometrics true \
-  dev.nelszack.passwordmanager.test/androidx.test.runner.AndroidJUnitRunner
+  dev.nelszack.passwordmanager.test/dev.nelszack.passwordmanager.SyntheticTestRunner
 ```
 
 `AutofillHostnameTest` also runs alone in a fresh process with isolated cache
@@ -188,7 +201,7 @@ checks after a saved address is selected:
 ```sh
 adb shell am instrument -w \
   -e class dev.nelszack.passwordmanager.AutofillHostnameTest \
-  dev.nelszack.passwordmanager.test/androidx.test.runner.AndroidJUnitRunner
+  dev.nelszack.passwordmanager.test/dev.nelszack.passwordmanager.SyntheticTestRunner
 ```
 
 `AutofillSessionLifecycleTest` runs alone against a synthetic cache-only vault
@@ -236,10 +249,11 @@ is restricted to the isolated emulator; normal app and phone-test windows retain
 their screenshot protection.
 
 The cache-only hostname, parity, redesign, presentation, direct-fill, session and
-biometric suites share `SyntheticVaultRule`. It binds JNI before any UI launch,
-tracks activities, settles queued work, locks and deletes only its UUID cache
-directory, including after partial test failure. It rejects a second isolated
-class in the same process because JNI retains its first directory.
+biometric suites share `SyntheticVaultRule`. It verifies the process's
+synthetic storage before any test runs, tracks activities, settles queued work,
+locks and deletes only that synthetic directory, including after partial test
+failure. It rejects a second isolated class in the same process because JNI
+retains its first directory.
 `SyntheticScreen` shares native widget lookup/navigation between the two
 management UI suites; their behavior assertions remain in the individual tests.
 

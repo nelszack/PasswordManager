@@ -13,7 +13,7 @@ set -uo pipefail
 apks="${1:?usage: $0 APK_DIR [OUT_DIR]}"
 out="${2:-android-instrumentation}"
 app=dev.nelszack.passwordmanager
-runner="$app.test/androidx.test.runner.AndroidJUnitRunner"
+runner="$app.test/$app.SyntheticTestRunner"
 adb=(adb)
 [[ -n "${ANDROID_SERIAL:-}" ]] && adb+=(-s "$ANDROID_SERIAL")
 
@@ -62,6 +62,8 @@ run() {
     tail -n 3 "$out/$name.txt"
 }
 
+# First: every class relies on the runner keeping native storage out of the real vaults.
+run StorageIsolationTest -e class "$app.StorageIsolationTest"
 run MobileIntegrationTest -e class "$app.MobileIntegrationTest"
 run MobileParityNativeTest -e class "$app.MobileParityNativeTest"
 run ListPerformanceTest -e class "$app.ListPerformanceTest"

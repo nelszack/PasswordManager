@@ -6,15 +6,18 @@ import android.content.Intent
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
-import java.util.UUID
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.rules.ExternalResource
 
-/** Class-scoped cache storage. JNI keeps its first path, so run each class in a fresh process. */
-class SyntheticVaultRule(private val prefix: String) : ExternalResource() {
+/**
+ * Class-scoped synthetic vault storage: the process's [SyntheticStorage], verified before any
+ * test runs and removed afterwards. JNI keeps its first storage root, so run each class in a
+ * fresh process. [label] names the class's storage in failures.
+ */
+class SyntheticVaultRule(private val label: String) : ExternalResource() {
     val instrumentation
         get() = InstrumentationRegistry.getInstrumentation()
 
@@ -29,11 +32,15 @@ class SyntheticVaultRule(private val prefix: String) : ExternalResource() {
     }
 
     override fun before() {
-        check(!bound) { "Run each synthetic vault test class in a fresh instrumentation process" }
+        check(!bound) {
+            "$label: run each synthetic vault test class in a fresh instrumentation process"
+        }
         bound = true
-        directory = context.cacheDir.resolve("$prefix-${UUID.randomUUID()}")
+        directory = SyntheticStorage.directory
+        // Refuse to run unless native storage is provably this directory, never real vaults.
+        SyntheticStorage.verify(context)
         try {
-            assertTrue("Synthetic JNI storage must initialize", reply("status").getBoolean("ok"))
+            assertTrue("$label: synthetic storage must initialize", reply("status").getBoolean("ok"))
         } catch (error: Throwable) {
             runCatching { after() }.exceptionOrNull()?.let(error::addSuppressed)
             throw error

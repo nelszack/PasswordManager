@@ -604,7 +604,8 @@ Clippy on it for the first Android target. The Android CI workflow
 builds both supported ABIs, runs JVM tests/lint, and uploads a debug APK. A second
 job installs the app and test APKs on an API 34 emulator and runs
 `scripts/android_instrumentation.sh`: every unattended instrumentation class in
-its own process, including the emulator-only `MobileIntegrationTest`, plus
+its own process (`StorageIsolationTest` first, proving no class can reach the
+real vault directory), including the emulator-only `MobileIntegrationTest`, plus
 `MobileRedesignTest` in light and dark with screenshots. The screenshots and
 per-class logs are uploaded as the `android-instrumentation` artifact. The
 script keeps the emulator awake and unlocked, and runs a failed class once more
