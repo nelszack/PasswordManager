@@ -187,6 +187,19 @@ provide exactly-once guarantees for external Duo actions or clipboard effects.
 - Zeroization reduces the lifetime of application-owned buffers; it cannot
   guarantee removal from swap, crash dumps, OS buffers, allocators, or copies made
   by other software. Browser JavaScript has no reliable memory-zeroization API.
+- Every desktop `pm` process disables crash dumps and same-user inspection at
+  startup and refuses to start if it cannot (Linux: non-dumpable with a zero
+  core limit; macOS: zero core limit and, in release builds, no debugger
+  attachment; Windows: no heap in error reports and immediate termination on a
+  crash). A release-build panic therefore ends the process, server included;
+  unlock again afterwards. Swap is not covered: memory is not locked.
+- On Windows, `pm` excludes its executable name from Windows Error Reporting
+  with `WerAddExcludedApplication`. The exclusion is per user, persists in
+  `HKCU\Software\Microsoft\Windows\Windows Error Reporting\ExcludedApplications`
+  after `pm` exits, and applies to any program that user runs named `pm.exe`.
+  Remove that value to undo it. If the exclusion cannot be registered and no
+  existing HKCU or HKLM value covers `pm.exe`, `pm` refuses to start. It does
+  not change administrator `LocalDumps` policy; leave that unset for `pm.exe`.
 - Desktop lock/session changes drop live GUI item and editor state. Iced text
   widgets, text shaping, and clipboard integration can create additional copies
   outside the zeroizing secret wrappers; not all GUI allocations can be wiped.

@@ -716,11 +716,13 @@ dump, and same-user processes cannot `ptrace` it or read `/proc/<pid>/mem`) with
 a zero core-size limit; on macOS the core limit is zero and release builds deny
 debugger attachment; on Windows, the executable is excluded from Windows Error
 Reporting for the current user (`WerAddExcludedApplication`, which also covers
-fail-fast crashes that skip exception filters; if registering it fails, `pm`
-warns and continues), any report still made collects no heap and shows no
-dialog, and a panic or unhandled exception terminates the process directly.
-`LocalDumps` under `Windows Error Reporting` (HKLM or HKCU) is administrator
-policy that `pm` leaves alone: keep it unset for `pm.exe` where a vault is used. The OS clears an ended process's memory, so nothing remains for
+fail-fast crashes that skip exception filters), any report still made collects
+no heap and shows no dialog, and a panic or unhandled exception terminates the
+process directly. The exclusion fails closed: if it cannot be registered and no
+existing HKCU or HKLM `ExcludedApplications` value covers the executable name,
+`pm` refuses to start (see [SECURITY.md](../SECURITY.md#limits)). `LocalDumps`
+under `Windows Error Reporting` (HKLM or HKCU) is administrator policy that `pm`
+leaves alone: keep it unset for `pm.exe` where a vault is used. The OS clears an ended process's memory, so nothing remains for
 unwinding to wipe. Set `PM_DEV_ALLOW_DEBUGGING=1` to skip hardening in a debug
 build (for a debugger, `strace` or a core dump); release builds ignore it.
 
