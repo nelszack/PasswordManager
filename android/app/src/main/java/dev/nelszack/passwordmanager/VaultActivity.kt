@@ -21,6 +21,8 @@ abstract class VaultActivity : SecureActivity() {
     protected open fun onPageChanged(title: String) {}
 
     private var picked: ((ByteArray) -> Unit)? = null
+    /** A chosen key file waiting for an unlock to finish (see [holdKey]). */
+    private var heldKey: ByteArray? = null
     private var pickedLimit = 1024 * 1024
     /** The unlock the form on screen belongs to; cleared on cancel, completion and page changes. */
     private var pendingUnlock: UnlockRequest? = null
@@ -216,9 +218,9 @@ abstract class VaultActivity : SecureActivity() {
             fun chosen() = names[spinner.selectedItemPosition].also { selectedVault = it }
             val unlockWithPassword = {
                 val name = chosen()
-                val supplied = password.text.toString()
-                password.text.clear()
-                task({ Vault.request("unlock", "vault" to name, "password" to supplied) }) {
+                keyTask(KeyMaterial.take(password), {
+                    Vault.requestWithKey("unlock", it, "vault" to name, "credential" to "password")
+                }) {
                     complete(request)
                 }
             }
@@ -235,16 +237,13 @@ abstract class VaultActivity : SecureActivity() {
             button("Unlock with key file") {
                 val name = chosen()
                 pickFile { bytes ->
-                    task({
-                        try {
-                            Vault.request(
-                                "unlock",
-                                "vault" to name,
-                                "key_file" to DeviceKeys.encode(bytes),
-                            )
-                        } finally {
-                            bytes.fill(0)
-                        }
+                    keyTask(bytes, {
+                        Vault.requestWithKey(
+                            "unlock",
+                            it,
+                            "vault" to name,
+                            "credential" to "key_file",
+                        )
                     }) {
                         complete(request)
                     }
@@ -254,16 +253,8 @@ abstract class VaultActivity : SecureActivity() {
                 button("Unlock with biometrics") {
                     val name = chosen()
                     DeviceKeys.unlock(this, name) { material ->
-                        task({
-                            try {
-                                Vault.request(
-                                    "biometric_unlock",
-                                    "vault" to name,
-                                    "material" to DeviceKeys.encode(material),
-                                )
-                            } finally {
-                                material.fill(0)
-                            }
+                        keyTask(material, {
+                            Vault.requestWithKey("biometric_unlock", it, "vault" to name)
                         }) {
                             complete(request)
                         }
@@ -302,6 +293,23 @@ abstract class VaultActivity : SecureActivity() {
                 layout.post { begin(Unit) }
             }
         }
+    }
+
+    /**
+     * Keeps a chosen key file while an unlock runs before it is used, replacing (and wiping) any
+     * held before. It is wiped when the screen clears or closes, unless [takeHeldKey] took it.
+     */
+    internal fun holdKey(key: ByteArray) {
+        heldKey?.fill(0)
+        heldKey = key
+    }
+
+    /** The key [holdKey] kept, now the caller's to wipe; null if it was already wiped. */
+    internal fun takeHeldKey(): ByteArray? = heldKey.also { heldKey = null }
+
+    private fun dropHeldKey() {
+        heldKey?.fill(0)
+        heldKey = null
     }
 
     internal fun pickFile(maxBytes: Int = 1024 * 1024, done: (ByteArray) -> Unit) {
@@ -398,10 +406,12 @@ abstract class VaultActivity : SecureActivity() {
     override fun onDestroy() {
         picked = null
         pendingUnlock = null
+        dropHeldKey()
         super.onDestroy()
     }
 
     override fun clearSecrets() {
+        dropHeldKey()
         screenRevision++
         replacePageScope()
         pendingUnlock = null

@@ -24,6 +24,10 @@ object NativeBridge {
     /**
      * [call] with file content as raw bytes: [data] is the request's content, and the reply holds
      * a 4-byte big-endian JSON length, the JSON reply, then any returned content.
+     *
+     * [key] is key material (a password's UTF-8 bytes, a key file, biometric material): the only
+     * way it reaches Rust. Key material Rust returns comes back as the reply's content. Neither
+     * ever becomes a String; callers wipe both arrays.
      */
     @JvmStatic
     external fun callBytes(
@@ -31,6 +35,7 @@ object NativeBridge {
         directory: String,
         request: String,
         data: ByteArray?,
+        key: ByteArray?,
     ): ByteArray
 }
 
@@ -51,6 +56,14 @@ class FileReply(val data: Any, private val frame: ByteArray, private val offset:
     fun writeTo(out: java.io.OutputStream) = out.write(frame, offset, size)
 
     fun wipe() = frame.fill(0)
+
+    /** The content as its own array, for the caller to wipe; the reply buffer is wiped now. */
+    fun takeBytes(): ByteArray =
+        try {
+            frame.copyOfRange(offset, frame.size)
+        } finally {
+            wipe()
+        }
 }
 
 object Vault {
@@ -155,8 +168,18 @@ object Vault {
      * base64 text, and returns any file content (exports, backups, snapshots, attachments) the
      * same way, avoiding large string copies of whole files.
      */
-    fun transfer(op: String, content: ByteArray?, vararg args: Pair<String, Any?>): FileReply {
-        val frame = NativeBridge.callBytes(context, directory, body(op, args), content)
+    fun transfer(
+        op: String,
+        content: ByteArray?,
+        vararg args: Pair<String, Any?>,
+        key: ByteArray? = null,
+    ): FileReply {
+        val frame =
+            try {
+                NativeBridge.callBytes(context, directory, body(op, args), content, key)
+            } finally {
+                key?.fill(0)
+            }
         try {
             val length = java.nio.ByteBuffer.wrap(frame, 0, 4).int
             val reply = JSONObject(String(frame, 4, length, Charsets.UTF_8))
@@ -164,6 +187,26 @@ object Vault {
         } catch (error: Throwable) {
             frame.fill(0)
             throw error
+        }
+    }
+
+    /**
+     * Runs [op] with key material: [key] is a password's UTF-8 bytes (see [KeyMaterial]), a key
+     * file, or biometric material. It travels only as raw bytes and is wiped once sent.
+     */
+    fun requestWithKey(op: String, key: ByteArray, vararg args: Pair<String, Any?>): Any {
+        val reply = transfer(op, null, *args, key = key)
+        reply.wipe()
+        return reply.data
+    }
+
+    /** Runs [op], whose reply content is key material, and returns its JSON and that material. */
+    fun keyReply(op: String, vararg args: Pair<String, Any?>): Pair<JSONObject, ByteArray> {
+        val reply = transfer(op, null, *args)
+        try {
+            return (reply.data as JSONObject) to reply.takeBytes()
+        } finally {
+            reply.wipe()
         }
     }
 
@@ -613,6 +656,25 @@ abstract class SecureActivity : FragmentActivity() {
 
     internal fun <T> task(action: () -> T, done: (T) -> Unit) = taskDiscarding(action, {}, done)
 
+    /**
+     * Like [task] (or [sessionChangingTask] with [changesSession]) for work given key material:
+     * [key] is wiped once the work ends, whether it ran, failed, or was dropped unrun.
+     */
+    internal fun <T> keyTask(
+        key: ByteArray,
+        action: (ByteArray) -> T,
+        changesSession: Boolean = false,
+        done: (T) -> Unit,
+    ) =
+        runTask(
+            Vault.worker,
+            { action(key) },
+            {},
+            done,
+            changesSession = changesSession,
+            cleanup = { key.fill(0) },
+        )
+
     /** Like [task], for work that ends or replaces the session itself (see [Ticket.changesSession]). */
     internal fun <T> sessionChangingTask(action: () -> T, done: (T) -> Unit) =
         runTask(Vault.worker, action, {}, done, changesSession = true)
@@ -630,38 +692,57 @@ abstract class SecureActivity : FragmentActivity() {
         onDiscard: (T) -> Unit,
         done: (T) -> Unit,
         changesSession: Boolean = false,
+        cleanup: () -> Unit = {},
     ) {
         // Results run on the page they were started for, during the leave-lock delay too.
         val ticket = Ticket(acrossVisits = true, changesSession = changesSession)
         onWorkStarted()
-        executor.execute {
-            if (!ticket.current()) {
-                ui.post { if (ticket.countsAsWork()) onWorkFinished() }
-                return@execute
+        try {
+            executor.execute {
+                try {
+                    runTaskWork(ticket, action, onDiscard, done)
+                } finally {
+                    cleanup()
+                }
             }
-            // Commands from this task run only within the session the user acted in.
-            val result = runCatching { Vault.inSession(ticket.session, action) }
-            if (!ticket.screenHeld()) {
-                result.getOrNull()?.let(onDiscard)
-                // Work that opened a session for a screen that has gone must not leave it open.
-                val now = Vault.session
-                if (now != null && now != ticket.started) Vault.lock(clearClipboard = false)
-                ui.post { if (ticket.countsAsWork()) onWorkFinished() }
-                return@execute
-            }
-            ui.post {
-                if (ticket.countsAsWork()) onWorkFinished()
-                // The session this screen shows ended and its broadcast has not arrived yet.
-                if (renderedSession != null && renderedSession != Vault.session) sessionGone()
-                if (ticket.deliverable()) {
-                    Vault.session?.let { renderedSession = it }
-                    result.fold({ value ->
-                        runCatching { done(value) }.onFailure(::showFailure)
-                    }) { error ->
-                        showFailure(error)
-                    }
-                } else result.getOrNull()?.let(onDiscard)
-            }
+        } catch (error: Throwable) {
+            cleanup()
+            throw error
+        }
+    }
+
+    private fun <T> runTaskWork(
+        ticket: Ticket,
+        action: () -> T,
+        onDiscard: (T) -> Unit,
+        done: (T) -> Unit,
+    ) {
+        if (!ticket.current()) {
+            ui.post { if (ticket.countsAsWork()) onWorkFinished() }
+            return
+        }
+        // Commands from this task run only within the session the user acted in.
+        val result = runCatching { Vault.inSession(ticket.session, action) }
+        if (!ticket.screenHeld()) {
+            result.getOrNull()?.let(onDiscard)
+            // Work that opened a session for a screen that has gone must not leave it open.
+            val now = Vault.session
+            if (now != null && now != ticket.started) Vault.lock(clearClipboard = false)
+            ui.post { if (ticket.countsAsWork()) onWorkFinished() }
+            return
+        }
+        ui.post {
+            if (ticket.countsAsWork()) onWorkFinished()
+            // The session this screen shows ended and its broadcast has not arrived yet.
+            if (renderedSession != null && renderedSession != Vault.session) sessionGone()
+            if (ticket.deliverable()) {
+                Vault.session?.let { renderedSession = it }
+                result.fold({ value ->
+                    runCatching { done(value) }.onFailure(::showFailure)
+                }) { error ->
+                    showFailure(error)
+                }
+            } else result.getOrNull()?.let(onDiscard)
         }
     }
 }

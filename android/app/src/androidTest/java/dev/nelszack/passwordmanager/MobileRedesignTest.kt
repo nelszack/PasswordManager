@@ -31,7 +31,7 @@ class MobileRedesignTest {
         vault.requireUnlocked()
         val instrumentation = vault.instrumentation
         val context = vault.context
-        Vault.request("create", "password" to "Synthetic-Redesign-Vault-9274!")
+        SyntheticKeys.create("Synthetic-Redesign-Vault-9274!")
         for ((name, kind) in
             listOf(
                 "Maple Mail" to "login",

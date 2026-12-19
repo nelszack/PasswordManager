@@ -129,6 +129,14 @@ The Rust workspace separates reusable contracts and client infrastructure:
   Requests are JSON. File content (imports, restores, attachments, exports,
   backups, snapshots) crosses as raw bytes through `NativeBridge.callBytes`;
   the plain `call` entry point still accepts and returns it as base64url `data`.
+  Key material never appears in JSON: master and backup passwords (as UTF-8,
+  read from the field with `KeyMaterial`, never as a `String`), key files and
+  biometric material travel only as `callBytes`' separate `key` byte array, with
+  a `credential` field (`password` or `key_file`) where the kind matters. Key
+  material Rust returns (`biometric_material`, `new_key_file`) comes back as the
+  reply content, and the text `call` path refuses every request that takes or
+  returns it. Kotlin wipes each key array once sent (`Vault.requestWithKey`,
+  `keyTask`), whether the work ran or was dropped.
 
 Exercise the extracted components with:
 

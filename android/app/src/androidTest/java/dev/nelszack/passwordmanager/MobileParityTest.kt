@@ -23,7 +23,7 @@ class MobileParityTest {
         vault.requireUnlocked()
         val instrumentation = vault.instrumentation
         val context = vault.context
-        val created = Vault.json("create", "password" to "Synthetic-Parity-Vault-9274!")
+        val created = SyntheticKeys.create("Synthetic-Parity-Vault-9274!")
         val scenario = vault.launch(MobileManagementFixtureActivity::class.java)
         val screen = SyntheticScreen(scenario, vault)
         screen.click("Add item")
@@ -135,18 +135,16 @@ class MobileParityTest {
             assertTrue(bytes.size > 100)
             assertFalse(String(bytes, Charsets.ISO_8859_1).contains("replacement-secret"))
             val restored =
-                Vault.json(
+                Vault.transfer(
                     "restore_backup",
-                    "data" to DeviceKeys.encode(bytes),
-                    "password" to "Synthetic-Backup-Key-5842!",
+                    bytes,
+                    "credential" to "password",
+                    key = "Synthetic-Backup-Key-5842!".toByteArray(),
                 )
+                    .data as org.json.JSONObject
             bytes.fill(0)
             assertNotEquals(created.getString("vault"), restored.getString("vault"))
-            Vault.request(
-                "unlock",
-                "vault" to restored.getString("vault"),
-                "password" to "Synthetic-Backup-Key-5842!",
-            )
+            SyntheticKeys.unlock(restored.getString("vault"), "Synthetic-Backup-Key-5842!")
             assertEquals(
                 2,
                 Vault.commandJson(VaultCommands.item(1)).getJSONArray("urls").length(),

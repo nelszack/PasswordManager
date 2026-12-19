@@ -77,7 +77,7 @@ class AutofillPresentationTest {
                 )
             )
         }
-        Vault.request("create", "password" to "Synthetic-Presentation-Vault-9274!")
+        SyntheticKeys.create("Synthetic-Presentation-Vault-9274!")
         val intent =
             Intent(context, FillActivity::class.java)
                 .putExtra("mode", "save")

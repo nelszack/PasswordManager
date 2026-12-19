@@ -332,8 +332,13 @@ KDF or filesystem commit still reaches a safe boundary before native keys are
 dropped. A remote action may already have completed when cancellation arrives;
 inspect its outcome before retrying. Navigation also discards stale screen
 callbacks without granting another screen their results. Rust
-request/response buffers are wiped where owned; copies in Android/JVM strings
-remain subject to garbage collection. A compromised phone OS or app process is
+request/response buffers are wiped where owned. Key material (typed master and
+backup passwords, key files, biometric material) never becomes a JVM string:
+it is read from the field into a char array, encoded to UTF-8 bytes, passed to
+Rust as a byte array, and every array is wiped afterwards, as is the field's
+buffer. Copies the keyboard or the platform text widgets keep, and other
+secrets that do cross as JSON strings (item fields, the sync credential), remain
+subject to garbage collection. A compromised phone OS or app process is
 outside this protection boundary, just as a compromised desktop process is for
 the desktop client. Use a privately signed release build for long-term use;
 debuggable APKs are development artifacts.

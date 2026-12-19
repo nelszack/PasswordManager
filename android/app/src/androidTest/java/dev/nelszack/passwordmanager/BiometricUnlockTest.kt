@@ -118,9 +118,8 @@ class BiometricUnlockTest {
         )
         val scenario = vault.launch(MainActivity::class.java)
         Vault.worker.submit {}.get(10, TimeUnit.SECONDS)
-        val vault =
-            Vault.json("create", "password" to "Synthetic-Biometric-Vault-9274!").getString("vault")
-        val material = DeviceKeys.decode(Vault.json("biometric_material").getString("material"))
+        val vault = SyntheticKeys.create("Synthetic-Biometric-Vault-9274!").getString("vault")
+        val material = Vault.keyReply("biometric_material").second
         val expected = material.copyOf()
         var recovered: ByteArray? = null
         try {
@@ -145,11 +144,7 @@ class BiometricUnlockTest {
                 "Biometric key round trip failed",
                 expected.contentEquals(requireNotNull(recovered)),
             )
-            Vault.request(
-                "biometric_unlock",
-                "vault" to vault,
-                "material" to DeviceKeys.encode(requireNotNull(recovered)),
-            )
+            Vault.requestWithKey("biometric_unlock", requireNotNull(recovered), "vault" to vault)
             assertTrue(Vault.json("status").getBoolean("unlocked"))
         } finally {
             material.fill(0)
