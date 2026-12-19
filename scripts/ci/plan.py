@@ -35,8 +35,12 @@ def cache_inputs_changed(paths):
 def select(paths):
     selected = set()
     for path in paths:
-        if (path in ("README.md", "SECURITY.md", "LICENSE")
-                or path.endswith(".md") and path.startswith(("docs/", "vendor/", "fuzz/", "sync-server/", "android/"))):
+        if (path in ("README.md", "SECURITY.md", "LICENSE", "vendor/README.md",
+                     "vendor/fontdb-compat/README.md")
+                or path.endswith(".md") and path.startswith(
+                    ("docs/", "vendor/patches/", "fuzz/", "sync-server/", "android/"))):
+            # Other Markdown under vendor/ is upstream's, so editing it fails the
+            # vendor tree check like any other file there.
             continue
         if path.startswith(".github/") or path.startswith("scripts/ci/"):
             return set(SUITES)

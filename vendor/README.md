@@ -25,7 +25,8 @@ drops it from the binary.
 `scripts/vendor_crates.py` (Python 3.12+ and Git) does everything:
 
 ```bash
-python3 scripts/vendor_crates.py check            # trees == upstream + patches (validate runs this)
+python3 scripts/vendor_crates.py check            # trees == upstream + patches: contents, symlinks and
+                                                 # (on POSIX) executable bits; validate runs this
 python3 scripts/vendor_crates.py sync [CRATE...]  # regenerate the trees
 python3 scripts/vendor_crates.py record CRATE NAME
 python3 scripts/vendor_crates.py audit            # RustSec scan of the upstream releases

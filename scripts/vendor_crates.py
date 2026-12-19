@@ -8,6 +8,7 @@ vendor/<crate>/ are generated from those two inputs and checked in, so a normal
 
     sync   [CRATE...]       rewrite vendor/<crate> from upstream + patches
     check  [CRATE...]       fail if a checked-in tree differs from upstream + patches
+                            (contents, file vs. symlink, and executable bits on POSIX)
     record CRATE NAME       save edits made in vendor/<crate> as the next patch
     audit  [CARGO-AUDIT-ARGS...]
                             run `cargo audit` against the upstream releases,
@@ -135,22 +136,39 @@ def generate(name, entry, destination):
 
 
 def files(tree):
-    return {
-        path.relative_to(tree).as_posix(): path
-        for path in tree.rglob("*")
-        if path.is_file()
-    }
+    """Map each non-directory entry under tree to its path, without following links."""
+    found = {}
+    for directory, subdirectories, names in os.walk(tree):
+        for name in names + [entry for entry in subdirectories
+                             if os.path.islink(os.path.join(directory, entry))]:
+            path = Path(directory, name)
+            found[path.relative_to(tree).as_posix()] = path
+    return found
+
+
+def kind(path):
+    """What must match besides contents: a symlink's target, or a file's executable bit."""
+    if path.is_symlink():
+        return f"symlink to {os.readlink(path)}"
+    if not path.is_file():
+        return "special file"
+    # Windows checkouts carry no mode bits, so only POSIX compares them.
+    if os.name == "posix" and path.stat().st_mode & 0o111:
+        return "executable file"
+    return "file"
 
 
 def differences(expected, actual):
     want, have = files(expected), files(actual)
     problems = [f"missing {path}" for path in sorted(want.keys() - have.keys())]
     problems += [f"unexpected {path}" for path in sorted(have.keys() - want.keys())]
-    problems += [
-        f"differs {path}"
-        for path in sorted(want.keys() & have.keys())
-        if want[path].read_bytes() != have[path].read_bytes()
-    ]
+    for path in sorted(want.keys() & have.keys()):
+        wanted, found = kind(want[path]), kind(have[path])
+        if wanted != found:
+            problems.append(f"differs {path}: {found}, expected {wanted}")
+        elif wanted in ("file", "executable file") \
+                and want[path].read_bytes() != have[path].read_bytes():
+            problems.append(f"differs {path}")
     return problems
 
 

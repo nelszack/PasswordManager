@@ -18,7 +18,10 @@ class SelectionTests(unittest.TestCase):
         cases = {
             "docs/user-guide.md": set(),
             "README.md": set(),
-            "vendor/iced_core/README.md": set(),
+            "vendor/iced_core/README.md": {"rust", "browser", "cloud", "fuzz"},
+            "vendor/accesskit_unix/CHANGELOG.md": {"rust", "browser", "cloud", "fuzz"},
+            "vendor/README.md": set(),
+            "vendor/fontdb-compat/README.md": set(),
             "docs/commands.template.html": {"rust"},
             "crates/pm-desktop/src/gui/view.rs": {"rust"},
             "crates/pm-desktop/Cargo.toml": {"rust", "browser", "cloud", "fuzz", "rust_audit"},
