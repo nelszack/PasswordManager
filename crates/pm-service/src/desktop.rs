@@ -17,6 +17,39 @@ pub fn detach_private_console() {
     }
 }
 
+/// Whether these arguments (after the program name) open the desktop app:
+/// no command, or `gui`. Startup failures then need a dialog, because a GUI
+/// launch has no terminal to show stderr.
+pub fn opens_desktop_app(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--port" {
+            args.next();
+        } else if !arg.to_string_lossy().starts_with('-') {
+            return arg == "gui";
+        }
+    }
+    true
+}
+
+/// Show a startup error in a dialog, for launches without a terminal.
+#[cfg(target_os = "windows")]
+pub fn show_startup_error(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (text, caption) = (wide(message), wide("Password Manager"));
+    // SAFETY: both strings are NUL-terminated and outlive the modal call; a
+    // null owner window is allowed.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}
+
 pub fn install_shortcut() -> Result<PathBuf, String> {
     #[cfg(target_os = "linux")]
     {
@@ -76,5 +109,20 @@ mod tests {
         assert!(entry.contains("Exec=\"/tmp/a b/\\\\$HOME\\\\`x\\\\`%%f/pm\"\n"));
         assert!(entry.contains("Terminal=false\n"));
         assert!(launcher(std::path::Path::new("/tmp/a\nExec=bad")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    #[test]
+    fn only_desktop_launches_get_a_startup_dialog() {
+        let opens = |args: &[&str]| super::opens_desktop_app(args.iter().map(Into::into));
+        assert!(opens(&[]));
+        assert!(opens(&["gui", "--search"]));
+        assert!(opens(&["--port", "9000", "gui"]));
+        assert!(!opens(&["--port", "9000", "list"]));
+        assert!(!opens(&["--json", "status"]));
+        assert!(!opens(&["native-host", "run"]));
+        assert!(!opens(&["clipboard-helper", "--timeout", "30"]));
     }
 }

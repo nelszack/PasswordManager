@@ -192,6 +192,25 @@ provide exactly-once guarantees for external Duo actions or clipboard effects.
 - Zeroization reduces the lifetime of application-owned buffers; it cannot
   guarantee removal from swap, crash dumps, OS buffers, allocators, or copies made
   by other software. Browser JavaScript has no reliable memory-zeroization API.
+- Every desktop `pm` process hardens itself at startup and refuses to start if
+  it cannot. On Linux it is non-dumpable with a zero core limit, which also
+  stops same-user processes from `ptrace`-ing it or reading its memory through
+  `/proc`. On macOS the core limit is zero and release builds deny debugger
+  attachment. On Windows the hardening only configures crash reporting (no
+  heap in reports, no dialog, the exclusion below) and immediate termination on
+  a crash: it does not stop same-user processes from opening `pm` and reading
+  its memory. A release-build panic ends the process, server included;
+  unlock again afterwards. Swap is not covered: memory is not locked.
+- On Windows, `pm` excludes its executable name from Windows Error Reporting
+  with `WerAddExcludedApplication`. The exclusion is per user, persists in
+  `HKCU\Software\Microsoft\Windows\Windows Error Reporting\ExcludedApplications`
+  after `pm` exits, and applies to any program that user runs named `pm.exe`.
+  The browser's native host runs as a renamed copy, `pm-native-host.exe`, and
+  registers its own, equally persistent exclusion under that name.
+  Remove those values to undo them. If an exclusion cannot be registered and no
+  existing HKCU or HKLM value covers the executable's name, that process
+  refuses to start (a desktop launch shows the error in a dialog). `pm` does
+  not change administrator `LocalDumps` policy; leave it unset for both names.
 - Desktop lock/session changes drop live GUI item and editor state. Iced text
   widgets, text shaping, and clipboard integration can create additional copies
   outside the zeroizing secret wrappers; not all GUI allocations can be wiped.
