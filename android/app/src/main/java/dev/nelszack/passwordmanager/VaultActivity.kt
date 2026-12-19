@@ -125,13 +125,16 @@ abstract class VaultActivity : SecureActivity() {
 
     internal fun edit(hint: String, value: String = "", secret: Boolean = false): EditText {
         if (materialWidgets) return MobileUi.field(this, layout, hint, value, secret)
-        return EditText(this).apply {
+        val input =
+            if (secret) MobileUi.secretInput(this, material = false)
+            else
+                EditText(this).apply {
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                }
+        return input.apply {
             this.hint = hint
             setText(value)
             isSaveEnabled = false
-            inputType =
-                if (secret) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             this@VaultActivity.layout.addView(this)
         }
@@ -262,7 +265,8 @@ abstract class VaultActivity : SecureActivity() {
                 }
             }
             // The keyboard's Done key unlocks, like the button.
-            password.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            password.imeOptions =
+                password.imeOptions or android.view.inputmethod.EditorInfo.IME_ACTION_DONE
             password.setOnEditorActionListener { _, action, _ ->
                 if (action == android.view.inputmethod.EditorInfo.IME_ACTION_DONE &&
                         password.text.isNotEmpty()) {

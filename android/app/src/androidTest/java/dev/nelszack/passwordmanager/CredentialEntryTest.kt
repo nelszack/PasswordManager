@@ -5,13 +5,16 @@ import android.app.Instrumentation
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
+import android.view.ContextThemeWrapper
+import android.widget.EditText
+import android.widget.LinearLayout
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * Key-file credential changes. Emulator only: the rekey flow sets the app's
+ * Secret fields and key-file credential changes. Emulator only: the rekey flow sets the app's
  * selected vault preference (restored afterwards) and may share storage with other vaults. Run
  * alone, like the other synthetic classes.
  */
@@ -20,6 +23,75 @@ class CredentialEntryTest {
     companion object {
         @org.junit.ClassRule @JvmField val vault = SyntheticVaultRule("credential-entry")
         const val PASSWORD = "Synthetic-Credential-Entry-9274!"
+        const val SECRET = "Synthetic-Undo-Secret-5813"
+    }
+
+    /**
+     * Types [SECRET] into [field] and wipes it as the app does, then reports whether the field's
+     * editor state still holds it. TextView saves its undo history with that state (every typed
+     * and replaced span), so a field that recorded any keeps the secret there.
+     */
+    private fun keepsUndoHistory(field: EditText): Boolean {
+        field.text.insert(0, SECRET)
+        field.text.append('!')
+        KeyMaterial.wipe(field.text)
+        assertEquals("", field.text.toString())
+        val parcel = android.os.Parcel.obtain()
+        val saved =
+            try {
+                parcel.writeParcelable(field.onSaveInstanceState(), 0)
+                parcel.marshall()
+            } finally {
+                parcel.recycle()
+            }
+        return listOf(Charsets.UTF_16LE, Charsets.UTF_8).any { charset ->
+            val needle = SECRET.toByteArray(charset)
+            (0..saved.size - needle.size).any { at ->
+                needle.indices.all { saved[at + it] == needle[it] }
+            }
+        }
+    }
+
+    /** Whether the undo command takes back typing in [field]. */
+    private fun undoes(field: EditText): Boolean {
+        field.text.insert(0, SECRET)
+        field.onTextContextMenuItem(android.R.id.undo)
+        return field.text.toString() != SECRET
+    }
+
+    @Test
+    fun secretFieldsKeepNoUndoHistory() {
+        val context = ContextThemeWrapper(vault.context, R.style.PasswordManagerTheme)
+        vault.instrumentation.runOnMainSync {
+            val parent = LinearLayout(context)
+            fun secretFields() =
+                listOf(
+                    MobileUi.field(context, parent, "Master password", "", secret = true),
+                    MobileUi.secretInput(context, material = false),
+                )
+            // The probes work: ordinary fields record the edits and undo them.
+            for (ordinary in
+                listOf(
+                    EditText(context),
+                    MobileUi.field(context, parent, "Name", "", secret = false),
+                )) {
+                assertTrue("Ordinary field must record undo", keepsUndoHistory(ordinary))
+            }
+            assertTrue(undoes(MobileUi.field(context, parent, "Name", "", secret = false)))
+            for (field in secretFields()) {
+                assertFalse("Secret field recorded undo history", keepsUndoHistory(field))
+                assertEquals(
+                    android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING,
+                    field.imeOptions and
+                        android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING,
+                )
+                assertEquals(
+                    android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                    field.inputType and android.text.InputType.TYPE_MASK_VARIATION,
+                )
+            }
+            for (field in secretFields()) assertFalse("Secret field undid typing", undoes(field))
+        }
     }
 
     @Test
