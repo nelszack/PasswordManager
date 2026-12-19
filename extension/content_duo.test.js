@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { loadScript } = require("./test_harness.cjs");
 
 function environment({ text = "Ordinary page", href = "https://example.com/", top = true } = {}) {
-    const state = { text, innerReads: 0, textReads: 0, sent: 0, listener: null, removed: false, observers: [] };
+    const state = { text, innerReads: 0, textReads: 0, sent: 0, asks: 0, armAnswer: { armed: false }, listener: null, removed: false, observers: [] };
     const timers = new Map(),
         events = {};
     let nextTimer = 0,
@@ -73,6 +73,11 @@ function environment({ text = "Ordinary page", href = "https://example.com/", to
                     },
                 },
                 sendMessage(message, callback) {
+                    if (message.action === "duoArmState") {
+                        state.asks++;
+                        callback(state.armAnswer);
+                        return;
+                    }
                     assert.equal(message.action, "observeDuoChallenge");
                     state.sent++;
                     callback();
@@ -125,6 +130,7 @@ test("ordinary pages register a listener and nothing else", () => {
     assert.equal(env.state.observers.length, 0, "no observer");
     assert.equal(env.timers.size, 0, "no timer");
     assert.equal(env.state.textReads + env.state.innerReads, 0, "no text read");
+    assert.equal(env.state.asks, 1, "the top frame asks once whether its tab is armed");
     assert.equal(env.ask().active, false, "an unarmed page reports no challenge");
     assert.equal(env.state.textReads + env.state.innerReads, 0);
     // Only the extension can arm a page.
@@ -136,6 +142,25 @@ test("ordinary pages register a listener and nothing else", () => {
     const embedded = environment({ top: false });
     embedded.create();
     assert.equal(embedded.state.listener, null, "embedded non-Duo frames do not even listen");
+    assert.equal(embedded.state.asks, 0);
+});
+
+test("a top-level document of an armed tab watches for the rest of the arming", () => {
+    const env = environment({ text: "Duo Push: Check your phone" });
+    env.state.armAnswer = { armed: true, remainingMs: 60_000 };
+    env.create();
+    assert.equal(env.state.sent, 1, "a document that starts in an armed tab watches at once");
+    env.advance(60_000);
+    assert.equal(env.observer(), undefined, "until the tab's arming ends, not five minutes after the page started");
+    // A Duo-hosted frame watches by itself and never asks.
+    const frame = environment({ top: false, href: "https://api-test.duosecurity.com/frame" });
+    frame.create();
+    assert.equal(frame.state.asks, 0);
+    // A stale script ignores the answer.
+    const stale = environment({ text: "Duo Push: Check your phone" });
+    stale.state.armAnswer = { armed: true, remainingMs: 60_000 };
+    stale.create({ alive: () => false });
+    assert.equal(stale.observer(), undefined);
 });
 
 test("an armed page scans coalesced mutations and polls remote state only while a challenge shows", () => {

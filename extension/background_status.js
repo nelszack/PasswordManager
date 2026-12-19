@@ -89,6 +89,9 @@ function create({
     // The operations that need review (background_native.js); every status
     // broadcast carries them so open popups list them without asking.
     pendingOperations = () => [],
+    // Hears every published status, changed or not (background_duo.js drops
+    // arming from another unlock session).
+    onStatus = () => {},
     now = Date.now,
 }) {
     const LIVE_STATUS_POLL_MS = 2000;
@@ -255,6 +258,7 @@ function create({
         }
         const changed = !equal(previous, status);
         cachedStatus = status;
+        onStatus(status);
         renderBadge();
         if (!changed) return;
         chrome.storage.local.set({ pmStatus: status });

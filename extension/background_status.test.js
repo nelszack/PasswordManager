@@ -363,6 +363,20 @@ test("a live subscription answers status without asking the service again", asyn
     assert.equal(subscriptions.length, 3, "a refused stream is retried later, not on every view");
 });
 
+test("every published status reaches onStatus, changed or not", async () => {
+    const heard = [];
+    const event = { addListener() {} };
+    const service = status.create({ chrome: {
+        runtime: { onConnect: event, sendMessage() {} },
+        action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} }, storage: { local: { set() {} } }
+    }, nativeRequest: async () => ({ success: true, sessionId: "a".repeat(64), nativeVersion: "0.1.0", protocolVersion: 1,
+        data: { locked: false, version: "0.1.0", warning: null } }),
+        version: "0.1.0", protocolVersion: 1, invalidate() {}, setInterval() {}, onStatus: record => heard.push(record.sessionId) });
+    await service.refresh();
+    await service.refresh();
+    assert.deepEqual(heard, ["a".repeat(64), "a".repeat(64)]);
+});
+
 test("operation changes before any status are not broadcast", () => {
     const messages = [];
     const event = { addListener() {} };

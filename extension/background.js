@@ -112,6 +112,7 @@ const status = PasswordManagerBackgroundStatus.create({
     clearTimeout,
     pendingOperations: native.unresolved,
     invalidate: invalidateAll,
+    onStatus: status => duo.statusChanged(status),
 });
 // Records left by a worker that stopped before their expiry timers ran. Only
 // storage is touched: starting the worker never asks the native host anything,

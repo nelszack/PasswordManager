@@ -75,6 +75,7 @@ module.exports.create = function create({
     // sender; rejections become failure responses.
     const serviceActions = {
         observeDuoChallenge: { handle: (request, sender) => duo.observe(request, sender) },
+        duoArmState: { handle: (request, sender) => duo.armState(request, sender) },
         getDuoPromptData: { handle: (request, sender) => duo.data(request, sender) },
         completeDuoPrompt: { handle: (request, sender) => duo.complete(request, sender) },
         openCredentialPrompt: { handle: (request, sender) => prompts.open(request, sender) },

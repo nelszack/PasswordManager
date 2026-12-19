@@ -1645,12 +1645,13 @@ module.exports.create = function create({
 //  - Duo-hosted (*.duosecurity.com: the Universal Prompt or an embedded Duo
 //    frame), for as long as it is open;
 //  - the top-level document of a tab the background armed after a Duo-enrolled
-//    login was selected or submitted there ("pmDuoArm"), for five minutes;
+//    login was selected or submitted there, for five minutes: told at once
+//    ("pmDuoArm"), or answered when it starts and asks ("duoArmState");
 //  - the top-level document the user asked to check from the popup ("pmDuoArm"
 //    with manual: true). That covers custom Duo integrations the text rules
 //    miss: the page counts as showing a challenge for two minutes.
-// Every other document registers one message listener and nothing else: no
-// observer, no timer and no text reads.
+// Every other document registers one message listener and, in the top frame,
+// asks that one question: no observer, no timer and no text reads.
 const PasswordManagerDuoDetection = require("duo_detection.js");
 const SCAN_DELAY_MS = 300;
 const REMOTE_POLL_MS = 5000;
@@ -1779,6 +1780,14 @@ module.exports.create = function create({
     };
     chrome.runtime.onMessage.addListener(listener);
     if (duoFrame) watch(Infinity);
+    // A top-level document asks once whether a Duo-enrolled sign-in armed its
+    // tab; the answer survives a worker restart and needs no native request.
+    else
+        chrome.runtime.sendMessage({ action: "duoArmState" }, response => {
+            void chrome.runtime.lastError;
+            if (response?.armed === true && alive())
+                watch(Date.now() + Math.min(ARMED_MS, Math.max(0, Number(response.remainingMs) || 0)));
+        });
     return {
         dispose() {
             disposed = true;
