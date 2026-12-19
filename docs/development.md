@@ -867,9 +867,15 @@ The extension keeps dependency-injected background services for native requests,
 status, navigation context, pickers, prompts and message routing. Only trusted
 extension decisions authorize saves and selected-secret release. Nonsecret
 username navigation context and unresolved operation IDs/actions use session
-storage; secret decision windows are invalidated on worker restart. Idle status
-uses a one-minute alarm, with two-second polling while extension UI is open.
-Native lanes close when idle and reconnect after a bounded silent-port deadline.
+storage; secret decision windows are invalidated on worker restart. The worker
+never asks for status on its own: starting it touches only storage (it expires
+pending-username records a stopped worker left behind) and there is no alarm.
+Status is checked when an extension view opens (popup, picker, prompts), which
+subscribes to pushed status until ten seconds after the last view closes (with
+two-second polling if the subscription is refused), and when a page flow needs
+it (passkeys, Duo, saves). While nothing follows it, the badge keeps the last
+known state in grey. Native lanes close when idle and reconnect after a bounded
+silent-port deadline.
 
 Each extension rule has one home. `background_windows.js` registers every
 extension page with its command-contract sender role (the router enforces the
@@ -1017,7 +1023,28 @@ they come from one per-tree index of labels with `for` plus ancestors, filtered
 by each label's live `control` (`HTMLInputElement.labels` walks the whole tree
 for every field whose cached list a structural change invalidated). Picker controls, the generator and the
 extension-page bridge load only when a frame first shows a control or opens a
-prompt; credential capture listeners and Duo detection start immediately.
+prompt; credential capture listeners start immediately. Duo detection
+(`content_duo.js`) runs only in Duo-hosted documents, in a top-level document
+the worker arms for five minutes after a Duo-enrolled login was selected or
+submitted in its tab, and in a page the popup's "Check this page for a Duo
+request" arms for two minutes. Each later top-level document asks once when it
+starts (`duoArmState`: one message, no native request; a prerendered page asks
+when it is activated), and the current document asks when the worker notifies
+it (`pmDuoArm`, a notice with no data). The worker answers yes only for a
+document whose browser-reported origin is the sign-in's (never an opaque one),
+with the arming's remaining time. That is used instead of `tabs.onUpdated`, which
+fires for every title, favicon and audio change in any tab, and
+`webNavigation`, which needs another permission and cannot leave out subframes
+when it registers. Armed tabs are kept in `storage.session` (trusted contexts
+only), so a worker restarted between the sign-in and the Duo step still arms
+the tab. Every change waits for the stored set to be read and is saved with it.
+Replaced tabs keep their arming, closed tabs drop it, and the first status that
+names another unlock session drops arming recorded in an earlier one. A watching document has its own observer (text, children and the
+`class`/`style`/`hidden`/`aria-hidden`/`open` attributes that reveal existing
+markup), scans after a 300 ms coalescing delay and asks the worker to check remote requests
+every five seconds only while a challenge is shown. Other documents register
+one message listener and nothing else; the form-control observer never watches
+text.
 Controls are positioned only while their field is near the viewport
 (IntersectionObserver). After page mutations, a field's site-icon hit test
 (`elementsFromPoint`) repeats only when the field moved or resized, an ancestor

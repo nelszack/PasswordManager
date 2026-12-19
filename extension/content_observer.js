@@ -8,8 +8,10 @@ const {
     withVisibilityCache = action => action(),
 } = require("./content_detection.js");
 const FORM_CONTROL_NAMES = new Set(["input", "select", "textarea"]);
-// The one subtree observer per frame. Discovery uses it directly; other page
-// mutations (control layout, Duo text) are dispatched through onMutations.
+// The one subtree observer for form controls per frame. Discovery uses it
+// directly; the same mutations reach control layout through onMutations. It
+// never observes text: Duo detection (content_duo.js) has its own observer,
+// only in documents that watch for a challenge.
 module.exports.create = function create({
     controls,
     generator,
@@ -17,7 +19,6 @@ module.exports.create = function create({
     onRoot = () => {},
     onRemoveRoot = () => {},
     onMutations = () => {},
-    observeText = false,
 }) {
     const { createSecureTotpButton, createSecureTypedButton, createSecureCredentialButton, removeSecurePickerButton } =
         controls;
@@ -207,7 +208,6 @@ module.exports.create = function create({
                 "aria-label",
                 "role",
             ],
-            ...(observeText ? { characterData: true } : {}),
         };
         const observeRoot = root => {
             if (disposed || (root !== document && !root.host) || registeredRoots.has(root)) return;
@@ -241,11 +241,5 @@ module.exports.create = function create({
         scan(document);
     }
 
-    // Deliver queued records now, for readers that must not use stale state.
-    function flush() {
-        const records = observer?.takeRecords?.() || [];
-        if (records.length) handleMutations(records);
-    }
-
-    return { attachToInputs, coveredByPendingRoot, observeInputs, dispose, flush, scan: root => scan(root) };
+    return { attachToInputs, coveredByPendingRoot, observeInputs, dispose, scan: root => scan(root) };
 };

@@ -146,7 +146,8 @@ server-owned clipboard secret, only if the clipboard still contains that value.
 The clipboard worker retains its copy while retrying transient cleanup failures;
 that buffer can outlive the locked vault when the clipboard is unavailable.
 A manual cleanup failure is reported even though the vault itself has already
-locked. Background cleanup failures appear in server status and the extension badge.
+locked. Background cleanup failures appear in server status and, once the
+extension next checks status, in its badge.
 
 System-event locking uses the same session and clipboard cleanup path. OS
 notification availability varies by platform and desktop; unavailable sources

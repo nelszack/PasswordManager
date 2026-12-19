@@ -261,7 +261,16 @@ function renderSite() {
     empty.textContent =
         site.items?.length && !shown.length ? "No logins match your search." : State.siteMessage(site);
     empty.hidden = !empty.textContent;
+    // Duo detection runs by itself on Duo's pages and after a Duo-enrolled
+    // sign-in; this asks for it on a site whose own page shows the Duo step.
+    const duoCheck = element("duoCheck");
+    if (duoCheck) duoCheck.hidden = !(site.items || []).some(item => item.hasDuo);
 }
+element("duoCheck")?.addEventListener("click", async () => {
+    const response = await sendMessage({ action: "popupDuoCheck" });
+    if (response?.success) say("Checking this page for Duo requests for two minutes. A pending request opens a review window.");
+    else say(response?.error || "Could not check this page.", true);
+});
 element("siteSearch")?.addEventListener("input", () => {
     siteLimit = SITE_PAGE;
     renderSite();
