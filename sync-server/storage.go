@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sort"
@@ -54,7 +55,7 @@ func (s *server) fits(need int64) bool {
 // pruning retained history if the disk is too full. Bytes already staged
 // are counted twice until release; the floor errs on the safe side. It
 // returns nil if the upload does not fit. The caller holds no vault lock.
-func (s *server) admit(need int64) (release func(), err error) {
+func (s *server) admit(ctx context.Context, need int64) (release func(), err error) {
 	for attempt := 0; ; attempt++ {
 		s.mu.Lock()
 		ok, err := s.fitsLocked(need)
@@ -71,7 +72,7 @@ func (s *server) admit(need int64) (release func(), err error) {
 				s.pending -= need
 				s.mu.Unlock()
 			}), nil
-		case attempt > 0 || !s.reclaim(need):
+		case attempt > 0 || !s.reclaim(ctx, need):
 			return nil, nil
 		}
 	}
@@ -100,7 +101,7 @@ func servable(state *vaultState) bool { return state != nil && state.err == nil 
 // oldest first across all vaults, until need bytes fit above the floor.
 // Current chains and vaults that failed verification are never touched. It
 // reports whether anything was removed. The caller holds no vault lock.
-func (s *server) reclaim(need int64) bool {
+func (s *server) reclaim(ctx context.Context, need int64) bool {
 	type retained struct {
 		id   string
 		file os.FileInfo
@@ -115,7 +116,10 @@ func (s *server) reclaim(need int64) bool {
 	s.mu.Unlock()
 	var candidates []retained
 	for _, id := range ids {
-		release := s.lockVault(id)
+		release, err := s.lockVault(ctx, id)
+		if err != nil {
+			return false
+		}
 		if state := s.state(id); servable(state) {
 			for _, file := range history(filepath.Join(s.root, "vaults", id), state.anchor().Version) {
 				candidates = append(candidates, retained{id, file})
@@ -130,7 +134,10 @@ func (s *server) reclaim(need int64) bool {
 			break
 		}
 		dir := filepath.Join(s.root, "vaults", old.id)
-		release := s.lockVault(old.id)
+		release, err := s.lockVault(ctx, old.id)
+		if err != nil {
+			break
+		}
 		// Retention, another reclaim or a commit may have run since the
 		// scan: recheck that this is still history, never the anchor.
 		if state := s.state(old.id); servable(state) && old.file.Name() != state.anchor().Version+".vault" &&

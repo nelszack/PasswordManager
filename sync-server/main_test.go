@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -459,7 +460,10 @@ func TestVaultLocksDoNotSerializeUnrelatedVaults(t *testing.T) {
 	if w := request(t, h, token, "PUT", other, "*", "other"); w.StatusCode != 200 {
 		t.Fatal(w.StatusCode)
 	}
-	release := sync.OnceFunc(s.lockVault(blockedID))
+	release, err := s.lockVault(context.Background(), blockedID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer release()
 	done := make(chan struct{})
 	go func() {

@@ -198,7 +198,22 @@ func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequ
 		return
 	}
 	defer slot()
-	records := v.state.records
+	// Lock while opening records, so retention cannot remove them first,
+	// and serve the state current under the lock.
+	unlock, err := s.lockVault(r.Context(), v.id)
+	if err != nil {
+		lockRefused(w)
+		return
+	}
+	defer unlock()
+	state := s.state(v.id)
+	h = state.head()
+	w.Header().Set("ETag", `"`+h.Version+`"`)
+	if since == h.Version {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	records := state.records
 	start := 0
 	for i, record := range records {
 		if record.Version == since && validID(since, 16) {
@@ -238,7 +253,7 @@ func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequ
 		total += 1 + 16 + 8 + record.Size
 	}
 	// Records are immutable; open descriptors survive later pruning.
-	v.unlock()
+	unlock()
 	w.Header().Set("Content-Type", "application/vnd.pm-sync.chain")
 	w.Header().Set(formatHeader, chainFeature)
 	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))

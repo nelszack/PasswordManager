@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -191,4 +192,94 @@ func TestDeviceEventWaitLimit(t *testing.T) {
 		}
 	}
 	eventually(t, s, func() bool { return len(s.devices) == 0 })
+}
+
+// While a slow commit holds a vault, requests for it never queue without
+// bound: metadata is answered from the index without the lock, transfers
+// are admitted (per device, per server) before they wait for it, and a
+// cancelled or timed-out wait leaves the queue at once.
+func TestSlowCommitQueuesOnlyAdmittedTransfers(t *testing.T) {
+	s, _, token := fixture(t)
+	id := strings.Repeat("d", 32)
+	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 100)))
+	// The commit below stalls in its fsync while holding the vault lock.
+	entered, release := make(chan struct{}), make(chan struct{})
+	flush := syncFile
+	syncFile = func(f *os.File) error { close(entered); <-release; return flush(f) }
+	t.Cleanup(func() { syncFile = flush })
+	committed := make(chan *httptest.ResponseRecorder, 1)
+	go func() { committed <- localPut(s, token, id, base, "slow commit") }()
+	await(t, entered)
+	waiters := func() int {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if lock := s.vaultLocks[id]; lock != nil {
+			return lock.refs - 1 // Minus the committing holder.
+		}
+		return 0
+	}
+	// Metadata needs no lock: HEAD, 304 and listing answer at once.
+	head := httptest.NewRequest("HEAD", "/v1/vaults/"+id, nil)
+	requestHeaders(head, token, "")
+	w := httptest.NewRecorder()
+	if s.ServeHTTP(w, head); w.Code != 200 || etag(w) != base {
+		t.Fatalf("HEAD during a commit: %d %s", w.Code, etag(w))
+	}
+	if w := chainGet(s, token, id, base); w.Code != 304 {
+		t.Fatalf("conditional GET during a commit: %d", w.Code)
+	}
+	// 24 downloads and uploads from one device: the commit holds one of its
+	// two transfer slots, so one more waits and the rest are refused.
+	ctx, cancel := context.WithCancel(context.Background())
+	codes := make(chan int, 24)
+	for i := 0; i < 24; i++ {
+		go func(i int) {
+			var r *http.Request
+			if i%2 == 0 {
+				r = httptest.NewRequestWithContext(ctx, "GET", "/v1/vaults/"+id, nil)
+				requestHeaders(r, token, "")
+			} else {
+				r = httptest.NewRequestWithContext(ctx, "PUT", "/v1/vaults/"+id, strings.NewReader("racer"))
+				requestHeaders(r, token, base)
+			}
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			codes <- w.Code
+		}(i)
+	}
+	refused := 0
+	for refused < 23 {
+		if code := <-codes; code != 429 {
+			t.Fatalf("unadmitted request: %d", code)
+		}
+		refused++
+	}
+	eventually(t, s, func() bool { return s.vaultLocks[id] != nil && s.vaultLocks[id].refs == 2 })
+	if n := waiters(); n != 1 {
+		t.Fatalf("%d requests wait for the vault, want 1", n)
+	}
+	// Cancelling the waiter removes it from the queue and frees its slot
+	// while the commit is still stalled.
+	cancel()
+	if code := <-codes; code != 503 {
+		t.Fatalf("cancelled waiter: %d", code)
+	}
+	if n := waiters(); n != 0 {
+		t.Fatalf("cancelled waiter still queued: %d", n)
+	}
+	eventually(t, s, func() bool { return s.devices[deviceID(token)].transfers == 1 })
+	// A wait also ends on its own after requestTimeout.
+	previous := requestTimeout
+	requestTimeout = 50 * time.Millisecond
+	w = chainGet(s, token, id, "")
+	requestTimeout = previous
+	if w.Code != 503 || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("timed-out waiter: %d", w.Code)
+	}
+	close(release)
+	if w := <-committed; w.Code != 200 {
+		t.Fatalf("slow commit: %d", w.Code)
+	}
+	eventually(t, s, func() bool { return len(s.vaultLocks) == 0 && len(s.devices) == 0 && len(s.slots) == 0 })
+	checkStorage(t, s)
 }

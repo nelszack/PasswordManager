@@ -234,7 +234,10 @@ body) at once and refuses more with `503`. One device credential may hold at
 most two of them and two waiting change notifications (`/v1/events`); beyond
 that it gets `429` with `Retry-After`, so a misbehaving or stolen credential
 cannot starve other devices. Version checks (`HEAD`, `304` answers) and vault
-listings take no transfer slot.
+listings take no transfer slot and never wait for a vault's lock. Only
+admitted transfers wait while another commit to the same vault is being
+written; such a wait ends when the client disconnects, or with `503` and
+`Retry-After` after 60 seconds.
 A failed upload reports its cause: `413` for a vault over the 128 MiB limit,
 `507` when the server's disk is full or the vault limit is reached, `408` when
 the client stopped sending, `411` when it did not declare `Content-Length`, and

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -126,24 +127,31 @@ func newServer(root string, l limits) (*server, error) {
 	return s, nil
 }
 
+// vaultLock serializes one vault's disk work: commits, and opening records
+// for a download. Only admitted transfers wait for it (admission.go), and a
+// wait ends when the request is cancelled or after requestTimeout, so
+// waiters never pile up behind a slow commit.
 type vaultLock struct {
-	mu   sync.Mutex
-	refs int
+	sem  chan struct{} // Holds a token while locked.
+	refs int           // Holders and waiters; the entry goes at zero.
 }
 
+// errVaultBusy reports a vault lock wait that timed out.
+var errVaultBusy = errors.New("vault busy")
+
 // The global mutex protects accounting/events only; disk work uses per-vault locks.
-func (s *server) lockVault(id string) func() {
+// lockVault waits for a vault's lock until ctx ends or requestTimeout
+// passes. The returned release is idempotent.
+func (s *server) lockVault(ctx context.Context, id string) (func(), error) {
 	s.mu.Lock()
 	lock := s.vaultLocks[id]
 	if lock == nil {
-		lock = &vaultLock{}
+		lock = &vaultLock{sem: make(chan struct{}, 1)}
 		s.vaultLocks[id] = lock
 	}
 	lock.refs++
 	s.mu.Unlock()
-	lock.mu.Lock()
-	return func() {
-		lock.mu.Unlock()
+	forget := func() {
 		s.mu.Lock()
 		lock.refs--
 		if lock.refs == 0 {
@@ -151,6 +159,25 @@ func (s *server) lockVault(id string) func() {
 		}
 		s.mu.Unlock()
 	}
+	timer := time.NewTimer(requestTimeout)
+	defer timer.Stop()
+	select {
+	case lock.sem <- struct{}{}:
+		return sync.OnceFunc(func() { <-lock.sem; forget() }), nil
+	case <-ctx.Done():
+		forget()
+		return nil, ctx.Err()
+	case <-timer.C:
+		forget()
+		return nil, errVaultBusy
+	}
+}
+
+// lockRefused answers a request whose vault lock wait ended (if the client
+// cancelled, nobody reads it).
+func lockRefused(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "5")
+	http.Error(w, "vault busy", http.StatusServiceUnavailable)
 }
 
 // notifyChanged wakes event long-polls: some vault's head changed.
@@ -358,24 +385,17 @@ func (s *server) auth(next deviceHandler) http.Handler {
 	})
 }
 
-// vaultRequest is one request for a vault, holding its per-vault lock until
-// unlock (which is idempotent and also runs when the handler returns).
+// vaultRequest is one request for a vault. state is an immutable snapshot
+// of the index taken without the vault lock: enough for metadata answers
+// and early checks; anything that touches the vault's files admits the
+// transfer, then locks the vault and looks again.
 type vaultRequest struct {
-	id      string
-	device  string
-	state   *vaultState // Committed state; nil for a vault without one.
-	release func()
-	locked  bool
+	id     string
+	device string
+	state  *vaultState // Committed state; nil for a vault without one.
 }
 
-func (v *vaultRequest) unlock() {
-	if v.locked {
-		v.release()
-		v.locked = false
-	}
-}
-
-// vault validates the vault ID, locks it, and looks up its committed state.
+// vault validates the vault ID and looks up its committed state.
 func (s *server) vault(next func(http.ResponseWriter, *http.Request, *vaultRequest)) deviceHandler {
 	return func(w http.ResponseWriter, r *http.Request, device string) {
 		id := r.PathValue("id")
@@ -383,9 +403,7 @@ func (s *server) vault(next func(http.ResponseWriter, *http.Request, *vaultReque
 			http.NotFound(w, r)
 			return
 		}
-		v := &vaultRequest{id: id, device: device, release: s.lockVault(id), locked: true}
-		defer v.unlock()
-		v.state = s.state(id)
+		v := &vaultRequest{id: id, device: device, state: s.state(id)}
 		if v.state != nil && v.state.err != nil {
 			http.Error(w, "invalid vault metadata", 500)
 			return
@@ -518,8 +536,7 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	defer slot()
 	// Neither admission, which may prune other vaults' history, nor the
 	// network transfer holds this vault.
-	v.unlock()
-	release, err := s.admit(size + maxHeadBytes)
+	release, err := s.admit(r.Context(), size+maxHeadBytes)
 	if err != nil {
 		http.Error(w, "storage unavailable", 500)
 		return
@@ -566,7 +583,12 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	defer f.Close()
 	// Serialize the durable commit, not the network transfer. A competing
 	// writer may have advanced this vault while this body was arriving.
-	v.release, v.locked = s.lockVault(id), true
+	unlock, err := s.lockVault(r.Context(), id)
+	if err != nil {
+		lockRefused(w)
+		return
+	}
+	defer unlock()
 	current := s.state(id)
 	if !uploadMatches(r, current) || (delta && current == nil) {
 		http.Error(w, "vault changed; reconcile both copies", 412)
@@ -649,7 +671,7 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	// client reads its reply.
 	release()
 	slot()
-	v.unlock()
+	unlock()
 	writeJSON(w, next)
 }
 
