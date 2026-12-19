@@ -18,13 +18,6 @@
     html_logo_url = "https://raw.githubusercontent.com/iced-rs/iced/9ab6923e943f784985e9ef9ca28b10278297225d/docs/logo.svg"
 )]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-// System information, Linux theme detection and the Wasm target were pruned
-// from this local copy; see README.pm.md.
-#[cfg(any(feature = "linux-theme-detection", feature = "sysinfo"))]
-compile_error!(
-    "the local iced_winit copy omits the linux-theme-detection and sysinfo \
-    features; see vendor/iced_winit/README.pm.md"
-);
 pub use iced_debug as debug;
 pub use iced_program as program;
 pub use program::core;
@@ -161,6 +154,9 @@ where
         receiver: mpsc::UnboundedReceiver<Control>,
         error: Option<Error>,
         system_theme: Option<oneshot::Sender<theme::Mode>>,
+
+        #[cfg(target_arch = "wasm32")]
+        canvas: Option<web_sys::HtmlCanvasElement>,
     }
 
     let runner = Runner {
@@ -171,6 +167,9 @@ where
         receiver: control_receiver,
         error: None,
         system_theme: Some(system_theme_sender),
+
+        #[cfg(target_arch = "wasm32")]
+        canvas: None,
     };
 
     boot_span.finish();
@@ -316,6 +315,10 @@ where
 
                                 let visible = settings.visible;
 
+                                #[cfg(target_arch = "wasm32")]
+                                let target =
+                                    settings.platform_specific.target.clone();
+
                                 let window_attributes =
                                     conversion::window_attributes(
                                         settings,
@@ -326,6 +329,13 @@ where
                                         self.id.clone(),
                                     )
                                     .with_visible(false);
+
+                                #[cfg(target_arch = "wasm32")]
+                                let window_attributes = {
+                                    use winit::platform::web::WindowAttributesExtWebSys;
+                                    window_attributes
+                                        .with_canvas(self.canvas.take())
+                                };
 
                                 log::info!(
                                     "Window attributes for id `{id:#?}`: {window_attributes:#?}"
@@ -348,6 +358,52 @@ where
                                 #[cfg(target_os = "macos")]
                                 if let Some(position) = position {
                                     window.set_outer_position(position);
+                                }
+
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    use winit::platform::web::WindowExtWebSys;
+
+                                    let canvas = window
+                                        .canvas()
+                                        .expect("Get window canvas");
+
+                                    let _ = canvas.set_attribute(
+                                        "style",
+                                        "display: block; width: 100%; height: 100%",
+                                    );
+
+                                    let window = web_sys::window().unwrap();
+                                    let document = window.document().unwrap();
+                                    let body = document.body().unwrap();
+
+                                    let target = target.and_then(|target| {
+                                        body.query_selector(&format!(
+                                            "#{target}"
+                                        ))
+                                        .ok()
+                                        .unwrap_or(None)
+                                    });
+
+                                    match target {
+                                        Some(node) => {
+                                            let _ = node
+                                                .replace_with_with_node_1(
+                                                    &canvas,
+                                                )
+                                                .expect(&format!(
+                                                    "Could not replace #{}",
+                                                    node.id()
+                                                ));
+                                        }
+                                        None => {
+                                            let _ = body
+                                                .append_child(&canvas)
+                                                .expect(
+                                                "Append canvas to HTML body",
+                                            );
+                                        }
+                                    };
                                 }
 
                                 let window = Arc::new(window);
@@ -406,10 +462,21 @@ where
         }
     }
 
-    let mut runner = runner;
-    let _ = event_loop.run_app(&mut runner);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut runner = runner;
+        let _ = event_loop.run_app(&mut runner);
 
-    runner.error.map(Err).unwrap_or(Ok(()))
+        runner.error.map(Err).unwrap_or(Ok(()))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        use winit::platform::web::EventLoopExtWebSys;
+        let _ = event_loop.spawn_app(runner);
+
+        Ok(())
+    }
 }
 
 enum Event<Message: 'static> {
@@ -491,6 +558,36 @@ async fn run_instance<P>(
     #[cfg(feature = "a11y")]
     let mut a11y_tree_dirty = true;
 
+    #[cfg(all(feature = "linux-theme-detection", target_os = "linux"))]
+    let mut system_theme = {
+        let to_mode = |color_scheme| match color_scheme {
+            mundy::ColorScheme::NoPreference => theme::Mode::None,
+            mundy::ColorScheme::Light => theme::Mode::Light,
+            mundy::ColorScheme::Dark => theme::Mode::Dark,
+        };
+
+        runtime.run(
+            mundy::Preferences::stream(mundy::Interest::ColorScheme)
+                .map(move |preferences| {
+                    Action::System(system::Action::NotifyTheme(to_mode(
+                        preferences.color_scheme,
+                    )))
+                })
+                .boxed(),
+        );
+
+        runtime
+            .enter(|| {
+                mundy::Preferences::once_blocking(
+                    mundy::Interest::ColorScheme,
+                    core::time::Duration::from_millis(200),
+                )
+            })
+            .map(|preferences| to_mode(preferences.color_scheme))
+            .unwrap_or_default()
+    };
+
+    #[cfg(not(all(feature = "linux-theme-detection", target_os = "linux")))]
     let mut system_theme =
         _system_theme.try_recv().ok().flatten().unwrap_or_default();
 
@@ -563,6 +660,10 @@ async fn run_instance<P>(
                         }
                     };
 
+                    #[cfg(target_arch = "wasm32")]
+                    wasm_bindgen_futures::spawn_local(create_compositor);
+
+                    #[cfg(not(target_arch = "wasm32"))]
                     runtime.block_on(create_compositor);
 
                     match compositor_receiver
@@ -1866,7 +1967,20 @@ fn run_action<'a, P, C>(
             }
         },
         Action::System(action) => match action {
-            system::Action::GetInformation(_channel) => {}
+            system::Action::GetInformation(_channel) => {
+                #[cfg(feature = "sysinfo")]
+                {
+                    if let Some(compositor) = compositor {
+                        let graphics_info = compositor.information();
+
+                        let _ = std::thread::spawn(move || {
+                            let information = system_information(graphics_info);
+
+                            let _ = _channel.send(information);
+                        });
+                    }
+                }
+            }
             system::Action::GetTheme(channel) => {
                 let _ = channel.send(*system_theme);
             }
@@ -2022,5 +2136,39 @@ pub fn user_force_quit(
             ..
         } if c == "q" && _modifiers.super_key() => true,
         _ => false,
+    }
+}
+
+#[cfg(feature = "sysinfo")]
+fn system_information(
+    graphics: compositor::Information,
+) -> system::Information {
+    use sysinfo::{Process, System};
+
+    let mut system = System::new_all();
+    system.refresh_all();
+
+    let cpu_brand = system
+        .cpus()
+        .first()
+        .map(|cpu| cpu.brand().to_string())
+        .unwrap_or_default();
+
+    let memory_used = sysinfo::get_current_pid()
+        .and_then(|pid| system.process(pid).ok_or("Process not found"))
+        .map(Process::memory)
+        .ok();
+
+    system::Information {
+        system_name: System::name(),
+        system_kernel: System::kernel_version(),
+        system_version: System::long_os_version(),
+        system_short_version: System::os_version(),
+        cpu_brand,
+        cpu_cores: system.physical_core_count(),
+        memory_total: system.total_memory(),
+        memory_used,
+        graphics_adapter: graphics.adapter,
+        graphics_backend: graphics.backend,
     }
 }

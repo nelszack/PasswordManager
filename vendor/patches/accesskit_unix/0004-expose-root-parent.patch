@@ -1,0 +1,50 @@
+diff --git a/src/atspi/bus.rs b/src/atspi/bus.rs
+index bb3d890..6f413de 100644
+--- a/src/atspi/bus.rs
++++ b/src/atspi/bus.rs
+@@ -64,7 +64,7 @@ impl Bus {
+             .await?
+             .is_none()
+         {
+-            self.socket_proxy
++            let parent = self.socket_proxy
+                 .embed(&(self.unique_name().as_str(), ObjectId::Root.path().into()))
+                 .await?;
+ 
+@@ -72,7 +72,7 @@ impl Bus {
+                 .object_server()
+                 .at(
+                     path,
+-                    RootAccessibleInterface::new(self.unique_name().to_owned(), node),
++                    RootAccessibleInterface::new(self.unique_name().to_owned(), node, parent.into_inner().into()),
+                 )
+                 .await?;
+         }
+diff --git a/src/atspi/interfaces/accessible.rs b/src/atspi/interfaces/accessible.rs
+index 16d50a4..17a7fdd 100644
+--- a/src/atspi/interfaces/accessible.rs
++++ b/src/atspi/interfaces/accessible.rs
+@@ -143,11 +143,12 @@ impl NodeAccessibleInterface {
+ pub(crate) struct RootAccessibleInterface {
+     bus_name: OwnedUniqueName,
+     root: PlatformRoot,
++    parent: OwnedObjectAddress,
+ }
+ 
+ impl RootAccessibleInterface {
+-    pub fn new(bus_name: OwnedUniqueName, root: PlatformRoot) -> Self {
+-        Self { bus_name, root }
++    pub fn new(bus_name: OwnedUniqueName, root: PlatformRoot, parent: OwnedObjectAddress) -> Self {
++        Self { bus_name, root, parent }
+     }
+ }
+ 
+@@ -165,7 +166,7 @@ impl RootAccessibleInterface {
+ 
+     #[zbus(property)]
+     fn parent(&self) -> OwnedObjectAddress {
+-        OwnedObjectAddress::null()
++        self.parent.clone()
+     }
+ 
+     #[zbus(property)]

@@ -202,7 +202,7 @@ impl Flow {
         layout::Node,
     ) {
         use renderer::Renderer as _;
-        let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+        let mut renderer = super::fonts::test_renderer();
         renderer.reset(Rectangle::with_size(Size::new(WIDTH, HEIGHT)));
         let mut element = self.app.view();
         let mut tree = widget::Tree::new(&element);
