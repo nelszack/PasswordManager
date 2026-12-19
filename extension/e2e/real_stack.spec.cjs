@@ -6,6 +6,8 @@ const path = require("node:path");
 const { installNativeManifest, launchExtension } = require("./harness.cjs");
 
 const PM_BINARY = path.resolve(__dirname, "../../target/debug/pm");
+// The browser starts the bridge, which finds the service through pm's data directory.
+const BRIDGE_BINARY = path.resolve(__dirname, "../../target/debug/pm-bridge");
 
 function startFixture() {
     const server = http.createServer((_request, response) => {
@@ -36,7 +38,7 @@ function runPm(environment, ...args) {
 const test = base.extend({
     realVault: async ({}, use) => {
         base.skip(process.platform !== "linux", "Real native-host integration runs on Linux");
-        base.skip(!fs.existsSync(PM_BINARY), "Build target/debug/pm first");
+        base.skip(!fs.existsSync(PM_BINARY) || !fs.existsSync(BRIDGE_BINARY), "Build target/debug/pm and pm-bridge first");
         const fixture = await startFixture();
         let browser, environment, started = false;
         try {
@@ -49,10 +51,10 @@ const test = base.extend({
                 XDG_DATA_HOME: path.join(browser.testHome, ".local", "share")
             };
             const keyPath = path.join(browser.temporaryRoot, "vault.key");
-            const hostPath = path.join(browser.temporaryRoot, "pm-native-host");
+            const hostPath = path.join(browser.temporaryRoot, "pm-bridge");
             runPm(environment, "start"); started = true;
             runPm(environment, "new", "--locked", "--key", keyPath);
-            fs.symlinkSync(PM_BINARY, hostPath);
+            fs.symlinkSync(BRIDGE_BINARY, hostPath);
             installNativeManifest(browser.testHome, browser.profile, browser.extensionId, hostPath);
             const stop = () => { runPm(environment, "kill"); started = false; };
             await use({ browser, environment, origin, keyPath, stop });
