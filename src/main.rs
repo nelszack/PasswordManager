@@ -14,9 +14,13 @@ use std::fs;
 
 fn main() {
     // Before anything reads a secret: every `pm` process may hold one.
-    if let Err(error) = process::harden() {
-        eprintln!("Error: could not protect this process's memory from inspection: {error}");
-        std::process::exit(1);
+    match process::harden() {
+        Ok(process::Hardening::Degraded(warning)) => eprintln!("Warning: {warning}"),
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("Error: could not protect this process's memory from inspection: {error}");
+            std::process::exit(1);
+        }
     }
     let invoked_as_native_host = native_messaging::invoked_directly();
     if !invoked_as_native_host && std::env::var_os("COMPLETE").is_some() {
