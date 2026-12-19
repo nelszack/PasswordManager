@@ -16,6 +16,8 @@ pub mod output;
 use output::Output;
 pub(crate) mod duo;
 mod local;
+#[doc(hidden)]
+pub mod prompt;
 mod remote;
 mod session;
 mod sync;

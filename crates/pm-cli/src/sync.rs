@@ -29,7 +29,7 @@ pub(super) async fn run(
                     cloud::read_token_file(&path).unwrap_or_else(|e| console.exit_error(&e, 1))
                 }
                 None => zeroize::Zeroizing::new(
-                    pm_service::prompt::hidden("Device token: ", "device token")
+                    crate::prompt::hidden("Device token: ", "device token")
                         .unwrap_or_else(|e| console.exit_error(&e, 1)),
                 ),
             };

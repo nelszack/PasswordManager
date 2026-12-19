@@ -2,7 +2,8 @@
 
 Standalone clients stay free of service, desktop, and clipboard backends; the
 vault core (also linked into the Android library) stays free of the service,
-CLI parsing, and the desktop renderer; the service and the CLI dispatch stay
+the local client transport, terminal prompts, CLI parsing, and the desktop
+renderer: it takes credentials and display text as values; the service and the CLI dispatch stay
 free of the renderer, so a desktop edit never rebuilds them.
 """
 import subprocess
@@ -14,13 +15,16 @@ APPLICATION = {"password_manager", "pm-service", "pm-core", "pm-cli"}
 CLIENT_FORBIDDEN = DESKTOP | APPLICATION | {
     "arboard", "argon2", "aws-lc-rs", "reqwest", "tokio", "zbus", "zxcvbn",
 }
+# Host front ends: terminal prompting and the authenticated local-server client.
+FRONT_END = {"password_manager", "pm-service", "pm-cli", "pm-client", "rpassword",
+             "clap", "clap_complete", "zbus"}
 BOUNDARIES = {
     "pm-contracts": CLIENT_FORBIDDEN,
     "pm-client": CLIENT_FORBIDDEN,
-    "pm-core": DESKTOP | {"password_manager", "pm-service", "pm-cli", "clap", "clap_complete", "zbus"},
+    "pm-core": DESKTOP | FRONT_END,
     "pm-service": DESKTOP | {"password_manager", "pm-cli"},
     "pm-cli": DESKTOP | {"password_manager"},
-    "pm-mobile": DESKTOP | {"password_manager", "pm-service", "pm-cli", "clap", "clap_complete", "zbus"},
+    "pm-mobile": DESKTOP | FRONT_END,
 }
 
 

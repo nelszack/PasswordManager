@@ -29,7 +29,7 @@ tempfile = "3"
 directories = "6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 subtle = "2"
-base64 = "0.23"
+base64 = "0.22"
 ssh-key = { version = "=0.7.0-rc.13", default-features = false, features = ["std", "ed25519", "encryption"] }
 
 [dev-dependencies]
@@ -43,7 +43,7 @@ zbus = { version = "6.1", default-features = false, features = ["tokio", "proxy"
 futures-lite = "2"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["std", "stdio", "termios"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "stdio", "termios", "process"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
