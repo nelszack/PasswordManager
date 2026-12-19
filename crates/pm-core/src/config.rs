@@ -164,7 +164,6 @@ pub struct ConfigChanges {
     pub unlock_timeout: Option<u64>,
     pub password_history_limit: Option<usize>,
     pub trash_retention_days: Option<u64>,
-    pub server_port: Option<u16>,
     pub default_vault: Option<String>,
     /// Return to automatic vault selection without resetting other settings.
     pub clear_default_vault: bool,
@@ -198,10 +197,12 @@ pub fn parse_duration(value: &str) -> Result<u64, String> {
         .ok_or_else(|| "duration is too large".to_string())
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+/// The local service. It has no address to configure: it listens on a
+/// private endpoint named after the data directory (`pm_platform::endpoint`).
+/// A `port` key left by older releases is ignored and dropped on the next save.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 pub struct ServerConfig {
-    pub port: u16,
     /// Serve Ed25519 SSH-key items through a local SSH agent socket.
     pub ssh_agent: bool,
 }
@@ -250,15 +251,6 @@ impl Default for UnlockConfig {
         Self {
             timeout: 15 * 60,
             vault_id: None,
-        }
-    }
-}
-
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            port: crate::protocol::DEFAULT_PORT,
-            ssh_agent: false,
         }
     }
 }
@@ -315,12 +307,6 @@ pub fn try_read_config(config_path: &Path) -> Result<Config, String> {
             config_path.display()
         )
     })?;
-    if config.server.port == 0 {
-        return Err(format!(
-            "invalid configuration at {}; server.port must be between 1 and 65535; the file was left unchanged",
-            config_path.display()
-        ));
-    }
     let current: serde_json::Value = toml::from_str(&txt)
         .map_err(|error| format!("could not inspect configuration fields: {error}"))?;
     let complete = serde_json::to_value(&config)
@@ -376,12 +362,6 @@ pub fn try_update(
     }
     if let Some(i) = modify.trash_retention_days {
         config.recovery.trash_retention_days = i;
-    }
-    if let Some(i) = modify.server_port {
-        if i == 0 {
-            return Err("server port must be between 1 and 65535".to_string());
-        }
-        config.server.port = i;
     }
     if let Some(appearance) = modify.desktop_appearance {
         config.desktop.appearance = appearance;

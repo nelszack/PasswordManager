@@ -8,7 +8,6 @@
 use std::{
     collections::BTreeSet,
     io::{Read, Write},
-    net::TcpListener,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -27,24 +26,14 @@ fn bless() -> bool {
     std::env::var_os("PM_BLESS").is_some_and(|value| value == "1")
 }
 
-fn unused_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 struct Sandbox {
     root: tempfile::TempDir,
-    port: u16,
 }
 
 impl Sandbox {
     fn new() -> Self {
         Self {
             root: tempfile::tempdir().unwrap(),
-            port: unused_port(),
         }
     }
 
@@ -63,7 +52,6 @@ impl Sandbox {
             .env("TZ", "UTC")
             .env("COLUMNS", "100")
             .env_remove("COMPLETE")
-            .args(["--port", &self.port.to_string()])
             .args(args);
         command
     }
@@ -147,9 +135,7 @@ impl Sandbox {
             let fixed = text[start..end].replace("\\\\", "/").replace('\\', "/");
             text.replace_range(start..end, &fixed);
         }
-        let text = text
-            .replace("pm.exe", "pm")
-            .replace(&self.port.to_string(), "{port}");
+        let text = text.replace("pm.exe", "pm");
         // Whether a login session exists depends on how the tests are started.
         text.lines()
             .filter(|line| !line.contains("System lock monitoring"))
@@ -319,9 +305,7 @@ fn lines_match(pattern: &[String], actual: &[String]) -> bool {
 }
 
 fn substitute(sandbox: &Sandbox, value: &str) -> String {
-    value
-        .replace("{root}", &sandbox.root.path().to_string_lossy())
-        .replace("{port}", &sandbox.port.to_string())
+    value.replace("{root}", &sandbox.root.path().to_string_lossy())
 }
 
 /// Runs one transcript; returns failure descriptions and, when blessing, new file text.
@@ -414,7 +398,7 @@ fn transcript_files() -> Vec<PathBuf> {
 fn cli_transcripts() {
     let files = transcript_files();
     assert!(!files.is_empty(), "no transcripts found");
-    // Each transcript has its own home and server port, so they run in parallel.
+    // Each transcript has its own home, and so its own server endpoint; they run in parallel.
     let results: Vec<(PathBuf, Vec<String>, Option<String>)> = thread::scope(|scope| {
         let handles: Vec<_> = files
             .iter()

@@ -2,23 +2,11 @@ const { test, expect } = require("@playwright/test");
 const childProcess = require("node:child_process");
 const fs = require("node:fs");
 const https = require("node:https");
-const net = require("node:net");
 const path = require("node:path");
 const { installNativeManifest, launchExtension } = require("./harness.cjs");
 
 const PM_BINARY = path.resolve(__dirname, "../../target/debug/pm");
 const HOST = "login.example.com";
-
-function availablePort() {
-    return new Promise((resolve, reject) => {
-        const server = net.createServer();
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", () => {
-            const port = server.address().port;
-            server.close(error => (error ? reject(error) : resolve(port)));
-        });
-    });
-}
 
 // The page registers and signs in, then verifies the assertion itself with
 // WebCrypto against the public key from registration.
@@ -109,7 +97,6 @@ async function withPasskeySite(unlock, run) {
             XDG_DATA_HOME: path.join(browser.testHome, ".local", "share"),
         };
         const hostPath = path.join(browser.temporaryRoot, "pm-native-host");
-        runPm("config", "--server-port", String(await availablePort()));
         runPm("start"); started = true;
         await unlock({ runPm, environment, root: browser.temporaryRoot });
         fs.symlinkSync(PM_BINARY, hostPath);

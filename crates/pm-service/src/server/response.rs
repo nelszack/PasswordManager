@@ -1,12 +1,10 @@
 use super::*;
-use crate::protocol::{RpcResponse, encode_rpc_response};
+use crate::protocol::{RpcResponse, response_frame};
 
-/// A connection's authenticated key is an explicit capability. There is no
-/// plaintext response path, including in tests or error handling.
+/// Write a one-shot reply. The frame buffer is wiped on drop.
 pub(super) async fn deliver_responses(
     reply: Option<RpcResponse>,
-    stream: &mut TcpStream,
-    response_key: &[u8; 32],
+    stream: &mut (impl AsyncWrite + Unpin),
 ) -> std::io::Result<()> {
     let Some(response) = reply else {
         return Err(std::io::Error::new(
@@ -14,16 +12,10 @@ pub(super) async fn deliver_responses(
             "command produced no response",
         ));
     };
-    let frame = encode_rpc_response(&response).map_err(std::io::Error::other)?;
-    let encrypted = Zeroizing::new(
-        encrypt_record(response_key, &frame)
-            .ok_or_else(|| std::io::Error::other("could not encrypt server response"))?,
-    );
-    // The socket needs only ciphertext while it waits for a slow reader.
-    drop(frame);
+    let frame = response_frame(&response).map_err(std::io::Error::other)?;
     drop(response);
     tokio::time::timeout(Duration::from_secs(2), async {
-        stream.write_all(&encrypted).await?;
+        stream.write_all(&frame).await?;
         stream.flush().await
     })
     .await

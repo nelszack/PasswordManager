@@ -20,15 +20,14 @@ fn main() {
             .contains("pm-ipc-bench-")
     );
     let args: Vec<_> = std::env::args().collect();
-    let port: u16 = args[1].parse().unwrap();
-    let count: usize = args[2].parse().unwrap();
-    let encrypted = std::fs::read(&args[3]).unwrap();
+    let count: usize = args[1].parse().unwrap();
+    let encrypted = std::fs::read(&args[2]).unwrap();
     assert_eq!(&encrypted[..8], b"PMVAULT\0");
     assert_eq!(encrypted[9], 1, "password KDF required");
     let number = |offset| u32::from_be_bytes(encrypted[offset..offset + 4].try_into().unwrap());
     let params = argon2::Params::new(number(10), number(14), number(18), Some(32)).unwrap();
     let kdf = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let password = Zeroizing::new(args[4].clone());
+    let password = Zeroizing::new(args[3].clone());
     let mut key = Zeroizing::new([0u8; 32]);
     let mut kdf_times = Vec::new();
     for _ in 0..5 {
@@ -48,7 +47,7 @@ fn main() {
                 let times = times.clone();
                 let barrier = barrier.clone();
                 scope.spawn(move || {
-                    let client = AuthenticatedClient::new(port);
+                    let client = AuthenticatedClient::new();
                     let client = if persistent {
                         client.persistent()
                     } else {

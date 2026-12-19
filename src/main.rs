@@ -73,14 +73,7 @@ fn run(invoked_as_native_host: bool) {
     }
     let config_file = config_path.join("config.toml");
     if invoked_as_native_host {
-        let conf = match try_read_config(&config_file) {
-            Ok(config) => config,
-            Err(error) => {
-                eprintln!("Native messaging host error: {error}");
-                std::process::exit(1);
-            }
-        };
-        let client = client::AuthenticatedClient::new(conf.server.port);
+        let client = client::AuthenticatedClient::new();
         if let Err(error) = native_messaging::run(&client) {
             eprintln!("Native messaging host error: {error}");
             std::process::exit(1);
@@ -130,16 +123,13 @@ fn run(invoked_as_native_host: bool) {
         {
             let conf =
                 try_read_config(&config_file).unwrap_or_else(|error| output.exit_error(&error, 1));
-            let port = cli.port.unwrap_or(conf.server.port);
             let open = match &cli.command {
                 Some(CliCommands::Gui { open, .. }) => *open,
                 _ => None,
             };
-            if let Err(error) = gui::run(
-                conf,
-                client::AuthenticatedClient::new(port).persistent(),
-                open,
-            ) {
+            if let Err(error) =
+                gui::run(conf, client::AuthenticatedClient::new().persistent(), open)
+            {
                 output.exit_error(&error, 1);
             }
             return;
@@ -149,12 +139,10 @@ fn run(invoked_as_native_host: bool) {
         Ok(config) => config,
         Err(error) => output.exit_error(&error, 1),
     };
-    let port = cli.port.unwrap_or(conf.server.port);
-    let mut client = client::AuthenticatedClient::new(port);
-    // Commands no longer probe first, so a stopped server surfaces as a failed
-    // connect. Windows retries refused loopback connects for about two
-    // seconds; keep the former probe's bound on that wait.
-    client.connect_timeout = client::AuthenticatedClient::probe(port).connect_timeout;
+    let mut client = client::AuthenticatedClient::new();
+    // Commands do not probe first, so a stopped server surfaces as a failed
+    // connect; a busy pipe waits no longer than a probe would.
+    client.connect_timeout = client::AuthenticatedClient::probe().connect_timeout;
     let command = cli.command.expect("GUI dispatch handles a missing command");
     // Native messaging uses the blocking authenticated client and its own
     // reader thread. Like an installed native-host entry point, it needs no

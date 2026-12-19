@@ -1,20 +1,17 @@
 use crate::{
-    file::{TOKEN_FILE, data_dir, sync_parent},
+    file::data_dir,
     protocol::{
-        RequestEnvelope, ResponseCode, ResponsePayload, RpcResponse, SECURE_PREFACE,
-        SECURE_RECORD_HEADER_LEN, decrypt_record, encrypt_record, server_hello,
+        FRAME_HEADER_LEN, MAX_REQUEST_FRAME, PREFACE, RequestEnvelope, ResponseCode,
+        ResponsePayload, RpcResponse, decode_request, frame_length, hello,
     },
     types::*,
     vault::{
         Vault, VaultCredentials, VaultSession, create_vault, delete_vault, restore_encrypted_backup,
     },
 };
-use rand::RngExt;
-use serde::Deserialize;
 use std::{
     fs,
-    io::Cursor,
-    path::Path,
+    path::PathBuf,
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -22,10 +19,8 @@ use std::{
     },
     time::Duration,
 };
-use subtle::ConstantTimeEq;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{Mutex, Semaphore, mpsc},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -39,9 +34,8 @@ mod response;
 use response::deliver_responses;
 mod worker;
 use worker::VaultWorker;
-mod session_token;
-use session_token::*;
 mod instance_lock;
+mod listener;
 mod system_lock;
 use instance_lock::acquire_server_lock;
 mod ssh_agent;
@@ -60,12 +54,12 @@ pub fn notify_startup_failure(error: &str) {
     });
 }
 
-pub use crate::protocol::{DEFAULT_PORT, server_addr};
 pub use crate::vault::VaultCredentials as ServerInfo;
 
-#[cfg(test)]
-const TOKEN_HEX_LEN: usize = 64;
-const MAX_TCP_MSG: usize = 16 * 1024 * 1024;
+/// Any byte stream a client connection arrives on.
+pub(crate) trait Connection: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Connection for T {}
+
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CLIENT_CONNECTIONS: usize = 128;
 // Reserve space for both ciphertext and decrypted payload before allocating.
@@ -165,13 +159,9 @@ impl crate::operations::VaultHost for DesktopHost<'_> {
 /// Reported when deferred work returns to a vault that was locked or replaced.
 pub(crate) use crate::operations::HOST_SESSION_CHANGED as SESSION_CHANGED;
 
-struct AuthenticatedRequest {
-    request: RequestEnvelope,
-    request_key: Zeroizing<[u8; 32]>,
-    response_key: Zeroizing<[u8; 32]>,
-}
-pub fn is_running(port: u16) -> bool {
-    crate::client::AuthenticatedClient::probe(port)
+/// Whether the service for the default data directory answers a status request.
+pub fn is_running() -> bool {
+    crate::client::AuthenticatedClient::probe()
         .request_response(ServerCommand::Status)
         .is_ok_and(|response| {
             response.code == ResponseCode::Success as i32
@@ -179,68 +169,22 @@ pub fn is_running(port: u16) -> bool {
         })
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.ct_eq(b).into()
-}
-
-/// Why the background server could not start.
-#[derive(Debug)]
-pub enum StartError {
-    /// Another process already listens on the server's address.
-    PortInUse(std::net::SocketAddr),
-    Failed(String),
-}
-
-impl std::fmt::Display for StartError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::PortInUse(address) => write!(f, "{address} is already in use by another process"),
-            Self::Failed(message) => f.write_str(message),
-        }
-    }
-}
-
-impl From<String> for StartError {
-    fn from(message: String) -> Self {
-        Self::Failed(message)
-    }
-}
-
-impl From<StartError> for String {
-    fn from(error: StartError) -> Self {
-        error.to_string()
-    }
-}
-
-pub fn start(port: u16) -> Result<String, StartError> {
+pub fn start() -> Result<String, String> {
     // A running server holds the directory lock, so a free lock proves none
-    // is running without a loopback probe (Windows retries a refused connect
-    // for about two seconds). The child acquires and holds the authoritative
-    // lock itself, closing the race between this check and spawn.
+    // is running without probing the endpoint. The child acquires and holds
+    // the authoritative lock itself, closing the race between this check and
+    // spawn.
     let lock = match acquire_server_lock(&data_dir()) {
         Ok(lock) => lock,
-        Err(_) if is_running(port) => return Ok("Server is already running.".to_string()),
-        Err(error) => return Err(error.into()),
+        Err(_) if is_running() => return Ok("Server is already running.".to_string()),
+        Err(error) => return Err(error),
     };
-    // Binding answers at once whether another program listens on the port.
-    match std::net::TcpListener::bind(server_addr(port)) {
-        Ok(listener) => drop(listener),
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            return Err(StartError::PortInUse(server_addr(port)));
-        }
-        Err(error) => {
-            return Err(format!("could not bind {}: {error}", server_addr(port)).into());
-        }
-    }
     drop(lock);
     let executable = std::env::current_exe()
         .map_err(|error| format!("could not locate the pm executable: {error}"))?;
     let mut command = Command::new(executable);
     command
-        .args(["--port", &port.to_string(), "run"])
+        .arg("run")
         .env(startup::NOTIFY_ENV, "1")
         .stdin(Stdio::null())
         // Carries exactly one startup record; the server then detaches it.
@@ -259,7 +203,7 @@ pub fn start(port: u16) -> Result<String, StartError> {
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) => return Err(format!("failed to start background process: {error}").into()),
+        Err(error) => return Err(format!("failed to start background process: {error}")),
     };
     let pid = child.id();
     let pipe = child.stdout.take().expect("piped server stdout");
@@ -281,17 +225,17 @@ pub fn start(port: u16) -> Result<String, StartError> {
             STARTUP_TIMEOUT.as_secs()
         )),
     }
-    // The record is unauthenticated; one authenticated status exchange
-    // confirms that this server answers with the current token.
+    // The record is unauthenticated; one status exchange over the verified
+    // endpoint confirms that this server answers there.
     .and_then(|()| {
-        is_running(port)
+        is_running()
             .then_some(())
-            .ok_or_else(|| "server started but did not authenticate".to_string())
+            .ok_or_else(|| "server started but does not answer at its endpoint".to_string())
     });
     if let Err(error) = ready {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(error.into());
+        return Err(error);
     }
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -302,29 +246,19 @@ pub fn start(port: u16) -> Result<String, StartError> {
 /// Startup normally takes milliseconds; this only bounds a wedged child.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Run the service at `endpoint` (normally
+/// [`crate::endpoint::service_endpoint`]) until a stop request.
 pub async fn server(
-    port: u16,
+    endpoint: PathBuf,
     password_history_limit: usize,
     trash_retention_days: u64,
     ssh_agent: bool,
 ) -> Result<(), String> {
     let directory = data_dir();
     let instance_lock = Arc::new(acquire_server_lock(&directory)?);
-    #[cfg(target_os = "windows")]
-    // Use a sidecar: Windows byte-range locks also prevent other handles from
-    // reading the ownership file. Publish before the authenticated listener.
-    crate::file::write_private(
-        &directory.join(crate::file::SERVER_PID_FILE),
-        std::process::id().to_string().as_bytes(),
-        true,
-    )?;
-    let address = server_addr(port);
-    let listener = TcpListener::bind(address)
-        .await
-        .map_err(|error| format!("could not bind password manager server to {address}: {error}"))?;
-    let token_path = directory.join(TOKEN_FILE);
-    let mut token = rotate_token_file(&token_path)
-        .map_err(|error| format!("could not initialize server: {error}"))?;
+    let mut listener = listener::Listener::bind(&endpoint)?;
+    // Protocol 11 and older authenticated with a bearer token kept here.
+    let _ = fs::remove_file(directory.join(crate::file::LEGACY_TOKEN_FILE));
 
     let inactivity_timeout = Arc::new(AtomicU64::new(0));
     let stopping = Arc::new(AtomicBool::new(false));
@@ -357,14 +291,14 @@ pub async fn server(
             .set("The SSH agent is not available on this platform yet.".into());
     }
     let (kill_tx, mut kill_rx) = mpsc::channel::<()>(1);
-    let handshakes = Arc::new(Semaphore::new(MAX_CLIENT_CONNECTIONS));
+    let connections = Arc::new(Semaphore::new(MAX_CLIENT_CONNECTIONS));
     let status_subscribers = Arc::new(Semaphore::new(MAX_STATUS_SUBSCRIBERS));
     let budgets = Arc::new(RequestBudgets::default());
     let channels = Arc::new(Semaphore::new(crate::protocol::channel::MAX_CHANNELS));
     let shutdown = Arc::new(tokio::sync::watch::Sender::new(false));
     let unlock_throttle = Arc::default();
 
-    // Clients can now connect and authenticate.
+    // Clients can now connect.
     startup::notify(startup::Startup::Ready {
         pid: std::process::id(),
     });
@@ -373,22 +307,26 @@ pub async fn server(
         tokio::select! {
             _ = kill_rx.recv() => break,
             accepted = listener.accept() => {
-                let (stream, _) = match accepted {
-                    Ok(connection) => connection,
+                let stream = match accepted {
+                    // The listener already checked that the peer is this
+                    // user; anyone else was closed unread.
+                    Ok(Some(stream)) => stream,
+                    Ok(None) => continue,
                     Err(error) => {
                         eprintln!("Could not accept server connection: {error}");
+                        // A persistent error (no free handles) must not spin.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
                 };
                 // Waiting here would also stop this loop from seeing a stop
-                // request, so refuse a connection beyond the handshake limit.
-                let Ok(handshake) = Arc::clone(&handshakes).try_acquire_owned() else {
+                // request, so refuse a connection beyond the limit.
+                let Ok(slot) = Arc::clone(&connections).try_acquire_owned() else {
                     continue;
                 };
                 let state = ConnectionState {
                     instance_lock: Some(Arc::clone(&instance_lock)),
                     kill_tx: kill_tx.clone(),
-                    token: token.clone(),
                     inactivity_timeout: Arc::clone(&inactivity_timeout),
                     stopping: Arc::clone(&stopping),
                     background_error: Arc::clone(&background_error),
@@ -406,8 +344,8 @@ pub async fn server(
                 };
                 let connection_worker = worker.clone();
                 tokio::spawn(async move {
-                    handle_connection_admitted(stream, state, connection_worker, Some(handshake))
-                        .await;
+                    let _slot = slot;
+                    handle_connection(stream, state, connection_worker).await;
                 });
             }
         }
@@ -428,15 +366,12 @@ pub async fn server(
     {
         let _ = crate::clipboard::clear_owned();
     }
-    remove_token_file_if_current(&token_path, &token);
-    #[cfg(target_os = "windows")]
-    let _ = fs::remove_file(directory.join(crate::file::SERVER_PID_FILE));
-    token.zeroize();
+    drop(listener);
     Ok(())
 }
 
-/// Concurrent authenticated requests per class. The accept loop only bounds
-/// handshakes; a request then holds a permit from its class, so long waits for
+/// Concurrent requests per class. The accept loop only bounds connections; a
+/// request then holds a permit from its class, so long waits for
 /// a person or the network cannot starve ordinary requests, and neither can
 /// keep a lock or stop command out. Excess requests fail at once with a busy
 /// reply instead of queueing.
@@ -478,7 +413,6 @@ struct ConnectionState {
     // response delivery, even if the listener has already stopped.
     instance_lock: Option<Arc<fs::File>>,
     kill_tx: mpsc::Sender<()>,
-    token: Zeroizing<String>,
     inactivity_timeout: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
     background_error: Arc<Mutex<Option<String>>>,
@@ -487,7 +421,7 @@ struct ConnectionState {
     trash_retention_days: u64,
     /// Bounds long-lived status subscriptions for this server.
     status_subscribers: Arc<Semaphore>,
-    /// Bounds authenticated requests by class once their handshake finishes.
+    /// Bounds requests by class once they have arrived.
     budgets: Arc<RequestBudgets>,
     /// Bounds open persistent channels.
     channels: Arc<Semaphore>,
@@ -503,28 +437,16 @@ struct ConnectionState {
     passkey_approvals: Arc<passkey_approvals::PasskeyApprovals>,
 }
 
-#[cfg(test)]
-async fn handle_connection(stream: TcpStream, state: ConnectionState, worker: VaultWorker) {
-    handle_connection_admitted(stream, state, worker, None).await;
-}
-
-async fn handle_connection_admitted(
-    mut stream: TcpStream,
+async fn handle_connection(
+    mut stream: impl Connection,
     mut state: ConnectionState,
     worker: VaultWorker,
-    handshake: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     let instance_lock = state.instance_lock.clone();
-    let Ok(Some(AuthenticatedRequest {
-        request,
-        request_key,
-        response_key,
-    })) = tokio::time::timeout(CLIENT_IO_TIMEOUT, handler(&mut stream, &state.token)).await
+    let Ok(Some(request)) = tokio::time::timeout(CLIENT_IO_TIMEOUT, read_first(&mut stream)).await
     else {
         return;
     };
-    // Authenticated work is bounded by its own budget below.
-    drop(handshake);
     if matches!(
         request.command,
         ServerCommand::StatusEvents | ServerCommand::OpenChannel
@@ -537,19 +459,18 @@ async fn handle_connection_admitted(
             return;
         }
         if matches!(request.command, ServerCommand::OpenChannel) {
-            channel::serve(stream, state, worker, request_key, response_key).await;
+            channel::serve(stream, state, worker).await;
         } else {
             state.instance_lock = None;
-            stream_status(stream, &state, &worker, &response_key, &request.request_id).await;
+            stream_status(stream, &state, &worker, &request.request_id).await;
         }
         return;
     }
-    drop(request_key);
     let _instance_lock = instance_lock;
     let kill_tx = state.kill_tx.clone();
     let (reply, stop_server) = run_request(request, state, worker).await;
-    if let Err(error) = deliver_responses(reply, &mut stream, &response_key).await {
-        eprintln!("Could not deliver authenticated response: {error}");
+    if let Err(error) = deliver_responses(reply, &mut stream).await {
+        eprintln!("Could not deliver response: {error}");
     }
     let _ = stream.flush().await;
     let _ = stream.shutdown().await;
@@ -558,7 +479,7 @@ async fn handle_connection_admitted(
     }
 }
 
-/// Run one authenticated request under its class budget, returning its reply
+/// Run one request under its class budget, returning its reply
 /// (bound to the request ID) and whether it asked the server to stop.
 async fn run_request(
     request: RequestEnvelope,
@@ -794,30 +715,27 @@ impl StatusSignals {
 }
 
 /// Push a status record whenever the session, revision, warnings, or waiting
-/// requests change. Record `n` is encrypted under its own key derived from the
-/// connection's response key, so records cannot be replayed, dropped, or
-/// reordered.
+/// requests change, and at least every [`STATUS_HEARTBEAT`].
 async fn stream_status(
-    mut stream: TcpStream,
+    stream: impl Connection,
     state: &ConnectionState,
     worker: &VaultWorker,
-    response_key: &[u8; 32],
     request_id: &str,
 ) {
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let Ok(_subscriber) = state.status_subscribers.try_acquire() else {
         let mut response = RpcResponse::message(
             ResponseCode::Failure,
             "Too many status subscribers; poll status instead",
         );
         response.request_id = Some(request_id.to_owned());
-        let key = crate::protocol::stream_record_key(response_key, 0);
-        let _ = write_status_record(&mut stream, &key, &response).await;
+        let _ = write_status_record(&mut writer, &response).await;
         return;
     };
     let mut signals = StatusSignals::new(state, worker);
-    let mut sequence = 0u64;
     let mut last_sent: Option<Zeroizing<Vec<u8>>> = None;
     let mut last_write = tokio::time::Instant::now();
+    let mut probe = [0u8; 1];
     loop {
         if state.stopping.load(Ordering::Acquire) {
             return;
@@ -829,101 +747,63 @@ async fn stream_status(
             return;
         };
         if last_sent.as_ref() != Some(&encoded) || last_write.elapsed() >= STATUS_HEARTBEAT {
-            let key = crate::protocol::stream_record_key(response_key, sequence);
-            if write_status_record(&mut stream, &key, &response)
-                .await
-                .is_err()
-            {
+            if write_status_record(&mut writer, &response).await.is_err() {
                 return;
             }
-            sequence += 1;
             last_sent = Some(encoded);
             last_write = tokio::time::Instant::now();
         }
         tokio::select! {
             changed = signals.changed() => if !changed { return },
             () = tokio::time::sleep_until(last_write + STATUS_HEARTBEAT) => {}
-            readable = stream.readable() => {
-                // Clients never write after subscribing: data or EOF ends it.
-                if readable.is_err() {
-                    return;
-                }
-                match stream.try_read(&mut [0u8; 1]) {
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                    _ => return,
-                }
-            }
+            // Clients never write after subscribing: data or EOF ends it.
+            _ = reader.read(&mut probe) => return,
         }
     }
 }
 
 async fn write_status_record(
-    stream: &mut TcpStream,
-    key: &[u8; 32],
+    stream: &mut (impl AsyncWrite + Unpin),
     response: &RpcResponse,
 ) -> std::io::Result<()> {
-    let frame = crate::protocol::encode_rpc_response(response).map_err(std::io::Error::other)?;
-    let record = encrypt_record(key, &frame)
-        .ok_or_else(|| std::io::Error::other("could not encrypt status record"))?;
+    let frame = crate::protocol::response_frame(response).map_err(std::io::Error::other)?;
     tokio::time::timeout(Duration::from_secs(2), async {
-        stream.write_all(&record).await?;
+        stream.write_all(&frame).await?;
         stream.flush().await
     })
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "status write timed out"))?
 }
 
-async fn handle_tcp(message: &mut TcpStream, token: &str) -> Option<AuthenticatedRequest> {
-    handle_tcp_with_budget(message, token, &REQUEST_MEMORY).await
+/// Answer the client's opening, then read its first request. `None` for
+/// anything that is not a current client.
+async fn read_first(stream: &mut impl Connection) -> Option<RequestEnvelope> {
+    let mut preface = [0u8; PREFACE.len()];
+    if stream.read_exact(&mut preface).await.is_err() || &preface != PREFACE {
+        return None;
+    }
+    if stream.write_all(&hello()).await.is_err() || stream.flush().await.is_err() {
+        return None;
+    }
+    read_request(stream, &REQUEST_MEMORY).await.ok()
 }
 
-async fn handle_tcp_with_budget(
-    message: &mut TcpStream,
-    token: &str,
+/// Read one request frame under the shared memory budget.
+async fn read_request(
+    stream: &mut (impl AsyncRead + Unpin),
     budget: &Semaphore,
-) -> Option<AuthenticatedRequest> {
-    let mut preface = [0u8; SECURE_PREFACE.len()];
-    if message.read_exact(&mut preface).await.is_err() || &preface != SECURE_PREFACE {
-        return None;
+) -> Result<RequestEnvelope, &'static str> {
+    const INVALID: &str = "invalid request";
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    stream.read_exact(&mut header).await.map_err(|_| INVALID)?;
+    let length = frame_length(header);
+    if length > MAX_REQUEST_FRAME {
+        return Err(INVALID);
     }
-    let (hello, keys) = server_hello(token)?;
-    if message.write_all(&hello).await.is_err() || message.flush().await.is_err() {
-        return None;
-    }
-    let mut record_header = [0u8; SECURE_RECORD_HEADER_LEN];
-    if message.read_exact(&mut record_header).await.is_err() {
-        return None;
-    }
-    let len = u32::from_be_bytes(record_header[24..].try_into().ok()?) as usize;
-    if !(16..=MAX_TCP_MSG + 16).contains(&len) {
-        return None;
-    }
-    let _memory = reserve_request_memory(budget, len)?;
-    let mut ciphertext = vec![0u8; len];
-    if message.read_exact(&mut ciphertext).await.is_err() {
-        return None;
-    }
-    let mut buf = decrypt_record(&keys.request, &record_header[..24], &ciphertext)?;
-    ciphertext.zeroize();
-    drop(ciphertext);
-    let parsed = {
-        let mut cursor = Cursor::new(buf.as_slice());
-        let mut deserializer = rmp_serde::Deserializer::new(&mut cursor);
-        RequestEnvelope::deserialize(&mut deserializer)
-            .ok()
-            .filter(|_| cursor.position() == buf.len() as u64)
-    };
-    buf.zeroize();
-    parsed.map(|request| AuthenticatedRequest {
-        request,
-        request_key: Zeroizing::new(keys.request),
-        response_key: Zeroizing::new(keys.response),
-    })
-}
-async fn handler(message: &mut TcpStream, token: &str) -> Option<AuthenticatedRequest> {
-    // TCP does not preserve write boundaries. handle_tcp reads the complete
-    // preface under the connection's handshake timeout before validating it.
-    handle_tcp(message, token).await
+    let _memory = reserve_request_memory(budget, length).ok_or("server is busy")?;
+    let mut body = Zeroizing::new(vec![0u8; length]);
+    stream.read_exact(&mut body).await.map_err(|_| INVALID)?;
+    decode_request(&body)
 }
 
 fn lock_session(session: &mut VaultSession) -> Result<(), crate::vault::VaultError> {

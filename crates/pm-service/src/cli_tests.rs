@@ -73,10 +73,9 @@ fn delete_usage_names_one_target_and_update_generate_implies_password() {
 }
 
 #[test]
-fn global_port_override_parses_and_rejects_zero() {
-    let cli = Cli::try_parse_from(["pm", "--port", "8787", "status"]).unwrap();
-    assert_eq!(cli.port, Some(8787));
-    assert!(Cli::try_parse_from(["pm", "status", "--port", "0"]).is_err());
+fn the_removed_port_options_are_rejected() {
+    assert!(Cli::try_parse_from(["pm", "--port", "8787", "status"]).is_err());
+    assert!(Cli::try_parse_from(["pm", "config", "--server-port", "8787"]).is_err());
 }
 
 #[test]
@@ -640,7 +639,6 @@ fn config_arguments_map_to_the_same_config_changes() {
         ("--unlock-timeout", "15m"),
         ("--password-history-limit", "3"),
         ("--trash-retention-days", "7"),
-        ("--server-port", "4242"),
         ("--ssh-agent", "true"),
         ("--sync-automatic", "false"),
         ("--default-vault", "work.enc"),
@@ -675,7 +673,6 @@ fn config_arguments_map_to_the_same_config_changes() {
     assert_eq!(changes.unlock_timeout, Some(15 * 60));
     assert_eq!(changes.password_history_limit, Some(3));
     assert_eq!(changes.trash_retention_days, Some(7));
-    assert_eq!(changes.server_port, Some(4242));
     assert_eq!(changes.ssh_agent, Some(true));
     assert_eq!(changes.sync_automatic, Some(false));
     assert_eq!(changes.default_vault.as_deref(), Some("work.enc"));

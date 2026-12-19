@@ -607,33 +607,16 @@ fn feedback(app: &App) -> Element<'_, Message> {
 }
 
 fn connection_controls(app: &App) -> Column<'_, Message> {
-    let valid_port = app
-        .connection
-        .connection_port
-        .trim()
-        .parse::<u16>()
-        .is_ok_and(|port| port > 0);
-    let mut controls = column![
-        label("Temporary connection port (1–65535)"),
-        row![
-            text_input("Port", &app.connection.connection_port)
-                .padding(10)
-                .on_input_maybe((!app.busy()).then_some(Message::ConnectionPort))
-                .on_submit_maybe((!app.busy() && valid_port).then_some(Message::UseConnectionPort)),
-            action(
-                "Connect",
-                Message::UseConnectionPort,
-                !app.busy() && valid_port
-            ),
-        ]
-        .spacing(10),
-        text("Connect to an existing server using this port for this desktop session.").size(14),
+    column![
+        label("Private service endpoint"),
+        text(app.connection.client.endpoint.display().to_string()).size(14),
+        text(
+            "Clients find the helper through this address. Only processes running under your \
+             user account can connect to it."
+        )
+        .size(14),
     ]
-    .spacing(8);
-    if !valid_port {
-        controls = controls.push(text("Enter a port between 1 and 65535.").size(14));
-    }
-    controls
+    .spacing(8)
 }
 
 fn stopped(app: &App) -> Element<'_, Message> {
@@ -655,9 +638,7 @@ fn stopped(app: &App) -> Element<'_, Message> {
     ]
     .spacing(16);
     if app.ui.troubleshooting {
-        form = form
-            .push(text("Connect to a helper already running on another port").size(16))
-            .push(connection_controls(app));
+        form = form.push(connection_controls(app));
     }
     container(
         panel(scrollable(form).id("connection-form"))
@@ -3156,13 +3137,6 @@ fn connection_settings<'a>(app: &'a App, mut form: Column<'a, Message>) -> Colum
         ));
     }
     form.push(rule::horizontal(1))
-        .push(settings_field(
-            app,
-            "Saved service port (1–65535)",
-            &app.settings.server_port,
-            SettingsField::ServerPort,
-        ))
-        .push(text("Stop the service before changing its saved port.").size(14))
         .push(connection_controls(app))
 }
 

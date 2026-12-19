@@ -42,10 +42,8 @@ pub(super) async fn run(
     config_file: &std::path::Path,
     client: &client::AuthenticatedClient,
     server_running: &dyn Fn() -> bool,
-    configured_server_running: &dyn Fn() -> bool,
     console: &Output,
 ) -> Option<CliCommands> {
-    let port = client.port;
     // Probe the server only for commands whose behavior depends on it.
     match command {
         CliCommands::Sync { command } => {
@@ -253,19 +251,6 @@ pub(super) async fn run(
             }
         },
         CliCommands::Config(command) => {
-            let requested_port = if command.reset {
-                Some(pm_service::server::DEFAULT_PORT)
-            } else {
-                command.server_port
-            };
-            if requested_port.is_some_and(|new_port| new_port != conf.server.port)
-                && configured_server_running()
-            {
-                console.exit_error(
-                    "stop the running server before changing its configured port",
-                    1,
-                );
-            }
             let effective = if command.has_updates() {
                 try_update(conf.clone(), command, config_file)
                     .unwrap_or_else(|error| console.exit_error(&error, 1))
@@ -284,7 +269,7 @@ pub(super) async fn run(
             if !changed.is_empty() {
                 console.print_note(&format!("Saved: {}.", changed.join(", ")));
             }
-            if conf.restart_required_by(&effective) && configured_server_running() {
+            if conf.restart_required_by(&effective) && server_running() {
                 console.print_warning(
                     "restart the server before the updated recovery or SSH agent settings take \
                      effect",
@@ -319,7 +304,7 @@ pub(super) async fn run(
                 &text,
             );
         }
-        CliCommands::Start => match start(port) {
+        CliCommands::Start => match start() {
             Ok(message) => console.print_success(&message),
             Err(error) => console.exit_error(&error.to_string(), 1),
         },
@@ -327,7 +312,7 @@ pub(super) async fn run(
         // when startup fails instead of before every start.
         CliCommands::Run => {
             if let Err(error) = server(
-                port,
+                client.endpoint.clone(),
                 conf.recovery.password_history_limit,
                 conf.recovery.trash_retention_days,
                 conf.server.ssh_agent,

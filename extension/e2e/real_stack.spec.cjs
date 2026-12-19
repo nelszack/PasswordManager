@@ -2,22 +2,10 @@ const { test: base, expect } = require("@playwright/test");
 const childProcess = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
-const net = require("node:net");
 const path = require("node:path");
 const { installNativeManifest, launchExtension } = require("./harness.cjs");
 
 const PM_BINARY = path.resolve(__dirname, "../../target/debug/pm");
-
-function availablePort() {
-    return new Promise((resolve, reject) => {
-        const server = net.createServer();
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", () => {
-            const port = server.address().port;
-            server.close(error => error ? reject(error) : resolve(port));
-        });
-    });
-}
 
 function startFixture() {
     const server = http.createServer((_request, response) => {
@@ -54,7 +42,6 @@ const test = base.extend({
         try {
             const origin = `http://127.0.0.1:${fixture.address().port}`;
             browser = await launchExtension({ installHost: false });
-            const port = await availablePort();
             environment = {
                 ...process.env,
                 HOME: browser.testHome,
@@ -63,7 +50,6 @@ const test = base.extend({
             };
             const keyPath = path.join(browser.temporaryRoot, "vault.key");
             const hostPath = path.join(browser.temporaryRoot, "pm-native-host");
-            runPm(environment, "config", "--server-port", String(port));
             runPm(environment, "start"); started = true;
             runPm(environment, "new", "--locked", "--key", keyPath);
             fs.symlinkSync(PM_BINARY, hostPath);

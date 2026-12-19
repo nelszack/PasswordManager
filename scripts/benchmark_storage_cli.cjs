@@ -10,7 +10,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const net = require("node:net");
 const { spawnSync, execFileSync } = require("node:child_process");
 const root = path.resolve(__dirname, "..");
 const args = process.argv.slice(2);
@@ -44,15 +43,7 @@ function run(command, argv, input = "", stdio = "pipe", timeout = 600000, cwd = 
     if (result.error || result.status !== 0) throw Error(`${path.basename(command)} ${argv.join(" ")} failed: ${result.error || result.stderr || result.stdout}`);
     return result.stdout;
 }
-let port;
-const pm = (argv, input) => run(binary, ["--port", String(port), ...argv], input);
-async function unusedPort() {
-    const listener = net.createServer();
-    await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
-    const value = listener.address().port;
-    await new Promise(resolve => listener.close(resolve));
-    return value;
-}
+const pm = (argv, input) => run(binary, argv, input);
 function timed(argv, input) {
     const started = now();
     pm(argv, input);
@@ -63,13 +54,12 @@ function timed(argv, input) {
     try {
         if (!binDir) run("cargo", ["build", "--locked", "--no-default-features", ...(profile === "release" ? ["--release"] : []), "--bin", "pm"], "", "pipe", 3600000, root);
         makeSandbox();
-        port = await unusedPort();
         // Realistic logins: name, site, username and a 20-character password.
         const csv = ["name,url,username,password,notes"];
         for (let i = 0; i < items; i++) csv.push(`Synthetic ${i},https://site-${i}.example.test,user${i}@example.test,Pw-${String(i).padStart(8, "0")}-synthetic,note ${i}`);
         const logins = path.join(sandbox, "logins.csv");
         fs.writeFileSync(logins, csv.join("\n") + "\n");
-        run(binary, ["--port", String(port), "start"], "", "ignore");
+        run(binary, ["start"], "", "ignore");
         serverStarted = true;
         const results = {};
         for (const format of ["single-file", "transaction"]) {

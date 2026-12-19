@@ -8,7 +8,6 @@ pub enum Field {
     UnlockTimeout,
     HistoryLimit,
     TrashRetention,
-    ServerPort,
     DefaultVault,
     SyncServer,
 }
@@ -32,7 +31,6 @@ pub struct SettingsDraft {
     pub unlock_timeout: String,
     pub history_limit: String,
     pub trash_retention: String,
-    pub server_port: String,
     pub default_vault: String,
     pub appearance: Appearance,
     pub scale: u16,
@@ -55,7 +53,6 @@ impl From<&Config> for SettingsDraft {
             unlock_timeout: conf.unlock.timeout.to_string(),
             history_limit: conf.recovery.password_history_limit.to_string(),
             trash_retention: conf.recovery.trash_retention_days.to_string(),
-            server_port: conf.server.port.to_string(),
             default_vault: conf.unlock.vault_id.clone().unwrap_or_default(),
             appearance: conf.desktop.appearance,
             scale: conf.desktop.scale,
@@ -91,7 +88,6 @@ impl SettingsDraft {
             unlock_timeout,
             history_limit,
             trash_retention,
-            server_port,
             default_vault,
             appearance,
             scale,
@@ -111,7 +107,6 @@ impl SettingsDraft {
             Field::UnlockTimeout => &mut self.unlock_timeout,
             Field::HistoryLimit => &mut self.history_limit,
             Field::TrashRetention => &mut self.trash_retention,
-            Field::ServerPort => &mut self.server_port,
             Field::DefaultVault => &mut self.default_vault,
             Field::SyncServer => &mut self.sync_server,
         } = value;
@@ -152,13 +147,6 @@ impl SettingsDraft {
             .trim()
             .parse::<u64>()
             .map_err(|_| "Trash retention must be a nonnegative number of days.")?;
-        let port = self
-            .server_port
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port > 0)
-            .ok_or("Server port must be between 1 and 65535.")?;
         let vault = self.default_vault.trim();
         if !vault.is_empty() {
             pm_service::vault::validate_vault_filename(vault).map_err(|error| error.to_string())?;
@@ -182,7 +170,6 @@ impl SettingsDraft {
                 .then_some(history),
             trash_retention_days: (retention != base.recovery.trash_retention_days)
                 .then_some(retention),
-            server_port: (port != base.server.port).then_some(port),
             default_vault: (!vault.is_empty() && base.unlock.vault_id.as_deref() != Some(vault))
                 .then(|| vault.to_owned()),
             clear_default_vault: vault.is_empty() && base.unlock.vault_id.is_some(),
@@ -212,7 +199,6 @@ impl SettingsDraft {
             || self.unlock_timeout != previous.unlock_timeout
             || self.history_limit != previous.history_limit
             || self.trash_retention != previous.trash_retention
-            || self.server_port != previous.server_port
             || self.default_vault != previous.default_vault
             || self.appearance != previous.appearance
             || self.scale != previous.scale
@@ -305,7 +291,6 @@ mod tests {
             (Field::UnlockTimeout, "2h"),
             (Field::HistoryLimit, "24"),
             (Field::TrashRetention, "60"),
-            (Field::ServerPort, "8787"),
             (Field::DefaultVault, "selected.enc"),
         ] {
             draft.edit(field, value.into());
@@ -332,8 +317,6 @@ mod tests {
             "24",
             "--trash-retention-days",
             "60",
-            "--server-port",
-            "8787",
             "--default-vault",
             "selected.enc",
         ])
@@ -374,7 +357,7 @@ mod tests {
         assert!(draft.field_error(Field::Length, &draft.length).is_some());
         assert!(
             draft
-                .field_error(Field::ServerPort, &draft.server_port)
+                .field_error(Field::UnlockTimeout, &draft.unlock_timeout)
                 .is_none()
         );
     }
@@ -388,8 +371,6 @@ mod tests {
             (Field::UnlockTimeout, "18446744073709551615d"),
             (Field::HistoryLimit, "-1"),
             (Field::TrashRetention, "-1"),
-            (Field::ServerPort, "0"),
-            (Field::ServerPort, "65536"),
             (Field::DefaultVault, "../outside.enc"),
         ] {
             let mut draft = SettingsDraft::from(&Config::default());
@@ -433,7 +414,6 @@ mod tests {
         disk.unlock.vault_id = Some("external.enc".into());
         disk.recovery.password_history_limit = 20;
         disk.recovery.trash_retention_days = 30;
-        disk.server.port = 8787;
         draft.reload(&disk);
         assert_eq!(draft.length, "31");
         assert_eq!(draft.default_vault, "local.enc");
@@ -444,7 +424,6 @@ mod tests {
         assert_eq!(draft.unlock_timeout, "300");
         assert_eq!(draft.history_limit, "20");
         assert_eq!(draft.trash_retention, "30");
-        assert_eq!(draft.server_port, "8787");
         let changes = draft.changes().unwrap();
         assert_eq!(changes.genpass_length, Some(31));
         assert_eq!(changes.default_vault.as_deref(), Some("local.enc"));
@@ -455,7 +434,6 @@ mod tests {
         assert_eq!(changes.unlock_timeout, None);
         assert_eq!(changes.password_history_limit, None);
         assert_eq!(changes.trash_retention_days, None);
-        assert_eq!(changes.server_port, None);
         // Once the user accepts the new baseline, later external edits follow.
         draft.edit(Field::Length, "42".into());
         disk.genpass.length = 50;
@@ -468,23 +446,21 @@ mod tests {
         let mut base = Config::default();
         base.unlock.vault_id = Some("old.enc".into());
         let mut draft = SettingsDraft::from(&base);
-        draft.edit(Field::ServerPort, "unfinished".into());
+        draft.edit(Field::Length, "unfinished".into());
         draft.edit(Field::UnlockTimeout, "2h".into());
         draft.edit(Field::DefaultVault, String::new());
         let mut disk = base.clone();
-        disk.server.port = 8787;
         disk.unlock.timeout = 30;
         disk.unlock.vault_id = Some("new.enc".into());
         draft.reload(&disk);
         draft.reload(&disk);
-        assert_eq!(draft.server_port, "unfinished");
+        assert_eq!(draft.length, "unfinished");
         assert_eq!(draft.unlock_timeout, "2h");
         assert!(draft.default_vault.is_empty());
         assert!(draft.changes().is_err());
-        draft.edit(Field::ServerPort, "8787".into());
+        draft.edit(Field::Length, Config::default().genpass.length.to_string());
         let changes = draft.changes().unwrap();
         assert!(changes.clear_default_vault);
         assert_eq!(changes.unlock_timeout, Some(7200));
-        assert_eq!(changes.server_port, None);
     }
 }

@@ -84,10 +84,10 @@ pub fn hidden_windows_command(program: impl AsRef<std::ffi::OsStr>) -> std::proc
     command
 }
 
-pub const TOKEN_FILE: &str = "session.key";
+/// The bearer-token file of local protocol 11 and older. A current server
+/// deletes a leftover one when it starts; nothing reads it.
+pub const LEGACY_TOKEN_FILE: &str = "session.key";
 pub const SERVER_LOCK_FILE: &str = "server.lock";
-#[cfg(target_os = "windows")]
-pub const SERVER_PID_FILE: &str = "server.pid";
 pub const CONFIG_DIR_ENV: &str = "PM_CONFIG_DIR";
 pub const DATA_DIR_ENV: &str = "PM_DATA_DIR";
 
@@ -134,7 +134,7 @@ fn set_windows_acl(path: &Path, directory: bool) -> std::io::Result<()> {
 pub use windows_acl::PrivateSecurityAttributes;
 
 #[cfg(target_os = "windows")]
-mod windows_acl {
+pub(crate) mod windows_acl {
     use std::{io, os::windows::ffi::OsStrExt, path::Path, ptr};
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree},
@@ -257,14 +257,26 @@ mod windows_acl {
         verify(&name, user.sid(), flags)
     }
 
-    /// The current process token's user SID, in an aligned owned buffer.
-    struct CurrentUser(Vec<u64>);
+    /// A process token's user SID, in an aligned owned buffer.
+    pub(crate) struct CurrentUser(Vec<u64>);
     impl CurrentUser {
-        fn query() -> io::Result<Self> {
-            let mut token: HANDLE = ptr::null_mut();
+        /// The user the current process runs as.
+        pub(crate) fn query() -> io::Result<Self> {
             // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no
-            // closing; `token` is a valid out pointer.
-            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            // closing and stays valid for the call.
+            unsafe { Self::of_process(GetCurrentProcess()) }
+        }
+
+        /// The user `process` runs as.
+        ///
+        /// # Safety
+        /// `process` must be a valid process handle with
+        /// `PROCESS_QUERY_LIMITED_INFORMATION` access for the whole call.
+        pub(crate) unsafe fn of_process(process: HANDLE) -> io::Result<Self> {
+            let mut token: HANDLE = ptr::null_mut();
+            // SAFETY: the caller guarantees `process`; `token` is a valid out
+            // pointer.
+            if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             struct Token(HANDLE);
@@ -307,6 +319,13 @@ mod windows_acl {
             }
             Ok(user)
         }
+        /// Whether both tokens name the same user.
+        pub(crate) fn same_user(&self, other: &Self) -> bool {
+            // SAFETY: both SIDs were validated with IsValidSid and live as
+            // long as their buffers.
+            unsafe { EqualSid(self.sid(), other.sid()) != 0 }
+        }
+
         /// Valid while `self` is alive; the SID is stored inside the buffer.
         fn sid(&self) -> PSID {
             // SAFETY: the buffer starts with an initialized, aligned TOKEN_USER.

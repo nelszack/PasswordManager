@@ -1,176 +1,89 @@
+//! Local wire format (protocol 12). The service listens only on a private OS
+//! endpoint that both ends verify belongs to the same user
+//! (`pm_platform::endpoint`), so messages travel as plain frames: a 4-byte
+//! big-endian length, then a MessagePack body. A connection starts with the
+//! client sending [`PREFACE`] and the server answering [`hello`], which names
+//! its protocol version before anything else is sent.
 pub mod channel;
 pub mod native_contract;
-use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadInOut, Generate, KeyInit},
-};
-use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
-pub const SECURE_PREFACE: &[u8; 4] = b"PMS2";
-pub const SECURE_HELLO_LEN: usize = 4 + 32 + 32;
-pub const SECURE_RECORD_HEADER_LEN: usize = 24 + 4;
+/// The first bytes of every connection, in both directions.
+pub const PREFACE: &[u8; 4] = b"PMS3";
+/// The server's opening: [`PREFACE`] then its protocol version (big-endian).
+pub const HELLO_LEN: usize = PREFACE.len() + 2;
+pub const FRAME_HEADER_LEN: usize = 4;
+/// Largest request body. Replies may be larger (a whole vault document).
+pub const MAX_REQUEST_FRAME: usize = 16 * 1024 * 1024;
 
-pub struct TransportKeys {
-    pub request: [u8; 32],
-    pub response: [u8; 32],
+/// The server's opening bytes.
+pub fn hello() -> [u8; HELLO_LEN] {
+    let mut hello = [0; HELLO_LEN];
+    hello[..4].copy_from_slice(PREFACE);
+    hello[4..].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    hello
 }
 
-impl Drop for TransportKeys {
-    fn drop(&mut self) {
-        self.request.zeroize();
-        self.response.zeroize();
+/// The protocol version a server announced, or `None` when the bytes are
+/// not a password manager service at all.
+pub fn hello_version(hello: &[u8; HELLO_LEN]) -> Option<u16> {
+    (&hello[..4] == PREFACE).then(|| u16::from_be_bytes([hello[4], hello[5]]))
+}
+
+/// The body length a frame header announces.
+pub fn frame_length(header: [u8; FRAME_HEADER_LEN]) -> usize {
+    u32::from_be_bytes(header) as usize
+}
+
+/// One frame (header and body) in a buffer that is wiped on growth and drop.
+/// `write` appends the body.
+pub fn framed(
+    capacity: usize,
+    write: impl FnOnce(&mut crate::secret::SecretBuffer) -> Result<(), String>,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    let mut bytes = crate::secret::SecretBuffer::with_capacity(capacity.max(FRAME_HEADER_LEN));
+    bytes.extend_from_slice(&[0; FRAME_HEADER_LEN]);
+    write(&mut bytes)?;
+    let mut bytes = bytes.into_inner();
+    let length = u32::try_from(bytes.len() - FRAME_HEADER_LEN)
+        .map_err(|_| "message exceeds the frame size limit".to_string())?;
+    bytes[..FRAME_HEADER_LEN].copy_from_slice(&length.to_be_bytes());
+    Ok(bytes)
+}
+
+/// A request frame.
+pub fn request_frame(envelope: &RequestEnvelope) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    framed(256, |bytes| {
+        rmp_serde::encode::write_named(bytes, envelope)
+            .map_err(|error| format!("could not encode command: {error}"))
+    })
+}
+
+/// A response frame.
+pub fn response_frame(response: &RpcResponse) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    framed(512, |bytes| write_rpc_response(bytes, response))
+}
+
+/// Decode exactly one request envelope. Errors never echo the body, which
+/// may hold secrets.
+pub fn decode_request(bytes: &[u8]) -> Result<RequestEnvelope, &'static str> {
+    use serde::Deserialize;
+    let mut cursor = std::io::Cursor::new(bytes);
+    let mut deserializer = rmp_serde::Deserializer::new(&mut cursor);
+    let request = RequestEnvelope::deserialize(&mut deserializer).map_err(|_| "invalid request")?;
+    if cursor.position() != bytes.len() as u64 {
+        return Err("invalid request");
     }
-}
-
-fn token_key(token: &str) -> Option<[u8; 32]> {
-    let mut key = [0u8; 32];
-    if hex::decode_to_slice(token, &mut key).is_err() {
-        key.zeroize();
-        return None;
-    }
-    Some(key)
-}
-
-fn keyed_value(key: &[u8; 32], label: &[u8], challenge: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new_keyed(key);
-    hasher.update(label);
-    hasher.update(challenge);
-    *hasher.finalize().as_bytes()
-}
-
-fn transport_keys(key: &[u8; 32], challenge: &[u8; 32]) -> TransportKeys {
-    TransportKeys {
-        request: keyed_value(key, b"password-manager-request-v2", challenge),
-        response: keyed_value(key, b"password-manager-response-v2", challenge),
-    }
-}
-
-pub fn server_hello(token: &str) -> Option<([u8; SECURE_HELLO_LEN], TransportKeys)> {
-    let mut key = token_key(token)?;
-    let challenge = rand::random::<[u8; 32]>();
-    let authenticator = keyed_value(&key, b"password-manager-server-v2", &challenge);
-    let keys = transport_keys(&key, &challenge);
-    key.zeroize();
-
-    let mut hello = [0u8; SECURE_HELLO_LEN];
-    hello[..4].copy_from_slice(SECURE_PREFACE);
-    hello[4..36].copy_from_slice(&challenge);
-    hello[36..].copy_from_slice(&authenticator);
-    Some((hello, keys))
-}
-
-pub fn verify_server_hello(token: &str, hello: &[u8]) -> Option<TransportKeys> {
-    if hello.len() != SECURE_HELLO_LEN || &hello[..4] != SECURE_PREFACE {
-        return None;
-    }
-    let challenge: [u8; 32] = hello[4..36].try_into().ok()?;
-    let mut key = token_key(token)?;
-    let mut expected = keyed_value(&key, b"password-manager-server-v2", &challenge);
-    let authenticated: bool = expected.ct_eq(&hello[36..]).into();
-    expected.zeroize();
-    if !authenticated {
-        key.zeroize();
-        return None;
-    }
-    let keys = transport_keys(&key, &challenge);
-    key.zeroize();
-    Some(keys)
+    Ok(request)
 }
 
 /// Largest status-stream record; status carries no item data.
 pub const MAX_STATUS_EVENT_BYTES: usize = 64 * 1024;
 
-/// Key for record `sequence` of a long-lived status stream. Every record has
-/// its own key, so a replayed, dropped, or reordered record fails to decrypt.
-pub fn stream_record_key(response_key: &[u8; 32], sequence: u64) -> zeroize::Zeroizing<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new_keyed(response_key);
-    hasher.update(b"password-manager-status-stream-v1");
-    hasher.update(&sequence.to_be_bytes());
-    zeroize::Zeroizing::new(*hasher.finalize().as_bytes())
-}
-
-pub fn encrypt_record(key: &[u8; 32], plaintext: &[u8]) -> Option<Vec<u8>> {
-    let cipher = XChaCha20Poly1305::new(key.into());
-    let nonce = XNonce::generate();
-    let length = u32::try_from(plaintext.len().checked_add(16)?).ok()?;
-    let capacity = SECURE_RECORD_HEADER_LEN.checked_add(length as usize)?;
-    // The final record owns the plaintext while it is encrypted. Wipe it on
-    // errors too, and reserve the tag so plaintext never reallocates unwiped.
-    let mut record = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
-    record.extend_from_slice(&nonce);
-    record.extend_from_slice(&length.to_be_bytes());
-    record.extend_from_slice(plaintext);
-    let tag = cipher
-        .encrypt_inout_detached(
-            &nonce,
-            &[],
-            (&mut record[SECURE_RECORD_HEADER_LEN..]).into(),
-        )
-        .ok()?;
-    record.extend_from_slice(&tag);
-    Some(std::mem::take(&mut *record))
-}
-
-pub fn decrypt_record(key: &[u8; 32], nonce: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
-    let cipher = XChaCha20Poly1305::new(key.into());
-    let nonce = XNonce::try_from(nonce).ok()?;
-    cipher.decrypt(&nonce, ciphertext).ok()
-}
-
-pub fn decrypt_record_stream(
-    key: &[u8; 32],
-    mut records: &[u8],
-    maximum_plaintext: usize,
-) -> Result<Vec<u8>, String> {
-    let mut plaintext = Vec::new();
-    while !records.is_empty() {
-        if records.len() < SECURE_RECORD_HEADER_LEN {
-            plaintext.zeroize();
-            return Err("server returned a truncated encrypted response".to_string());
-        }
-        let length = u32::from_be_bytes(
-            records[24..28]
-                .try_into()
-                .map_err(|_| "server returned an invalid encrypted response length")?,
-        ) as usize;
-        let nonce: [u8; 24] = records[..24]
-            .try_into()
-            .map_err(|_| "server returned an invalid encrypted response nonce")?;
-        records = &records[SECURE_RECORD_HEADER_LEN..];
-        if length < 16 || length > maximum_plaintext.saturating_add(16) || records.len() < length {
-            plaintext.zeroize();
-            return Err("server returned an invalid encrypted response length".to_string());
-        }
-        let Some(mut part) = decrypt_record(key, &nonce, &records[..length]) else {
-            plaintext.zeroize();
-            return Err("server returned an unauthenticated encrypted response".to_string());
-        };
-        if plaintext.len().saturating_add(part.len()) > maximum_plaintext {
-            part.zeroize();
-            plaintext.zeroize();
-            return Err("server response exceeds the configured limit".to_string());
-        }
-        // Ordinary RPC replies fit one record. Transfer its authenticated
-        // buffer instead of allocating and copying the same plaintext again.
-        if plaintext.is_empty() && records.len() == length {
-            return Ok(part);
-        }
-        plaintext.extend_from_slice(&part);
-        part.zeroize();
-        records = &records[length..];
-    }
-    Ok(plaintext)
-}
-
-pub const PROTOCOL_VERSION: u16 = 11;
+pub const PROTOCOL_VERSION: u16 = 12;
 /// Failure text for commands that need an unlocked vault. Clients may append
 /// their own next step (the CLI names `pm unlock`).
 pub const VAULT_LOCKED: &str = "The vault is locked. Unlock it, then try again.";
-pub const DEFAULT_PORT: u16 = 7878;
-pub fn server_addr(port: u16) -> std::net::SocketAddr {
-    ([127, 0, 0, 1], port).into()
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
@@ -554,7 +467,7 @@ pub fn encode_rpc_response(response: &RpcResponse) -> Result<zeroize::Zeroizing<
     Ok(bytes.into_inner())
 }
 
-fn write_rpc_response(
+pub(crate) fn write_rpc_response(
     bytes: &mut crate::secret::SecretBuffer,
     response: &RpcResponse,
 ) -> Result<(), String> {
@@ -590,55 +503,30 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
-    fn in_place_records_match_the_existing_aead_wire_format() {
-        let key = [42; 32];
-        let cipher = XChaCha20Poly1305::new((&key).into());
-        for length in [0, 1, 15, 16, 17, 1024, 65_536] {
-            let plaintext: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
-            let record = encrypt_record(&key, &plaintext).unwrap();
-            let nonce = XNonce::try_from(&record[..24]).unwrap();
-            let legacy = cipher.encrypt(&nonce, plaintext.as_slice()).unwrap();
-            assert_eq!(&record[SECURE_RECORD_HEADER_LEN..], legacy);
-            assert_eq!(
-                u32::from_be_bytes(record[24..28].try_into().unwrap()) as usize,
-                length + 16
-            );
-            assert_eq!(
-                decrypt_record_stream(&key, &record, length).unwrap(),
-                plaintext
-            );
-            let mut damaged = record;
-            *damaged.last_mut().unwrap() ^= 1;
-            assert!(decrypt_record_stream(&key, &damaged, length).is_err());
-        }
+    fn frames_carry_their_length_and_one_exact_body() {
+        let envelope = RequestEnvelope::new(crate::types::ServerCommand::Status);
+        let frame = request_frame(&envelope).unwrap();
+        let body = &frame[FRAME_HEADER_LEN..];
+        assert_eq!(frame_length(frame[..4].try_into().unwrap()), body.len());
+        let decoded = decode_request(body).unwrap();
+        assert_eq!(decoded.request_id, envelope.request_id);
+        let mut trailing = body.to_vec();
+        trailing.push(0);
+        assert!(decode_request(&trailing).is_err());
+        assert!(decode_request(&body[..body.len() - 1]).is_err());
     }
 
     #[test]
-    fn single_and_split_response_records_keep_limits_and_truncation_checks() {
-        let key = [7; 32];
-        let plaintext = b"synthetic response bytes";
-        for split in 0..=plaintext.len() {
-            let mut records = encrypt_record(&key, &plaintext[..split]).unwrap();
-            records.extend(encrypt_record(&key, &plaintext[split..]).unwrap());
-            assert_eq!(
-                decrypt_record_stream(&key, &records, plaintext.len()).unwrap(),
-                plaintext
-            );
-            assert!(decrypt_record_stream(&key, &records, plaintext.len() - 1).is_err());
-            records.pop();
-            assert!(decrypt_record_stream(&key, &records, plaintext.len()).is_err());
-        }
-        let mut record = encrypt_record(&key, plaintext).unwrap();
-        record.push(0);
-        assert!(decrypt_record_stream(&key, &record, plaintext.len()).is_err());
-        for token in [
-            "00".repeat(31),
-            "00".repeat(33),
-            format!("{}zz", "00".repeat(31)),
-        ] {
-            assert!(token_key(&token).is_none());
-        }
-        assert_eq!(token_key(&"aB".repeat(32)), Some([0xab; 32]));
+    fn hello_names_the_protocol_and_rejects_other_services() {
+        let opening = hello();
+        assert_eq!(hello_version(&opening), Some(PROTOCOL_VERSION));
+        let mut other = opening;
+        other[0] = b'X';
+        assert_eq!(hello_version(&other), None);
+        // Protocol 11 servers spoke "PMS2" over TCP with a token handshake.
+        let mut legacy = opening;
+        legacy[..4].copy_from_slice(b"PMS2");
+        assert_eq!(hello_version(&legacy), None);
     }
 
     #[test]
@@ -809,47 +697,6 @@ mod tests {
         );
         assert!(decode_responses(&encoded).is_err());
     }
-    #[test]
-    fn secure_transport_authenticates_the_server_and_encrypts_both_directions() {
-        let token = "ab".repeat(32);
-        let (hello, server_keys) = server_hello(&token).unwrap();
-        let client_keys = verify_server_hello(&token, &hello).unwrap();
-        assert_eq!(client_keys.request, server_keys.request);
-        assert_eq!(client_keys.response, server_keys.response);
-
-        let secret = b"master-password-must-not-appear-on-the-wire";
-        let mut request = encrypt_record(&client_keys.request, secret).unwrap();
-        assert!(!request.windows(secret.len()).any(|window| window == secret));
-        let decrypted = decrypt_record(
-            &server_keys.request,
-            &request[..24],
-            &request[SECURE_RECORD_HEADER_LEN..],
-        )
-        .unwrap();
-        assert_eq!(decrypted, secret);
-
-        *request.last_mut().unwrap() ^= 1;
-        assert!(
-            decrypt_record(
-                &server_keys.request,
-                &request[..24],
-                &request[SECURE_RECORD_HEADER_LEN..],
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn impostor_server_cannot_authenticate_before_receiving_a_command() {
-        let real_token = "ab".repeat(32);
-        let attacker_token = "cd".repeat(32);
-        let (impostor_hello, _) = server_hello(&attacker_token).unwrap();
-        assert!(verify_server_hello(&real_token, &impostor_hello).is_none());
-
-        let mut tampered = server_hello(&real_token).unwrap().0;
-        *tampered.last_mut().unwrap() ^= 1;
-        assert!(verify_server_hello(&real_token, &tampered).is_none());
-    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -963,24 +810,5 @@ mod optional_json_u64 {
                 counter.parse().map_err(serde::de::Error::custom)
             })
             .transpose()
-    }
-}
-
-#[cfg(test)]
-mod stream_key_tests {
-    use super::*;
-
-    #[test]
-    fn each_stream_record_uses_a_distinct_key_bound_to_its_connection() {
-        let first = stream_record_key(&[1; 32], 0);
-        assert_ne!(*first, *stream_record_key(&[1; 32], 1));
-        assert_ne!(*first, *stream_record_key(&[2; 32], 0));
-        let record = encrypt_record(&first, b"status").unwrap();
-        let (nonce, ciphertext) = record.split_at(SECURE_RECORD_HEADER_LEN);
-        assert!(decrypt_record(&first, &nonce[..24], ciphertext).is_some());
-        assert!(
-            decrypt_record(&stream_record_key(&[1; 32], 1), &nonce[..24], ciphertext).is_none(),
-            "a record replayed at a later position must not authenticate"
-        );
     }
 }

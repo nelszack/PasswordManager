@@ -1,35 +1,25 @@
-//! Persistent authenticated channels: many requests over one connection,
-//! bound to the unlock session current when the channel opened. See
-//! docs/development.md, "Persistent channels", for the security argument.
+//! Persistent channels: many requests over one connection, bound to the
+//! unlock session current when the channel opened. See docs/development.md,
+//! "Persistent channels".
 use super::*;
 use crate::protocol::channel::{
-    ChannelClosed, ChannelFrame, ChannelOpened, Direction, MAX_CHANNEL_IN_FLIGHT,
-    channel_record_key, encode_channel_frame,
+    ChannelClosed, ChannelFrame, ChannelOpened, MAX_CHANNEL_IN_FLIGHT, encode_channel_frame,
 };
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{ReadHalf, WriteHalf};
 
 /// A closing channel waits this long for the client to close its side, so the
 /// final record is not lost to a reset caused by unread request bytes.
 const LINGER: Duration = Duration::from_secs(2);
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Server records: each one is encrypted under the key for its position.
-struct Records {
-    half: OwnedWriteHalf,
-    key: Zeroizing<[u8; 32]>,
-    sequence: u64,
+/// The server's side of the channel.
+struct Records<S> {
+    half: WriteHalf<S>,
 }
 
-impl Records {
+impl<S: Connection> Records<S> {
     async fn send(&mut self, frame: &ChannelFrame) -> std::io::Result<()> {
-        let plaintext = encode_channel_frame(frame).map_err(std::io::Error::other)?;
-        let key = channel_record_key(&self.key, Direction::Response, self.sequence);
-        let record = Zeroizing::new(
-            encrypt_record(&key, &plaintext)
-                .ok_or_else(|| std::io::Error::other("could not encrypt channel record"))?,
-        );
-        drop(plaintext);
-        self.sequence += 1;
+        let record = encode_channel_frame(frame).map_err(std::io::Error::other)?;
         tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, async {
             self.half.write_all(&record).await?;
             self.half.flush().await
@@ -59,37 +49,33 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Reads request records in order until the client closes, a record fails
-/// authentication, or `stop` fires; then discards anything else the client
-/// sends until it closes, so the server's final record reaches it.
-async fn read_requests(
-    mut reader: OwnedReadHalf,
-    key: Zeroizing<[u8; 32]>,
+/// Reads request records in order until the client closes, a record is
+/// invalid, or `stop` fires; then discards anything else the client sends
+/// until it closes, so the server's final record reaches it.
+async fn read_requests<S: Connection>(
+    mut reader: ReadHalf<S>,
     records: mpsc::Sender<Incoming>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) {
-    let mut sequence = 0u64;
     loop {
-        let mut header = [0u8; SECURE_RECORD_HEADER_LEN];
-        let first = tokio::select! {
-            read = reader.read(&mut header[..1]) => read,
+        let mut first = [0u8; 1];
+        let started = tokio::select! {
+            read = reader.read(&mut first) => read,
             _ = &mut stop => break,
         };
-        let incoming = match first {
+        let incoming = match started {
             Ok(0) => Err("client closed the channel"),
             Err(_) => Err("channel connection failed"),
-            Ok(_) => match tokio::time::timeout(
-                CLIENT_IO_TIMEOUT,
-                read_record(&mut reader, &mut header, &key, sequence),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(_) => Err("channel record timed out"),
-            },
+            Ok(_) => {
+                match tokio::time::timeout(CLIENT_IO_TIMEOUT, read_rest(&mut reader, first[0]))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err("channel record timed out"),
+                }
+            }
         };
         let failed = incoming.is_err();
-        sequence += 1;
         tokio::select! {
             sent = records.send(incoming) => if sent.is_err() { break },
             _ = &mut stop => break,
@@ -103,38 +89,11 @@ async fn read_requests(
     while matches!(reader.read(&mut sink).await, Ok(read) if read > 0) {}
 }
 
-async fn read_record(
-    reader: &mut OwnedReadHalf,
-    header: &mut [u8; SECURE_RECORD_HEADER_LEN],
-    key: &[u8; 32],
-    sequence: u64,
-) -> Incoming {
-    const INVALID: &str = "invalid channel record";
-    reader
-        .read_exact(&mut header[1..])
-        .await
-        .map_err(|_| INVALID)?;
-    let length = u32::from_be_bytes(header[24..].try_into().map_err(|_| INVALID)?) as usize;
-    if !(16..=MAX_TCP_MSG + 16).contains(&length) {
-        return Err(INVALID);
-    }
-    let _memory = reserve_request_memory(&REQUEST_MEMORY, length).ok_or("server is busy")?;
-    let mut ciphertext = Zeroizing::new(vec![0u8; length]);
-    reader
-        .read_exact(&mut ciphertext)
-        .await
-        .map_err(|_| INVALID)?;
-    let key = channel_record_key(key, Direction::Request, sequence);
-    let plaintext = Zeroizing::new(
-        decrypt_record(&key, &header[..24], &ciphertext).ok_or("unauthenticated channel record")?,
-    );
-    drop(ciphertext);
-    let mut cursor = Cursor::new(plaintext.as_slice());
-    let mut deserializer = rmp_serde::Deserializer::new(&mut cursor);
-    RequestEnvelope::deserialize(&mut deserializer)
-        .ok()
-        .filter(|_| cursor.position() == plaintext.len() as u64)
-        .ok_or(INVALID)
+/// The rest of a request frame whose first header byte has arrived.
+async fn read_rest<S: Connection>(reader: &mut ReadHalf<S>, first: u8) -> Incoming {
+    let first = [first];
+    let mut prefixed = (&first[..]).chain(reader);
+    read_request(&mut prefixed, &REQUEST_MEMORY).await
 }
 
 fn refusal(request_id: &str, message: &str, session_id: Option<String>) -> RpcResponse {
@@ -145,24 +104,18 @@ fn refusal(request_id: &str, message: &str, session_id: Option<String>) -> RpcRe
 }
 
 pub(super) async fn serve(
-    stream: TcpStream,
+    stream: impl Connection,
     mut state: ConnectionState,
     worker: VaultWorker,
-    request_key: Zeroizing<[u8; 32]>,
-    response_key: Zeroizing<[u8; 32]>,
 ) {
     // An open channel must not keep the data directory owned after the server
     // stops; each request holds it while it runs, as a one-shot request does.
     let directory = state.instance_lock.take().map(|lock| Arc::downgrade(&lock));
-    let (reader, writer) = stream.into_split();
-    let mut out = Records {
-        half: writer,
-        key: response_key,
-        sequence: 0,
-    };
+    let (reader, writer) = tokio::io::split(stream);
+    let mut out = Records { half: writer };
     let (stop, stop_reading) = tokio::sync::oneshot::channel();
     let (records_tx, mut records) = mpsc::channel::<Incoming>(1);
-    let reading = tokio::spawn(read_requests(reader, request_key, records_tx, stop_reading));
+    let reading = tokio::spawn(read_requests(reader, records_tx, stop_reading));
     // If this task is dropped (the runtime stops), the reader goes with it.
     let _reader = AbortOnDrop(reading.abort_handle());
     let finish = |stop: tokio::sync::oneshot::Sender<()>, reading: tokio::task::JoinHandle<()>| async move {

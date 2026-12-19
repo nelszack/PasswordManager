@@ -195,7 +195,7 @@ the reviewed operation and decision controls are visible together.
 Settings exposes every `pm config` preference: password length, strength/statistics,
 automatic copying of generated passwords and newly added login passwords,
 clipboard timeout, inactivity timeout, default vault, password history limit,
-trash retention, and server port. The GUI and CLI use the same configuration file.
+trash retention, and SSH agent. The GUI and CLI use the same configuration file.
 The Generator tab follows saved defaults unless you choose a one-time statistics,
 automatic-copy, or clipboard-timeout override. Length and generation options are
 also temporary. New items have their own Copy / Do not copy override, including
@@ -644,16 +644,20 @@ aliases for `pm new`. Creating another vault locks the currently open vault.
 pm start
 ```
 
-The server creates a new private session token on every start. CLI and
-native-messaging clients read it from the protected application data directory;
-it is not displayed to the user or stored in the extension. A clean shutdown
-removes the token file. Before any command is sent, the server proves possession
-of that token with a fresh challenge. Commands and responses are then protected
-with direction-specific XChaCha20-Poly1305 session keys.
+The server listens on a private local endpoint, not a network port: a socket
+in a directory only your account can open (Linux and macOS), or a named pipe
+only your account can open (Windows). Both sides check that the other runs as
+your user before anything is sent, and other machines cannot connect at all.
+Each application data directory has its own endpoint, so there is nothing to
+configure.
 
 Committed mutations with uncertain durability return response code `5`; the
 native bridge marks these outcomes as uncertain so browser controls require
-review before retrying. Upgrade the CLI, native host and server together.
+review before retrying. Upgrade the CLI, native host and server together: a
+client and server of different protocol versions refuse each other with an
+error naming both versions. After upgrading from a release that used a network
+port, stop the old server (`pm kill` from the old release, or end the process)
+before starting the new one.
 
 Check the server with `pm status`; stop it with `pm kill`. The server holds one
 unlocked vault at a time. Lock it before unlocking a different vault.
@@ -1550,7 +1554,6 @@ pm config
 pm config --length 24 --stats true --clipboard-timeout 30 --unlock-timeout 15m
 pm config --password-copy false
 pm config --password-history-limit 20 --trash-retention-days 30
-pm config --server-port 8787
 ```
 
 Recovery settings are loaded when the server starts. Restart a running server
@@ -1561,26 +1564,16 @@ When an upgrade introduces a new setting, the first command that reads an older
 configuration adds the setting to `config.toml` with its current default value.
 Existing setting values are preserved.
 
-The server listens only on the loopback interface and uses port `7878` by
-default. The setting is stored as `port = 7878` under `[server]` in
-`config.toml`. A global flag overrides it for one invocation:
-
-```bash
-pm --port 8787 start
-pm --port 8787 status
-pm --port 8787 kill
-```
-
-Pass the same override to every server-backed CLI command. The browser native
-host reads the config file, so use `pm config --server-port PORT` instead of a
-one-time flag when the extension must use the alternate port. Stop the running
-server before changing its configured port, then start it again.
+Older releases had a `port` setting under `[server]` and a global `--port`
+flag. Both are gone: a `port` line left in `config.toml` is ignored, and
+`--port` is rejected.
 
 ### Configuration and Data Locations
 
 `config.toml` lives in the platform configuration directory; encrypted `.enc`
-vaults, the session token, and the native-host installation live in the application
-data directory. On Linux these default to `~/.config/password_manager` and
+vaults and the native-host installation live in the application data directory.
+The server's socket lives in `$XDG_RUNTIME_DIR/pm/` (or a private `pm-<uid>`
+folder in the temporary directory when there is no runtime directory). On Linux these default to `~/.config/password_manager` and
 `~/.local/share/password_manager`, respecting `XDG_CONFIG_HOME` and
 `XDG_DATA_HOME`. macOS and Windows use platform paths from the `directories` crate.
 
@@ -1592,7 +1585,7 @@ same `PM_DATA_DIR` when installing or updating the native host.
 Built-in defaults are a 20-character generated password, no generation statistics,
 clipboard copying enabled for generated values and newly added login passwords,
 a 15-second clipboard timeout, a 15-minute inactivity timeout, ten password-history
-revisions, disabled trash expiration, and server port 7878. `pm config --reset`
+revisions, and disabled trash expiration. `pm config --reset`
 restores all defaults. Invalid configuration files produce an error and are left
 unchanged.
 
@@ -1842,9 +1835,9 @@ origin the browser reports, and older versions do not report them.
 
 The service worker talks to `com.myproject.password_manager` through Chrome's
 native-messaging API. The browser launches the registered native-host executable,
-which forwards a small, validated command set to the authenticated local
-server. The extension no longer requests localhost access or stores the server
-session token. Page origins are derived from trusted browser sender metadata;
+which forwards a small, validated command set to the local server over its
+private endpoint. The extension needs no localhost access and holds no
+credential for the server. Page origins are derived from trusted browser sender metadata;
 content scripts cannot select a different vault origin or request a TOTP code
 for an unrelated entry. Pending save prompts are held briefly in service-worker
 session storage and are isolated by tab and origin. On Linux and macOS the

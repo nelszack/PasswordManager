@@ -379,7 +379,7 @@ fn native_bridge_does_not_echo_validation_or_deserialization_inputs() {
         framed.extend_from_slice(&payload);
         let mut output = Vec::new();
         run_with_io(
-            &AuthenticatedClient::new(crate::server::DEFAULT_PORT),
+            &AuthenticatedClient::at("no-service-here".into()),
             &mut Cursor::new(framed),
             &mut output,
         )
@@ -403,53 +403,45 @@ fn native_bridge_does_not_echo_validation_or_deserialization_inputs() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn native_mutations_report_committed_durability_as_uncertain() {
     use crate::protocol::{
-        ResponseCode, RpcResponse, SECURE_PREFACE, SECURE_RECORD_HEADER_LEN, decrypt_record,
-        encode_rpc_response, encrypt_record, server_hello,
+        FRAME_HEADER_LEN, PREFACE, ResponseCode, RpcResponse, decode_request, frame_length, hello,
+        response_frame,
     };
-    use std::{net::TcpListener, thread, time::Duration};
+    use std::{os::unix::net::UnixListener, thread, time::Duration};
 
-    let directory = tempfile::tempdir().unwrap();
-    let token_path = directory.path().join("token");
-    let token = "ab".repeat(32);
-    fs::write(&token_path, &token).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    // Clients refuse an endpoint whose directory others can open.
+    let directory = root.path().join("run");
+    crate::endpoint::prepare_private_dir(&directory).unwrap();
     for code in [ResponseCode::Failure, ResponseCode::Durability] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = AuthenticatedClient::new(listener.local_addr().unwrap().port());
-        client.token_path = token_path.clone();
-        let token = token.clone();
+        let endpoint = directory.join(format!("{code:?}.sock"));
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        let client = AuthenticatedClient::at(endpoint);
         let worker = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
-            let mut preface = [0; SECURE_PREFACE.len()];
+            let mut preface = [0; PREFACE.len()];
             stream.read_exact(&mut preface).unwrap();
-            assert_eq!(&preface, SECURE_PREFACE);
-            let (hello, keys) = server_hello(&token).unwrap();
-            stream.write_all(&hello).unwrap();
-            let mut header = [0; SECURE_RECORD_HEADER_LEN];
+            assert_eq!(&preface, PREFACE);
+            stream.write_all(&hello()).unwrap();
+            let mut header = [0; FRAME_HEADER_LEN];
             stream.read_exact(&mut header).unwrap();
-            let length = u32::from_be_bytes(header[24..].try_into().unwrap()) as usize;
-            let mut ciphertext = vec![0; length];
-            stream.read_exact(&mut ciphertext).unwrap();
-            let request = decrypt_record(&keys.request, &header[..24], &ciphertext).unwrap();
+            let mut body = vec![0; frame_length(header)];
+            stream.read_exact(&mut body).unwrap();
             assert!(matches!(
-                rmp_serde::from_slice::<RequestEnvelope>(&request)
-                    .unwrap()
-                    .command,
+                decode_request(&body).unwrap().command,
                 ServerCommand::Lock(true)
             ));
-            // Identical wording proves uncertainty follows the authenticated
-            // error code, rather than parsing a human-readable error.
-            let response = encrypt_record(
-                &keys.response,
-                &encode_rpc_response(&RpcResponse::message(code, "synthetic persistence failure"))
-                    .unwrap(),
-            )
-            .unwrap();
+            // Identical wording proves uncertainty follows the error code,
+            // rather than parsing a human-readable error.
+            let response =
+                response_frame(&RpcResponse::message(code, "synthetic persistence failure"))
+                    .unwrap();
             stream.write_all(&response).unwrap();
         });
         let response = Zeroizing::new(handle_request(
@@ -661,7 +653,7 @@ fn browser_password_updates_preserve_saved_site_information() {
 
 #[test]
 fn desktop_launch_does_not_need_a_vault_server_and_preserves_errors() {
-    let client = AuthenticatedClient::new(0);
+    let client = AuthenticatedClient::at("no-service-here".into());
     for outcome in [Ok(()), Err("synthetic launch failure".to_string())] {
         let expected = outcome.clone();
         let request: NativeRequest =

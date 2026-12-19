@@ -36,16 +36,16 @@ def wait_for(predicate, description):
 
 class Device:
     def __init__(self, binary, root):
-        self.binary, self.root, self.port = binary, root, free_port()
+        self.binary, self.root = binary, root
         self.env = dict(os.environ, PM_CONFIG_DIR=str(root / "config"), PM_DATA_DIR=str(root / "data"))
         self.env.pop("COMPLETE", None)
         self.log = open(root / "server.log", "w+")
-        self.process = subprocess.Popen([binary, "--port", str(self.port), "run"], env=self.env,
+        self.process = subprocess.Popen([binary, "run"], env=self.env,
                                         stdout=self.log, stderr=self.log)
         wait_for(lambda: self.run("status", ok=None).returncode == 0, "local server startup")
 
     def run(self, *args, ok=True):
-        result = subprocess.run([self.binary, "--port", str(self.port), *args], env=self.env,
+        result = subprocess.run([self.binary, *args], env=self.env,
                                 capture_output=True, text=True, timeout=125)
         if ok is not None:
             assert (result.returncode == 0) == ok, (args, result.stdout, result.stderr)

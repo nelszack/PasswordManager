@@ -32,27 +32,15 @@ pub async fn run(
     client: client::AuthenticatedClient,
     console: Output,
 ) {
-    let port = client.port;
-    // Each probe is a full authenticated round trip; run it only when needed.
+    // Each probe is a full round trip; run it only when needed.
     let running = std::cell::OnceCell::new();
-    let server_running = || *running.get_or_init(|| is_running(port));
-    let configured = std::cell::OnceCell::new();
-    let configured_server_running = || {
-        *configured.get_or_init(|| {
-            if port == conf.server.port {
-                server_running()
-            } else {
-                is_running(conf.server.port)
-            }
-        })
-    };
+    let server_running = || *running.get_or_init(is_running);
     if let Some(command) = local::run(
         command,
         &conf,
         &config_file,
         &client,
         &server_running,
-        &configured_server_running,
         &console,
     )
     .await
@@ -72,8 +60,8 @@ pub(crate) fn request(
     console: &Output,
 ) -> Result<ProtocolResponse, client::RequestFailure> {
     match client.request_envelope_ref_tracked(envelope) {
-        // Nothing was sent. An unauthenticated listener is reported by
-        // `start` (another program on the port) rather than as a stopped server.
+        // Nothing was sent. An endpoint that fails verification is reported
+        // as such rather than as a stopped server.
         Err(failure)
             if !failure.sent
                 && failure.kind != client::RequestFailureKind::Other
@@ -84,7 +72,7 @@ pub(crate) fn request(
                         | ServerCommand::Unlock(_)
                 ) =>
         {
-            start_server(client.port, console);
+            start_server(console);
             // `pm new` reports the created vault itself; unlocking says the server started.
             if matches!(envelope.command, ServerCommand::Unlock(_)) {
                 console.print_note("Started the background server.");
@@ -132,18 +120,9 @@ fn explain_stopped(failure: client::RequestFailure) -> client::RequestFailure {
     }
 }
 
-fn start_server(port: u16, console: &Output) {
-    if let Err(error) = pm_service::server::start(port) {
-        let hint = if matches!(error, pm_service::server::StartError::PortInUse(_)) {
-            format!(
-                " Another program uses port {port}. Choose a free one with `pm config \
-                 --server-port PORT`, or use `--port PORT` for this command."
-            )
-        } else {
-            String::new()
-        };
-        let error = error.to_string();
+fn start_server(console: &Output) {
+    if let Err(error) = pm_service::server::start() {
         let error = error.trim_end_matches('.');
-        console.exit_error(&format!("Could not start the server: {error}.{hint}"), 1);
+        console.exit_error(&format!("Could not start the server: {error}."), 1);
     }
 }

@@ -3151,8 +3151,6 @@ dependencies = [
 name = "pm-contracts"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "chacha20poly1305",
  "clap",
  "hex",
  "proptest",
@@ -3160,7 +3158,6 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_json",
- "subtle",
  "zeroize",
 ]
 
@@ -3243,6 +3240,7 @@ name = "pm-platform"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "blake3",
  "directories",
  "libc",
  "rustix 1.1.6",

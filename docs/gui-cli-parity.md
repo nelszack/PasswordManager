@@ -48,9 +48,8 @@ These exist only where they make sense:
 - **Desktop service and terminal** (CLI and desktop): `start`, `status`, `kill`,
   `operation` (Tools → CLI utilities → Check operation outcome), `completions`
   (Tools → CLI utilities), `native-host` (Tools → Browser integration), `gui`
-  (`--install-shortcut`: Tools → Browser integration), Connection settings and a
-  one-time port override. Android runs no background service, so it has nothing
-  to start, stop or recover.
+  (`--install-shortcut`: Tools → Browser integration). Android runs no
+  background service, so it has nothing to start, stop or recover.
 - **Browser passkey confirmation and SSH agent** (CLI and desktop): `passkey`
   approve/deny and PIN (the Vault tab's Confirm it's you banner, Settings →
   Security → Passkey PIN), and `ssh-agent` (Settings → Security switch and socket;

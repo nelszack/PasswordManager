@@ -47,19 +47,21 @@ Zeroize wipes owned secret memory; locking does not depend on a disk write.
 Vault and backup writes enforce a 128 MiB encrypted-file limit before replacement.
 Export and backup destinations cannot replace files in application data or
 configuration directories, including through symlink aliases. An exclusive
-operating-system file lock prevents servers on different ports from sharing one
-data directory and rotating each other's session tokens or writing competing
-vault states.
+operating-system file lock prevents two servers from sharing one data directory
+and writing competing vault states.
 Backup restoration enforces the same limit on the actual file read; external
 key files must be regular files within a 1 MiB limit.
-The loopback server uses a rotating token and authenticated encrypted transport.
-Requests and responses use a versioned, named-field contract, and every response
-requires its connection's authenticated encryption key. The single vault worker
+The server listens on a private OS-local endpoint, never a network port: a Unix
+socket in an owner-only (`0700`) directory, or a named pipe with an owner-only
+DACL that rejects remote clients. Both ends verify the peer's user (UID or SID)
+before exchanging anything; same-user processes are trusted, as they could read
+the vault service's files anyway. Requests and responses use a versioned,
+named-field contract. The single vault worker
 owns either locked state or a complete unlocked session with cached key material.
 Private passwords, notes, custom-field values, seeds and signing keys own their
 cleanup on drop; invalid requests and early returns follow the same lifetime rules.
-A shared 64 MiB budget bounds ciphertext and plaintext request buffers before
-authentication; requests exceeding the available budget are rejected.
+A shared 64 MiB budget bounds request buffers before they are read; requests
+exceeding the available budget are rejected.
 The extension derives site identity from browser sender metadata and requires
 site-scoped selection rather than trusting a domain supplied by page scripts.
 Browser selections carry the reviewed vault/unlock-session identifier and item

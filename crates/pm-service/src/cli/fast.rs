@@ -25,19 +25,9 @@ fn decimal<T: std::str::FromStr>(value: &std::ffi::OsStr) -> Option<T> {
 
 pub(super) fn parse(args: &[OsString]) -> Option<Cli> {
     let args = args.get(1..)?;
-    // Only these exact shapes, optionally prefixed by one decimal --port,
-    // bypass Clap. No flags are inferred or reordered, and no values that
-    // look like flags, secrets, help, aliases or option terminators enter it.
-    let (port, args) = match args {
-        [flag, value, rest @ ..] if flag == "--port" => {
-            let port = decimal::<u16>(value)?;
-            if port == 0 {
-                return None;
-            }
-            (Some(port), rest)
-        }
-        _ => (None, args),
-    };
+    // Only these exact shapes bypass Clap. No flags are inferred or
+    // reordered, and no values that look like flags, secrets, help, aliases
+    // or option terminators enter it.
     let command = match args {
         [name] if name == "status" => CliCommands::Status,
         [name] if name == "run" => CliCommands::Run,
@@ -70,7 +60,6 @@ pub(super) fn parse(args: &[OsString]) -> Option<Cli> {
         _ => return None,
     };
     Some(Cli {
-        port,
         json: false,
         quiet: false,
         password_stdin: false,
@@ -101,35 +90,30 @@ mod tests {
             &["get", "--id", "1"],
         ];
         for command in commands {
-            for prefix in [&[][..], &["--port", "8787"][..]] {
-                let args: Vec<_> = std::iter::once(OsString::from("pm"))
-                    .chain(prefix.iter().chain(command.iter()).map(OsString::from))
-                    .collect();
-                let fast = parse(&args).expect("an allowlisted argv shape");
-                let full = Cli::try_parse_from(&args).unwrap();
-                assert_eq!(format!("{fast:?}"), format!("{full:?}"), "{args:?}");
-            }
+            let args = words(command);
+            let fast = parse(&args).expect("an allowlisted argv shape");
+            let full = Cli::try_parse_from(&args).unwrap();
+            assert_eq!(format!("{fast:?}"), format!("{full:?}"), "{args:?}");
         }
     }
 
     #[test]
     fn numeric_edges_match_the_full_parser_and_invalid_or_richer_inputs_fall_back() {
-        for port in [
-            "0", "1", "65535", "65536", "+001", "007", " 1", "-1", "1.0", "",
+        for id in [
+            "0",
+            "1",
+            "+1",
+            "-1",
+            "007",
+            " 1",
+            "",
+            "18446744073709551615",
+            "18446744073709551616",
         ] {
-            for id in [
-                "0",
-                "1",
-                "+1",
-                "-1",
-                "18446744073709551615",
-                "18446744073709551616",
-            ] {
-                let args = words(&["--port", port, "get", "--id", id]);
-                if let Some(fast) = parse(&args) {
-                    let full = Cli::try_parse_from(&args).unwrap();
-                    assert_eq!(format!("{fast:?}"), format!("{full:?}"), "{args:?}");
-                }
+            let args = words(&["get", "--id", id]);
+            if let Some(fast) = parse(&args) {
+                let full = Cli::try_parse_from(&args).unwrap();
+                assert_eq!(format!("{fast:?}"), format!("{full:?}"), "{args:?}");
             }
         }
         let fallback: &[&[&str]] = &[
@@ -144,11 +128,11 @@ mod tests {
             &["get", "--id", "1", "--id", "2"],
             &["get", "--id", "1", "--password-only"],
             &["list", "--sort", "id"],
-            &["--port", "1", "--port", "2", "status"],
             &["native-host"],
             &["native-host", "install"],
             &["--", "status"],
-            &["--port=7878", "status"],
+            // The global --port of protocol 11 is gone; Clap reports it.
+            &["--port", "7878", "status"],
             &["--json", "status"],
             &["--quiet", "list"],
             &["--password-stdin", "get", "--id", "1"],

@@ -36,9 +36,6 @@ fn parse_operation_id(value: &str) -> Result<String, String> {
                   --json, failures print {\"ok\":false,\"error\":…,\"code\":N}."
 )]
 pub struct Cli {
-    /// Use a different server port for this run only (`pm config --server-port` saves one).
-    #[arg(long, global = true, help_heading = "Global options", value_parser = clap::value_parser!(u16).range(1..))]
-    pub port: Option<u16>,
     /// Wrap command output in a stable JSON object for scripts.
     #[arg(
         long,
@@ -376,8 +373,10 @@ pub enum CliCommands {
     /// Supplying no options displays the effective configuration. Boolean
     /// settings accept `true` or `false`. `--reset` restores every default and
     /// cannot be combined with setting overrides.
-    #[command(after_help = "Examples:\n  pm config\n  pm config --server-port 8787 \
-                            --unlock-timeout 30m\n  pm config --reset")]
+    #[command(
+        after_help = "Examples:\n  pm config\n  pm config --unlock-timeout 30m \
+                            --clipboard-timeout 30\n  pm config --reset"
+    )]
     Config(ConfigArgs),
     /// Unlock a vault using a prompted master password or an existing key file.
     #[command(
@@ -899,7 +898,6 @@ macro_rules! config_args {
                 "unlock_timeout",
                 "password_history_limit",
                 "trash_retention_days",
-                "server_port",
                 "default_vault",
                 "ssh_agent",
                 "sync_automatic",
@@ -954,9 +952,6 @@ config_args! {
     /// Automatically purge trash older than this many days; zero disables it.
     #[arg(long)]
     pub trash_retention_days: Option<u64>,
-    /// Set the default loopback port used by the server and client.
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-    pub server_port: Option<u16>,
     /// Serve Ed25519 SSH keys from the unlocked vault through a local SSH agent
     /// (restart the server to apply).
     #[arg(long)]

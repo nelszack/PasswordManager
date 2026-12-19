@@ -1,24 +1,23 @@
-//! Client side of persistent authenticated channels. Clones of one
+//! Client side of persistent channels. Clones of one
 //! [`super::AuthenticatedClient`] share one channel; requests from several
 //! threads are multiplexed by request ID. See docs/development.md,
 //! "Persistent channels".
-use crate::protocol::{
-    ProtocolResponse, RequestEnvelope, SECURE_RECORD_HEADER_LEN,
-    channel::{
-        ChannelFrame, Direction, MAX_CHANNEL_IN_FLIGHT, channel_record_key, decode_channel_frame,
+use crate::{
+    endpoint::LocalStream,
+    protocol::{
+        ProtocolResponse, RequestEnvelope,
+        channel::{ChannelFrame, MAX_CHANNEL_IN_FLIGHT, decode_channel_frame},
+        request_frame,
     },
-    decrypt_record, encrypt_record,
 };
 use std::{
     collections::HashMap,
     fmt,
-    io::{Read, Write},
-    net::{Shutdown, TcpStream},
+    io::Write,
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
-use zeroize::{Zeroize, Zeroizing};
 
 /// After a server refuses a channel (at its limit, or too old to know them),
 /// requests use one connection each for this long before trying again.
@@ -99,14 +98,13 @@ impl Shared {
 }
 
 struct Writer {
-    stream: TcpStream,
-    key: Zeroizing<[u8; 32]>,
+    stream: LocalStream,
+    /// Request frames written so far; the next one's position.
     sequence: u64,
 }
 
 pub(super) struct Channel {
-    port: u16,
-    token_path: PathBuf,
+    endpoint: PathBuf,
     writer: Mutex<Writer>,
     shared: Arc<Shared>,
 }
@@ -114,46 +112,20 @@ pub(super) struct Channel {
 impl Drop for Channel {
     fn drop(&mut self) {
         // Wakes the reader thread, which then ends.
-        let _ = lock(&self.writer).stream.shutdown(Shutdown::Both);
+        lock(&self.writer).stream.shutdown();
     }
 }
 
-/// Read one record and return its decrypted plaintext.
-fn read_record(
-    stream: &mut TcpStream,
-    key: &[u8; 32],
-    sequence: u64,
-    maximum: usize,
-) -> Result<Zeroizing<Vec<u8>>, String> {
-    let mut header = [0u8; SECURE_RECORD_HEADER_LEN];
-    stream
-        .read_exact(&mut header)
+/// Read one server frame. One tag byte precedes a response.
+fn read_frame(stream: &mut LocalStream, maximum: usize) -> Result<ChannelFrame, String> {
+    let body = super::transport::read_frame(stream, maximum.saturating_add(1))
         .map_err(|e| format!("the server closed the connection: {e}"))?;
-    let length = u32::from_be_bytes(header[24..].try_into().expect("four length bytes")) as usize;
-    // One tag byte precedes the response and the AEAD adds 16.
-    if !(17..=maximum.saturating_add(17)).contains(&length) {
-        return Err("server sent an invalid channel record".into());
-    }
-    let mut ciphertext = vec![0u8; length];
-    stream
-        .read_exact(&mut ciphertext)
-        .map_err(|e| format!("the server closed the connection: {e}"))?;
-    let key = channel_record_key(key, Direction::Response, sequence);
-    let plaintext = decrypt_record(&key, &header[..24], &ciphertext)
-        .map(Zeroizing::new)
-        .ok_or_else(|| "server sent an unauthenticated channel record".to_string());
-    ciphertext.zeroize();
-    plaintext
+    decode_channel_frame(&body)
 }
 
-fn read_loop(mut stream: TcpStream, key: Zeroizing<[u8; 32]>, shared: Arc<Shared>, maximum: usize) {
-    // Record 0 was the opening acknowledgement.
-    let mut sequence = 1u64;
+fn read_loop(mut stream: LocalStream, shared: Arc<Shared>, maximum: usize) {
     let ended = loop {
-        let frame = read_record(&mut stream, &key, sequence, maximum)
-            .and_then(|plaintext| decode_channel_frame(&plaintext));
-        sequence += 1;
-        match frame {
+        match read_frame(&mut stream, maximum) {
             Ok(ChannelFrame::Response(response)) => {
                 let Some(id) = response.request_id.clone() else {
                     break (None, "server sent a reply without a request".to_owned());
@@ -174,30 +146,23 @@ fn read_loop(mut stream: TcpStream, key: Zeroizing<[u8; 32]>, shared: Arc<Shared
         }
     };
     shared.close(ended.0, &ended.1);
-    let _ = stream.shutdown(Shutdown::Both);
+    stream.shutdown();
 }
 
 impl Channel {
     fn alive(&self, client: &super::AuthenticatedClient) -> bool {
-        self.port == client.port
-            && self.token_path == client.token_path
-            && lock(&self.shared.state).closed.is_none()
+        self.endpoint == client.endpoint && lock(&self.shared.state).closed.is_none()
     }
 
-    /// Authenticate exactly like a one-shot request, then ask for a channel.
+    /// Connect exactly like a one-shot request, then ask for a channel.
     /// `Ok(None)` means the server refused (or predates) channels.
     fn open(
         client: &super::AuthenticatedClient,
         kind: &mut super::RequestFailureKind,
     ) -> Result<Option<Arc<Self>>, String> {
-        let (mut stream, keys) = client.open_secure(client.io_timeout, kind)?;
+        let mut stream = client.open(client.io_timeout, kind)?;
         let envelope = RequestEnvelope::new(crate::types::ServerCommand::OpenChannel);
-        let mut data = crate::secret::SecretBuffer::with_capacity(256);
-        rmp_serde::encode::write_named(&mut data, &envelope)
-            .map_err(|e| format!("could not encode command: {e}"))?;
-        let request = encrypt_record(&keys.request, &data)
-            .ok_or_else(|| "could not encrypt command".to_string())?;
-        drop(data);
+        let request = request_frame(&envelope)?;
         if stream
             .write_all(&request)
             .and_then(|_| stream.flush())
@@ -206,9 +171,10 @@ impl Channel {
             return Ok(None);
         }
         // A server that refuses channels closes the connection.
-        let opened = read_record(&mut stream, &keys.response, 0, 64 * 1024)
-            .and_then(|plaintext| decode_channel_frame(&plaintext));
-        if !matches!(opened, Ok(ChannelFrame::Opened(_))) {
+        if !matches!(
+            read_frame(&mut stream, 64 * 1024),
+            Ok(ChannelFrame::Opened(_))
+        ) {
             return Ok(None);
         }
         stream
@@ -221,19 +187,16 @@ impl Channel {
             state: Mutex::default(),
             changed: Condvar::new(),
         });
-        let response_key = Zeroizing::new(keys.response);
         let maximum = client.max_response;
         let thread_shared = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("pm-channel".into())
-            .spawn(move || read_loop(reader, response_key, thread_shared, maximum))
+            .spawn(move || read_loop(reader, thread_shared, maximum))
             .map_err(|e| format!("could not start the channel reader: {e}"))?;
         Ok(Some(Arc::new(Self {
-            port: client.port,
-            token_path: client.token_path.clone(),
+            endpoint: client.endpoint.clone(),
             writer: Mutex::new(Writer {
                 stream,
-                key: Zeroizing::new(keys.request),
                 sequence: 0,
             }),
             shared,
@@ -243,10 +206,10 @@ impl Channel {
     /// Send one request and wait up to `wait` for its reply. `None` means the
     /// channel is already at its in-flight limit; nothing was sent.
     pub(super) fn exchange(&self, envelope: &RequestEnvelope, wait: Duration) -> Option<Exchange> {
-        let mut data = crate::secret::SecretBuffer::with_capacity(256);
-        if let Err(e) = rmp_serde::encode::write_named(&mut data, envelope) {
-            return Some(Exchange::Failed(format!("could not encode command: {e}")));
-        }
+        let frame = match request_frame(envelope) {
+            Ok(frame) => frame,
+            Err(error) => return Some(Exchange::Failed(error)),
+        };
         let id = envelope.request_id.clone();
         {
             let mut state = lock(&self.shared.state);
@@ -261,13 +224,6 @@ impl Channel {
         let written = {
             let mut writer = lock(&self.writer);
             let sequence = writer.sequence;
-            let key = channel_record_key(&writer.key, Direction::Request, sequence);
-            let Some(mut record) = encrypt_record(&key, &data) else {
-                return Some(
-                    self.finish(&id, Exchange::Failed("could not encrypt command".into())),
-                );
-            };
-            drop(data);
             {
                 let mut state = lock(&self.shared.state);
                 if state.closed.is_some() {
@@ -285,11 +241,11 @@ impl Channel {
             writer.sequence += 1;
             let written = writer
                 .stream
-                .write_all(&record)
+                .write_all(&frame)
                 .and_then(|_| writer.stream.flush());
-            record.zeroize();
+            drop(frame);
             if written.is_err() {
-                let _ = writer.stream.shutdown(Shutdown::Both);
+                writer.stream.shutdown();
             }
             written
         };
@@ -332,13 +288,6 @@ impl Channel {
                 .0;
         }
     }
-
-    fn finish(&self, id: &str, outcome: Exchange) -> Exchange {
-        let mut state = lock(&self.shared.state);
-        state.waiting.remove(id);
-        state.in_flight -= 1;
-        outcome
-    }
 }
 
 impl Slot {
@@ -364,5 +313,168 @@ impl Slot {
         }
         self.channel.clone_from(&opened);
         Ok(opened)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::transport::tests::{accept, fake_endpoint, read_request};
+    use super::super::*;
+    use crate::protocol::{
+        RequestEnvelope, ResponseCode, RpcResponse,
+        channel::{ChannelClosed, ChannelFrame, ChannelOpened, encode_channel_frame},
+        response_frame,
+    };
+    use crate::types::*;
+    use std::{
+        io::{Read, Write},
+        os::unix::net::{UnixListener, UnixStream},
+        thread,
+    };
+
+    /// The server half of a persistent channel, driven by a test script.
+    struct FakeChannel(UnixStream);
+
+    impl FakeChannel {
+        /// Accept and read the client's first request (`OpenChannel`).
+        fn accept(listener: &UnixListener) -> (Self, RequestEnvelope) {
+            let mut stream = accept(listener);
+            let first = read_request(&mut stream).unwrap();
+            (Self(stream), first)
+        }
+        fn send(&mut self, frame: &ChannelFrame) {
+            self.0
+                .write_all(&encode_channel_frame(frame).unwrap())
+                .unwrap();
+        }
+        fn open(&mut self) {
+            self.send(&ChannelFrame::Opened(ChannelOpened {
+                max_in_flight: 8,
+                idle_timeout_seconds: 60,
+            }));
+        }
+        fn request(&mut self) -> RequestEnvelope {
+            read_request(&mut self.0).unwrap()
+        }
+        fn close(&mut self, accepted: u64) {
+            self.send(&ChannelFrame::Closed(ChannelClosed {
+                accepted,
+                reason: "The vault was locked".into(),
+            }));
+            let _ = self.0.shutdown(std::net::Shutdown::Write);
+            let _ = self.0.read_to_end(&mut Vec::new());
+        }
+    }
+
+    fn persistent_client() -> (AuthenticatedClient, UnixListener, tempfile::TempDir) {
+        let (root, endpoint, listener) = fake_endpoint();
+        (
+            AuthenticatedClient::at(endpoint).persistent(),
+            listener,
+            root,
+        )
+    }
+
+    #[test]
+    fn requests_the_server_never_accepted_are_sent_again_on_a_new_channel() {
+        let (client, listener, _root) = persistent_client();
+        let server = thread::spawn(move || {
+            let (mut first, open) = FakeChannel::accept(&listener);
+            assert!(matches!(open.command, ServerCommand::OpenChannel));
+            first.open();
+            let refused = first.request();
+            first.close(0);
+            let (mut second, _) = FakeChannel::accept(&listener);
+            second.open();
+            let resent = second.request();
+            assert_eq!(resent.request_id, refused.request_id);
+            assert_eq!(resent.operation_id, refused.operation_id);
+            let mut response = RpcResponse::message(ResponseCode::Success, "done");
+            response.request_id = Some(resent.request_id);
+            second.send(&ChannelFrame::Response(Box::new(response)));
+            second
+        });
+        let envelope = RequestEnvelope::new(ServerCommand::Lock(false));
+        // Session commands never use the channel; use a mutation that does.
+        assert!(envelope.command.needs_own_connection());
+        let envelope = RequestEnvelope::new(ServerCommand::Trash);
+        assert_eq!(
+            client.request_envelope_tracked(envelope).ok().unwrap().code,
+            0
+        );
+        drop(server.join().unwrap());
+    }
+
+    #[test]
+    fn accepted_requests_without_a_reply_are_uncertain_and_never_resent() {
+        let (client, listener, _root) = persistent_client();
+        let server = thread::spawn(move || {
+            let (mut channel, _) = FakeChannel::accept(&listener);
+            channel.open();
+            channel.request();
+            channel.close(1);
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err(), "the mutation was not resent");
+        });
+        let envelope = RequestEnvelope::new(ServerCommand::Duo(DuoCommand::Remove {
+            target: Target::Id(9),
+        }));
+        let operation = envelope.operation_id.clone();
+        let failure = client.request_envelope_tracked(envelope).err().unwrap();
+        assert!(failure.sent);
+        assert_eq!(
+            failure.uncertain_operation(operation.as_deref()),
+            operation.as_deref()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn replies_for_requests_nobody_awaits_are_dropped_not_misdelivered() {
+        let (client, listener, _root) = persistent_client();
+        let server = thread::spawn(move || {
+            let (mut channel, _) = FakeChannel::accept(&listener);
+            channel.open();
+            let request = channel.request();
+            // A stale reply (an earlier request that timed out) arrives first.
+            let mut stale = RpcResponse::message(ResponseCode::Success, "stale");
+            stale.request_id = Some("0123456789abcdef".into());
+            channel.send(&ChannelFrame::Response(Box::new(stale)));
+            let mut fresh = RpcResponse::message(ResponseCode::Success, "fresh");
+            fresh.request_id = Some(request.request_id);
+            channel.send(&ChannelFrame::Response(Box::new(fresh)));
+            channel
+        });
+        let response = client
+            .request_response_tracked(ServerCommand::Trash)
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            response.payload,
+            crate::protocol::ResponsePayload::Message(ref text) if text == "fresh"
+        ));
+        drop(server.join().unwrap());
+    }
+
+    #[test]
+    fn servers_that_refuse_channels_get_one_shot_requests() {
+        let (client, listener, _root) = persistent_client();
+        let server = thread::spawn(move || {
+            // Refuses OpenChannel: closes the connection.
+            let (old, _) = FakeChannel::accept(&listener);
+            drop(old);
+            let (mut one_shot, request) = FakeChannel::accept(&listener);
+            let mut response = RpcResponse::message(ResponseCode::Success, "ok");
+            response.request_id = Some(request.request_id);
+            one_shot
+                .0
+                .write_all(&response_frame(&response).unwrap())
+                .unwrap();
+        });
+        assert_eq!(
+            client.request_response(ServerCommand::Status).unwrap().code,
+            0
+        );
+        server.join().unwrap();
     }
 }

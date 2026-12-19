@@ -7,8 +7,7 @@ pub(super) fn app() -> App {
     App::new(
         Config::default(),
         AuthenticatedClient {
-            port: 7878,
-            token_path: std::path::PathBuf::from("unused-test-token"),
+            endpoint: std::path::PathBuf::from("unused-test-endpoint"),
             connect_timeout: Duration::from_millis(1),
             io_timeout: Duration::from_millis(1),
             max_response: 1024,
@@ -389,10 +388,9 @@ fn secret_input_messages_have_redacted_debug_output() {
 }
 
 #[test]
-fn saved_settings_refresh_the_form_and_switch_a_stopped_server_connection() {
+fn saved_settings_refresh_the_form() {
     let mut app = app();
     let mut conf = Config::default();
-    conf.server.port = 8787;
     conf.genpass.length = 24;
     conf.genpass.copy = false;
     conf.genpass.stats = true;
@@ -410,8 +408,6 @@ fn saved_settings_refresh_the_form_and_switch_a_stopped_server_connection() {
         },
     );
     assert_eq!(app.conf, conf);
-    assert_eq!(app.connection.client.port, 8787);
-    assert_eq!(app.settings.server_port, "8787");
     assert_eq!(app.settings.history_limit, "25");
     assert_eq!(app.settings.trash_retention, "30");
     assert_eq!(app.connection.vault.as_deref(), Some("selected.enc"));
@@ -419,31 +415,6 @@ fn saved_settings_refresh_the_form_and_switch_a_stopped_server_connection() {
     assert!(!app.settings.generator_copy);
     assert!(!app.settings.password_copy);
     assert!(app.settings.stats);
-}
-
-#[test]
-fn saving_settings_preserves_live_connections_and_explicit_port_overrides() {
-    for (running, port) in [(false, 9999), (true, 7878), (true, 9999)] {
-        let mut app = app();
-        app.connection.running = running;
-        app.connection.session = running.then(|| "active-session".into());
-        app.connection.client.port = port;
-        let mut conf = Config::default();
-        conf.server.port = 8787;
-        let _ = app.complete(
-            Job::Settings,
-            Reply::Settings {
-                conf,
-                restart_required: false,
-            },
-        );
-        assert_eq!(app.connection.client.port, port);
-        assert_eq!(app.connection.running, running);
-        assert_eq!(
-            app.connection.session.as_deref(),
-            running.then_some("active-session")
-        );
-    }
 }
 
 #[test]
@@ -2028,28 +1999,6 @@ fn saved_default_changes_do_not_retarget_the_active_vault() {
 }
 
 #[test]
-fn connecting_requires_discard_even_when_reusing_the_same_port() {
-    let mut app = unlocked();
-    app.request_state = RequestState::Idle;
-    app.vault.editor.as_mut().unwrap().dirty = true;
-    let port = app.connection.client.port;
-    let _ = app.update(Message::UseConnectionPort);
-    assert!(
-        matches!(app.vault.editor.deferred(), Some(Navigate::Connect(value)) if *value == port)
-    );
-    assert!(app.vault.editor.is_some());
-    assert!(app.connection.session.is_some());
-    let _ = app.update(Message::KeepEditing);
-    assert!(app.vault.editor.deferred().is_none());
-    assert!(app.vault.editor.is_some());
-    let _ = app.update(Message::UseConnectionPort);
-    let _ = app.update(Message::Discard);
-    assert!(app.vault.editor.is_none());
-    assert!(app.connection.session.is_none());
-    assert_eq!(app.connection.client.port, port);
-}
-
-#[test]
 fn cloud_conflict_choices_are_explicit_and_cleared_on_lock() {
     use pm_service::cloud::{ConflictField, ConflictItem, ConflictReview, Side};
     let mut app = unlocked();
@@ -2349,7 +2298,7 @@ fn pushed_status_from_an_older_endpoint_is_ignored() {
     let mut app = app();
     app.connection.running = true;
     let old = app.connection.endpoint;
-    app.reset_connection(8787);
+    app.service_stopped();
     app.connection.running = true;
     app.request_state = RequestState::Idle;
     assert_ne!(app.connection.endpoint, old);

@@ -177,8 +177,7 @@ event loop instead of three; the rest of the list follows in the background as
 before. A running server pushes status over an authenticated `StatusEvents`
 subscription: each record (lock state, session, revision, warnings; never item
 data) triggers the ordinary status request, and polling drops to a 30-second
-safety check. Record `n` is encrypted under a key derived from the connection's
-response key and `n`, so replayed, dropped, or reordered records fail. Each
+safety check. Each
 server accepts eight subscribers; older or busy servers refuse and the GUI keeps
 two-second polling. Neither pushed nor polled status extends inactivity; session
 changes clear selections and editor state. Reads, copies, and edits bind to the
@@ -186,15 +185,14 @@ selected unlock session, and item writes include the reviewed revision. Late
 responses from before an explicit lock are ignored. Mutation IDs are recorded
 privately under `desktop-operations/` before sending; uncertain outcomes block
 further mutations until reviewed, including after GUI restart. Journal records
-contain only port numbers and random operation IDs.
+contain only random operation IDs.
 
 The GUI workflows module prepares typed requests, confirmation snapshots, and
 reports for recovery, file operations, authenticators, search, and browser
 integration. Offline discovery and read-only settings refresh are independent of
 server status. Three-way settings refresh preserves dirty form fields; operations
 that use clipboard/default generation policy reread configuration before dispatch.
-Temporary connection changes invalidate prior replies and keep per-port journals
-on disk. Confirmation snapshots retain the reviewed command, session, and
+Confirmation snapshots retain the reviewed command, session, and
 item revision; input edits cancel them and dropped snapshots wipe command
 secrets. TOTP/Duo refresh yields to status polling and never extends unlock.
 TOTP stops on focus loss; passive Duo request polling continues while switching
@@ -533,7 +531,8 @@ cargo run -- generate-command-reference
 cargo run -- generate-command-reference --check
 ```
 
-The suite covers authenticated encrypted transport, native-message validation,
+The suite covers the private local endpoint (peer checks, permissions, framing),
+native-message validation,
 encrypted backup recovery and tamper detection, hostile encryption parameters,
 secret redaction, vault recovery state, TOTP vectors, URL matching, and
 plaintext import/export compatibility. GitHub Actions runs the full test and
@@ -739,7 +738,7 @@ clipboard and file dialogs, Clap, HTTP/TLS framing (bulk encryption stays in
 aws-lc at the default level), configuration parsing, and the SSH-key, TOTP and
 SHA-1 crates. Those last three run once per key load, one-time code or password
 revision (audit verifiers are cached per revision), not per byte of vault data.
-The workspace crates, vault and transport encryption, key derivation,
+The workspace crates, vault encryption, key derivation,
 serialization, search, strength scoring, Tokio, text shaping and rasterization
 keep opt-level 3. Add a crate to the
 `opt-level = "s"` list only when it is not on a measured hot path; `npm run
@@ -804,34 +803,72 @@ cached-key state and wipes its material on drop. It prioritizes lock/shutdown co
 uses one inactivity deadline, and publishes nonsecret status independently of
 long operations. A filesystem commit already in progress must finish at its safe
 boundary before locking. Duo and breach network waits run outside the owner;
-Duo finalization rechecks the unlock session and item revision. Connections carry
-an explicit response encryption key, with no plaintext-response fallback.
+Duo finalization rechecks the unlock session and item revision.
+
+#### Local endpoint
+
+The service listens on a private OS-local endpoint, never on a network port
+(`crates/pm-platform/src/endpoint.rs`, `crates/pm-service/src/server/listener.rs`):
+
+- **Unix:** a socket `<tag>.sock` in `$XDG_RUNTIME_DIR/pm/`, or, without a
+  runtime directory, in `<temp>/pm-<uid>/`. The directory is created `0700`; an
+  existing one must be a real directory (not a symlink) owned by this user, and
+  is tightened to `0700` by the server. The socket itself is `0600`. The server
+  checks every accepted connection's peer UID (`SO_PEERCRED`, `getpeereid` on
+  macOS/BSD) and closes a connection from anyone else before reading a byte or
+  spending a connection slot on it. The client refuses an endpoint whose
+  directory is not private to it, or whose peer is another user, before it
+  sends anything.
+- **Windows:** a named pipe `\\.\pipe\password-manager-<tag>`, created with an
+  owner-only DACL, `PIPE_REJECT_REMOTE_CLIENTS` and `FILE_FLAG_FIRST_PIPE_INSTANCE`
+  for its first instance (so the service never shares a name another process
+  created first). The server compares each client process's user SID with its
+  own; the client opens the pipe at identification impersonation level and
+  checks the server process's SID the same way.
+- **One endpoint per data directory.** `<tag>` is the first 16 hex digits of
+  BLAKE3 over the data-directory path, so test and portable profiles (different
+  `PM_DATA_DIR`) never meet and there is no port to configure or collide on.
+  The server binds only after taking the data directory's lock; a stale socket
+  left by a crash is replaced, and a server removes the socket on exit only if
+  it is still the one it created.
+
+The wire protocol (`PROTOCOL_VERSION` 12) is plain framing: the client opens
+with the 4-byte preface `PMS3`, the server answers `PMS3` plus its protocol
+version (big-endian `u16`) and nothing else, and then each request and reply is
+a 4-byte big-endian length followed by a MessagePack body (16 MiB limit,
+taken from the shared request memory budget before the body is read). A client
+of another protocol version stops at the greeting with an error naming both
+versions; an older client's preface (`PMS2`) is closed without an answer.
+
+Protocol 11 used loopback TCP with a token file and per-record
+XChaCha20-Poly1305. That layer is gone: the token was readable by every process
+of the same user, which is exactly the set of principals the OS now admits, and
+nothing else can reach a socket in a private directory or an owner-only pipe.
+With no network path, the AEAD only protected against attackers who could
+already read the token, and kernel stream ordering makes per-record sequencing
+pointless. Removing it removes the token lifecycle, the pre-authentication
+handshake slots and a copy of every message. Same-user processes are not
+separated from the vault service, as before.
 
 The accept loop never waits: it refuses connections beyond the
-handshake limit, and an authenticated request then takes a permit from its class
+connection limit, and a request then takes a permit from its class
 (ordinary requests; lock/stop/operation-status control; person or network waits
 such as passkey confirmation, Duo, cloud sync and audits) or gets an immediate
 busy reply. Status subscriptions have their own limit.
 
 #### Persistent channels
 
-The desktop app and the native host keep one authenticated connection open
-and send many requests over it (`ServerCommand::OpenChannel`, protocol 11);
-one-shot CLI commands still use a connection per request. A channel starts
-with the unchanged handshake: the server proves knowledge of the token over its
-fresh random challenge, both sides derive the connection's request and response
-keys, and the client's first record (`OpenChannel`, under the request key) shows
-it holds the token too. The server answers with an `opened` record and from then
-on:
+The desktop app and the native host keep one connection open and send many
+requests over it (`ServerCommand::OpenChannel`); one-shot CLI commands still
+use a connection per request. A channel is an ordinary connection whose first
+request is `OpenChannel`. The server answers with an `opened` frame and from
+then on:
 
-- **Per-direction sequences.** Request record `n` is encrypted under
-  `BLAKE3-keyed(request key, "password-manager-channel-request-v1" ‖ n)` and
-  response record `n` under the response key with the `…-response-v1` label.
-  A replayed, reordered, dropped, or reflected record (or one from another
-  connection or the status stream) fails authentication, and the first record
-  that fails closes the channel. Records keep the 16 MiB size limit and the
-  shared request memory budget, and a started record must arrive completely
-  within 10 seconds.
+- **Frames.** Requests keep the 16 MiB size limit and the shared request
+  memory budget, and a started frame must arrive completely within 10 seconds.
+  The first frame that is not a valid request closes the channel. Replies carry
+  their request ID; the client delivers each only to the request waiting for
+  that ID and drops any other.
 - **Session binding.** The channel is bound to the unlock session current when
   it opened (or to the locked state). A lock, inactivity or OS lock, another
   unlock, a vault switch, or a server stop closes every channel bound to the
@@ -841,8 +878,8 @@ on:
   authoritative), but their replies are dropped. Commands that start, end, or
   replace the session (`Unlock`, `New`, `CreateAndOpen`, `Lock`, `Kill`,
   vault deletion, new-vault import) and `StatusEvents` are refused on a channel;
-  clients send them on their own connection. A server restart ends the TCP
-  connection, and the new server's token is read when reconnecting.
+  clients send them on their own connection. A server restart ends the
+  connection, and the client reconnects to the new server.
 - **Closing.** The server's last record is `closed`, naming how many request
   records it accepted. Later records were never executed, so the client sends
   them again on a new connection, exactly as if the connection had failed
@@ -854,8 +891,7 @@ on:
   uses one-shot connections for 30 seconds), 8 requests in flight per channel
   (more get a busy reply; the client never sends them), and a 60-second idle
   timeout with nothing in flight. Every request still takes a permit from its
-  class budget, shared with one-shot requests. A channel holds no handshake
-  permit after authentication. Status subscriptions remain separate
+  class budget, shared with one-shot requests. Status subscriptions remain separate
   connections with their own limit; a channel carries no pushed status.
 - **Refusal.** A server that refuses `OpenChannel` closes the connection
   before `opened`, so the client sends that request one-shot.
@@ -975,8 +1011,8 @@ longer embeds Go source, installer scripts, SSH state, or remote-update logic.
 
 ### Performance boundaries
 
-Desktop status reads cache vault and pending-operation directory listings by path,
-server port where relevant, and directory metadata. Local mutations invalidate the
+Desktop status reads cache vault and pending-operation directory listings by path
+and directory metadata. Local mutations invalidate the
 appropriate cache, explicit vault refresh bypasses it, and a short expiry bounds
 staleness on filesystems with coarse directory timestamps. Operation journal writes
 still sync the file and parent before sending a mutation.
@@ -1084,18 +1120,15 @@ Controls are positioned only while their field is near the viewport
 changed, or something changed within three levels of it (not past its form);
 window resizes and unknown layout changes still repeat it for every field.
 
-Authenticated RPC records are encrypted in place inside the outgoing record
-(`encrypt_record`); the plaintext is copied once into a buffer that is wiped on
-failure and overwritten by the ciphertext on success. A reply that fits one
-record is returned as its decrypted buffer instead of being copied again, and
-callers drop their plaintext before waiting on the socket. Tests compare the
-records byte for byte with the plain AEAD output and cover tampered, split and
-oversized records.
+Requests and replies are serialized straight into their outgoing frame
+(`protocol::framed`), a wiped buffer with the length header reserved in front,
+so a message is never copied between encoding and the socket. Replies are read
+into one wiped buffer of the announced length, after checking it against the
+client's response limit. Tests cover split, oversized and trailing-data frames.
 
 `pm` resolves a few exact argument shapes without building the full Clap command
 tree (`crates/pm-service/src/cli/fast.rs`): `status`, `run`, `list`,
-`get --id <digits>` and `native-host run`, each optionally after one
-`--port <digits>`, plus `--version`/`-V`. Anything else, including help, other
+`get --id <digits>` and `native-host run`, plus `--version`/`-V`. Anything else, including help, other
 flags, option terminators and invalid input, goes through the full parser.
 Unit tests compare each accepted shape with Clap's result and each rejected one
 with Clap's errors, so the fast path cannot change behavior. Shell-completion

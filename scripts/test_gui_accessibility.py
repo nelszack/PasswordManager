@@ -13,7 +13,6 @@ import re
 from pathlib import Path
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -166,10 +165,7 @@ def main():
         subprocess.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
                         "--method", "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>"],
                        env=env, check=True, capture_output=True)
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        pm("config", "--server-port", str(port))
+        pm("config")
         config_path = root / "pm-config/config.toml"
         config_text, replacements = re.subn(r"(?m)^scale = \d+$", f"scale = {args.scale}", config_path.read_text())
         assert replacements == 1, "Missing private desktop scale setting"

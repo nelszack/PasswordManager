@@ -1,9 +1,10 @@
 use super::*;
 use crate::file::init_test_data_dir;
 use crate::protocol::{
-    OperationState, SECURE_HELLO_LEN, decode_responses, decrypt_record_stream, verify_server_hello,
+    HELLO_LEN, OperationState, PROTOCOL_VERSION, decode_responses, hello_version, request_frame,
 };
 use crate::vault::{Vault, VaultCredentials, VaultEntry};
+use tokio::net::TcpListener;
 
 // Extract typed records with a useful failure message, without repeating the
 // same match in every protocol test. Borrowed expressions stay borrowed.
@@ -16,20 +17,35 @@ macro_rules! payload {
     };
 }
 
-async fn tcp_pair() -> (TcpStream, TcpStream) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap())
-        .await
-        .unwrap();
-    let (server, _) = listener.accept().await.unwrap();
-    (client, server)
+/// Both ends of an in-memory connection, standing in for an accepted
+/// endpoint connection: everything after `accept` is the same code.
+fn pair() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+    tokio::io::duplex(1 << 20)
+}
+/// A fresh endpoint address: a socket in a private temporary directory, or
+/// (Windows) a pipe name no other test uses.
+fn test_endpoint(root: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        // The listener makes this directory private.
+        root.join("run").join("pm.sock")
+    }
+    #[cfg(windows)]
+    {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let _ = root;
+        std::path::PathBuf::from(format!(
+            r"\\.\pipe\pm-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
 }
 fn test_connection_state() -> ConnectionState {
     let (kill_tx, _) = mpsc::channel(1);
     ConnectionState {
         instance_lock: None,
         kill_tx,
-        token: Zeroizing::new("ab".repeat(32)),
         inactivity_timeout: Arc::new(AtomicU64::new(0)),
         stopping: Arc::new(AtomicBool::new(false)),
         background_error: Arc::new(Mutex::new(None)),
@@ -66,36 +82,44 @@ fn session(vault: Vault) -> VaultSession {
         },
     )
 }
-async fn send(stream: &mut TcpStream, token: &str, request: RequestEnvelope) -> RpcResponse {
-    stream.write_all(SECURE_PREFACE).await.unwrap();
-    let mut hello = [0; SECURE_HELLO_LEN];
-    stream.read_exact(&mut hello).await.unwrap();
-    let keys = verify_server_hello(token, &hello).unwrap();
-    let bytes = Zeroizing::new(rmp_serde::to_vec_named(&request).unwrap());
+/// Open like a client, send one request and read its reply.
+async fn send(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    request: RequestEnvelope,
+) -> RpcResponse {
+    stream.write_all(PREFACE).await.unwrap();
+    let mut greeting = [0; HELLO_LEN];
+    stream.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(hello_version(&greeting), Some(PROTOCOL_VERSION));
     stream
-        .write_all(&encrypt_record(&keys.request, &bytes).unwrap())
+        .write_all(&request_frame(&request).unwrap())
         .await
         .unwrap();
-    let mut encrypted = Vec::new();
-    stream.read_to_end(&mut encrypted).await.unwrap();
-    let plaintext =
-        Zeroizing::new(decrypt_record_stream(&keys.response, &encrypted, 1024 * 1024).unwrap());
-    decode_responses(&plaintext).unwrap()
+    read_reply(stream).await
 }
-/// Serves one encrypted connection on `worker` and returns its response.
-async fn request_over_tcp(
+/// The single reply frame a one-shot connection ends with.
+async fn read_reply(stream: &mut (impl AsyncRead + Unpin)) -> RpcResponse {
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await.unwrap();
+    let (header, body) = bytes.split_at(FRAME_HEADER_LEN);
+    assert_eq!(frame_length(header.try_into().unwrap()), body.len());
+    decode_responses(body).unwrap()
+}
+/// Serves one connection on `worker` and returns its response.
+async fn request_over_connection(
     state: &ConnectionState,
     worker: VaultWorker,
     request: RequestEnvelope,
 ) -> RpcResponse {
-    let (mut client, server) = tcp_pair().await;
+    let (mut client, server) = pair();
     let task = tokio::spawn(handle_connection(server, state.clone(), worker));
-    let response = send(&mut client, &state.token, request).await;
+    let response = send(&mut client, request).await;
     task.await.unwrap();
     response
 }
-/// Accepts connections like the server loop and returns an authenticated client
-/// for them, its token directory, and each accepted connection's task.
+/// Accepts connections on a private endpoint like the server loop and
+/// returns a client for it, the endpoint's directory, and each accepted
+/// connection's task.
 async fn serve_authenticated_clients(
     state: &ConnectionState,
     worker: VaultWorker,
@@ -104,28 +128,29 @@ async fn serve_authenticated_clients(
     tempfile::TempDir,
     mpsc::UnboundedReceiver<tokio::task::JoinHandle<()>>,
 ) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let root = tempfile::tempdir().unwrap();
+    let endpoint = test_endpoint(root.path());
+    let mut listener = listener::Listener::bind(&endpoint).unwrap();
     let (accepted_tx, accepted) = mpsc::unbounded_channel();
     let accept_state = state.clone();
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        while let Ok(stream) = listener.accept().await {
             let task = tokio::spawn(handle_connection(
-                stream,
+                stream.expect("tests connect as this user"),
                 accept_state.clone(),
                 worker.clone(),
             ));
             let _ = accepted_tx.send(task);
         }
     });
-    let root = tempfile::tempdir().unwrap();
-    let mut client = crate::client::AuthenticatedClient::new(port);
-    client.token_path = root.path().join("token");
-    std::fs::write(&client.token_path, state.token.as_str()).unwrap();
-    (client, root, accepted)
+    (
+        crate::client::AuthenticatedClient::at(endpoint),
+        root,
+        accepted,
+    )
 }
 /// Execute an ordinary command directly on the owner; reviewed envelopes stay
-/// explicit at their call sites, and TCP tests use `request_over_tcp` instead.
+/// explicit at their call sites, and transport tests use `request_over_connection`.
 async fn execute(
     worker: &VaultWorker,
     state: &ConnectionState,
@@ -163,7 +188,7 @@ async fn dispatch(vault: Vault, command: ServerCommand, locked: bool) -> RpcResp
             request.expected_revision = Some(1);
         }
     }
-    request_over_tcp(&state, worker, request).await
+    request_over_connection(&state, worker, request).await
 }
 fn response_text(response: &RpcResponse) -> String {
     serde_json::to_string(&response.payload).unwrap()
@@ -308,17 +333,16 @@ async fn displayed_trash_ids_select_the_same_items_for_restore_and_purge() {
 }
 
 #[tokio::test]
-async fn shutdown_rejects_already_authenticated_connections() {
+async fn shutdown_rejects_already_open_connections() {
     let mut state = test_connection_state();
     let (kill_tx, mut kill_rx) = mpsc::channel(1);
     state.kill_tx = kill_tx;
     let worker = test_worker(VaultSession::Locked, &state);
-    let (mut delayed, server) = tcp_pair().await;
+    let (mut delayed, server) = pair();
     let task = tokio::spawn(handle_connection(server, state.clone(), worker.clone()));
-    delayed.write_all(SECURE_PREFACE).await.unwrap();
-    let mut hello = [0; SECURE_HELLO_LEN];
-    delayed.read_exact(&mut hello).await.unwrap();
-    let keys = verify_server_hello(&state.token, &hello).unwrap();
+    delayed.write_all(PREFACE).await.unwrap();
+    let mut greeting = [0; HELLO_LEN];
+    delayed.read_exact(&mut greeting).await.unwrap();
     let result = execute(&worker, &state, ServerCommand::Kill).await;
     assert!(matches!(result.effect, CommandEffect::StopServer));
     let directory = tempfile::tempdir().unwrap();
@@ -326,16 +350,12 @@ async fn shutdown_rejects_already_authenticated_connections() {
     let request = RequestEnvelope::new(ServerCommand::New(PasswordType::Key(
         key_path.display().to_string(),
     )));
-    let bytes = rmp_serde::to_vec_named(&request).unwrap();
     delayed
-        .write_all(&encrypt_record(&keys.request, &bytes).unwrap())
+        .write_all(&request_frame(&request).unwrap())
         .await
         .unwrap();
-    let mut encrypted = vec![];
-    delayed.read_to_end(&mut encrypted).await.unwrap();
-    let plaintext = decrypt_record_stream(&keys.response, &encrypted, 4096).unwrap();
     assert_eq!(
-        decode_responses(&plaintext).unwrap().code,
+        read_reply(&mut delayed).await.code,
         ResponseCode::Failure as i32
     );
     assert!(!key_path.exists());
@@ -656,30 +676,24 @@ async fn status_and_error_classification_are_typed_and_correlated() {
     let worker = test_worker(VaultSession::Locked, &state);
     let request = RequestEnvelope::new(ServerCommand::Status);
     let id = request.request_id.clone();
-    let response = request_over_tcp(&state, worker, request).await;
+    let response = request_over_connection(&state, worker, request).await;
     assert_eq!(response.request_id, Some(id));
     let status = payload!(response.payload, Status);
     assert!(status.locked);
     assert_eq!(status.warning.as_deref(), Some("cleanup warning"));
-    let (mut client, mut server) = tcp_pair().await;
-    let response_key = [42; 32];
+    let (mut client, mut server) = pair();
     deliver_responses(
         Some(RpcResponse::message(
             ResponseCode::NotFound,
             "wording without classification keywords",
         )),
         &mut server,
-        &response_key,
     )
     .await
     .unwrap();
     server.shutdown().await.unwrap();
-    let mut bytes = vec![];
-    client.read_to_end(&mut bytes).await.unwrap();
     assert_eq!(
-        decode_responses(&decrypt_record_stream(&response_key, &bytes, 4096).unwrap())
-            .unwrap()
-            .code,
+        read_reply(&mut client).await.code,
         ResponseCode::NotFound as i32
     );
 }
@@ -862,50 +876,14 @@ fn test_password_type_zeroize_password_and_key() {
     }
 }
 
-#[test]
-fn default_address_uses_the_loopback_interface() {
-    assert_eq!(server_addr(DEFAULT_PORT).to_string(), "127.0.0.1:7878");
-}
-
-#[test]
-fn session_token_rotation_replaces_old_tokens_and_cleanup_is_generation_safe() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join(TOKEN_FILE);
-    let mut first = rotate_token_file(&path).unwrap();
-    let mut second = rotate_token_file(&path).unwrap();
-    for token in [&first, &second] {
-        assert_eq!(token.len(), TOKEN_HEX_LEN);
-        assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    }
-    assert_ne!(first, second);
-    assert_eq!(fs::read_to_string(&path).unwrap(), *second);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-
-    remove_token_file_if_current(&path, &first);
-    assert!(path.exists());
-    remove_token_file_if_current(&path, &second);
-    assert!(!path.exists());
-    first.zeroize();
-    second.zeroize();
-}
-
 #[tokio::test]
-async fn authenticated_tcp_protocol_decodes_complete_and_fragmented_commands() {
+async fn connections_decode_complete_and_fragmented_requests() {
     for fragmented in [false, true] {
-        let token = "a".repeat(TOKEN_HEX_LEN);
-        let (mut client, mut server) = tcp_pair().await;
-        let server_token = token.clone();
-        let task = tokio::spawn(async move { handler(&mut server, &server_token).await });
+        let (mut client, mut server) = pair();
+        let task = tokio::spawn(async move { read_first(&mut server).await });
         if fragmented {
             // A valid but incomplete preface must remain pending, not be rejected.
-            client.write_all(&SECURE_PREFACE[..1]).await.unwrap();
+            client.write_all(&PREFACE[..1]).await.unwrap();
             let mut byte = [0u8; 1];
             assert!(
                 tokio::time::timeout(Duration::from_millis(20), client.read_exact(&mut byte))
@@ -913,19 +891,17 @@ async fn authenticated_tcp_protocol_decodes_complete_and_fragmented_commands() {
                     .is_err(),
                 "incomplete preface was rejected"
             );
-            for byte in &SECURE_PREFACE[1..] {
+            for byte in &PREFACE[1..] {
                 client.write_all(&[*byte]).await.unwrap();
                 tokio::task::yield_now().await;
             }
         } else {
-            client.write_all(SECURE_PREFACE).await.unwrap();
+            client.write_all(PREFACE).await.unwrap();
         }
-        let mut hello = [0u8; SECURE_HELLO_LEN];
-        client.read_exact(&mut hello).await.unwrap();
-        let keys = verify_server_hello(&token, &hello).unwrap();
-        let command = ServerCommand::Status;
-        let encoded = rmp_serde::to_vec_named(&RequestEnvelope::new(command)).unwrap();
-        let request = encrypt_record(&keys.request, &encoded).unwrap();
+        let mut greeting = [0u8; HELLO_LEN];
+        client.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(hello_version(&greeting), Some(PROTOCOL_VERSION));
+        let request = request_frame(&RequestEnvelope::new(ServerCommand::Status)).unwrap();
         let chunk_size = if fragmented { 3 } else { request.len() };
         for chunk in request.chunks(chunk_size) {
             client.write_all(chunk).await.unwrap();
@@ -935,11 +911,8 @@ async fn authenticated_tcp_protocol_decodes_complete_and_fragmented_commands() {
         assert!(
             matches!(
                 parsed,
-                Some(AuthenticatedRequest {
-                    request: RequestEnvelope {
-                        command: ServerCommand::Status,
-                        ..
-                    },
+                Some(RequestEnvelope {
+                    command: ServerCommand::Status,
                     ..
                 })
             ),
@@ -949,71 +922,86 @@ async fn authenticated_tcp_protocol_decodes_complete_and_fragmented_commands() {
 }
 
 #[tokio::test]
-async fn tcp_protocol_authenticates_before_commands_and_rejects_invalid_messages() {
-    let token = "a".repeat(TOKEN_HEX_LEN);
+async fn connections_reject_other_programs_and_invalid_requests_before_work() {
     for (label, preface) in [
-        ("invalid version", b"PMS1".as_slice()),
+        ("previous protocol", b"PMS2".as_slice()),
         ("truncated", b"PMS".as_slice()),
         ("empty", b"".as_slice()),
     ] {
-        let (mut client, mut server) = tcp_pair().await;
+        let (mut client, mut server) = pair();
         client.write_all(preface).await.unwrap();
         client.shutdown().await.unwrap();
         assert!(
-            handler(&mut server, &token).await.is_none(),
+            read_first(&mut server).await.is_none(),
             "{label} preface was accepted"
         );
+        // Nothing, not even the greeting, goes back to such a client.
+        drop(server);
+        let mut answer = vec![];
+        client.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.is_empty(), "{label} preface was answered");
     }
-    let (mut client, mut server) = tcp_pair().await;
-    let server_token = token.clone();
-    let task = tokio::spawn(async move { handler(&mut server, &server_token).await });
-    client.write_all(SECURE_PREFACE).await.unwrap();
-    let mut hello = [0u8; SECURE_HELLO_LEN];
-    client.read_exact(&mut hello).await.unwrap();
-    assert!(verify_server_hello(&"b".repeat(TOKEN_HEX_LEN), &hello).is_none());
-    client.shutdown().await.unwrap();
-    assert!(task.await.unwrap().is_none());
 
     for (label, length, memory_kib) in [
-        ("oversized record", MAX_TCP_MSG + 17, REQUEST_MEMORY_KIB),
-        ("exhausted memory budget", MAX_TCP_MSG + 16, 1),
+        ("oversized frame", MAX_REQUEST_FRAME + 1, REQUEST_MEMORY_KIB),
+        ("exhausted memory budget", MAX_REQUEST_FRAME, 1),
     ] {
-        let (mut client, mut server) = tcp_pair().await;
-        let server_token = token.clone();
+        let (mut client, mut server) = pair();
         let task = tokio::spawn(async move {
             let budget = Semaphore::new(memory_kib);
-            let command = handle_tcp_with_budget(&mut server, &server_token, &budget).await;
+            let request = read_request(&mut server, &budget).await;
             assert_eq!(budget.available_permits(), memory_kib);
-            command
+            request
         });
-        client.write_all(SECURE_PREFACE).await.unwrap();
-        client.read_exact(&mut hello).await.unwrap();
-        let mut header = [0; SECURE_RECORD_HEADER_LEN];
-        header[24..].copy_from_slice(&(length as u32).to_be_bytes());
-        client.write_all(&header).await.unwrap();
+        client
+            .write_all(&(length as u32).to_be_bytes())
+            .await
+            .unwrap();
         // Send no body: both limits must reject the header immediately.
         assert!(
             tokio::time::timeout(Duration::from_secs(1), task)
                 .await
                 .unwrap()
                 .unwrap()
-                .is_none(),
+                .is_err(),
             "{label} was accepted"
         );
     }
 
-    let (mut client, mut server) = tcp_pair().await;
-    let server_token = token.clone();
-    let task = tokio::spawn(async move { handler(&mut server, &server_token).await });
-    client.write_all(SECURE_PREFACE).await.unwrap();
-    client.read_exact(&mut hello).await.unwrap();
-    let keys = verify_server_hello(&token, &hello).unwrap();
-    let mut command =
-        rmp_serde::to_vec_named(&RequestEnvelope::new(ServerCommand::Status)).unwrap();
-    command.push(0);
-    let request = encrypt_record(&keys.request, &command).unwrap();
-    client.write_all(&request).await.unwrap();
-    assert!(task.await.unwrap().is_none());
+    let (mut client, mut server) = pair();
+    let task = tokio::spawn(async move { read_request(&mut server, &REQUEST_MEMORY).await });
+    let mut body = rmp_serde::to_vec_named(&RequestEnvelope::new(ServerCommand::Status)).unwrap();
+    body.push(0);
+    client
+        .write_all(&(body.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    client.write_all(&body).await.unwrap();
+    assert!(task.await.unwrap().is_err(), "trailing bytes were accepted");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_endpoint_is_private_and_removed_only_by_its_own_listener() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("runtime");
+    let endpoint = directory.join("pm.sock");
+    let listener = listener::Listener::bind(&endpoint).unwrap();
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&directory), 0o700);
+    assert_eq!(mode(&endpoint), 0o600);
+    // A later server replaces the stale socket; the first listener's drop
+    // then leaves the new one in place.
+    let replacement = listener::Listener::bind(&endpoint).unwrap();
+    drop(listener);
+    assert!(endpoint.exists());
+    drop(replacement);
+    assert!(!endpoint.exists());
+    // Anything but a socket at the address is refused, not deleted.
+    fs::write(&endpoint, b"not a socket").unwrap();
+    assert!(listener::Listener::bind(&endpoint).is_err());
+    assert!(endpoint.exists());
 }
 
 #[test]
@@ -1032,21 +1020,21 @@ fn request_memory_budget_accounts_for_buffers_and_releases_reservations() {
 }
 
 #[tokio::test]
-async fn asynchronous_audit_reply_keeps_the_unlocked_session_over_encrypted_tcp() {
+async fn asynchronous_audit_reply_keeps_the_unlocked_session_over_a_connection() {
     let state = test_connection_state();
     let worker = test_worker(session(sample_vault()), &state);
     let expected_session = worker.session_id();
     assert!(expected_session.is_some());
     let mut request = RequestEnvelope::new(ServerCommand::Audit(Default::default()));
     request.expected_session = expected_session.clone();
-    let response = request_over_tcp(&state, worker, request).await;
+    let response = request_over_connection(&state, worker, request).await;
     assert_eq!(response.code, ResponseCode::Success as i32);
     assert!(matches!(response.payload, ResponsePayload::Audit(_)));
     assert_eq!(response.session_id, expected_session);
 }
 
 #[tokio::test]
-async fn duo_poll_preserves_session_through_async_completion_and_encrypted_delivery() {
+async fn duo_poll_preserves_session_through_async_completion_and_delivery() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let http = tokio::spawn(async move {
@@ -1089,23 +1077,16 @@ async fn duo_poll_preserves_session_through_async_completion_and_encrypted_deliv
     };
     assert!(result.reply.is_none());
     // Replace only the remote transport. Session capture, parsing, completion,
-    // response encryption, and decoding use the production path.
+    // response framing, and decoding use the production path.
     prepared.request = crate::duo::PreparedRequest::mock_get(&format!("http://{address}/requests"));
     let result = finish_external_effect(result, worker, Arc::default(), None).await;
     http.await.unwrap();
-    let (mut client, mut server) = tcp_pair().await;
-    let response_key = [17; 32];
+    let (mut client, mut server) = pair();
     let delivery = tokio::spawn(async move {
-        deliver_responses(result.reply, &mut server, &response_key)
-            .await
-            .unwrap();
+        deliver_responses(result.reply, &mut server).await.unwrap();
     });
-    let mut encrypted = vec![];
-    client.read_to_end(&mut encrypted).await.unwrap();
+    let response = read_reply(&mut client).await;
     delivery.await.unwrap();
-    let plaintext =
-        Zeroizing::new(decrypt_record_stream(&response_key, &encrypted, 1024 * 1024).unwrap());
-    let response = decode_responses(&plaintext).unwrap();
     assert_eq!(response.code, ResponseCode::Success as i32);
     assert_eq!(response.session_id, expected_session);
     let requests = payload!(response.payload, DuoRequests);
@@ -1290,7 +1271,7 @@ async fn published_status_remains_responsive_while_owner_is_busy() {
     let (release, busy) = hold_worker(&worker).await;
     let response = tokio::time::timeout(
         Duration::from_millis(250),
-        request_over_tcp(&state, worker, RequestEnvelope::new(ServerCommand::Status)),
+        request_over_connection(&state, worker, RequestEnvelope::new(ServerCommand::Status)),
     )
     .await
     .expect("status must use nonsecret published state");
@@ -1653,11 +1634,11 @@ async fn repeated_failed_unlocks_are_slowed_for_every_client() {
         }))
     };
     for _ in 0..6 {
-        let response = request_over_tcp(&state, worker.clone(), attempt()).await;
+        let response = request_over_connection(&state, worker.clone(), attempt()).await;
         assert_ne!(response.code, ResponseCode::Success as i32);
         assert!(!response.error_message().contains("Too many"));
     }
-    let refused = request_over_tcp(&state, worker.clone(), attempt()).await;
+    let refused = request_over_connection(&state, worker.clone(), attempt()).await;
     assert!(
         refused
             .error_message()
@@ -1666,7 +1647,7 @@ async fn repeated_failed_unlocks_are_slowed_for_every_client() {
         refused.error_message()
     );
     state.unlock_throttle.lock().unwrap().succeeded();
-    let allowed = request_over_tcp(&state, worker, attempt()).await;
+    let allowed = request_over_connection(&state, worker, attempt()).await;
     assert!(!allowed.error_message().contains("Too many"));
 }
 
@@ -1679,7 +1660,7 @@ async fn in_session(
 ) -> RpcResponse {
     let mut envelope = RequestEnvelope::new(command);
     envelope.expected_session = worker.session_id();
-    request_over_tcp(&state, worker, envelope).await
+    request_over_connection(&state, worker, envelope).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1954,7 +1935,7 @@ async fn create_and_open_matches_creating_then_unlocking() {
     let worker = test_worker(VaultSession::Locked, &state);
     let directory = tempfile::tempdir().unwrap();
     let key = directory.path().join("created.key").display().to_string();
-    let created = request_over_tcp(
+    let created = request_over_connection(
         &state,
         worker.clone(),
         RequestEnvelope::new(ServerCommand::CreateAndOpen {
@@ -1972,7 +1953,7 @@ async fn create_and_open_matches_creating_then_unlocking() {
     assert!(data_dir().join(&outcome.vault_file).is_file());
     // Reference path: the same file and key open through a separate unlock.
     worker.lock().await;
-    let unlocked = request_over_tcp(
+    let unlocked = request_over_connection(
         &state,
         worker.clone(),
         RequestEnvelope::new(ServerCommand::Unlock(crate::types::UnlockInfo {
@@ -2023,7 +2004,7 @@ async fn storage_commands_reverify_the_person_and_report_the_format() {
     let key = directory.path().join("storage.key").display().to_string();
     let other = directory.path().join("other.key").display().to_string();
     crate::encryption::try_keyfile_master_key(&other, true).unwrap();
-    let created = request_over_tcp(
+    let created = request_over_connection(
         &state,
         worker.clone(),
         RequestEnvelope::new(ServerCommand::CreateAndOpen {
@@ -2132,7 +2113,7 @@ async fn storage_commands_reverify_the_person_and_report_the_format() {
     worker.lock().await;
     let locked = send(StorageCommand::Status).await;
     assert!(locked.error_message().contains("locked"));
-    let unlocked = request_over_tcp(
+    let unlocked = request_over_connection(
         &state,
         worker.clone(),
         RequestEnvelope::new(ServerCommand::Unlock(crate::types::UnlockInfo {
@@ -2148,56 +2129,47 @@ async fn storage_commands_reverify_the_person_and_report_the_format() {
 
 /// A hand-driven persistent channel, to send records a correct client never would.
 struct RawChannel {
-    stream: TcpStream,
-    keys: crate::protocol::TransportKeys,
-    received: u64,
+    stream: tokio::io::DuplexStream,
 }
 
 impl RawChannel {
-    async fn open(port: u16, token: &str) -> (Self, crate::protocol::channel::ChannelFrame) {
-        let mut stream = TcpStream::connect(server_addr(port)).await.unwrap();
-        stream.write_all(SECURE_PREFACE).await.unwrap();
-        let mut hello = [0; SECURE_HELLO_LEN];
-        stream.read_exact(&mut hello).await.unwrap();
-        let keys = verify_server_hello(token, &hello).unwrap();
-        let open =
-            rmp_serde::to_vec_named(&RequestEnvelope::new(ServerCommand::OpenChannel)).unwrap();
+    async fn open(
+        state: &ConnectionState,
+        worker: &VaultWorker,
+    ) -> (Self, crate::protocol::channel::ChannelFrame) {
+        let (mut stream, server) = pair();
+        tokio::spawn(handle_connection(server, state.clone(), worker.clone()));
+        stream.write_all(PREFACE).await.unwrap();
+        let mut greeting = [0; HELLO_LEN];
+        stream.read_exact(&mut greeting).await.unwrap();
+        let open = RequestEnvelope::new(ServerCommand::OpenChannel);
         stream
-            .write_all(&encrypt_record(&keys.request, &open).unwrap())
+            .write_all(&request_frame(&open).unwrap())
             .await
             .unwrap();
-        let mut channel = Self {
-            stream,
-            keys,
-            received: 0,
-        };
+        let mut channel = Self { stream };
         let opened = channel.recv().await;
         (channel, opened)
     }
 
-    fn record(&self, sequence: u64, request: &RequestEnvelope) -> Vec<u8> {
-        use crate::protocol::channel::{Direction, channel_record_key};
-        let key = channel_record_key(&self.keys.request, Direction::Request, sequence);
-        encrypt_record(&key, &rmp_serde::to_vec_named(request).unwrap()).unwrap()
+    async fn send(&mut self, request: &RequestEnvelope) {
+        self.send_frame(&request_frame(request).unwrap()).await;
     }
 
-    async fn send(&mut self, record: &[u8]) {
-        self.stream.write_all(record).await.unwrap();
+    async fn send_frame(&mut self, frame: &[u8]) {
+        self.stream.write_all(frame).await.unwrap();
     }
 
     async fn recv(&mut self) -> crate::protocol::channel::ChannelFrame {
-        use crate::protocol::channel::{Direction, channel_record_key, decode_channel_frame};
-        let mut header = [0; SECURE_RECORD_HEADER_LEN];
+        use crate::protocol::channel::decode_channel_frame;
+        let mut header = [0; FRAME_HEADER_LEN];
         tokio::time::timeout(Duration::from_secs(10), self.stream.read_exact(&mut header))
             .await
             .expect("a channel record")
             .unwrap();
-        let length = u32::from_be_bytes(header[24..].try_into().unwrap()) as usize;
-        let mut body = vec![0; length];
+        let mut body = vec![0; frame_length(header)];
         self.stream.read_exact(&mut body).await.unwrap();
-        let key = channel_record_key(&self.keys.response, Direction::Response, self.received);
-        self.received += 1;
-        decode_channel_frame(&decrypt_record(&key, &header[..24], &body).unwrap()).unwrap()
+        decode_channel_frame(&body).unwrap()
     }
 
     async fn closed(&mut self) -> crate::protocol::channel::ChannelClosed {
@@ -2216,60 +2188,35 @@ impl RawChannel {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn channel_records_are_bound_to_their_position_so_replays_and_reordering_close_it() {
+async fn a_malformed_channel_request_closes_it_and_reports_what_ran() {
     use crate::protocol::channel::ChannelFrame;
     let state = test_connection_state();
     let worker = test_worker(session(sample_vault()), &state);
-    let (client, _root, _accepted) = serve_authenticated_clients(&state, worker).await;
-
-    let (mut channel, opened) = RawChannel::open(client.port, &state.token).await;
+    let (mut channel, opened) = RawChannel::open(&state, &worker).await;
     assert!(matches!(opened, ChannelFrame::Opened(_)));
     let status = RequestEnvelope::new(ServerCommand::Status);
-    let first = channel.record(0, &status);
-    channel.send(&first).await;
+    channel.send(&status).await;
     let reply = channel.response().await;
     assert_eq!(
         reply.request_id.as_deref(),
         Some(status.request_id.as_str())
     );
-    // The identical record again: a replay at position 1 does not authenticate.
-    channel.send(&first).await;
+    // A frame that is not a request: nothing more runs, and the close names
+    // how many requests were accepted, so the client knows the rest did not.
+    channel.send_frame(&[0, 0, 0, 2, 0xc1, 0xc1]).await;
     let closed = channel.closed().await;
     assert_eq!(closed.accepted, 1);
-    assert!(
-        closed.reason.contains("unauthenticated"),
-        "{}",
-        closed.reason
-    );
-
-    // Reordered: record 1 sent first.
-    let (mut channel, _) = RawChannel::open(client.port, &state.token).await;
-    let second = channel.record(1, &RequestEnvelope::new(ServerCommand::Status));
-    channel.send(&second).await;
-    let closed = channel.closed().await;
-    assert_eq!(closed.accepted, 0, "nothing was executed");
-
-    // A record encrypted with the connection key itself (the opening record's
-    // key) is not a channel record either.
-    let (mut channel, _) = RawChannel::open(client.port, &state.token).await;
-    let plain_key = encrypt_record(
-        &channel.keys.request,
-        &rmp_serde::to_vec_named(&RequestEnvelope::new(ServerCommand::Status)).unwrap(),
-    )
-    .unwrap();
-    channel.send(&plain_key).await;
-    assert_eq!(channel.closed().await.accepted, 0);
+    assert!(closed.reason.contains("invalid"), "{}", closed.reason);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn channels_refuse_session_commands_and_bound_requests_in_flight() {
     let state = test_connection_state();
     let worker = test_worker(session(sample_vault()), &state);
-    let (client, _root, _accepted) = serve_authenticated_clients(&state, worker.clone()).await;
-    let (mut channel, _) = RawChannel::open(client.port, &state.token).await;
+    let (mut channel, _) = RawChannel::open(&state, &worker).await;
 
     let lock = RequestEnvelope::new(ServerCommand::Lock(true));
-    channel.send(&channel.record(0, &lock)).await;
+    channel.send(&lock).await;
     let refused = channel.response().await;
     assert_eq!(refused.code, ResponseCode::Failure as i32);
     assert!(response_text(&refused).contains("its own connection"));
@@ -2278,10 +2225,10 @@ async fn channels_refuse_session_commands_and_bound_requests_in_flight() {
     // Hold the vault owner so requests stay in flight.
     let (release, holder) = hold_worker(&worker).await;
     let mut records = Vec::new();
-    for sequence in 1..=crate::protocol::channel::MAX_CHANNEL_IN_FLIGHT as u64 + 1 {
+    for _ in 0..=crate::protocol::channel::MAX_CHANNEL_IN_FLIGHT {
         let request = RequestEnvelope::new(ServerCommand::List(SearchFilter::default()));
         records.push(request.request_id.clone());
-        channel.send(&channel.record(sequence, &request)).await;
+        channel.send(&request).await;
     }
     let busy = channel.response().await;
     assert_eq!(
@@ -2301,16 +2248,15 @@ async fn channels_refuse_session_commands_and_bound_requests_in_flight() {
 async fn a_lock_closes_open_channels_and_drops_replies_still_in_flight() {
     let state = test_connection_state();
     let worker = test_worker(session(sample_vault()), &state);
-    let (client, _root, _accepted) = serve_authenticated_clients(&state, worker.clone()).await;
-    let (mut channel, _) = RawChannel::open(client.port, &state.token).await;
+    let (mut channel, _) = RawChannel::open(&state, &worker).await;
     let list = RequestEnvelope::new(ServerCommand::List(SearchFilter::default()));
-    channel.send(&channel.record(0, &list)).await;
+    channel.send(&list).await;
     assert_eq!(channel.response().await.code, 0);
 
     // A request queued behind the lock: accepted, but its reply never arrives.
     let (release, holder) = hold_worker(&worker).await;
     let queued = RequestEnvelope::new(ServerCommand::GetSecret(Target::Id(1)));
-    channel.send(&channel.record(1, &queued)).await;
+    channel.send(&queued).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while worker.pending_jobs(false) == 0 {
             tokio::task::yield_now().await;
@@ -2344,7 +2290,7 @@ async fn a_lock_closes_open_channels_and_drops_replies_still_in_flight() {
     assert!(closed.reason.contains("locked"), "{}", closed.reason);
 
     // A channel opened while locked closes when any vault is unlocked.
-    let (mut locked, _) = RawChannel::open(client.port, &state.token).await;
+    let (mut locked, _) = RawChannel::open(&state, &worker).await;
     worker
         .with_session(|live| *live = session(sample_vault()))
         .await
@@ -2357,26 +2303,25 @@ async fn idle_channels_close_and_the_channel_limit_falls_back_to_one_shot() {
     let mut state = test_connection_state();
     state.channel_idle = Duration::from_millis(200);
     let worker = test_worker(VaultSession::Locked, &state);
-    let (client, _root, _accepted) = serve_authenticated_clients(&state, worker).await;
-    let (mut idle, _) = RawChannel::open(client.port, &state.token).await;
+    let (mut idle, _) = RawChannel::open(&state, &worker).await;
     let closed = idle.closed().await;
     assert_eq!(closed.accepted, 0);
     assert!(closed.reason.contains("idle"));
 
     drop(idle);
     let state = test_connection_state();
-    let (client, _root, _accepted) =
-        serve_authenticated_clients(&state, test_worker(VaultSession::Locked, &state)).await;
+    let worker = test_worker(VaultSession::Locked, &state);
+    let (client, _root, _accepted) = serve_authenticated_clients(&state, worker.clone()).await;
     let mut held = Vec::new();
     for _ in 0..crate::protocol::channel::MAX_CHANNELS {
-        let (channel, opened) = RawChannel::open(client.port, &state.token).await;
+        let (channel, opened) = RawChannel::open(&state, &worker).await;
         assert!(matches!(
             opened,
             crate::protocol::channel::ChannelFrame::Opened(_)
         ));
         held.push(channel);
     }
-    let (_, refused) = RawChannel::open(client.port, &state.token).await;
+    let (_, refused) = RawChannel::open(&state, &worker).await;
     assert!(matches!(
         refused,
         crate::protocol::channel::ChannelFrame::Closed(ref closed)
@@ -2447,25 +2392,25 @@ async fn persistent_clients_share_one_channel_and_reconnect_after_a_lock() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn persistent_clients_reconnect_to_a_restarted_server_with_its_new_token() {
+async fn persistent_clients_reconnect_to_a_restarted_server() {
     let state = test_connection_state();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
     let root = tempfile::tempdir().unwrap();
-    let mut client = crate::client::AuthenticatedClient::new(port).persistent();
-    client.token_path = root.path().join("token");
-    std::fs::write(&client.token_path, state.token.as_str()).unwrap();
+    let endpoint = test_endpoint(root.path());
+    let client = crate::client::AuthenticatedClient::at(endpoint.clone()).persistent();
 
-    let serve = |listener: TcpListener, state: ConnectionState| {
+    let serve = |endpoint: &std::path::Path, state: ConnectionState| {
+        let mut listener = listener::Listener::bind(endpoint).unwrap();
         let worker = test_worker(VaultSession::Locked, &state);
         tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
-            while let Ok((stream, _)) = listener.accept().await {
-                connections.spawn(handle_connection(stream, state.clone(), worker.clone()));
+            while let Ok(stream) = listener.accept().await {
+                if let Some(stream) = stream {
+                    connections.spawn(handle_connection(stream, state.clone(), worker.clone()));
+                }
             }
         })
     };
-    let first = serve(listener, state.clone());
+    let first = serve(&endpoint, state.clone());
     let asking = client.clone();
     let ask = move || {
         asking
@@ -2478,18 +2423,13 @@ async fn persistent_clients_reconnect_to_a_restarted_server_with_its_new_token()
     // The server process ends: its listener and every connection close.
     first.abort();
     let _ = first.await;
-    let mut restarted = test_connection_state();
-    restarted.token = Zeroizing::new("cd".repeat(32));
-    std::fs::write(&client.token_path, restarted.token.as_str()).unwrap();
-    let listener = TcpListener::bind(server_addr(port)).await.unwrap();
-    let _second = serve(listener, restarted);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _second = serve(&endpoint, test_connection_state());
     assert_eq!(
         tokio::task::spawn_blocking(ask_again)
             .await
             .unwrap()
             .unwrap(),
         0,
-        "the next request reconnects and authenticates the new server"
+        "the next request reconnects to the new server"
     );
 }

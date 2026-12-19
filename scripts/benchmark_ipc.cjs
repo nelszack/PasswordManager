@@ -4,7 +4,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const net = require("node:net");
 const { spawn, spawnSync, execFileSync } = require("node:child_process");
 const root = path.resolve(__dirname, "..");
 const args = process.argv.slice(2);
@@ -36,20 +35,12 @@ function run(command, argv, input = "", stdio = "pipe", timeout = 300000) {
     if (result.error || result.status !== 0) throw Error(`${path.basename(command)} ${argv.join(" ")} failed: ${result.error || result.stderr || result.stdout}`);
     return result.stdout;
 }
-let port;
-const pm = (argv, input) => run(binary, ["--port", String(port), ...argv], input);
+const pm = (argv, input) => run(binary, argv, input);
 // On Windows the detached server inherits every inheritable handle of `pm start`,
 // including captured output pipes, which would keep spawnSync waiting after exit.
-const startServer = () => run(binary, ["--port", String(port), "start"], "", "ignore");
-async function unusedPort() {
-    const listener = net.createServer();
-    await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
-    const value = listener.address().port;
-    await new Promise(resolve => listener.close(resolve));
-    return value;
-}
+const startServer = () => run(binary, ["start"], "", "ignore");
 async function nativeSamples(action) {
-    const host = spawn(binary, ["--port", String(port), "native-host", "run"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
+    const host = spawn(binary, ["native-host", "run"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
     let buffered = Buffer.alloc(0), pending;
     const fail = error => { if (pending) { pending.reject(error); pending = null; } };
     host.on("error", fail);
@@ -90,7 +81,6 @@ async function nativeSamples(action) {
     let serverStarted = false;
     try {
         if (!binDir) run("cargo", ["build", "--locked", "--no-default-features", ...(profile === "release" ? ["--release"] : []), "--bin", "pm", "--example", "ipc_latency"], "", "pipe", 3600000);
-        port = await unusedPort();
         const starts = [];
         for (let i = 0; i < samples; i++) {
             const started = now(); startServer(); serverStarted = true;
@@ -123,7 +113,7 @@ async function nativeSamples(action) {
         // One host process per action, like one extension lane.
         await nativeSamples("status");
         await nativeSamples("getAutofillItems");
-        const raw = JSON.parse(run(driver, [String(port), String(samples * 40), path.join(env.PM_DATA_DIR, file), password]));
+        const raw = JSON.parse(run(driver, [String(samples * 40), path.join(env.PM_DATA_DIR, file), password]));
         records.push(...raw);
         const summary = { schema_version: 1, workload_version: 1, profile, samples, machine: { platform: process.platform, release: os.release(), cpu: os.cpus()[0]?.model }, revision: binDir ? `prebuilt:${path.resolve(binDir)}` : execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(), kdf: "Production parameters read from the synthetic vault header; pure Argon2id timed separately. CLI timings include process creation and output collection.", records };
         fs.writeFileSync(path.join(output, "summary.json"), JSON.stringify(summary, null, 2) + "\n");

@@ -67,12 +67,7 @@ impl From<String> for Failure {
 }
 
 pub fn connect(client: &AuthenticatedClient) -> Result<Reply, Failure> {
-    server::start(client.port).map_err(String::from)?;
-    attach(client)
-}
-
-/// Probe an existing server without starting one or changing its configuration.
-pub fn attach(client: &AuthenticatedClient) -> Result<Reply, Failure> {
+    server::start()?;
     request(
         client,
         RequestEnvelope::new(pm_service::types::ServerCommand::Status),
@@ -235,7 +230,7 @@ pub fn request(client: &AuthenticatedClient, envelope: RequestEnvelope) -> Resul
     }
     let _invalidate = InvalidateVaults(envelope.command.is_mutation());
     let operation_id = envelope.operation_id.clone();
-    let journal = Journal::new(client.port);
+    let journal = Journal::new();
     if let Some(id) = &operation_id {
         journal.begin(id)?;
     }
@@ -293,8 +288,8 @@ pub(super) fn journal_may_forget(state: OperationState) -> bool {
     state.is_settled() && !state.needs_review()
 }
 
-pub fn acknowledge(client: &AuthenticatedClient, id: &str) -> Result<Reply, Failure> {
-    Journal::new(client.port).finish(id)?;
+pub fn acknowledge(id: &str) -> Result<Reply, Failure> {
+    Journal::new().finish(id)?;
     Ok(Reply::Acknowledged)
 }
 
@@ -302,14 +297,12 @@ pub fn acknowledge(client: &AuthenticatedClient, id: &str) -> Result<Reply, Fail
 // window closes, and restarting the GUI must never implicitly retry a change.
 struct Journal {
     directory: std::path::PathBuf,
-    port: u16,
 }
 
 impl Journal {
-    fn new(port: u16) -> Self {
+    fn new() -> Self {
         Self {
             directory: data_dir().join("desktop-operations"),
-            port,
         }
     }
     fn path(&self, id: &str) -> Result<std::path::PathBuf, Failure> {
@@ -318,7 +311,7 @@ impl Journal {
                 "Invalid desktop operation identifier.".to_owned(),
             ));
         }
-        Ok(self.directory.join(format!("{}-{id}.pending", self.port)))
+        Ok(self.directory.join(format!("{id}.pending")))
     }
     fn begin(&self, id: &str) -> Result<(), Failure> {
         let path = self.path(id)?;
@@ -357,12 +350,10 @@ impl Journal {
         result
     }
     fn pending(&self) -> Result<Vec<String>, Failure> {
-        PENDING.lock().unwrap_or_else(|e| e.into_inner()).read(
-            &self.directory,
-            self.port,
-            false,
-            || self.scan_pending(),
-        )
+        PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read(&self.directory, 0, false, || self.scan_pending())
     }
     fn scan_pending(&self) -> Result<Vec<String>, Failure> {
         let entries = match std::fs::read_dir(&self.directory) {
@@ -370,16 +361,12 @@ impl Journal {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
             Err(error) => return Err(Failure::from(error.to_string())),
         };
-        let prefix = format!("{}-", self.port);
         let mut ids = vec![];
         for entry in entries {
             let name = entry
                 .map_err(|error| Failure::from(error.to_string()))?
                 .file_name();
-            if let Some(id) = name
-                .to_str()
-                .and_then(|name| name.strip_prefix(&prefix))
-                .and_then(|name| name.strip_suffix(".pending"))
+            if let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".pending"))
                 && self.path(id).is_ok()
             {
                 ids.push(id.to_owned());
@@ -415,23 +402,12 @@ pub fn save_settings(changes: ConfigChanges) -> Result<Reply, Failure> {
 fn save_settings_at(
     changes: ConfigChanges,
     path: &std::path::Path,
-    is_running: impl FnOnce(u16) -> bool,
+    is_running: impl FnOnce() -> bool,
 ) -> Result<Reply, Failure> {
     let current = config::try_read_config(path)?;
-    let running = is_running(current.server.port);
-    let requested_port = if changes.reset {
-        server::DEFAULT_PORT
-    } else {
-        changes.server_port.unwrap_or(current.server.port)
-    };
-    if running && requested_port != current.server.port {
-        return Err(Failure::from(
-            "Stop the running server before changing its configured port.".to_owned(),
-        ));
-    }
     let previous = current.clone();
     let conf = config::try_update(current, changes, path)?;
-    let restart_required = running && previous.restart_required_by(&conf);
+    let restart_required = previous.restart_required_by(&conf) && is_running();
     Ok(Reply::Settings {
         conf,
         restart_required,
@@ -493,7 +469,6 @@ mod tests {
             "not toml",
             "[genpass]\nlength = 256\n",
             "[genpass]\nlength = 5\n",
-            "[server]\nport = 0\n",
             "[unlock]\nvault_id = '../outside.enc'\n",
             "[unlock]\nvault_id = ''\n",
         ] {
@@ -522,7 +497,7 @@ mod tests {
         let Reply::Settings {
             conf,
             restart_required,
-        } = save_settings_at(draft.changes().unwrap(), &path, |_| true).unwrap()
+        } = save_settings_at(draft.changes().unwrap(), &path, || true).unwrap()
         else {
             panic!()
         };
@@ -534,79 +509,38 @@ mod tests {
     }
 
     #[test]
-    fn port_changes_and_resets_require_stopping_the_configured_server() {
+    fn settings_without_restart_effects_never_probe_the_server() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("config.toml");
-        let initial = config::try_update(
-            Config::default(),
-            ConfigChanges {
-                server_port: Some(8787),
-                ..Default::default()
-            },
-            &path,
-        )
-        .unwrap();
-        for changes in [
-            ConfigChanges {
-                server_port: Some(8888),
-                ..Default::default()
-            },
-            ConfigChanges {
-                reset: true,
-                ..Default::default()
-            },
-        ] {
-            assert!(
-                save_settings_at(changes, &path, |port| {
-                    assert_eq!(port, 8787);
-                    true
-                })
-                .is_err()
-            );
-            assert_eq!(config::try_read_config(&path).unwrap(), initial);
-        }
         let Reply::Settings {
-            conf,
-            restart_required,
+            restart_required, ..
         } = save_settings_at(
             ConfigChanges {
-                reset: true,
+                genpass_length: Some(30),
                 ..Default::default()
             },
             &path,
-            |_| false,
+            || panic!("no restart-relevant change, so no probe"),
         )
         .unwrap()
         else {
             panic!()
         };
-        assert_eq!(conf, Config::default());
         assert!(!restart_required);
     }
 
     #[test]
-    fn journal_survives_reopening_and_is_scoped_to_the_server_port() {
+    fn journal_survives_reopening() {
         let root = tempfile::tempdir().unwrap();
         let journal = Journal {
             directory: root.path().join("operations"),
-            port: 7878,
         };
         let id = "a".repeat(32);
         journal.begin(&id).unwrap();
         let reopened = Journal {
             directory: journal.directory.clone(),
-            port: 7878,
         };
         assert_eq!(reopened.pending().unwrap(), vec![id.clone()]);
-        assert!(
-            Journal {
-                directory: journal.directory.clone(),
-                port: 8787
-            }
-            .pending()
-            .unwrap()
-            .is_empty()
-        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -679,13 +613,12 @@ mod completion_tests {
 }
 
 /// Where to subscribe for pushed server status; equal sources share one
-/// subscription across view updates. A new `endpoint` number (another port,
-/// or a stopped service) starts a new subscription.
+/// subscription across view updates. A new `endpoint` number (a stopped or
+/// restarted service) starts a new subscription.
 #[derive(Hash)]
 pub(super) struct EventSource {
     pub(super) endpoint: u64,
-    pub(super) port: u16,
-    pub(super) token_path: std::path::PathBuf,
+    pub(super) path: std::path::PathBuf,
 }
 
 /// What the status subscription delivers to the window.
@@ -705,8 +638,7 @@ pub enum StatusEvent {
 pub(super) fn status_events(
     source: &EventSource,
 ) -> impl iced::futures::Stream<Item = super::Message> + use<> {
-    let mut client = AuthenticatedClient::new(source.port);
-    client.token_path = source.token_path.clone();
+    let client = AuthenticatedClient::at(source.path.clone());
     let endpoint = source.endpoint;
     iced::stream::channel(16, async move |output| {
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
@@ -715,8 +647,8 @@ pub(super) fn status_events(
         std::thread::spawn(move || {
             forward_status_events(&client, endpoint, output, &stopped, &connection)
         });
-        // Iced drops this future when the subscription ends (reconnect, token
-        // path change, server stop). The guard then drops `stop`, which wakes
+        // Iced drops this future when the subscription ends (reconnect,
+        // server stop). The guard then drops `stop`, which wakes
         // the thread from its reconnect backoff, and closes the open connection,
         // which wakes a blocked read, so the thread exits at once.
         let _guard = SubscriptionGuard {
@@ -749,9 +681,9 @@ impl Drop for SubscriptionGuard {
 }
 
 /// A pushed record with what a status request adds to it locally.
-fn status_record(port: u16, response: ProtocolResponse) -> StatusEvent {
+fn status_record(response: ProtocolResponse) -> StatusEvent {
     let local = cached_vaults_at(&data_dir(), false)
-        .and_then(|vaults| Ok((vaults, Journal::new(port).pending()?)));
+        .and_then(|vaults| Ok((vaults, Journal::new().pending()?)));
     match local {
         Ok((vaults, pending)) => StatusEvent::Record(Box::new(Reply::Server {
             response: Box::new(response),
@@ -799,7 +731,7 @@ fn forward_status_events(
                     return;
                 }
                 retry = std::time::Duration::from_secs(2);
-                let event = status_record(client.port, response);
+                let event = status_record(response);
                 // A full queue means the window is behind; the next record
                 // (at the latest the heartbeat) carries the newest status.
                 if output
@@ -842,13 +774,9 @@ mod status_event_tests {
 
     #[test]
     fn dropped_subscription_stops_the_reconnect_thread_without_waiting_out_backoff() {
-        // A port nobody listens on: every subscription attempt fails at once.
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let client = AuthenticatedClient::new(port);
+        // An endpoint nobody listens on: every subscription attempt fails at once.
+        let root = tempfile::tempdir().unwrap();
+        let client = AuthenticatedClient::at(root.path().join("missing").join("service.sock"));
         let (output, mut messages) = iced::futures::channel::mpsc::channel(16);
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let (done, finished) = std::sync::mpsc::channel();

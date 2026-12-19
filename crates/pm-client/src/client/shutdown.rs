@@ -1,54 +1,20 @@
 //! Wait on an owned Windows process handle, never a PID that can be reused.
-use std::{
-    fs::{File, TryLockError},
-    io::Read,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::Path,
-};
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use windows_sys::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
-    System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    System::Threading::WaitForSingleObject,
 };
 
 pub(super) struct ShutdownWait(OwnedHandle);
 
 impl ShutdownWait {
-    // Called after authenticating the server, before sending Kill. The server
-    // publishes its lock and PID sidecar before it accepts connections.
-    pub(super) fn capture(token_path: &Path) -> Result<Self, String> {
-        let path = token_path.with_file_name(crate::file::SERVER_LOCK_FILE);
-        let file = File::open(path)
-            .map_err(|error| format!("could not read server process ID: {error}"))?;
-        match file.try_lock() {
-            Err(TryLockError::WouldBlock) => {}
-            Ok(()) => return Err("Server exited before shutdown could be requested".into()),
-            Err(TryLockError::Error(error)) => {
-                return Err(format!("could not verify server ownership: {error}"));
-            }
-        }
-        let pid_file = File::open(token_path.with_file_name(crate::file::SERVER_PID_FILE))
-            .map_err(|error| format!("could not read server process ID: {error}"))?;
-        let mut pid = String::new();
-        pid_file
-            .take(32)
-            .read_to_string(&mut pid)
-            .map_err(|error| format!("could not read server process ID: {error}"))?;
-        let pid = pid
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|pid| *pid != 0 && *pid != std::process::id())
-            .ok_or("Invalid server process ID")?;
-        // SAFETY: request synchronization access only; the returned handle is
-        // checked before transferring its unique ownership to OwnedHandle.
-        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-        if handle.is_null() {
-            return Err(format!(
-                "could not open server process for shutdown waiting: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
+    /// Called on the verified connection, before sending Kill: the pipe names
+    /// the server process, and the handle keeps it identifiable after it exits.
+    pub(super) fn capture(connection: &crate::endpoint::LocalStream) -> Result<Self, String> {
+        connection
+            .server_process()
+            .map(Self)
+            .map_err(|error| format!("could not open server process for shutdown waiting: {error}"))
     }
 
     pub(super) fn wait(self) -> Result<(), String> {
