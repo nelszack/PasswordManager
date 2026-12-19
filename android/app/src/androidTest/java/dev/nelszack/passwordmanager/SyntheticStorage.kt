@@ -86,18 +86,34 @@ object SyntheticStorage {
      * wherever it is, is deleted as a link and its target is left alone. [target] must be inside
      * the app's cache, and so must every directory the walk enters (checked on its real path), so
      * no cleanup can reach the vaults in `files`. A missing [target] is fine.
+     *
+     * Residual race, accepted: each delete checks its parent's real path and then deletes by
+     * path, so code swapping an ancestor for a link between the two could redirect it. That needs
+     * same-UID code changing the app's cache during a test run, which could delete the vaults
+     * itself, and Android offers no descriptor-relative deletion (SecureDirectoryStream). Each
+     * delete re-checks the parent afterwards and fails the run loudly if it moved.
      */
     fun remove(context: Context, target: File) {
         val cache = context.cacheDir.canonicalFile.toPath()
         val path = target.absoluteFile.toPath()
         fun inside(real: Path) = real.startsWith(cache) && real != cache
-        // The entry's own location, whatever it is, must be in the cache.
+        // Deletes one entry whose own location, whatever it is, must be in the cache.
+        fun deleteChecked(entry: Path) {
+            val parent = entry.parent.toRealPath()
+            check(inside(parent.resolve(entry.fileName))) {
+                "Refusing to delete $entry: it is not inside $cache"
+            }
+            Files.delete(entry)
+            check(entry.parent.toRealPath() == parent) {
+                "$entry's directory changed while it was deleted; stopping cleanup"
+            }
+        }
         check(inside(path.parent.toRealPath().resolve(path.fileName))) {
             "Refusing to delete $target: it is not inside $cache"
         }
         if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return
         if (Files.isSymbolicLink(path) || !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
-            Files.delete(path)
+            deleteChecked(path)
             return
         }
         // walkFileTree does not follow links by default: they arrive in visitFile as links.
@@ -115,16 +131,13 @@ object SyntheticStorage {
                 }
 
                 override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
-                    check(inside(file.parent.toRealPath().resolve(file.fileName))) {
-                        "Refusing to delete $file: it is not inside $cache"
-                    }
-                    Files.delete(file)
+                    deleteChecked(file)
                     return FileVisitResult.CONTINUE
                 }
 
                 override fun postVisitDirectory(directory: Path, error: IOException?): FileVisitResult {
                     if (error != null) throw error
-                    Files.delete(directory)
+                    deleteChecked(directory)
                     return FileVisitResult.CONTINUE
                 }
             },

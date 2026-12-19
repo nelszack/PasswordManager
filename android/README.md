@@ -137,7 +137,10 @@ probe file in that directory is what native storage lists, so native requests
 from tests and from app code (which names the real `files/vaults`) stay in
 synthetic storage. Test cleanup (`SyntheticStorage.remove`) deletes only inside
 the app's cache and never follows a symbolic link. `StorageIsolationTest` checks
-both. Tests that open files themselves are outside this guard; keep test code
+both. One race remains, by design: code running as the app that swaps a
+cache directory for a link mid-delete could redirect that delete. Cleanup
+detects such a change afterwards and fails the run (Android has no
+descriptor-relative deletion). Tests that open files themselves are outside this guard; keep test code
 away from `files/`.
 Run each isolated class in a separate instrumentation process with the target
 app force-stopped first. `MobileIntegrationTest` is **emulator-only**.
