@@ -37,9 +37,13 @@ browser extension and native host. Websites, page scripts, imported documents, e
 messages, and network responses are untrusted inputs.
 
 Vaults and backups authenticate their ciphertext and format metadata with
-XChaCha20-Poly1305. Password keys use Argon2id with a fresh random salt when a
-password-encryption key is created; BLAKE3 derives keys. A versioned authenticated
-header records the format and exact KDF parameters for the cached session key.
+XChaCha20-Poly1305 and 192-bit random nonces. Each vault has a random 256-bit
+data key; the master password (Argon2id with a fresh random salt) or key file
+(BLAKE3) only derives a key-encryption key that wraps it in the authenticated
+header, and BLAKE3 derives a separate subkey of the data key for every kind of
+stored object. Headers name a KDF profile from a fixed allowlist rather than
+raw parameters, and every Argon2 run shares one process-wide memory budget
+([key layout](docs/storage-log.md#keys)).
 Vault filenames are random and password-independent. External key files must be
 kept separately from application data. Vault, key and token files use owner-only
 `0600` permissions on Linux/macOS and current-user-only ACLs on Windows.
@@ -155,15 +159,16 @@ executables at 250 ms intervals. These notifications and checks supplement the
 inactivity timer and cannot guarantee delivery before a forced suspend or process
 termination. Resume notifications also request locking.
 
-Vault mutations stage complete affected items and use atomic file replacement.
-A pre-replacement failure discards the staged change. A directory-sync failure
-after replacement retains the committed
-memory state and reports uncertain durability; the operation must not be blindly
-retried. Rekeying replaces ciphertext at the same opaque vault filename. After an
-interruption there is one vault file, holding either the old or new ciphertext.
-If power fails before directory sync completes, which version survives depends
-on the filesystem. Keep both credentials until the rekey succeeds durably, or
-verify which credential opens the file after an interrupted operation.
+Vault mutations stage complete affected items and commit with an atomic
+manifest replacement ([transaction storage](docs/storage-log.md)). A
+pre-replacement failure discards the staged change. A directory-sync failure
+after replacement retains the committed memory state and reports uncertain
+durability; the operation must not be blindly retried. Rekeying rewraps the data
+key in the manifest at the same opaque vault filename; after an interruption
+exactly one of the old and new credentials opens the vault. If power fails
+before directory sync completes, which one survives depends on the filesystem.
+Keep both credentials until the rekey succeeds durably, or verify which
+credential opens the vault after an interrupted operation.
 
 Mutation IDs provide bounded duplicate suppression within the current daemon,
 and expected item revisions prevent stale edits. The daemon retains at
@@ -195,9 +200,13 @@ provide exactly-once guarantees for external Duo actions or clipboard effects.
   Auto-clear cannot retract those copies. CLI-generated copies have a separate
   detached owner and timeout; locking the server does not cancel these helpers.
   Process termination or an unavailable clipboard can prevent cleanup.
-- Old backups, filesystem snapshots, and historical copies remain decryptable
-  with their original credentials after rekeying. Rekeying does not securely
-  erase storage blocks or detect rollback to an older authenticated vault.
+- Rekeying changes the credential, not the data key. Old backups, cloud
+  snapshots, recovery copies, filesystem snapshots and historical copies remain
+  decryptable with their original credentials, and the data key recovered from
+  any of them (or from an unlocked device's memory) also decrypts current and
+  future data until `pm storage rotate-key` replaces it. Rotation cannot reach
+  copies made before it. Neither operation securely erases storage blocks or
+  detects rollback to an older authenticated vault.
 - CSV and portable JSON exports contain plaintext secrets. Protect their storage
   and handle them separately from encrypted backups. Portable JSON and encrypted
   backups include Duo Push credentials; CSV omits OTP and Duo credentials.
@@ -208,8 +217,10 @@ provide exactly-once guarantees for external Duo actions or clipboard effects.
   This client cannot provide mobile hardware attestation. Locking cannot recall
   an already-sent decision; a failed decision response can have an unknown outcome.
   Enrollment can consume an activation link even if the result cannot be saved.
-- Encrypted-header resource limits bound individual KDF requests, but availability
-  under hostile local files or authenticated clients is not guaranteed.
+- The KDF profile allowlist bounds what one header can demand, and the
+  process-wide budget refuses derivations beyond it with a "try again" error;
+  availability under hostile local files or authenticated clients is still not
+  guaranteed.
 
 ## Security regression testing
 
@@ -230,11 +241,13 @@ in app-private storage. It does not expose the desktop server to the network or
 host a web vault. Screenshot capture and Android cloud/device-transfer backups
 are disabled. Explicit encrypted vault exports remain available.
 
-Optional biometric unlock stores a vault encryption key wrapped by an Android
+Optional biometric unlock stores the vault's data key wrapped by an Android
 Keystore key requiring strong biometric authentication for each use and an
 unlocked device, backed by StrongBox where the phone has one. The prompt
 uses a CryptoObject; authentication authorizes the decryption itself. The wrapped
-key is bound to the local vault filename and its encryption header. It is not
+material names its vault ID, opens only that vault through the vault's own key
+block, and is stale after a data-key rotation; the app also retires it after an
+in-app credential change. It is not
 synchronized, and biometric enrollment changes invalidate its protecting key.
 The original password or external key remains necessary for recovery and new
 devices. A phone enrolled this way can unlock without presenting the external
@@ -314,8 +327,8 @@ and unlock session, valid for 60 seconds, and only redeeming it sets the flag.
 Otherwise the vault reports user presence only, and requests that require
 verification are refused. Wrong PINs share the unlock slowdown. The PIN is stored
 as a keyed check value in `passkey-pins.json` in the data directory, keyed by a
-value derived from the vault's encryption key, so the file alone does not allow
-offline guessing; changing the vault credentials retires it. Any process of the
+subkey of the vault's data key, so the file alone does not allow offline
+guessing; rotating the data key retires it (a credential change keeps it). Any process of the
 same user that knows the master password or PIN could also answer a request, as
 with the SSH agent's confirmations. On Android every passkey
 operation follows a fresh unlock or biometric check, so verification is reported

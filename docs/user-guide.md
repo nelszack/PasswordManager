@@ -453,8 +453,9 @@ explicit sync reconciliation.
 **External-key vault tools** on the home screen first saves a new random key file,
 then asks you to choose that saved file to create a vault. **Vault credentials**
 requires an original password/key-file unlock for rekeying or local vault deletion.
-Rekeying preserves a private encrypted recovery snapshot before atomic replacement,
-then locks the vault. Biometric enrollment is disabled and must be set up again.
+Rekeying preserves a private encrypted recovery snapshot (still opened by the old
+credentials) before the change, then locks the vault. Biometric enrollment is
+disabled and must be set up again.
 Sync is opt-in for every vault, including recovery and comparison copies: turn
 it on under **Tools → Sync controls**. Old encrypted recovery copies still need
 their original credentials.
@@ -1359,42 +1360,51 @@ New key files must be outside the application data directory, so copying the
 encrypted vault does not also copy its key. Relative paths are resolved from
 the directory where `pm` is run.
 
-Rekeying atomically replaces the ciphertext at the same random vault filename.
-There is one vault file throughout the operation. An old key file is left in place,
-but the successfully rekeyed vault no longer uses it. If replacement completes but
-directory synchronization fails, the new key remains active and the command
-reports that durability is uncertain. Keep both credentials until the operation
-succeeds durably; after an interruption, verify which credential opens the vault.
-Historical backups and filesystem snapshots still use their original credentials.
+Rekeying changes only how the vault's random data key is wrapped: one small
+header is rewritten, the stored items are not, and cloud sync, passkey PINs and
+the data on other devices keep working (they pick up the new password with the
+next sync). An old key file is left in place, but the rekeyed vault no longer
+uses it. If the change completes but directory synchronization fails, the new
+credential remains active and the command reports that durability is uncertain.
+Keep both credentials until the operation succeeds durably; after an
+interruption, verify which credential opens the vault: exactly one of them does.
 
-### Vault Storage Format
-
-Vaults are saved as one encrypted file that every release opens; each save rewrites the whole file. On the
-desktop, a large vault can instead use **transaction storage**: each save
-writes one small encrypted record and the vault is rewritten only when it
-compacts. The vault keeps its file name, password or key file, and cloud sync
-binding; backups, exports and cloud sync still produce portable copies. See
-[transaction storage](storage-log.md) for the format.
+A rekey does **not** lock out anyone who already has the data key, for example
+someone who knew the old password and kept an old backup, cloud snapshot or
+recovery copy, or who read an unlocked device's memory. After a suspected
+compromise, also rotate the data key:
 
 ```bash
-pm storage status                      # format, size on disk, recovery copy
-pm storage migrate                     # asks for `yes` and the master password
-pm storage migrate --key ./work.key --yes
-pm storage compact                     # rarely needed; saves compact automatically
-pm storage discard-recovery            # delete the pre-migration copy
-pm config --new-vault-storage transaction   # opt in for vaults created from now on
+pm storage rotate-key                  # asks for `yes` and the master password
+pm storage rotate-key --key ./work.key --yes
 ```
 
-Migration cannot be undone: older releases of this app cannot open a migrated
-vault (restore an encrypted backup to get a single-file copy). Move it to
-another device or the Android app with an encrypted backup, export or cloud
-sync, not by copying its files; the Android app has no migration switch yet. It and `discard-recovery` re-verify the unlocked vault's own master
-password or key file, with the same slowdown after wrong attempts as unlocking.
-An encrypted copy of the vault from before migration is kept (it opens with the
-credentials the vault had then) until you discard it or rekey. The desktop app
-offers the same actions under **Tools → Vault security → Storage format**, and
-the format for new vaults under **Settings → Security**. New vaults stay single
-files unless you opt in; existing vaults are never migrated automatically.
+Rotation re-verifies the vault's current master password or key file (with the
+same slowdown after wrong attempts as unlocking) and rewrites every stored
+record under a new key. Other devices then cannot read the vault's cloud copy
+with their open session: download a comparison copy (`pm sync pull ID --copy`)
+there and unlock it with the current credentials. Backups and snapshots made
+before the rotation keep the old key; Android biometric unlock must be set up
+again.
+
+### Vault Storage
+
+Every vault is saved as **transaction storage**: the vault file (`<name>.enc`)
+is a small manifest, and each save writes one small encrypted record beside it
+in `<name>.enc.storage/`; the vault is rewritten only when it compacts. Backups,
+exports and cloud sync produce portable single-file copies; a downloaded or
+copied single file becomes transaction storage the first time it is unlocked.
+Move a vault to another device with an encrypted backup, export or cloud sync,
+not by copying its files. See [vault keys and storage](storage-log.md).
+
+```bash
+pm storage status                      # frames since the last checkpoint, size on disk
+pm storage compact                     # rarely needed; saves compact automatically
+```
+
+Vault files from releases before encrypted format 3 do not open in this one:
+export them as portable JSON with the earlier release and import that file into
+a new vault ([details](storage-log.md#vaults-from-earlier-releases)).
 
 ### Import/Export
 

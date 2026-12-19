@@ -24,27 +24,35 @@ digest, sequence, accumulated delta bytes), revision, next item ID, and the
 difference between the current state and that list: items whose revision
 differs or that are new are sent whole, missing IDs are sent as deletions.
 Every transaction that changes an item advances that item's revision
-(`Vault::transaction`), merges advance it past both sides, and a rekey changes
-the key, which makes the old base unreadable. Any state that was not produced
+(`Vault::transaction`), merges advance it past both sides, and a credential
+change or data-key rotation makes the old base unreadable (its key binds the
+key block). Any state that was not produced
 by those paths since the base (a resolved conflict, a restored file, an
 external replacement) no longer matches the binding the base names, and the
 client uploads a full snapshot instead.
 
-This works for single-file vaults and transaction-storage vaults alike; the
-on-disk vault formats are unchanged.
+Every local vault is transaction storage ([storage-log.md](storage-log.md));
+the anchor is its materialized portable snapshot.
 
 ## Delta record
 
 ```
-"PMSD" ‖ format = 1 ‖ 0 0 0 ‖ vault_id[16] ‖ seq: u32 BE ‖ anchor[32] ‖ prev[32]
+"PMSD" ‖ format = 2 ‖ 0 0 0 ‖ vault_id[16] ‖ seq: u32 BE ‖ anchor[32] ‖ prev[32]
 ‖ nonce[24] ‖ XChaCha20-Poly1305(plaintext) ‖ tag[16]
 plaintext = base_revision: u64 BE ‖ summary[32] ‖ record
 ```
 
 - The cleartext header (92 bytes) is the AEAD associated data.
-- Key: `BLAKE3-derive_key("password-manager 2026-12 sync delta v1",
-  K ‖ vault_id ‖ kdf_salt)`, where K is the vault's cached session key. The
-  server never has K; a password change changes K and the salt.
+- Key: the vault data key's `sync delta` subkey,
+  `BLAKE3-derive_key("password-manager 2026-12 vault v3 sync delta v1",
+  data_key ‖ vault_id)` ([storage-log.md](storage-log.md), *Keys*). The server
+  never has the data key. A credential change keeps it, so existing records
+  stay readable; the device that changed the credential uploads one full
+  snapshot (its sync base, keyed by `data_key ‖ vault_id ‖ BLAKE3(key block)`,
+  no longer opens), which carries the new key block to the other devices, and
+  deltas resume from there. A data-key rotation starts a new chain that only
+  the vault's credentials open. Format 1 records (a key derived from the
+  password) are refused.
 - `anchor` is BLAKE3 of the anchor snapshot's ciphertext (the same digest the
   `.sync.json` checkpoint records). `prev` is the anchor for `seq = 1`, then
   BLAKE3 of the previous complete delta record.
@@ -118,8 +126,8 @@ keeps `--keep` snapshots; deltas whose anchor was pruned are removed with it.
 Threat model: a malicious or compromised sync server, a network attacker
 (TLS is required off-loopback), and stale devices.
 
-- **Confidentiality.** Records are encrypted end to end under a key derived
-  from the vault key, which never leaves the clients. The server sees vault ID,
+- **Confidentiality.** Records are encrypted end to end under a subkey of the
+  vault data key, which never leaves the clients. The server sees vault ID,
   record sizes, sequence numbers and the two chain digests, which reveal
   nothing beyond what the ciphertext sizes and version history already
   showed. Revisions and the state summary are inside the ciphertext.
@@ -143,7 +151,8 @@ Threat model: a malicious or compromised sync server, a network attacker
   through the unchanged conflict review.
 - **Divergence.** The summary check means a receiver never accepts a state that
   differs (in items or item revisions) from the sender's.
-- **Local files.** The sync base is sealed under a vault-derived key (it
+- **Local files.** The sync base is sealed under the data key's `sync base`
+  subkey (it
   holds item IDs and revisions only) and names the checkpoint it belongs to.
   It is written atomically before that checkpoint, so it never names a
   checkpoint that was not saved; a lost or stale base only costs a full
