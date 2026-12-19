@@ -350,11 +350,14 @@ request/response buffers are wiped where owned. Key material (typed master and
 backup passwords, key files, biometric material) never becomes a JVM string:
 it is read from the field into a char array, encoded to UTF-8 bytes, passed to
 Rust as a byte array, and every array is wiped afterwards, as is the field's
-buffer. Copies the keyboard or the platform text widgets keep, and other
-secrets that do cross as JSON strings (item fields, the sync credential), remain
-subject to garbage collection. A compromised phone OS or app process is
-outside this protection boundary, just as a compromised desktop process is for
-the desktop client. Use a privately signed release build for long-term use;
+buffer. Secret fields keep no undo history (which would store typed and
+replaced text as strings) and ask the keyboard not to learn from them. A key
+file chosen before a reauthentication belongs to that pending operation and is
+wiped if it is cancelled or abandoned. Copies the keyboard or the platform text
+widgets keep, and other secrets that do cross as JSON strings (item fields, the
+sync credential), remain subject to garbage collection. A compromised phone OS
+or app process is outside this protection boundary, just as a compromised
+desktop process is for the desktop client. Use a privately signed release build for long-term use;
 debuggable APKs are development artifacts.
 
 Mobile document transfers are bounded to 16 MiB and use byte/stream APIs through

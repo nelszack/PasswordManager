@@ -147,6 +147,22 @@ fn import_portable(
     ))
 }
 
+/// The exact size standard padded base64 decodes to, or `None` when `encoded`
+/// cannot be valid (a length that is not a multiple of four). The decoder
+/// still validates every character.
+fn decoded_len(encoded: &str) -> Option<usize> {
+    if !encoded.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = encoded
+        .bytes()
+        .rev()
+        .take(2)
+        .take_while(|&b| b == b'=')
+        .count();
+    Some(encoded.len() / 4 * 3 - padding)
+}
+
 /// Convert one portable item. `attachment_bytes` totals the attachments read
 /// so far, and is checked against the per-vault budget before each one is
 /// decoded.
@@ -176,7 +192,11 @@ fn portable_item(
         .into_iter()
         .map(|mut attachment| {
             use base64::{Engine, engine::general_purpose::STANDARD};
-            *attachment_bytes += attachment.data.expose().len() / 4 * 3;
+            let Some(decoded) = decoded_len(attachment.data.expose()) else {
+                attachment.data.zeroize();
+                return Err(format!("invalid attachment data for {:?}", item.name));
+            };
+            *attachment_bytes += decoded;
             if *attachment_bytes > attachments::MAX_VAULT_ATTACHMENT_BYTES {
                 attachment.data.zeroize();
                 return Err(format!(

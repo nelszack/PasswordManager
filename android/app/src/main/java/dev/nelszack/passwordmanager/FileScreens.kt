@@ -118,15 +118,13 @@ internal class FileScreens(private val host: ManagementActivity) {
             button("Use existing backup key file") {
                 pickFile { key ->
                     // The picker may outlast the leave-lock delay; ensure the vault is unlocked again.
-                    holdKey(key)
-                    unlock({
-                        val held = checkNotNull(takeHeldKey()) { "Choose the key file again" }
+                    unlockWithKey(key) { held ->
                         keyTask(held, {
                             writeResult(uri, "backup_create", "credential" to "key_file", key = it)
                         }) {
                             showHome()
                         }
-                    })
+                    }
                 }
             }
             button("Cancel") { showHome() }

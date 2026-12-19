@@ -10,11 +10,25 @@ internal class UnlockRequest(
     /** Only the original password or key file may unlock (credential changes, biometric setup). */
     val originalOnly: Boolean,
     autoBiometric: Boolean,
+    /**
+     * Key material the operation waiting on this unlock will use (a key file chosen before a
+     * reauthentication). The request owns it until [takeKey]; [wipeKey] ends it otherwise.
+     */
+    private var key: ByteArray? = null,
 ) {
     private var offerBiometric = autoBiometric && !originalOnly
 
     /** True at most once: the form starts the biometric prompt by itself once per request. */
     fun takeAutoBiometric(): Boolean = offerBiometric.also { offerBiometric = false }
+
+    /** The key, now the caller's to wipe; null once taken or wiped. */
+    fun takeKey(): ByteArray? = key.also { key = null }
+
+    /** Wipes the key the request still owns, if any: it was cancelled or abandoned. */
+    fun wipeKey() {
+        key?.fill(0)
+        key = null
+    }
 }
 
 /**

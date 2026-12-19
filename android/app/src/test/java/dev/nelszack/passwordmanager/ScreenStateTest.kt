@@ -18,6 +18,23 @@ class ScreenStateTest {
     }
 
     @Test
+    fun anUnlockOwnsItsKeyUntilTakenOrWiped() {
+        val key = ByteArray(32) { 7 }
+        val taken = UnlockRequest({}, originalOnly = true, autoBiometric = false, key = key)
+        assertSame(key, taken.takeKey())
+        assertNull(taken.takeKey())
+        // Once taken, the key is the caller's: ending the request leaves it alone.
+        taken.wipeKey()
+        assertTrue(key.all { it == 7.toByte() })
+
+        val abandoned = ByteArray(32) { 9 }
+        val cancelled = UnlockRequest({}, originalOnly = true, autoBiometric = false, key = abandoned)
+        cancelled.wipeKey()
+        assertTrue(abandoned.all { it == 0.toByte() })
+        assertNull(cancelled.takeKey())
+    }
+
+    @Test
     fun aSubmissionRunsOnceAtATimeAndRetriesOnlyByHand() {
         val submission = Submission()
         assertTrue(submission.begin())

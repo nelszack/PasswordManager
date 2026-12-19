@@ -55,7 +55,9 @@ object KeyMaterial {
     /**
      * Clears [text], first overwriting it in place: an Editable keeps its characters in a gap
      * buffer that clearing alone leaves behind, and a same-length replacement writes over them.
-     * Copies the keyboard or the system made are out of reach.
+     * Secret fields keep no undo history ([MobileUi.secretInput]), so neither the typing nor this
+     * overwrite leaves String copies there. Copies the keyboard or the system made are out of
+     * reach.
      */
     fun wipe(text: Editable?) {
         if (text.isNullOrEmpty()) return

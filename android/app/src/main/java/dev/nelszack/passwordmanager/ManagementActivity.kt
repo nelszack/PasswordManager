@@ -453,7 +453,8 @@ abstract class ManagementActivity : VaultActivity() {
                     android.text.InputType.TYPE_CLASS_TEXT or
                         android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
             for (input in listOf(name, username, password))
-                input.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_NEXT
+                input.imeOptions =
+                    input.imeOptions or android.view.inputmethod.EditorInfo.IME_ACTION_NEXT
             if (entry != null || !suggestions.keys.all(::untouched)) return
             for (row in suggestions.keys) {
                 fieldRows.removeView(row.name.parent.parent as android.view.View)

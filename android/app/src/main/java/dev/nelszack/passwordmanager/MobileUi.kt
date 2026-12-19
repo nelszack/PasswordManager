@@ -226,6 +226,29 @@ internal object MobileUi {
         tag = title
     }
 
+    /**
+     * A new, empty secret field ([material] for the Material variant inside a TextInputLayout's
+     * [context]). Android's undo history keeps every typed and replaced span as a String, so a
+     * password (and the overwrite that wipes it, see [KeyMaterial.wipe]) would leave copies there;
+     * the field is inflated with `android:allowUndo="false"`, which has no setter. The keyboard
+     * gets a password field without suggestions or personalized learning, and autofill and saved
+     * state skip it.
+     */
+    fun secretInput(context: Context, material: Boolean): EditText {
+        val layout = if (material) R.layout.secret_material_input else R.layout.secret_plain_input
+        return (android.view.LayoutInflater.from(context).inflate(layout, null, false) as EditText)
+            .apply {
+                inputType =
+                    android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                imeOptions =
+                    imeOptions or
+                        android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                isSaveEnabled = false
+            }
+    }
+
     /** A Material outlined text field; secret fields get a show/hide toggle. */
     fun field(
         context: Context,
@@ -257,21 +280,21 @@ internal object MobileUi {
                     layoutParams = margins(context, 16)
                 }
         val input =
-            com.google.android.material.textfield.TextInputEditText(box.context).apply {
-                id = View.generateViewId()
-                setText(value)
-                isSaveEnabled = false
-                inputType =
-                    if (secret)
-                        android.text.InputType.TYPE_CLASS_TEXT or
-                            android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-                    else
+            if (secret) secretInput(box.context, material = true)
+            else
+                com.google.android.material.textfield.TextInputEditText(box.context).apply {
+                    inputType =
                         android.text.InputType.TYPE_CLASS_TEXT or
                             android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-                textSize = 16f
-                minHeight = dp(context, 56)
-            }
+                }
+        input.apply {
+            id = View.generateViewId()
+            setText(value)
+            isSaveEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            textSize = 16f
+            minHeight = dp(context, 56)
+        }
         box.addView(input)
         parent.addView(box)
         return input
