@@ -1072,7 +1072,15 @@ mark or star, emoji, other scripts) loads a system font the first time it is
 shaped, through the hook in the vendored `iced_graphics`
 (`vendor/patches/iced_graphics/README.md`): on Linux the one font Fontconfig
 matches from its own cache, on Windows and macOS a few symbol and emoji fonts,
-then every system font once if those lack it. The vendored renderer's per-frame changes, and the tests that
+then every system font once if those lack it. That scan runs synchronously while
+the text is shaped, on the UI thread, so on Windows and macOS the first character
+outside the candidate fonts (another script, an uncommon symbol in an entry's
+name) stalls that frame for as long as the old startup scan took; the UI's own
+strings never reach it. Removing the stall needs the platform's own fallback
+lookup (DirectWrite font fallback, Core Text cascade lists), as Fontconfig gives
+Linux.
+
+The vendored renderer's per-frame changes, and the tests that
 keep its pixels identical to upstream, are described in
 `vendor/patches/iced_tiny_skia/README.md`.
 

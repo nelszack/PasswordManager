@@ -5,6 +5,9 @@
 //! has, [`fallback`] loads system fonts until one has it: on Linux the one font
 //! Fontconfig picks from its own cache; on Windows and macOS a few symbol and
 //! emoji fonts, then (only if those lack it too) every system font, once.
+//! That last scan runs on the UI thread while the text is shaped, so the
+//! first such character stalls one frame for the length of the scan; the UI's
+//! own strings stay within the candidates.
 
 use iced::advanced::graphics::text::{self, cosmic_text::fontdb};
 
