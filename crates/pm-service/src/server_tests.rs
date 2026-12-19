@@ -17,6 +17,9 @@ macro_rules! payload {
     };
 }
 
+const REQUEST_KIB: u32 = admission::REQUEST_MEMORY_KIB;
+const RESERVED_KIB: u32 = admission::RESERVED_KIB;
+
 /// Both ends of an in-memory connection, standing in for an accepted
 /// endpoint connection: everything after `accept` is the same code.
 fn pair() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
@@ -54,6 +57,7 @@ fn test_connection_state() -> ConnectionState {
         trash_retention_days: 0,
         status_subscribers: Arc::new(Semaphore::new(MAX_STATUS_SUBSCRIBERS)),
         budgets: Arc::default(),
+        memory: Arc::default(),
         channels: Arc::new(Semaphore::new(crate::protocol::channel::MAX_CHANNELS)),
         shutdown: Arc::new(tokio::sync::watch::Sender::new(false)),
         channel_idle: Duration::from_secs(crate::protocol::channel::CHANNEL_IDLE_SECONDS),
@@ -112,7 +116,7 @@ async fn request_over_connection(
     request: RequestEnvelope,
 ) -> RpcResponse {
     let (mut client, server) = pair();
-    let task = tokio::spawn(handle_connection(server, state.clone(), worker));
+    let task = tokio::spawn(handle_connection(server, state.clone(), worker, false));
     let response = send(&mut client, request).await;
     task.await.unwrap();
     response
@@ -139,6 +143,7 @@ async fn serve_authenticated_clients(
                 stream.expect("tests connect as this user"),
                 accept_state.clone(),
                 worker.clone(),
+                false,
             ));
             let _ = accepted_tx.send(task);
         }
@@ -339,7 +344,12 @@ async fn shutdown_rejects_already_open_connections() {
     state.kill_tx = kill_tx;
     let worker = test_worker(VaultSession::Locked, &state);
     let (mut delayed, server) = pair();
-    let task = tokio::spawn(handle_connection(server, state.clone(), worker.clone()));
+    let task = tokio::spawn(handle_connection(
+        server,
+        state.clone(),
+        worker.clone(),
+        false,
+    ));
     delayed.write_all(PREFACE).await.unwrap();
     let mut greeting = [0; HELLO_LEN];
     delayed.read_exact(&mut greeting).await.unwrap();
@@ -688,6 +698,7 @@ async fn status_and_error_classification_are_typed_and_correlated() {
             "wording without classification keywords",
         )),
         &mut server,
+        &state.memory.replies,
     )
     .await
     .unwrap();
@@ -880,7 +891,10 @@ fn test_password_type_zeroize_password_and_key() {
 async fn connections_decode_complete_and_fragmented_requests() {
     for fragmented in [false, true] {
         let (mut client, mut server) = pair();
-        let task = tokio::spawn(async move { read_first(&mut server).await });
+        let task = tokio::spawn(async move {
+            let budget = admission::Budget::new(REQUEST_KIB, RESERVED_KIB);
+            read_first(&mut server, &budget).await
+        });
         if fragmented {
             // A valid but incomplete preface must remain pending, not be rejected.
             client.write_all(&PREFACE[..1]).await.unwrap();
@@ -911,10 +925,13 @@ async fn connections_decode_complete_and_fragmented_requests() {
         assert!(
             matches!(
                 parsed,
-                Some(RequestEnvelope {
-                    command: ServerCommand::Status,
-                    ..
-                })
+                Some((
+                    RequestEnvelope {
+                        command: ServerCommand::Status,
+                        ..
+                    },
+                    _
+                ))
             ),
             "command was not decoded; fragmented={fragmented}"
         );
@@ -931,8 +948,9 @@ async fn connections_reject_other_programs_and_invalid_requests_before_work() {
         let (mut client, mut server) = pair();
         client.write_all(preface).await.unwrap();
         client.shutdown().await.unwrap();
+        let budget = admission::Budget::new(REQUEST_KIB, RESERVED_KIB);
         assert!(
-            read_first(&mut server).await.is_none(),
+            read_first(&mut server, &budget).await.is_none(),
             "{label} preface was accepted"
         );
         // Nothing, not even the greeting, goes back to such a client.
@@ -943,14 +961,19 @@ async fn connections_reject_other_programs_and_invalid_requests_before_work() {
     }
 
     for (label, length, memory_kib) in [
-        ("oversized frame", MAX_REQUEST_FRAME + 1, REQUEST_MEMORY_KIB),
-        ("exhausted memory budget", MAX_REQUEST_FRAME, 1),
+        ("oversized frame", MAX_REQUEST_FRAME + 1, REQUEST_KIB),
+        (
+            "more than the whole budget",
+            MAX_REQUEST_FRAME,
+            RESERVED_KIB + 1024,
+        ),
     ] {
         let (mut client, mut server) = pair();
         let task = tokio::spawn(async move {
-            let budget = Semaphore::new(memory_kib);
+            let budget = admission::Budget::new(memory_kib, RESERVED_KIB);
+            let before = budget.available_kib();
             let request = read_request(&mut server, &budget).await;
-            assert_eq!(budget.available_permits(), memory_kib);
+            assert_eq!(budget.available_kib(), before);
             request
         });
         client
@@ -969,7 +992,10 @@ async fn connections_reject_other_programs_and_invalid_requests_before_work() {
     }
 
     let (mut client, mut server) = pair();
-    let task = tokio::spawn(async move { read_request(&mut server, &REQUEST_MEMORY).await });
+    let task = tokio::spawn(async move {
+        let budget = admission::Budget::new(REQUEST_KIB, RESERVED_KIB);
+        read_request(&mut server, &budget).await
+    });
     let mut body = rmp_serde::to_vec_named(&RequestEnvelope::new(ServerCommand::Status)).unwrap();
     body.push(0);
     client
@@ -1004,19 +1030,179 @@ async fn the_endpoint_is_private_and_removed_only_by_its_own_listener() {
     assert!(endpoint.exists());
 }
 
+#[tokio::test]
+async fn memory_budgets_keep_a_reserve_for_small_control_frames() {
+    let short = Duration::from_millis(20);
+    // 128 KiB general memory and a 128 KiB reserve.
+    let budget = admission::Budget::new(256, 128).waiting(short);
+    assert!(budget.admit(usize::MAX).await.is_none());
+    assert!(
+        budget.admit(129 * 1024).await.is_none(),
+        "beyond general memory"
+    );
+    let bulk = budget.admit(128 * 1024).await.unwrap();
+    assert_eq!(budget.available_kib(), (0, 128));
+    // A large frame waits for general memory and never takes the reserve.
+    assert!(budget.admit(admission::SMALL_FRAME + 1).await.is_none());
+    assert_eq!(budget.available_kib(), (0, 128));
+    // A small one is admitted from the reserve at once; control work keeps it.
+    let control = budget.admit(1024).await.unwrap();
+    let control = budget.settle(control, true).await.unwrap();
+    assert_eq!(control.kib(), 1);
+    assert_eq!(budget.available_kib(), (0, 127));
+    // Anything else must trade it for general memory, or give it back.
+    let other = budget.admit(1024).await.unwrap();
+    assert!(budget.settle(other, false).await.is_none());
+    assert_eq!(budget.available_kib(), (0, 127));
+    drop(control);
+    // A waiter is admitted as soon as running work returns its memory.
+    let budget = admission::Budget::new(256, 128).waiting(Duration::from_secs(5));
+    let bulk_again = budget.admit(128 * 1024).await.unwrap();
+    let (waited, ()) = tokio::join!(budget.admit(64 * 1024), async {
+        tokio::time::sleep(short).await;
+        drop(bulk_again);
+    });
+    assert_eq!(waited.unwrap().kib(), 64);
+    drop(bulk);
+    assert_eq!(budget.available_kib(), (128, 128));
+}
+
 #[test]
-fn request_memory_budget_accounts_for_buffers_and_releases_reservations() {
-    let budget = Semaphore::new(4);
-    let permit = reserve_request_memory(&budget, 1024).unwrap();
-    assert_eq!(budget.available_permits(), 2);
-    assert!(reserve_request_memory(&budget, 1025).is_none());
-    assert!(reserve_request_memory(&budget, usize::MAX).is_none());
-    drop(permit);
-    assert_eq!(budget.available_permits(), 4);
-    let permit = reserve_request_memory(&budget, 2048).unwrap();
-    assert_eq!(budget.available_permits(), 0);
-    drop(permit);
-    assert_eq!(budget.available_permits(), 4);
+fn connection_slots_keep_a_few_for_control_requests() {
+    let connections = admission::Connections::new(1, 1);
+    let general = connections.try_slot().unwrap();
+    assert!(!general.reserved);
+    let reserved = connections.try_slot().unwrap();
+    assert!(reserved.reserved);
+    assert!(connections.try_slot().is_none());
+    drop(general);
+    assert!(!connections.try_slot().unwrap().reserved);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_memory_is_held_through_queueing_and_execution() {
+    let state = test_connection_state();
+    let worker = test_worker(session(sample_vault()), &state);
+    let general = || state.memory.requests.available_kib().0;
+    let idle = general();
+    // Hold the vault owner so the request waits in its queue.
+    let (release, holder) = hold_worker(&worker).await;
+    let (mut client, server) = pair();
+    let task = tokio::spawn(handle_connection(
+        server,
+        state.clone(),
+        worker.clone(),
+        false,
+    ));
+    client.write_all(PREFACE).await.unwrap();
+    let mut greeting = [0; HELLO_LEN];
+    client.read_exact(&mut greeting).await.unwrap();
+    let request = RequestEnvelope::new(ServerCommand::List(SearchFilter::default()));
+    client
+        .write_all(&request_frame(&request).unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while worker.pending_jobs(false) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the request was queued");
+    // Its body buffer is gone, but its memory is still accounted for.
+    assert!(general() < idle, "queued request returned its memory");
+    release.send(()).unwrap();
+    holder.await.unwrap();
+    let reply = read_reply(&mut client).await;
+    assert_eq!(reply.code, ResponseCode::Success as i32);
+    task.await.unwrap();
+    assert_eq!(general(), idle);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_requests_are_admitted_while_bulk_work_holds_memory_and_connections() {
+    let mut state = test_connection_state();
+    state.memory = Arc::new(admission::Memory {
+        requests: admission::Budget::new(REQUEST_KIB, RESERVED_KIB)
+            .waiting(Duration::from_millis(50)),
+        replies: admission::Budget::new(admission::REPLY_MEMORY_KIB, RESERVED_KIB),
+    });
+    let worker = test_worker(session(sample_vault()), &state);
+    let bulk = state
+        .memory
+        .requests
+        .admit(((REQUEST_KIB - RESERVED_KIB) * 1024) as usize)
+        .await
+        .unwrap();
+    let list = || RequestEnvelope::new(ServerCommand::List(SearchFilter::default()));
+    let refused = list();
+    let refused_id = refused.request_id.clone();
+    let busy = request_over_connection(&state, worker.clone(), refused).await;
+    assert_eq!(busy.code, ResponseCode::Failure as i32);
+    assert_eq!(busy.request_id, Some(refused_id));
+    assert!(response_text(&busy).contains("busy"));
+    let status = RequestEnvelope::new(ServerCommand::Status);
+    let answered = request_over_connection(&state, worker.clone(), status).await;
+    assert_eq!(answered.code, ResponseCode::Success as i32);
+    drop(bulk);
+    let listed = request_over_connection(&state, worker.clone(), list()).await;
+    assert_eq!(listed.code, ResponseCode::Success as i32);
+
+    // A connection on a reserved slot carries control requests only.
+    for (request, allowed) in [
+        (list(), false),
+        (RequestEnvelope::new(ServerCommand::Lock(true)), true),
+    ] {
+        let (mut client, server) = pair();
+        let task = tokio::spawn(handle_connection(
+            server,
+            state.clone(),
+            worker.clone(),
+            true,
+        ));
+        let reply = send(&mut client, request).await;
+        task.await.unwrap();
+        assert_eq!(
+            reply.code == ResponseCode::Success as i32,
+            allowed,
+            "{reply:?}"
+        );
+    }
+    assert!(worker.is_locked());
+}
+
+#[tokio::test]
+async fn replies_wait_for_reply_memory_and_small_ones_use_the_reserve() {
+    let budget = admission::Budget::new(256, 128).waiting(Duration::from_millis(50));
+    let bulk = budget.admit(128 * 1024).await.unwrap();
+    let small = RpcResponse::message(ResponseCode::Success, "small");
+    let (mut client, mut server) = pair();
+    deliver_responses(Some(small), &mut server, &budget)
+        .await
+        .unwrap();
+    drop(server);
+    assert_eq!(read_reply(&mut client).await.code, 0);
+    // A large reply waits for memory, and gives up without writing anything.
+    let large = RpcResponse::message(ResponseCode::Success, "x".repeat(100 * 1024));
+    let (mut client, mut server) = pair();
+    let error = deliver_responses(Some(large.clone()), &mut server, &budget)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
+    drop(server);
+    let mut written = vec![];
+    client.read_to_end(&mut written).await.unwrap();
+    assert!(written.is_empty());
+    // With memory free it goes out in pieces through a small pipe.
+    drop(bulk);
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    let reading = tokio::spawn(async move { read_reply(&mut client).await });
+    deliver_responses(Some(large), &mut server, &budget)
+        .await
+        .unwrap();
+    drop(server);
+    assert_eq!(reading.await.unwrap().code, 0);
+    assert_eq!(budget.available_kib(), (128, 128));
 }
 
 #[tokio::test]
@@ -1083,7 +1269,10 @@ async fn duo_poll_preserves_session_through_async_completion_and_delivery() {
     http.await.unwrap();
     let (mut client, mut server) = pair();
     let delivery = tokio::spawn(async move {
-        deliver_responses(result.reply, &mut server).await.unwrap();
+        let memory = admission::Memory::default();
+        deliver_responses(result.reply, &mut server, &memory.replies)
+            .await
+            .unwrap();
     });
     let response = read_reply(&mut client).await;
     delivery.await.unwrap();
@@ -2138,7 +2327,12 @@ impl RawChannel {
         worker: &VaultWorker,
     ) -> (Self, crate::protocol::channel::ChannelFrame) {
         let (mut stream, server) = pair();
-        tokio::spawn(handle_connection(server, state.clone(), worker.clone()));
+        tokio::spawn(handle_connection(
+            server,
+            state.clone(),
+            worker.clone(),
+            false,
+        ));
         stream.write_all(PREFACE).await.unwrap();
         let mut greeting = [0; HELLO_LEN];
         stream.read_exact(&mut greeting).await.unwrap();
@@ -2405,7 +2599,12 @@ async fn persistent_clients_reconnect_to_a_restarted_server() {
             let mut connections = tokio::task::JoinSet::new();
             while let Ok(stream) = listener.accept().await {
                 if let Some(stream) = stream {
-                    connections.spawn(handle_connection(stream, state.clone(), worker.clone()));
+                    connections.spawn(handle_connection(
+                        stream,
+                        state.clone(),
+                        worker.clone(),
+                        false,
+                    ));
                 }
             }
         })

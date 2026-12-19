@@ -60,8 +60,10 @@ named-field contract. The single vault worker
 owns either locked state or a complete unlocked session with cached key material.
 Private passwords, notes, custom-field values, seeds and signing keys own their
 cleanup on drop; invalid requests and early returns follow the same lifetime rules.
-A shared 64 MiB budget bounds request buffers before they are read; requests
-exceeding the available budget are rejected.
+Request memory (64 MiB) is admitted before a request body is read and held until
+its reply is written; replies are admitted from a separate 64 MiB budget before
+they are encoded. A small reserve in each keeps lock, stop and status requests
+admissible under load.
 The extension derives site identity from browser sender metadata and requires
 site-scoped selection rather than trusting a domain supplied by page scripts.
 Browser selections carry the reviewed vault/unlock-session identifier and item

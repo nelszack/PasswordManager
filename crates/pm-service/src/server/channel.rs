@@ -10,22 +10,31 @@ use tokio::io::{ReadHalf, WriteHalf};
 /// A closing channel waits this long for the client to close its side, so the
 /// final record is not lost to a reset caused by unread request bytes.
 const LINGER: Duration = Duration::from_secs(2);
-const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The server's side of the channel.
 struct Records<S> {
     half: WriteHalf<S>,
+    memory: Arc<admission::Memory>,
 }
 
 impl<S: Connection> Records<S> {
+    /// Write one frame once reply memory for it is admitted.
     async fn send(&mut self, frame: &ChannelFrame) -> std::io::Result<()> {
+        // The frame header and its tag byte precede the encoded frame.
+        let size = match frame {
+            ChannelFrame::Response(response) => admission::encoded_len(&**response)?,
+            ChannelFrame::Opened(opened) => admission::encoded_len(opened)?,
+            ChannelFrame::Closed(closed) => admission::encoded_len(closed)?,
+        } + crate::protocol::FRAME_HEADER_LEN
+            + 1;
+        let _memory = self.memory.replies.admit(size).await.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "no reply memory became free in time",
+            )
+        })?;
         let record = encode_channel_frame(frame).map_err(std::io::Error::other)?;
-        tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, async {
-            self.half.write_all(&record).await?;
-            self.half.flush().await
-        })
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "channel write timed out"))?
+        admission::write_frame(&mut self.half, &record).await
     }
 
     async fn close(&mut self, accepted: u64, reason: &str) {
@@ -39,7 +48,7 @@ impl<S: Connection> Records<S> {
     }
 }
 
-type Incoming = Result<RequestEnvelope, &'static str>;
+type Incoming = Result<(RequestEnvelope, Admission), &'static str>;
 
 struct AbortOnDrop(tokio::task::AbortHandle);
 
@@ -54,6 +63,7 @@ impl Drop for AbortOnDrop {
 /// until it closes, so the server's final record reaches it.
 async fn read_requests<S: Connection>(
     mut reader: ReadHalf<S>,
+    memory: Arc<admission::Memory>,
     records: mpsc::Sender<Incoming>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) {
@@ -67,8 +77,11 @@ async fn read_requests<S: Connection>(
             Ok(0) => Err("client closed the channel"),
             Err(_) => Err("channel connection failed"),
             Ok(_) => {
-                match tokio::time::timeout(CLIENT_IO_TIMEOUT, read_rest(&mut reader, first[0]))
-                    .await
+                match tokio::time::timeout(
+                    CLIENT_IO_TIMEOUT,
+                    read_rest(&mut reader, &memory.requests, first[0]),
+                )
+                .await
                 {
                     Ok(result) => result,
                     Err(_) => Err("channel record timed out"),
@@ -90,10 +103,14 @@ async fn read_requests<S: Connection>(
 }
 
 /// The rest of a request frame whose first header byte has arrived.
-async fn read_rest<S: Connection>(reader: &mut ReadHalf<S>, first: u8) -> Incoming {
+async fn read_rest<S: Connection>(
+    reader: &mut ReadHalf<S>,
+    budget: &admission::Budget,
+    first: u8,
+) -> Incoming {
     let first = [first];
     let mut prefixed = (&first[..]).chain(reader);
-    read_request(&mut prefixed, &REQUEST_MEMORY).await
+    read_request(&mut prefixed, budget).await
 }
 
 fn refusal(request_id: &str, message: &str, session_id: Option<String>) -> RpcResponse {
@@ -112,10 +129,18 @@ pub(super) async fn serve(
     // stops; each request holds it while it runs, as a one-shot request does.
     let directory = state.instance_lock.take().map(|lock| Arc::downgrade(&lock));
     let (reader, writer) = tokio::io::split(stream);
-    let mut out = Records { half: writer };
+    let mut out = Records {
+        half: writer,
+        memory: Arc::clone(&state.memory),
+    };
     let (stop, stop_reading) = tokio::sync::oneshot::channel();
     let (records_tx, mut records) = mpsc::channel::<Incoming>(1);
-    let reading = tokio::spawn(read_requests(reader, records_tx, stop_reading));
+    let reading = tokio::spawn(read_requests(
+        reader,
+        Arc::clone(&state.memory),
+        records_tx,
+        stop_reading,
+    ));
     // If this task is dropped (the runtime stops), the reader goes with it.
     let _reader = AbortOnDrop(reading.abort_handle());
     let finish = |stop: tokio::sync::oneshot::Sender<()>, reading: tokio::task::JoinHandle<()>| async move {
@@ -147,7 +172,9 @@ pub(super) async fn serve(
         finish(stop, reading).await;
         return;
     }
-    let (done_tx, mut done) = mpsc::channel::<Option<RpcResponse>>(MAX_CHANNEL_IN_FLIGHT);
+    // Each reply travels with its request's memory, returned once it is written.
+    let (done_tx, mut done) =
+        mpsc::channel::<(Option<RpcResponse>, Option<Admission>)>(MAX_CHANNEL_IN_FLIGHT);
     let idle = state.channel_idle;
     let mut idle_deadline = tokio::time::Instant::now() + idle;
     let mut accepted = 0u64;
@@ -166,19 +193,19 @@ pub(super) async fn serve(
                 let _ = stopped;
                 break "Server is stopping";
             }
-            Some(reply) = done.recv() => {
+            Some((reply, memory)) = done.recv() => {
                 in_flight -= 1;
                 if in_flight == 0 {
                     idle_deadline = tokio::time::Instant::now() + idle;
                 }
                 match reply {
-                    Some(reply) => reply,
+                    Some(reply) => (reply, memory),
                     None => continue,
                 }
             }
             incoming = records.recv() => {
-                let request = match incoming {
-                    Some(Ok(request)) => request,
+                let (request, memory) = match incoming {
+                    Some(Ok(incoming)) => incoming,
                     Some(Err(reason)) => break reason,
                     None => break "channel ended",
                 };
@@ -190,17 +217,17 @@ pub(super) async fn serve(
                 accepted += 1;
                 idle_deadline = tokio::time::Instant::now() + idle;
                 if request.command.needs_own_connection() {
-                    refusal(
+                    (refusal(
                         &request.request_id,
                         "This request needs its own connection",
                         bound.clone(),
-                    )
+                    ), None)
                 } else if in_flight >= MAX_CHANNEL_IN_FLIGHT {
-                    refusal(
+                    (refusal(
                         &request.request_id,
                         "Server is busy; try again after an active request finishes",
                         bound.clone(),
-                    )
+                    ), None)
                 } else {
                     in_flight += 1;
                     let mut request_state = state.clone();
@@ -209,9 +236,20 @@ pub(super) async fn serve(
                     let done = done_tx.clone();
                     // Runs to completion even if the channel closes first, so the
                     // vault owner's receipts and session checks stay authoritative.
+                    let bound = bound.clone();
                     tokio::spawn(async move {
-                        let (reply, _) = run_request(request, request_state, worker).await;
-                        let _ = done.send(reply).await;
+                        // Admission settles off the channel's loop, so a wait
+                        // for memory delays only this request.
+                        match settle_admission(&request_state, &request, memory).await {
+                            Ok(memory) => {
+                                let (reply, _) = run_request(request, request_state, worker).await;
+                                let _ = done.send((reply, Some(memory))).await;
+                            }
+                            Err(mut busy) => {
+                                busy.session_id = bound;
+                                let _ = done.send((Some(*busy), None)).await;
+                            }
+                        }
                     });
                     continue;
                 }
@@ -223,11 +261,10 @@ pub(super) async fn serve(
         if *sessions.borrow() != bound {
             break "The vault was locked or its unlock session changed";
         }
-        if out
-            .send(&ChannelFrame::Response(Box::new(reply)))
-            .await
-            .is_err()
-        {
+        let (reply, memory) = reply;
+        let sent = out.send(&ChannelFrame::Response(Box::new(reply))).await;
+        drop(memory);
+        if sent.is_err() {
             break "channel connection failed";
         }
     };

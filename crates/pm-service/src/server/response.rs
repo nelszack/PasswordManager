@@ -1,10 +1,12 @@
 use super::*;
-use crate::protocol::{RpcResponse, response_frame};
+use crate::protocol::{FRAME_HEADER_LEN, RpcResponse, response_frame};
 
-/// Write a one-shot reply. The frame buffer is wiped on drop.
+/// Write a one-shot reply once its encoded size is admitted from `budget`.
+/// The frame buffer is wiped on drop.
 pub(super) async fn deliver_responses(
     reply: Option<RpcResponse>,
     stream: &mut (impl AsyncWrite + Unpin),
+    budget: &admission::Budget,
 ) -> std::io::Result<()> {
     let Some(response) = reply else {
         return Err(std::io::Error::new(
@@ -12,17 +14,14 @@ pub(super) async fn deliver_responses(
             "command produced no response",
         ));
     };
+    let size = admission::encoded_len(&response)? + FRAME_HEADER_LEN;
+    let _memory = budget.admit(size).await.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "no reply memory became free in time",
+        )
+    })?;
     let frame = response_frame(&response).map_err(std::io::Error::other)?;
     drop(response);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        stream.write_all(&frame).await?;
-        stream.flush().await
-    })
-    .await
-    .map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "server response write timed out",
-        )
-    })?
+    admission::write_frame(stream, &frame).await
 }

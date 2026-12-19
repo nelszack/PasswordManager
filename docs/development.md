@@ -856,6 +856,34 @@ connection limit, and a request then takes a permit from its class
 such as passkey confirmation, Duo, cloud sync and audits) or gets an immediate
 busy reply. Status subscriptions have their own limit.
 
+#### Request admission
+
+Memory is admitted per request and held for the request's whole life
+(`crates/pm-service/src/server/admission.rs`), not just while its frame is
+decoded:
+
+- **Requests.** Before a request body is read, the server admits twice the
+  frame's announced length (the frame and its decoded form) from a 64 MiB
+  request budget. The admission travels with the request through the class
+  permit, the vault worker's queue and execution, and is returned only after
+  the reply has been written (on a channel, the reply carries it back to the
+  writer). A frame that cannot be admitted waits up to 10 seconds for running
+  work to return memory; the socket's buffers hold the unread body meanwhile.
+- **Replies.** A reply's encoded size is measured without allocating it, then
+  admitted from a separate 64 MiB reply budget before it is encoded, and
+  written in 256 KiB pieces, each of which must make progress within two
+  seconds (a large reply to a slow reader is not cut off by a deadline sized
+  for a small one). A reply that cannot be admitted in time is not written: the
+  client sees a lost reply, which for a mutation is uncertain and reviewable,
+  exactly as for a failed write.
+- **Reserved capacity.** 2 MiB of each budget is held back. Only a frame of at
+  most 64 KiB may take from the reserve, and once decoded only control work
+  (`Lock`, `Kill`, `Status`, `OperationStatus`) keeps it; anything else must
+  trade it for general memory or get a busy reply naming its request ID (it
+  never ran, so it may be sent again). Eight connection slots beyond the 128
+  ordinary ones likewise accept only control requests. Lock, stop and status
+  therefore stay admissible however much bulk work is queued.
+
 #### Persistent channels
 
 The desktop app and the native host keep one connection open and send many
@@ -865,7 +893,8 @@ request is `OpenChannel`. The server answers with an `opened` frame and from
 then on:
 
 - **Frames.** Requests keep the 16 MiB size limit and the shared request
-  memory budget, and a started frame must arrive completely within 10 seconds.
+  memory budget (each request's admission is held until its reply is written),
+  and a started frame must arrive completely within 10 seconds.
   The first frame that is not a valid request closes the channel. Replies carry
   their request ID; the client delivers each only to the request waiting for
   that ID and drops any other.

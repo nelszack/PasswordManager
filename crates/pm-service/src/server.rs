@@ -34,8 +34,10 @@ mod response;
 use response::deliver_responses;
 mod worker;
 use worker::VaultWorker;
+mod admission;
 mod instance_lock;
 mod listener;
+use admission::{Admission, is_control};
 mod system_lock;
 use instance_lock::acquire_server_lock;
 mod ssh_agent;
@@ -62,18 +64,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Connection for T {}
 
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CLIENT_CONNECTIONS: usize = 128;
-// Reserve space for both ciphertext and decrypted payload before allocating.
-// Fail fast under pressure rather than queue unauthenticated requests.
-const REQUEST_MEMORY_KIB: usize = 64 * 1024;
-static REQUEST_MEMORY: Semaphore = Semaphore::const_new(REQUEST_MEMORY_KIB);
-
-fn reserve_request_memory(
-    budget: &Semaphore,
-    bytes: usize,
-) -> Option<tokio::sync::SemaphorePermit<'_>> {
-    let kib = bytes.checked_mul(2)?.div_ceil(1024);
-    budget.try_acquire_many(u32::try_from(kib).ok()?).ok()
-}
 
 #[derive(Default)]
 enum CommandEffect {
@@ -291,7 +281,9 @@ pub async fn server(
             .set("The SSH agent is not available on this platform yet.".into());
     }
     let (kill_tx, mut kill_rx) = mpsc::channel::<()>(1);
-    let connections = Arc::new(Semaphore::new(MAX_CLIENT_CONNECTIONS));
+    let connections =
+        admission::Connections::new(MAX_CLIENT_CONNECTIONS, admission::RESERVED_CONNECTIONS);
+    let memory = Arc::new(admission::Memory::default());
     let status_subscribers = Arc::new(Semaphore::new(MAX_STATUS_SUBSCRIBERS));
     let budgets = Arc::new(RequestBudgets::default());
     let channels = Arc::new(Semaphore::new(crate::protocol::channel::MAX_CHANNELS));
@@ -321,7 +313,7 @@ pub async fn server(
                 };
                 // Waiting here would also stop this loop from seeing a stop
                 // request, so refuse a connection beyond the limit.
-                let Ok(slot) = Arc::clone(&connections).try_acquire_owned() else {
+                let Some(slot) = connections.try_slot() else {
                     continue;
                 };
                 let state = ConnectionState {
@@ -335,6 +327,7 @@ pub async fn server(
                     trash_retention_days,
                     status_subscribers: Arc::clone(&status_subscribers),
                     budgets: Arc::clone(&budgets),
+                    memory: Arc::clone(&memory),
                     channels: Arc::clone(&channels),
                     shutdown: Arc::clone(&shutdown),
                     channel_idle: Duration::from_secs(crate::protocol::channel::CHANNEL_IDLE_SECONDS),
@@ -344,8 +337,9 @@ pub async fn server(
                 };
                 let connection_worker = worker.clone();
                 tokio::spawn(async move {
+                    let reserved = slot.reserved;
                     let _slot = slot;
-                    handle_connection(stream, state, connection_worker).await;
+                    handle_connection(stream, state, connection_worker, reserved).await;
                 });
             }
         }
@@ -423,6 +417,8 @@ struct ConnectionState {
     status_subscribers: Arc<Semaphore>,
     /// Bounds requests by class once they have arrived.
     budgets: Arc<RequestBudgets>,
+    /// Request and reply memory, held from admission until the reply is written.
+    memory: Arc<admission::Memory>,
     /// Bounds open persistent channels.
     channels: Arc<Semaphore>,
     /// Set once the server stops accepting connections; closes channels.
@@ -437,15 +433,66 @@ struct ConnectionState {
     passkey_approvals: Arc<passkey_approvals::PasskeyApprovals>,
 }
 
+/// A failure for a request that never ran, so the client may send it again.
+fn busy_reply(request_id: &str, message: &str) -> RpcResponse {
+    let mut response = RpcResponse::message(ResponseCode::Failure, message);
+    response.request_id = Some(request_id.to_owned());
+    response
+}
+
+/// Keep the request's memory only once it is known to be control work or
+/// general memory is free; `Err`: the busy reply to send instead.
+async fn settle_admission(
+    state: &ConnectionState,
+    request: &RequestEnvelope,
+    memory: Admission,
+) -> Result<Admission, Box<RpcResponse>> {
+    state
+        .memory
+        .requests
+        .settle(memory, is_control(&request.command))
+        .await
+        .ok_or_else(|| {
+            Box::new(busy_reply(
+                &request.request_id,
+                "Server is busy; try again after an active request finishes",
+            ))
+        })
+}
+
+/// Serve one accepted connection. A `reserved` slot (taken when every
+/// ordinary one is busy) carries only control requests.
 async fn handle_connection(
     mut stream: impl Connection,
     mut state: ConnectionState,
     worker: VaultWorker,
+    reserved: bool,
 ) {
     let instance_lock = state.instance_lock.clone();
-    let Ok(Some(request)) = tokio::time::timeout(CLIENT_IO_TIMEOUT, read_first(&mut stream)).await
+    let Ok(Some((request, memory))) = tokio::time::timeout(
+        CLIENT_IO_TIMEOUT,
+        read_first(&mut stream, &state.memory.requests),
+    )
+    .await
     else {
         return;
+    };
+    let refused = if reserved && !is_control(&request.command) {
+        drop(memory);
+        Err(Box::new(busy_reply(
+            &request.request_id,
+            "Server is busy; too many connections are open",
+        )))
+    } else {
+        settle_admission(&state, &request, memory).await
+    };
+    let memory = match refused {
+        Ok(memory) => memory,
+        Err(busy) => {
+            let _ = deliver_responses(Some(*busy), &mut stream, &state.memory.replies).await;
+            let _ = stream.shutdown().await;
+            return;
+        }
     };
     if matches!(
         request.command,
@@ -453,8 +500,10 @@ async fn handle_connection(
     ) {
         // Subscriptions and channels are long-lived, so they must not keep the
         // data directory owned after the server stops; channel requests take
-        // the lock for their own duration.
+        // the lock for their own duration. Each channel request is admitted
+        // on its own, so the opening request's memory is returned now.
         drop(instance_lock);
+        drop(memory);
         if request.validate().is_err() {
             return;
         }
@@ -468,10 +517,13 @@ async fn handle_connection(
     }
     let _instance_lock = instance_lock;
     let kill_tx = state.kill_tx.clone();
+    let replies = Arc::clone(&state.memory);
     let (reply, stop_server) = run_request(request, state, worker).await;
-    if let Err(error) = deliver_responses(reply, &mut stream).await {
+    if let Err(error) = deliver_responses(reply, &mut stream, &replies.replies).await {
         eprintln!("Could not deliver response: {error}");
     }
+    // The request's memory is returned only once its reply is written.
+    drop(memory);
     let _ = stream.flush().await;
     let _ = stream.shutdown().await;
     if stop_server {
@@ -777,7 +829,10 @@ async fn write_status_record(
 
 /// Answer the client's opening, then read its first request. `None` for
 /// anything that is not a current client.
-async fn read_first(stream: &mut impl Connection) -> Option<RequestEnvelope> {
+async fn read_first(
+    stream: &mut impl Connection,
+    budget: &admission::Budget,
+) -> Option<(RequestEnvelope, Admission)> {
     let mut preface = [0u8; PREFACE.len()];
     if stream.read_exact(&mut preface).await.is_err() || &preface != PREFACE {
         return None;
@@ -785,14 +840,16 @@ async fn read_first(stream: &mut impl Connection) -> Option<RequestEnvelope> {
     if stream.write_all(&hello()).await.is_err() || stream.flush().await.is_err() {
         return None;
     }
-    read_request(stream, &REQUEST_MEMORY).await.ok()
+    read_request(stream, budget).await.ok()
 }
 
-/// Read one request frame under the shared memory budget.
+/// Read one request frame under the shared memory budget. The admission
+/// covers the frame and its decoded form (twice its size); the caller keeps
+/// it until the reply is written.
 async fn read_request(
     stream: &mut (impl AsyncRead + Unpin),
-    budget: &Semaphore,
-) -> Result<RequestEnvelope, &'static str> {
+    budget: &admission::Budget,
+) -> Result<(RequestEnvelope, Admission), &'static str> {
     const INVALID: &str = "invalid request";
     let mut header = [0u8; FRAME_HEADER_LEN];
     stream.read_exact(&mut header).await.map_err(|_| INVALID)?;
@@ -800,10 +857,13 @@ async fn read_request(
     if length > MAX_REQUEST_FRAME {
         return Err(INVALID);
     }
-    let _memory = reserve_request_memory(budget, length).ok_or("server is busy")?;
+    let memory = budget
+        .admit(length.saturating_mul(2))
+        .await
+        .ok_or("server is busy")?;
     let mut body = Zeroizing::new(vec![0u8; length]);
     stream.read_exact(&mut body).await.map_err(|_| INVALID)?;
-    decode_request(&body)
+    Ok((decode_request(&body)?, memory))
 }
 
 fn lock_session(session: &mut VaultSession) -> Result<(), crate::vault::VaultError> {
