@@ -52,11 +52,6 @@ pub(super) fn parse(args: &[OsString]) -> Option<Cli> {
             field: None,
             copy: false,
         },
-        [name, subcommand] if name == "native-host" && subcommand == "run" => {
-            CliCommands::NativeHost {
-                command: NativeHostCommands::Run,
-            }
-        }
         _ => return None,
     };
     Some(Cli {
@@ -85,7 +80,6 @@ mod tests {
             &["status"],
             &["run"],
             &["list"],
-            &["native-host", "run"],
             &["get", "--id", "0"],
             &["get", "--id", "1"],
         ];
@@ -130,6 +124,8 @@ mod tests {
             &["list", "--sort", "id"],
             &["native-host"],
             &["native-host", "install"],
+            // The browser bridge replaced the in-process native host.
+            &["native-host", "run"],
             &["--", "status"],
             // The global --port of protocol 11 is gone; Clap reports it.
             &["--port", "7878", "status"],

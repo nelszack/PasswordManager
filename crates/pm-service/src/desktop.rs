@@ -1,7 +1,7 @@
 //! Desktop launchers point at the same executable used by the CLI and server.
 use std::path::PathBuf;
 
-/// Keep the console subsystem for CLI/native-host I/O, but release the console
+/// Keep the console subsystem for CLI I/O, but release the console
 /// Windows creates when the GUI executable is launched directly from Explorer.
 #[cfg(all(feature = "desktop", target_os = "windows"))]
 pub fn detach_private_console() {

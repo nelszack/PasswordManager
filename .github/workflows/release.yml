@@ -66,6 +66,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             executable: pm.exe
+            bridge: pm-bridge.exe
             archive: zip
           - os: macos-latest
             target: aarch64-apple-darwin
@@ -122,7 +123,7 @@ jobs:
         run: |
           set -euo pipefail
           # DT_RELR must not raise the oldest glibc the binary runs on.
-          floor="$(objdump -T "target/${{ matrix.target }}/dist/pm" | grep -o 'GLIBC_2\.[0-9]*' | sort -V | tail -1)"
+          floor="$(objdump -T "target/${{ matrix.target }}/dist/pm" "target/${{ matrix.target }}/dist/pm-bridge" | grep -o 'GLIBC_2\.[0-9]*' | sort -V | tail -1)"
           echo "Requires $floor"
           if [[ "$(printf '%s\n' GLIBC_2.36 "$floor" | sort -V | head -1)" != GLIBC_2.36 ]]; then
             echo "Release binary needs only $floor; drop -z pack-relative-relocs (needs glibc 2.36)" >&2
@@ -154,6 +155,8 @@ jobs:
           package="pm-${RELEASE_TAG}-${{ matrix.target }}"
           mkdir -p "dist/$package/completions"
           cp "target/${{ matrix.target }}/dist/${{ matrix.executable }}" "dist/$package/"
+          # The browser's native-messaging host; pm native-host install finds it here.
+          cp "target/${{ matrix.target }}/dist/pm-bridge" "dist/$package/"
           cp README.md SECURITY.md "dist/$package/"
           cp -R docs "dist/$package/"
           mkdir -p "dist/$package/fuzz"
@@ -162,7 +165,7 @@ jobs:
           node scripts/package_extension.cjs --browser firefox "dist/$package/extension-firefox"
           cp release-completions/* "dist/$package/completions/"
           # Sorted entries, fixed owners, modes and SOURCE_DATE_EPOCH timestamps.
-          python3 scripts/ci/package_archive.py "dist/$package" "dist/$package.tar.gz" --executable "${{ matrix.executable }}"
+          python3 scripts/ci/package_archive.py "dist/$package" "dist/$package.tar.gz" --executable "${{ matrix.executable }}" --executable pm-bridge
           rm -rf "dist/$package"
       - name: Package Windows archive
         if: runner.os == 'Windows'
@@ -172,6 +175,8 @@ jobs:
           $Package = "pm-$env:RELEASE_TAG-${{ matrix.target }}"
           New-Item -ItemType Directory -Force "dist/$Package/completions" | Out-Null
           Copy-Item "target/${{ matrix.target }}/dist/${{ matrix.executable }}" "dist/$Package/"
+          # The browser's native-messaging host; pm native-host install finds it here.
+          Copy-Item "target/${{ matrix.target }}/dist/${{ matrix.bridge }}" "dist/$Package/"
           Copy-Item README.md, SECURITY.md "dist/$Package/"
           Copy-Item assets/password-manager.ico "dist/$Package/"
           Copy-Item -Recurse docs "dist/$Package/"
@@ -183,7 +188,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Firefox extension packaging failed" }
           Copy-Item "release-completions/*" "dist/$Package/completions/"
           # Sorted entries, fixed modes and SOURCE_DATE_EPOCH timestamps.
-          python scripts/ci/package_archive.py "dist/$Package" "dist/$Package.zip" --executable "${{ matrix.executable }}"
+          python scripts/ci/package_archive.py "dist/$Package" "dist/$Package.zip" --executable "${{ matrix.executable }}" --executable "${{ matrix.bridge }}"
           if ($LASTEXITCODE -ne 0) { throw "Archive packaging failed" }
           Remove-Item -Recurse -Force "dist/$Package"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

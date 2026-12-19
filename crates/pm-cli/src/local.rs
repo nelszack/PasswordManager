@@ -244,11 +244,6 @@ pub(super) async fn run(
                 )),
                 Err(error) => console.exit_error(&error.to_string(), 1),
             },
-            NativeHostCommands::Run => {
-                if let Err(error) = native_messaging::run(client) {
-                    console.exit_error(&format!("Native messaging host error: {error}"), 1);
-                }
-            }
         },
         CliCommands::Config(command) => {
             let effective = if command.has_updates() {

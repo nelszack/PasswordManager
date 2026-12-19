@@ -826,6 +826,7 @@ fn browser_copy(
         }
         _ => unreachable!("dispatched by execute_unlocked"),
     };
+    let timeout = timeout.unwrap_or_else(crate::config::clipboard_timeout);
     match value {
         _ if timeout == 0 => respond_failure(CLIPBOARD_DISABLED, reply),
         Err(message) => respond_not_found(&message, reply),

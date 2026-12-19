@@ -317,6 +317,43 @@ pub fn try_read_config(config_path: &Path) -> Result<Config, String> {
     Ok(config)
 }
 
+/// The configured clipboard timeout, for copies that ask for "the
+/// configured one" (browser copies send no timeout of their own). Read
+/// without creating or rewriting the file; a missing or unreadable file uses
+/// the default. The file is reparsed only when its size or modification time
+/// changes, not on every copy.
+pub fn clipboard_timeout() -> u8 {
+    clipboard_timeout_at(&crate::file::config_dir().join("config.toml"))
+}
+
+pub(crate) fn clipboard_timeout_at(path: &Path) -> u8 {
+    type Stamp = (std::path::PathBuf, u64, std::time::SystemTime);
+    static CACHE: std::sync::Mutex<Option<(Stamp, u8)>> = std::sync::Mutex::new(None);
+    let parse = || {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str::<Config>(&text).ok())
+            .unwrap_or_default()
+            .clipboard
+            .timeout
+    };
+    let Some(stamp) = fs::metadata(path)
+        .ok()
+        .and_then(|meta| Some((path.to_owned(), meta.len(), meta.modified().ok()?)))
+    else {
+        return parse();
+    };
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((cached, timeout)) = cache.as_ref()
+        && *cached == stamp
+    {
+        return *timeout;
+    }
+    let timeout = parse();
+    *cache = Some((stamp, timeout));
+    timeout
+}
+
 #[cfg(test)]
 fn read_config(config_path: &Path) -> Config {
     try_read_config(config_path).expect("test configuration should be valid")

@@ -407,3 +407,31 @@ fn new_vault_storage_defaults_to_single_file_and_is_opt_in() {
     std::fs::write(&config_path, "[storage]\nnew_vaults = \"log\"\n").unwrap();
     assert!(try_read_config(&config_path).is_err());
 }
+
+#[test]
+fn clipboard_timeout_cache_follows_configuration_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    let write = |timeout: u8, modified: std::time::SystemTime| {
+        let mut config = Config::default();
+        config.clipboard.timeout = timeout;
+        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    };
+    let earlier = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    write(30, earlier);
+    assert_eq!(clipboard_timeout_at(&path), 30);
+    // Same length, so only the modification time reveals the edit.
+    write(45, earlier + std::time::Duration::from_secs(1));
+    assert_eq!(clipboard_timeout_at(&path), 45);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(
+        clipboard_timeout_at(&path),
+        Config::default().clipboard.timeout
+    );
+}

@@ -792,22 +792,26 @@ pub enum CliCommands {
 
 #[derive(Subcommand, Debug)]
 pub enum NativeHostCommands {
-    /// Point an already registered native host at this pm executable.
+    /// Point an already registered browser bridge at the one beside this pm.
     ///
     /// Preserves browser manifests and approved extension IDs. On Windows,
-    /// fully close the browser before updating the native-host executable.
+    /// fully close the browser before updating the bridge.
     #[command(
         after_help = "Example:\n  /path/to/new/pm native-host update\n\nRestart the server and \
                       reload the extension after upgrading."
     )]
     Update,
-    /// Register the native host for the browser extension.
+    /// Register the browser bridge (`pm-bridge`, installed beside pm) for the
+    /// browser extension.
+    ///
+    /// Registrations from before the bridge start pm itself, which now only
+    /// answers that the browser must be registered again.
     #[command(
         after_help = "Examples:\n  pm native-host install --browser chrome\n  pm \
                             native-host install --browser firefox\n  pm native-host install \
                             --browser chromium --extension-id abcdefghijklmnopabcdefghijklmnop\n\nReload \
                             the extension after installation. On Windows, fully close the browser \
-                            before reinstalling an upgraded native host."
+                            before reinstalling an upgraded bridge."
     )]
     Install {
         /// Only needed for a repackaged extension: the 32-character ID shown on
@@ -818,8 +822,6 @@ pub enum NativeHostCommands {
         #[arg(long, value_enum, default_value_t = NativeBrowser::Chrome)]
         browser: NativeBrowser,
     },
-    #[command(hide = true)]
-    Run,
 }
 
 #[derive(Subcommand, Debug)]

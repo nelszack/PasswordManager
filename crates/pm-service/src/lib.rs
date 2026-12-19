@@ -1,5 +1,5 @@
-//! The desktop service: the authenticated local server, the browser
-//! native-messaging host, CLI argument definitions, and desktop integration
+//! The desktop service: the authenticated local server, browser bridge
+//! registration, CLI argument definitions, and desktop integration
 //! (launcher, Duo alerts) shared by the CLI and the desktop app. The vault core
 //! lives in `pm-core` and is re-exported here under its historical paths.
 pub mod cli;
@@ -21,10 +21,9 @@ pub(crate) use pm_core::fixtures::duo;
 
 #[cfg(feature = "fuzzing")]
 pub mod fuzz_support {
-    /// Parse a framed native request and validate its command without contacting
-    /// the server, touching files, or printing any synthetic secrets.
-    pub fn native_message(data: &[u8]) {
-        crate::native_messaging::fuzz_message(data);
+    /// Decode local-protocol frames and validate request envelopes without
+    /// contacting a server. Browser frames are `pm_bridge::fuzz_message`'s.
+    pub fn local_protocol(data: &[u8]) {
         let _ = crate::protocol::decode_responses(data);
         if let Ok(mut request) = rmp_serde::from_slice::<crate::protocol::RequestEnvelope>(data) {
             let _ = request.validate();

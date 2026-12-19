@@ -39,6 +39,7 @@ export interface NativeRequests {
     copyItem: { entryId: number; field: string; expectedRevision: number; expectedSession: string; };
     reviewLoginSave: { domain: string; password: string; username?: string; };
     statusEvents: { };
+    cancel: { target: number; };
 }
 export interface NativeResults {
     status: ServerStatus;
@@ -65,6 +66,7 @@ export interface NativeResults {
     copyItem: string;
     reviewLoginSave: LoginSaveReview;
     statusEvents: ServerStatus;
+    cancel: string;
 }
 export type NativeAction = keyof NativeRequests;
 export interface NativePolicy { readonly mutates: boolean; readonly lane: "control" | "work" | "duo" | "approval"; readonly timeoutMs: number; readonly allowedSenders: readonly SenderRole[]; readonly requiredFields: readonly string[]; readonly optionalFields: readonly string[]; readonly resultShape: string; }

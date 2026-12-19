@@ -236,23 +236,24 @@ pub enum ServerCommand {
     },
     /// Copy a site-matched login's value with timed clipboard clearing, so the
     /// browser never holds the secret. Counter-based codes are refused.
+    /// `timeout: None` uses the configured clipboard timeout.
     BrowserCopy {
         domain: String,
         id: usize,
         field: BrowserCopyField,
-        timeout: u8,
+        timeout: Option<u8>,
     },
     /// Copy any item's main secret (chosen in the popup's vault search) with
     /// timed clearing; the value never reaches the browser.
     BrowserCopyItem {
         id: usize,
         field: BrowserCopyField,
-        timeout: u8,
+        timeout: Option<u8>,
     },
     /// Copy a value the browser generated, with timed clipboard clearing.
     CopyGenerated {
         value: SecretString,
-        timeout: u8,
+        timeout: Option<u8>,
     },
     BrowserDuoItems(String),
     /// WebAuthn for a browser-verified origin; `request` is the page's options

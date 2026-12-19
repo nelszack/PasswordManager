@@ -20,6 +20,8 @@ RUST_TEST_INPUTS = frozenset((
     "crates/pm-core/src/password_tests.rs", "crates/pm-core/src/vault/mobile_sync_tests.rs",
     "crates/pm-core/src/vault/benchmarks.rs", "crates/pm-service/src/cli_tests.rs",
     "crates/pm-service/src/server_tests.rs", "crates/pm-service/src/native_messaging_tests.rs",
+    "crates/pm-bridge/src/mux_tests.rs", "crates/pm-bridge/src/request_tests.rs",
+    "crates/pm-bridge/src/test_port.rs",
 ))
 
 

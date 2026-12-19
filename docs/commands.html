@@ -332,14 +332,16 @@ When a site asks for proof that it is you, the extension&#39;s passkey window ca
     </section>
     <section class="command" id="pm-native-host-update">
       <h2><code>pm native-host update</code></h2>
-      <p>Point an already registered native host at this pm executable.
+      <p>Point an already registered browser bridge at the one beside this pm.
 
-Preserves browser manifests and approved extension IDs. On Windows, fully close the browser before updating the native-host executable.</p>
+Preserves browser manifests and approved extension IDs. On Windows, fully close the browser before updating the bridge.</p>
       <pre><code>Usage: pm native-host update</code></pre>
     </section>
     <section class="command" id="pm-native-host-install">
       <h2><code>pm native-host install</code></h2>
-      <p>Register the native host for the browser extension</p>
+      <p>Register the browser bridge (`pm-bridge`, installed beside pm) for the browser extension.
+
+Registrations from before the bridge start pm itself, which now only answers that the browser must be registered again.</p>
       <pre><code>Usage: pm native-host install [OPTIONS]</code></pre>
       <dl class="flags">
         <dt><code>--extension-id &lt;EXTENSION_ID&gt;</code></dt><dd>Only needed for a repackaged extension: the 32-character ID shown on chrome://extensions. By default the bundled extension&#39;s fixed ID is used</dd>

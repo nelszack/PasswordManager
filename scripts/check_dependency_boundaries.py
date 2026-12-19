@@ -1,6 +1,7 @@
 """Keep each workspace crate free of the layers above it.
 
-Standalone clients stay free of service, desktop, and clipboard backends; the
+Standalone clients (the contracts, the client transport and the browser
+bridge) stay free of service, desktop, and clipboard backends; the
 vault core (also linked into the Android library) stays free of the service,
 the local client transport, terminal prompts, CLI parsing, and the desktop
 renderer: it takes credentials and display text as values; the service and the CLI dispatch stay
@@ -21,6 +22,8 @@ FRONT_END = {"password_manager", "pm-service", "pm-cli", "pm-client", "rpassword
 BOUNDARIES = {
     "pm-contracts": CLIENT_FORBIDDEN,
     "pm-client": CLIENT_FORBIDDEN,
+    # The browser bridge: a small client of the service, nothing more.
+    "pm-bridge": CLIENT_FORBIDDEN | {"clap", "clap_complete", "rpassword"},
     "pm-core": DESKTOP | FRONT_END,
     "pm-service": DESKTOP | {"password_manager", "pm-cli"},
     "pm-cli": DESKTOP | {"password_manager"},

@@ -3,6 +3,19 @@ module.exports = (function () {
     "use strict";
     const protocolVersion = 12;
     const operations = Object.freeze({
+  "cancel": {
+    "mutates": false,
+    "lane": "control",
+    "timeoutMs": 5000,
+    "allowedSenders": [
+      "background"
+    ],
+    "requiredFields": [
+      "target"
+    ],
+    "optionalFields": [],
+    "resultShape": "message"
+  },
   "copyGenerated": {
     "mutates": false,
     "lane": "work",
