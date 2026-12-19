@@ -19,8 +19,12 @@ class MobileParityNativeTest {
     @Test
     fun recoveryAuthenticatorsImportsCredentialsAndPasskeysSurviveNativeRoundTrips() {
         val password = "Synthetic-Parity-Original-9274!"
-        val key = Vault.json("new_key_file").getString("data")
-        val created = Vault.json("create_key", "key_file" to key)
+        // Key material crosses JNI only as raw bytes, never in JSON text.
+        assertThrows(VaultException::class.java) { Vault.request("new_key_file") }
+        val key = Vault.keyReply("new_key_file").second
+        assertEquals(32, key.size)
+        // Each request wipes the key bytes it was given, so each gets its own copy.
+        val created = Vault.requestWithKey("create_key", key.copyOf()) as JSONObject
         val vault = created.getString("vault")
         Vault.command(
             VaultCommands.add(
@@ -73,10 +77,12 @@ class MobileParityNativeTest {
             )
         Vault.request("passkey_create", "request" to options, "origin" to "https://example.com")
         assertEquals(1, (Vault.request("passkeys") as JSONArray).length())
-        val backup = Vault.json("backup_create", "key_file" to key).getString("data")
+        val backup =
+            Vault.transfer("backup_create", null, "credential" to "key_file", key = key.copyOf())
+                .takeBytes()
         Vault.request("lock")
-        Vault.request("unlock", "vault" to vault, "key_file" to key)
-        // Exports and imports use raw bytes; backups above and below use base64 JSON.
+        unlockWithKeyFile(vault, key)
+        // Exports, imports and backups use raw bytes.
         val reply = Vault.transfer("export_items", null, "format" to "json", "confirmed" to true)
         val exported = java.io.ByteArrayOutputStream().also(reply::writeTo).toByteArray()
         reply.wipe()
@@ -92,25 +98,35 @@ class MobileParityNativeTest {
             "review_token" to preview.getString("review_token"),
         )
         assertEquals(1, (Vault.request("passkeys") as JSONArray).length())
-        val material = Vault.json("biometric_material").getString("material")
+        assertThrows(VaultException::class.java) { Vault.request("biometric_material") }
+        val (enrolled, material) = Vault.keyReply("biometric_material")
+        assertEquals(vault, enrolled.getString("vault"))
         Vault.request("lock")
-        Vault.request("biometric_unlock", "vault" to vault, "material" to material)
+        Vault.requestWithKey("biometric_unlock", material, "vault" to vault)
+        assertTrue("Sent key material is wiped", material.all { it == 0.toByte() })
         var rejected = false
         try {
-            Vault.request("rekey", "password" to password)
+            Vault.requestWithKey("rekey", password.toByteArray(), "credential" to "password")
         } catch (_: IllegalStateException) {
             rejected = true
         }
         assertTrue("Biometric-only sessions cannot rekey", rejected)
-        Vault.request("unlock", "vault" to vault, "key_file" to key)
-        Vault.request("rekey", "password" to password)
+        unlockWithKeyFile(vault, key)
+        Vault.requestWithKey("rekey", password.toByteArray(), "credential" to "password")
         assertFalse(Vault.json("status").getBoolean("unlocked"))
-        Vault.request("unlock", "vault" to vault, "password" to password)
+        Vault.requestWithKey(
+            "unlock",
+            password.toByteArray(),
+            "vault" to vault,
+            "credential" to "password",
+        )
         assertEquals(2, Vault.commandJson(VaultCommands.item(1)).getJSONArray("urls").length())
         val restored =
-            Vault.json("restore_backup", "data" to backup, "key_file" to key).getString("vault")
+            (Vault.transfer("restore_backup", backup, "credential" to "key_file", key = key.copyOf())
+                    .data as JSONObject)
+                .getString("vault")
         assertNotEquals(vault, restored)
-        Vault.request("unlock", "vault" to restored, "key_file" to key)
+        unlockWithKeyFile(restored, key)
         assertEquals(
             "287082",
             Vault.commandJson(VaultCommands.authenticatorCode(1), confirmed = true)
@@ -147,4 +163,7 @@ class MobileParityNativeTest {
         Vault.command(VaultCommands.purgeTrash(1), confirmed = true)
         assertEquals(0, Vault.commandJson(VaultCommands.trash()).getJSONArray("trash").length())
     }
+
+    private fun unlockWithKeyFile(vault: String, key: ByteArray) =
+        Vault.requestWithKey("unlock", key.copyOf(), "vault" to vault, "credential" to "key_file")
 }

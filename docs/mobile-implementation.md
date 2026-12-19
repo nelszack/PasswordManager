@@ -79,7 +79,8 @@ Linux shortcuts are platform-specific and do not need mobile equivalents.
 ## Biometric unlock
 
 - [x] Enable only following successful password/key unlock and explicit opt-in.
-- [x] Wrap the vault key with an Android Keystore authentication-per-use key.
+- [x] Wrap the vault key with an Android Keystore authentication-per-use key that also requires an unlocked device, in StrongBox when available.
+- [x] Carry the vault key, typed passwords and key files across JNI only as wiped byte arrays, never as Java strings.
 - [x] BiometricPrompt authorizes the actual unwrap operation using a CryptoObject.
 - [x] Require strong biometrics; device PIN fallback is not enabled implicitly.
 - [x] Bind the protected key to its vault and encryption header; reject stale keys after rekey.

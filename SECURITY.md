@@ -231,7 +231,8 @@ host a web vault. Screenshot capture and Android cloud/device-transfer backups
 are disabled. Explicit encrypted vault exports remain available.
 
 Optional biometric unlock stores a vault encryption key wrapped by an Android
-Keystore key requiring strong biometric authentication for each use. The prompt
+Keystore key requiring strong biometric authentication for each use and an
+unlocked device, backed by StrongBox where the phone has one. The prompt
 uses a CryptoObject; authentication authorizes the decryption itself. The wrapped
 key is bound to the local vault filename and its encryption header. It is not
 synchronized, and biometric enrollment changes invalidate its protecting key.
@@ -332,10 +333,18 @@ KDF or filesystem commit still reaches a safe boundary before native keys are
 dropped. A remote action may already have completed when cancellation arrives;
 inspect its outcome before retrying. Navigation also discards stale screen
 callbacks without granting another screen their results. Rust
-request/response buffers are wiped where owned; copies in Android/JVM strings
-remain subject to garbage collection. A compromised phone OS or app process is
-outside this protection boundary, just as a compromised desktop process is for
-the desktop client. Use a privately signed release build for long-term use;
+request/response buffers are wiped where owned. Key material (typed master and
+backup passwords, key files, biometric material) never becomes a JVM string:
+it is read from the field into a char array, encoded to UTF-8 bytes, passed to
+Rust as a byte array, and every array is wiped afterwards, as is the field's
+buffer. Secret fields keep no undo history (which would store typed and
+replaced text as strings) and ask the keyboard not to learn from them. A key
+file chosen before a reauthentication belongs to that pending operation and is
+wiped if it is cancelled or abandoned. Copies the keyboard or the platform text
+widgets keep, and other secrets that do cross as JSON strings (item fields, the
+sync credential), remain subject to garbage collection. A compromised phone OS
+or app process is outside this protection boundary, just as a compromised
+desktop process is for the desktop client. Use a privately signed release build for long-term use;
 debuggable APKs are development artifacts.
 
 Mobile document transfers are bounded to 16 MiB and use byte/stream APIs through
