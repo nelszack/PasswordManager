@@ -1,0 +1,240 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 8fa54a5..6ffab0b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -96,6 +96,9 @@ version = "0.6"
+ [dependencies.rustc-hash]
+ version = "2.0"
+ 
++[dependencies.sys-locale]
++version = "0.3"
++
+ [dependencies.thiserror]
+ version = "2"
+ 
+diff --git a/src/text/cache.rs b/src/text/cache.rs
+index 14b06cf..872fdb9 100644
+--- a/src/text/cache.rs
++++ b/src/text/cache.rs
+@@ -44,6 +44,8 @@ impl Cache {
+                 key.size,
+                 key.line_height.max(f32::MIN_POSITIVE),
+             );
++            text::cover(font_system, key.content);
++
+             let mut buffer = cosmic_text::Buffer::new(font_system, metrics);
+ 
+             buffer.set_size(
+diff --git a/src/text/editor.rs b/src/text/editor.rs
+index 416158d..ecbe1a3 100644
+--- a/src/text/editor.rs
++++ b/src/text/editor.rs
+@@ -95,6 +95,8 @@ impl editor::Editor for Editor {
+         let mut font_system =
+             text::font_system().write().expect("Write font system");
+ 
++        text::cover(font_system.raw(), text);
++
+         buffer.set_text(
+             font_system.raw(),
+             text,
+@@ -414,12 +416,17 @@ impl editor::Editor for Editor {
+ 
+                     match edit {
+                         Edit::Insert(c) => {
++                            text::cover(
++                                font_system.raw(),
++                                c.encode_utf8(&mut [0; 4]),
++                            );
+                             editor.action(
+                                 font_system.raw(),
+                                 cosmic_text::Action::Insert(c),
+                             );
+                         }
+                         Edit::Paste(text) => {
++                            text::cover(font_system.raw(), &text);
+                             editor.insert_string(&text, None);
+                         }
+                         Edit::Indent => {
+diff --git a/src/text/paragraph.rs b/src/text/paragraph.rs
+index 99c592e..4644782 100644
+--- a/src/text/paragraph.rs
++++ b/src/text/paragraph.rs
+@@ -68,6 +68,8 @@ impl core::text::Paragraph for Paragraph {
+         let mut font_system =
+             text::font_system().write().expect("Write font system");
+ 
++        text::cover(font_system.raw(), text.content);
++
+         let mut buffer = cosmic_text::Buffer::new(
+             font_system.raw(),
+             cosmic_text::Metrics::new(
+@@ -114,6 +116,10 @@ impl core::text::Paragraph for Paragraph {
+         let mut font_system =
+             text::font_system().write().expect("Write font system");
+ 
++        for span in text.content {
++            text::cover(font_system.raw(), &span.text);
++        }
++
+         let mut buffer = cosmic_text::Buffer::new(
+             font_system.raw(),
+             cosmic_text::Metrics::new(
+diff --git a/src/text.rs b/src/text.rs
+index 35ff24f..6dd4540 100644
+--- a/src/text.rs
++++ b/src/text.rs
+@@ -16,7 +16,7 @@ use crate::core::{Color, Pixels, Point, Rectangle, Size, Transformation};
+ 
+ use std::borrow::Cow;
+ use std::collections::HashSet;
+-use std::sync::{Arc, OnceLock, RwLock, Weak};
++use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+ 
+ /// A text primitive.
+ #[derive(Debug, Clone, PartialEq)]
+@@ -112,27 +112,133 @@ impl Text {
+ pub const FIRA_SANS_REGULAR: &[u8] =
+     include_bytes!("../fonts/FiraSans-Regular.ttf").as_slice();
+ 
++static FONT_SYSTEM: OnceLock<RwLock<FontSystem>> = OnceLock::new();
++
++/// Loads a font for a character that no loaded font has.
++///
++/// It receives the font database and the character, and returns whether it
++/// loaded anything. It is called again while it loads fonts that still lack
++/// the character, so it must eventually return `false`. See [`set_fallback`].
++pub type Fallback = fn(&mut cosmic_text::fontdb::Database, char) -> bool;
++
++static FALLBACK: OnceLock<Fallback> = OnceLock::new();
++
++/// Starts the [`FontSystem`] with only the embedded fonts (and those loaded
++/// later with [`FontSystem::load_font`]) instead of scanning every system
++/// font. Before text is first shaped with a character that none of the
++/// loaded fonts has, `fallback` is called until a loaded font has it or
++/// `fallback` returns `false`; each character is handled once.
++///
++/// Returns `false`, changing nothing, if a fallback is already set or the
++/// [`FontSystem`] already exists.
++pub fn set_fallback(fallback: Fallback) -> bool {
++    FONT_SYSTEM.get().is_none() && FALLBACK.set(fallback).is_ok()
++}
++
+ /// Returns the global [`FontSystem`].
+ pub fn font_system() -> &'static RwLock<FontSystem> {
+-    static FONT_SYSTEM: OnceLock<RwLock<FontSystem>> = OnceLock::new();
+-
+     FONT_SYSTEM.get_or_init(|| {
++        let fonts = [
++            cosmic_text::fontdb::Source::Binary(Arc::new(
++                include_bytes!("../fonts/Iced-Icons.ttf").as_slice(),
++            )),
++            #[cfg(feature = "fira-sans")]
++            cosmic_text::fontdb::Source::Binary(Arc::new(
++                include_bytes!("../fonts/FiraSans-Regular.ttf").as_slice(),
++            )),
++        ];
++
++        let raw = if FALLBACK.get().is_some() {
++            let mut db = cosmic_text::fontdb::Database::new();
++
++            for font in fonts {
++                let _ = db.load_font_source(font);
++            }
++
++            #[cfg(feature = "fira-sans")]
++            db.set_sans_serif_family("Fira Sans");
++
++            let locale = sys_locale::get_locale()
++                .unwrap_or_else(|| String::from("en-US"));
++
++            cosmic_text::FontSystem::new_with_locale_and_db(locale, db)
++        } else {
++            cosmic_text::FontSystem::new_with_fonts(fonts)
++        };
++
+         RwLock::new(FontSystem {
+-            raw: cosmic_text::FontSystem::new_with_fonts([
+-                cosmic_text::fontdb::Source::Binary(Arc::new(
+-                    include_bytes!("../fonts/Iced-Icons.ttf").as_slice(),
+-                )),
+-                #[cfg(feature = "fira-sans")]
+-                cosmic_text::fontdb::Source::Binary(Arc::new(
+-                    include_bytes!("../fonts/FiraSans-Regular.ttf").as_slice(),
+-                )),
+-            ]),
++            raw,
+             loaded_fonts: HashSet::new(),
+             version: Version::default(),
+         })
+     })
+ }
+ 
++/// Loads fallback fonts for the characters of `text` that no loaded font
++/// has, if a [`Fallback`] is set. Each character is looked up once.
++pub fn cover(font_system: &mut cosmic_text::FontSystem, text: &str) {
++    #[derive(Default)]
++    struct Seen {
++        ascii: u128,
++        other: HashSet<char>,
++    }
++
++    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
++
++    let Some(fallback) = FALLBACK.get() else {
++        return;
++    };
++
++    let mut seen = SEEN.lock().unwrap_or_else(|error| error.into_inner());
++    let seen = seen.get_or_insert_with(Seen::default);
++
++    for c in text.chars() {
++        let new = if c.is_ascii() {
++            let bit = 1u128 << c as u32;
++            let new = seen.ascii & bit == 0;
++            seen.ascii |= bit;
++            new
++        } else {
++            seen.other.insert(c)
++        };
++
++        if !new || c.is_control() || is_invisible(c) {
++            continue;
++        }
++
++        while !has_glyph(font_system, c) && fallback(font_system.db_mut(), c) {
++        }
++    }
++}
++
++/// Whether any loaded font maps `c` to a glyph.
++fn has_glyph(font_system: &mut cosmic_text::FontSystem, c: char) -> bool {
++    let faces: Vec<_> = font_system
++        .db()
++        .faces()
++        .map(|face| (face.id, face.weight))
++        .collect();
++
++    faces.into_iter().any(|(id, weight)| {
++        font_system
++            .get_font(id, weight)
++            .is_some_and(|font| font.as_swash().charmap().map(c) != 0)
++    })
++}
++
++/// Format characters and variation selectors, which fonts need not map.
++fn is_invisible(c: char) -> bool {
++    matches!(
++        c,
++        '\u{200B}'..='\u{200F}'
++            | '\u{2028}'..='\u{202E}'
++            | '\u{2060}'..='\u{206F}'
++            | '\u{FE00}'..='\u{FE0F}'
++            | '\u{FEFF}'
++            | '\u{E0000}'..='\u{E01EF}'
++    )
++}
++
+ /// A set of system fonts.
+ pub struct FontSystem {
+     raw: cosmic_text::FontSystem,

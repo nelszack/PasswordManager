@@ -15,8 +15,8 @@ hand without recording the edit as a patch (below).
 | `rustfmt.toml` | Turns rustfmt off below `vendor/`, so `cargo fmt` keeps upstream formatting |
 
 Patches carry only functional changes: accessibility, renderer fixes and speed,
-the zbus 6 port of the AT-SPI crates, the Crossfont titlebar backend, and the
-upstream license files the published crates omit.
+the zbus 6 port of the AT-SPI crates, the Crossfont titlebar backend, the lazy
+font fallback hook, and the upstream license files the published crates omit.
 Unused upstream code (widgets, themes, Wasm paths) is left in place; the linker
 drops it from the binary.
 
