@@ -57,8 +57,11 @@ def select(paths):
             selected.update(("rust", "browser", "cloud", "fuzz"))
             if path.endswith("/Cargo.toml"):
                 selected.add("rust_audit")
-        elif path.startswith(("src/", "vendor/")):
+        elif path.startswith(("src/", "vendor/")) or path == "scripts/vendor_crates.py":
             selected.update(("rust", "browser", "cloud", "fuzz"))
+            if path in ("vendor/upstream.toml", "scripts/vendor_crates.py"):
+                # The upstream releases behind vendor/ are audited separately.
+                selected.add("rust_audit")
         elif path.startswith("fuzz/"):
             selected.add("fuzz")
             if path == "fuzz/Cargo.toml":

@@ -1,0 +1,23 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 453fc34..27071d8 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -79,6 +79,18 @@ impl Renderer {
+         for &damage_bounds in damage {
+             let damage_bounds = damage_bounds * scale_factor;
+ 
++            // Quads can antialias into the edge pixels of a fractional damage
++            // region. Clear and repaint those complete pixels too; rounding
++            // inward leaves old button edges behind when a layer scrolls.
++            let left = damage_bounds.x.floor();
++            let top = damage_bounds.y.floor();
++            let damage_bounds = Rectangle {
++                x: left,
++                y: top,
++                width: (damage_bounds.x + damage_bounds.width).ceil() - left,
++                height: (damage_bounds.y + damage_bounds.height).ceil() - top,
++            };
++
+             let path = tiny_skia::PathBuilder::from_rect(
+                 tiny_skia::Rect::from_xywh(
+                     damage_bounds.x,

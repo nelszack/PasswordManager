@@ -71,7 +71,7 @@ server. This test uses temporary profiles and loopback ports. See
 [cloud sync](cloud-sync.md) for setup, protocol behavior, and current limitations.
 
 The default `desktop` feature includes Iced 0.14 with its software renderer and
-X11/Wayland support. A [local renderer patch](../vendor/iced_tiny_skia/README.pm.md)
+X11/Wayland support. A [local renderer patch](../vendor/patches/iced_tiny_skia/README.md)
 fixes stale pixels along fractional scrollable edges. `cargo run --locked` opens
 the GUI; append a command after `--` to use the CLI. `--no-default-features` builds
 the CLI/server without GUI dependencies, including for the fuzz package. CLI
@@ -80,7 +80,7 @@ initializing Iced.
 
 The [font database bridge](../vendor/fontdb-compat/README.md) uses maintained
 fontdb 0.24 behind Cosmic Text's compatible 0.23 API. The
-[window integration patch](../vendor/iced_winit/README.pm.md) selects Crossfont
+[window integration patch](../vendor/patches/iced_winit/README.md) selects Crossfont
 for decorated Wayland titlebars, removing the unmaintained ttf-parser dependency.
 Linux desktop builds require pkg-config and Fontconfig/FreeType development
 packages (`sudo apt-get install pkg-config libfontconfig1-dev libfreetype6-dev`
@@ -356,23 +356,19 @@ Extended flows share fixtures only within independent serial domain groups;
 use `npm run test:e2e -- --workers=1` to diagnose an ordering/resource issue.
 
 The desktop build also enables the local AccessKit bridge in
-[`iced_winit`](../vendor/iced_winit/README.pm.md), with semantic widget metadata
+[`iced_winit`](../vendor/patches/iced_winit/README.md), with semantic widget metadata
 from the local core/widget patches. Protected inputs omit their contents from
 the accessibility tree. The Unix adapter uses the AT-SPI `IsEnabled` property
 for compatibility with AT-SPI 2.62.1. This integration needs native validation;
 compilation and a semantic tree do not demonstrate complete Orca usability.
 
 The Linux protocol helpers are local zbus 6 ports so the desktop does not bring
-back the abandoned standalone zvariant/zbus_names implementations. Their
-READMEs describe the changes and upstream versions. The protocol and XML helper
-crates are workspace members for their upstream tests; the application remains
-the default workspace member. `npm run validate` runs those tests on Linux along
-with the Unix adapter's wire-signature and serialization checks. Registry audits
-do not cover path sources, so local ports still need source review and native
-validation when updated. If a dependency update moves past a vendored version,
-Cargo silently builds the unpatched registry crate and records `[[patch.unused]]`
-in `Cargo.lock`; `npm run validate` fails in that case. The actual DBus codec/transport and XML parser remain
-maintained registry dependencies checked by the dependency audit.
+back the abandoned standalone zvariant/zbus_names implementations. The protocol
+and XML helper crates are workspace members for their upstream tests; the
+application remains the default workspace member. `npm run validate` runs those
+tests on Linux along with the Unix adapter's wire-signature and serialization
+checks. The actual DBus codec/transport and XML parser remain maintained
+registry dependencies checked by the dependency audit.
 
 On Linux with Orca, GTK3, PyGObject, AT-SPI, and DBus installed, run
 `python scripts/test_gui_accessibility.py` after building. The smoke check uses
@@ -438,6 +434,29 @@ The internal protocol and vault document formats changed during development;
 older binaries and vault files need a verified portable export/import using the
 original binary. Upgrade the CLI, native host and extension together. Future
 runtime compatibility uses protocol versions rather than matching package versions.
+
+### Patched dependencies
+
+Every crate under `vendor/` except the `fontdb-compat` re-export is a pinned
+crates.io release plus a series of functional patches in `vendor/patches/<crate>/`
+([vendor/README.md](../vendor/README.md)). The generated trees are checked in, so
+builds need no extra step; `node scripts/validate.cjs rust-checks` (and so CI on
+every platform) runs `python3 scripts/vendor_crates.py check`, which rebuilds
+each tree from upstream and its patches and fails on any difference. To change a
+patched crate, edit `vendor/<crate>/`, then run
+`python3 scripts/vendor_crates.py record <crate> <name>` to save the edit as the
+next patch and describe it in that crate's `vendor/patches/<crate>/README.md`. To
+upgrade, change the version and checksum in `vendor/upstream.toml` and run
+`python3 scripts/vendor_crates.py sync`, then fix or drop patches that no longer
+apply. `rustfmt` is disabled below `vendor/` so upstream formatting survives
+`cargo fmt`.
+
+`Cargo.lock` lists patched crates as path packages, which RustSec advisories
+never match. The Security workflow therefore also runs
+`python3 scripts/vendor_crates.py audit --deny warnings`, which audits the
+upstream releases named in `vendor/upstream.toml`. If a dependency update moves
+past a pinned version, Cargo silently builds the unpatched registry crate and
+records `[[patch.unused]]` in `Cargo.lock`; `npm run validate` fails in that case.
 
 ## Testing
 
@@ -1049,7 +1068,7 @@ desktops, a few threads also read ahead the font tables that the scan parses
 are not yet in the page cache; it only warms the cache and never changes which
 fonts are found. The vendored renderer's per-frame changes, and the tests that
 keep its pixels identical to upstream, are described in
-`vendor/iced_tiny_skia/README.pm.md`.
+`vendor/patches/iced_tiny_skia/README.md`.
 
 Inside one synchronous read phase, the content scripts also cache each field's
 descriptors, autocomplete tokens and login-role classification, so discovery
