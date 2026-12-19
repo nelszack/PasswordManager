@@ -220,13 +220,12 @@ fn successive_updates_preserve_previous_changes_and_reset_restores_defaults() {
 
 #[test]
 fn invalid_config_is_reported_without_overwriting_the_file() {
-    for (invalid, expected_error) in [("[genpass]\nlength = not-a-number\n", "left unchanged")] {
-        let (_directory, config_path) = isolated_config();
-        fs::write(&config_path, invalid).unwrap();
-        let error = try_read_config(&config_path).unwrap_err();
-        assert!(error.contains(expected_error), "{invalid:?}: {error}");
-        assert_eq!(fs::read_to_string(&config_path).unwrap(), invalid);
-    }
+    let invalid = "[genpass]\nlength = not-a-number\n";
+    let (_directory, config_path) = isolated_config();
+    fs::write(&config_path, invalid).unwrap();
+    let error = try_read_config(&config_path).unwrap_err();
+    assert!(error.contains("left unchanged"), "{invalid:?}: {error}");
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), invalid);
 }
 
 #[test]
