@@ -1,7 +1,20 @@
+//! Vault encryption, format 3 (docs/storage-log.md, "Keys").
+//!
+//! Every vault has one random 256-bit **data key**. A credential (master
+//! password or key file) only derives a **key-encryption key** that wraps the
+//! data key in a small *key block*; every object on disk and in the cloud is
+//! encrypted under a purpose-specific subkey of the data key. Changing the
+//! credential rewraps the data key (a tiny header write); rotating the data
+//! key is a separate, explicit operation that rewrites everything.
+//!
+//! Untrusted headers name a KDF *profile* from a short allowlist instead of
+//! raw Argon2 parameters, so no file can make a client allocate more than the
+//! largest supported profile, and every Argon2 run goes through the
+//! process-wide budget in [`crate::kdf`].
 use crate::file::{key_file_path, new_key_file_path, read_bounded_file, sync_parent};
 use crate::secret::SecretBuffer;
 use crate::types::PasswordType;
-use crate::vault::VaultCredentials;
+use crate::vault::{VaultCredentials, VaultError};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
@@ -14,81 +27,339 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 const SALT_LEN: usize = 16;
-const MAX_KEY_FILE_BYTES: u64 = 1024 * 1024;
 const NONCE_LEN: usize = 24;
+const TAG_LEN: usize = 16;
+const KEY_LEN: usize = 32;
+const MAX_KEY_FILE_BYTES: u64 = 1024 * 1024;
 const VAULT_MAGIC: &[u8; 8] = b"PMVAULT\0";
-const VAULT_VERSION: u8 = 1;
-/// Encrypted file version of a transaction-storage manifest (docs/storage-log.md).
-/// Older binaries accept only [`VAULT_VERSION`], so they refuse a migrated layout
-/// before any document decode.
-const STORAGE_MANIFEST_VERSION: u8 = 2;
-const STORAGE_MANIFEST_KEY: &str = "password-manager 2026-12 storage manifest v1";
-/// Shown by clients that only understand single-file vaults.
-pub(crate) const TRANSACTION_STORAGE_UNSUPPORTED: &str = "this vault was migrated to \
-transaction storage, which this client does not support; open it with the desktop app or \
-CLI, or restore an encrypted backup";
-const KDF_KEYFILE: u8 = 0;
-const KDF_ARGON2ID: u8 = 1;
-const HEADER_LEN: usize = 8 + 1 + 1 + 4 + 4 + 4 + SALT_LEN + NONCE_LEN;
-pub(crate) const ENCRYPTED_FILE_OVERHEAD: usize = HEADER_LEN + 16;
+/// Encrypted file format. Formats 1 and 2 (a key derived directly from the
+/// credential) are no longer read; see [`LEGACY_FORMAT`].
+const FORMAT_VERSION: u8 = 3;
+/// A portable snapshot: backups, exports, cloud transfers, picked files, and
+/// a vault downloaded or restored but not yet opened.
+pub(crate) const KIND_SNAPSHOT: u8 = 1;
+/// The commit point of a vault's local transaction storage.
+pub(crate) const KIND_MANIFEST: u8 = 2;
+/// `profile ‖ salt ‖ wrap nonce ‖ wrapped data key ‖ wrap tag`.
+pub(crate) const KEY_BLOCK_LEN: usize = 1 + SALT_LEN + NONCE_LEN + KEY_LEN + TAG_LEN;
+/// `magic ‖ format ‖ kind ‖ key block ‖ nonce`; all of it is associated data.
+const HEADER_LEN: usize = 8 + 1 + 1 + KEY_BLOCK_LEN + NONCE_LEN;
+pub(crate) const ENCRYPTED_FILE_OVERHEAD: usize = HEADER_LEN + TAG_LEN;
 
-#[derive(Clone, Copy)]
-pub(crate) struct KdfParameters {
-    pub(crate) memory_kib: u32,
-    pub(crate) iterations: u32,
-    pub(crate) parallelism: u32,
+/// Shown for files written by releases before format 3.
+pub(crate) const LEGACY_FORMAT: &str = "this vault file uses an encrypted format from an earlier \
+release that this version no longer opens; export it as portable JSON with that release (`pm \
+export`) and import the export into a new vault (see docs/storage-log.md, \"Vaults from earlier \
+releases\")";
+/// Shown for a header from a newer release.
+const NEWER_FORMAT: &str = "unsupported encrypted vault format from a newer release; update this \
+application";
+/// Shown when a storage manifest is offered where a portable file is needed.
+pub(crate) const MANIFEST_NOT_PORTABLE: &str = "this file is the manifest of a vault's local \
+storage, not a portable vault; export an encrypted vault snapshot or an encrypted backup and \
+use that file instead";
+
+/// Domain-separated subkeys of the data key. Every label is versioned and
+/// used for exactly one purpose; `context` binds the object's identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// Payload of a portable snapshot.
+    Snapshot,
+    /// Payload of a storage manifest.
+    Manifest,
+    /// Storage checkpoints, transaction frames and the snapshot-cache record
+    /// (context: vault ID ‖ storage epoch).
+    StorageCheckpoint,
+    StorageTransaction,
+    StorageSnapshotCache,
+    /// Cloud delta records (context: vault ID).
+    SyncDelta,
+    /// The local sync base (context: vault ID ‖ key-block digest), so a
+    /// credential change makes the next upload a full snapshot that carries
+    /// the new key block.
+    SyncBase,
+    /// This device's passkey PIN record (context: vault ID).
+    PasskeyPin,
+    /// Reserved for attachments stored as separate encrypted blobs.
+    #[allow(dead_code)]
+    AttachmentBlob,
+    /// Reserved for the sync write key (`sync-write v1`) that a later sync
+    /// protocol revision lets the server check without reading data.
+    #[allow(dead_code)]
+    SyncWrite,
 }
+impl Purpose {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Snapshot => "password-manager 2026-12 vault v3 snapshot v1",
+            Self::Manifest => "password-manager 2026-12 vault v3 storage manifest v1",
+            Self::StorageCheckpoint => "password-manager 2026-12 vault v3 storage checkpoint v1",
+            Self::StorageTransaction => "password-manager 2026-12 vault v3 storage transaction v1",
+            Self::StorageSnapshotCache => {
+                "password-manager 2026-12 vault v3 storage snapshot cache v1"
+            }
+            Self::SyncDelta => "password-manager 2026-12 vault v3 sync delta v1",
+            Self::SyncBase => "password-manager 2026-12 vault v3 sync base v1",
+            Self::PasskeyPin => "password-manager 2026-12 vault v3 passkey pin v1",
+            Self::AttachmentBlob => "password-manager 2026-12 vault v3 attachment blob v1",
+            Self::SyncWrite => "password-manager 2026-12 vault v3 sync-write v1",
+        }
+    }
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 10] = [
+        Self::Snapshot,
+        Self::Manifest,
+        Self::StorageCheckpoint,
+        Self::StorageTransaction,
+        Self::StorageSnapshotCache,
+        Self::SyncDelta,
+        Self::SyncBase,
+        Self::PasskeyPin,
+        Self::AttachmentBlob,
+        Self::SyncWrite,
+    ];
+}
+const KEY_WRAP_AAD: &[u8] = b"password-manager 2026-12 vault v3 key wrap\0";
+const KEY_FILE_KEK: &str = "password-manager 2026-12 vault v3 key-file kek v1";
 
-/// Settings for new vaults and rekeys. Each vault header records its own
-/// settings, so vaults created with one lane keep opening unchanged. Four lanes
-/// (RFC 9106's recommendation) let `argon2`'s `parallel` feature fill four
-/// cores: the same memory and passes, so the same cost per guess for an
-/// attacker, in about 40% less unlock time on a multi-core desktop.
-pub(crate) const PRODUCTION_KDF_PARAMETERS: KdfParameters = KdfParameters {
-    memory_kib: 64 * 1024,
-    iterations: 3,
-    parallelism: 4,
-};
-
-#[cfg(test)]
-const FAST_TEST_KDF_PARAMETERS: KdfParameters = KdfParameters {
-    memory_kib: 8 * 1024,
-    iterations: 1,
-    parallelism: 1,
-};
+/// The supported ways to derive a key-encryption key. A header names one by
+/// its byte; any other byte is refused before anything is allocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KdfProfile {
+    /// BLAKE3 of a key file's contents (no Argon2).
+    KeyFile,
+    /// Argon2id, 64 MiB, 3 passes, 4 lanes: every platform, including phones.
+    /// Four lanes (RFC 9106's recommendation) fill four cores: the same cost
+    /// per guess for an attacker in about 40% less unlock time.
+    Argon2idV1,
+    /// A cheap profile for unit tests only; production builds refuse it.
+    #[cfg(test)]
+    Test,
+}
+impl KdfProfile {
+    fn id(self) -> u8 {
+        match self {
+            Self::KeyFile => 0,
+            Self::Argon2idV1 => 1,
+            #[cfg(test)]
+            Self::Test => 0xf0,
+        }
+    }
+    fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::KeyFile),
+            1 => Some(Self::Argon2idV1),
+            #[cfg(test)]
+            0xf0 => Some(Self::Test),
+            _ => None,
+        }
+    }
+    /// Argon2id memory (KiB), passes and lanes; `None` for key files.
+    pub(crate) fn argon2(self) -> Option<(u32, u32, u32)> {
+        match self {
+            Self::KeyFile => None,
+            Self::Argon2idV1 => Some((64 * 1024, 3, 4)),
+            #[cfg(test)]
+            Self::Test => Some((8 * 1024, 1, 1)),
+        }
+    }
+}
 
 #[cfg(test)]
 thread_local! {
-    static TEST_KDF_PARAMETERS: std::cell::Cell<KdfParameters> =
-        const { std::cell::Cell::new(FAST_TEST_KDF_PARAMETERS) };
+    static TEST_PROFILE: std::cell::Cell<KdfProfile> = const { std::cell::Cell::new(KdfProfile::Test) };
+    /// Argon2 working-memory allocations on this thread, for tests that
+    /// prove a header is refused before any allocation.
+    pub(crate) static ARGON2_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn active_kdf_parameters() -> KdfParameters {
+/// The profile new password key blocks use.
+fn password_profile() -> KdfProfile {
     #[cfg(test)]
     {
-        TEST_KDF_PARAMETERS.get()
+        TEST_PROFILE.get()
     }
     #[cfg(not(test))]
     {
-        PRODUCTION_KDF_PARAMETERS
+        KdfProfile::Argon2idV1
     }
 }
 
+/// Run `operation` with new password key blocks using `profile`.
 #[cfg(test)]
-pub(crate) fn with_test_kdf_parameters<T>(
-    parameters: KdfParameters,
-    operation: impl FnOnce() -> T,
-) -> T {
-    struct Restore(KdfParameters);
+pub(crate) fn with_test_kdf_profile<T>(profile: KdfProfile, operation: impl FnOnce() -> T) -> T {
+    struct Restore(KdfProfile);
     impl Drop for Restore {
         fn drop(&mut self) {
-            TEST_KDF_PARAMETERS.set(self.0);
+            TEST_PROFILE.set(self.0);
         }
     }
-
-    let previous = TEST_KDF_PARAMETERS.replace(parameters);
-    let _restore = Restore(previous);
+    let _restore = Restore(TEST_PROFILE.replace(profile));
     operation()
+}
+
+/// Why encrypted bytes could not be opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecryptError {
+    /// A wrong password or key file, or modified contents.
+    WrongKey,
+    /// Too many key derivations are already running in this process.
+    Busy,
+    /// The header is malformed, from another format, or names no supported profile.
+    Invalid(&'static str),
+}
+impl std::fmt::Display for DecryptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongKey => f.write_str("incorrect password/key or modified encrypted contents"),
+            Self::Busy => f.write_str(crate::kdf::BUSY),
+            Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+impl From<DecryptError> for VaultError {
+    fn from(error: DecryptError) -> Self {
+        match error {
+            DecryptError::WrongKey => Self::WrongKey,
+            DecryptError::Busy => Self::Conflict(crate::kdf::BUSY.into()),
+            DecryptError::Invalid(message) => Self::Validation(message.into()),
+        }
+    }
+}
+impl From<DecryptError> for String {
+    fn from(error: DecryptError) -> Self {
+        error.to_string()
+    }
+}
+
+/// The public, authenticated record of how this vault's data key is wrapped:
+/// the KDF profile, salt, and the AEAD-wrapped data key. It is the same in the
+/// local manifest and in every portable snapshot of the vault, so a downloaded
+/// snapshot opens with the same password.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct KeyBlock([u8; KEY_BLOCK_LEN]);
+impl std::fmt::Debug for KeyBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KeyBlock({:?})", self.profile())
+    }
+}
+impl KeyBlock {
+    fn parse(bytes: &[u8]) -> Result<Self, DecryptError> {
+        let bytes: [u8; KEY_BLOCK_LEN] = bytes
+            .try_into()
+            .map_err(|_| DecryptError::Invalid("invalid vault key block"))?;
+        KdfProfile::from_id(bytes[0])
+            .ok_or(DecryptError::Invalid("unsupported vault KDF profile"))?;
+        Ok(Self(bytes))
+    }
+    pub(crate) fn profile(&self) -> KdfProfile {
+        KdfProfile::from_id(self.0[0]).expect("validated when parsed or built")
+    }
+    fn salt(&self) -> &[u8] {
+        &self.0[1..1 + SALT_LEN]
+    }
+    fn wrap_aad(profile: u8, salt: &[u8]) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(KEY_WRAP_AAD.len() + 2 + SALT_LEN);
+        aad.extend_from_slice(KEY_WRAP_AAD);
+        aad.push(FORMAT_VERSION);
+        aad.push(profile);
+        aad.extend_from_slice(salt);
+        aad
+    }
+    /// Wrap `data_key` under `kek`, which was derived for `profile` and `salt`.
+    fn wrap(
+        profile: KdfProfile,
+        salt: [u8; SALT_LEN],
+        kek: &[u8; KEY_LEN],
+        data_key: &[u8; KEY_LEN],
+    ) -> Result<Self, String> {
+        let mut block = [0u8; KEY_BLOCK_LEN];
+        block[0] = profile.id();
+        block[1..1 + SALT_LEN].copy_from_slice(&salt);
+        let nonce = XNonce::generate();
+        block[1 + SALT_LEN..1 + SALT_LEN + NONCE_LEN].copy_from_slice(&nonce);
+        let body = &mut block[1 + SALT_LEN + NONCE_LEN..KEY_BLOCK_LEN - TAG_LEN];
+        body.copy_from_slice(data_key);
+        let tag = XChaCha20Poly1305::new(kek.into())
+            .encrypt_inout_detached(&nonce, &Self::wrap_aad(profile.id(), &salt), body.into())
+            .map_err(|_| "key wrapping failed".to_string())?;
+        block[KEY_BLOCK_LEN - TAG_LEN..].copy_from_slice(&tag);
+        Ok(Self(block))
+    }
+    /// The data key, if `kek` is this block's key-encryption key.
+    fn unwrap_key(&self, kek: &[u8; KEY_LEN]) -> Option<Zeroizing<[u8; KEY_LEN]>> {
+        let nonce = XNonce::try_from(&self.0[1 + SALT_LEN..1 + SALT_LEN + NONCE_LEN]).ok()?;
+        let plain = Zeroizing::new(
+            XChaCha20Poly1305::new(kek.into())
+                .decrypt(
+                    &nonce,
+                    Payload {
+                        msg: &self.0[1 + SALT_LEN + NONCE_LEN..],
+                        aad: &Self::wrap_aad(self.0[0], self.salt()),
+                    },
+                )
+                .ok()?,
+        );
+        Some(Zeroizing::new(plain[..].try_into().ok()?))
+    }
+    /// A public digest naming exactly this wrapping.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        *blake3::hash(&self.0).as_bytes()
+    }
+    /// A synthetic block for fixtures whose wrapped key opens with no credential.
+    #[cfg(any(test, feature = "fixtures", feature = "fuzzing"))]
+    fn synthetic(password: bool, seed: u8) -> Self {
+        let mut block = [seed; KEY_BLOCK_LEN];
+        block[0] = if password {
+            KdfProfile::Argon2idV1.id()
+        } else {
+            KdfProfile::KeyFile.id()
+        };
+        Self(block)
+    }
+}
+
+/// The parsed, untrusted header of an encrypted file. Parsing never runs a KDF.
+struct Header<'a> {
+    kind: u8,
+    key_block: KeyBlock,
+    nonce: XNonce,
+    /// The complete header, authenticated as associated data.
+    bytes: &'a [u8],
+    ciphertext: &'a [u8],
+}
+impl<'a> Header<'a> {
+    fn parse(encrypted: &'a [u8]) -> Result<Self, DecryptError> {
+        if !encrypted.starts_with(VAULT_MAGIC) || encrypted.len() < 9 {
+            return Err(DecryptError::Invalid(
+                "invalid or truncated encrypted vault header",
+            ));
+        }
+        match encrypted[8] {
+            FORMAT_VERSION => {}
+            version if version > FORMAT_VERSION => return Err(DecryptError::Invalid(NEWER_FORMAT)),
+            _ => return Err(DecryptError::Invalid(LEGACY_FORMAT)),
+        }
+        if encrypted.len() < ENCRYPTED_FILE_OVERHEAD {
+            return Err(DecryptError::Invalid(
+                "invalid or truncated encrypted vault header",
+            ));
+        }
+        let kind = encrypted[9];
+        if !matches!(kind, KIND_SNAPSHOT | KIND_MANIFEST) {
+            return Err(DecryptError::Invalid("unsupported encrypted vault kind"));
+        }
+        let key_block = KeyBlock::parse(&encrypted[10..10 + KEY_BLOCK_LEN])?;
+        let (bytes, ciphertext) = encrypted.split_at(HEADER_LEN);
+        Ok(Self {
+            kind,
+            key_block,
+            nonce: XNonce::try_from(&bytes[10 + KEY_BLOCK_LEN..])
+                .map_err(|_| DecryptError::Invalid("invalid vault nonce"))?,
+            bytes,
+            ciphertext,
+        })
+    }
 }
 
 /// Shared policy for new vault credentials, including desktop form feedback.
@@ -174,26 +445,34 @@ fn protect_key_file(file: &std::fs::File, _path: &std::path::Path) -> std::io::R
     }
 }
 
-fn master_key_from_password_with_params(
-    password: &str,
+/// Argon2id into owned, wiped memory, admitted by the process-wide budget.
+fn argon2id(
+    password: &[u8],
     salt: &[u8],
-    memory_kib: u32,
-    iterations: u32,
-    parallelism: u32,
-) -> Option<[u8; 32]> {
-    let params = Params::new(memory_kib, iterations, parallelism, Some(32)).ok()?;
+    (memory_kib, iterations, parallelism): (u32, u32, u32),
+) -> Result<Zeroizing<[u8; 32]>, DecryptError> {
+    let params = Params::new(memory_kib, iterations, parallelism, Some(32))
+        .map_err(|_| DecryptError::Invalid("unsupported vault KDF profile"))?;
     run_cpu_intensive(|| {
-        // Argon2's allocating API frees its working memory without wiping it.
-        // Own the blocks so password-derived state is erased on every return path.
-        let mut memory = Zeroizing::new(Vec::new());
-        memory.try_reserve_exact(params.block_count()).ok()?;
-        memory.resize(params.block_count(), Block::default());
-        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let mut key = Zeroizing::new([0u8; 32]);
-        argon2
-            .hash_password_into_with_memory(password.as_bytes(), salt, &mut *key, &mut *memory)
-            .ok()?;
-        Some(*key)
+        crate::kdf::run(memory_kib, || {
+            #[cfg(test)]
+            ARGON2_ALLOCATIONS.set(ARGON2_ALLOCATIONS.get() + 1);
+            // Argon2's allocating API frees its working memory without wiping
+            // it. Own the blocks so password-derived state is erased on every
+            // return path.
+            let mut memory = Zeroizing::new(Vec::new());
+            memory
+                .try_reserve_exact(params.block_count())
+                .map_err(|_| DecryptError::Busy)?;
+            memory.resize(params.block_count(), Block::default());
+            let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+            let mut key = Zeroizing::new([0u8; 32]);
+            argon2
+                .hash_password_into_with_memory(password, salt, &mut *key, &mut *memory)
+                .map_err(|_| DecryptError::Invalid("invalid vault salt"))?;
+            Ok(key)
+        })
+        .map_err(|_| DecryptError::Busy)?
     })
 }
 
@@ -207,23 +486,11 @@ fn run_cpu_intensive<T>(operation: impl FnOnce() -> T) -> T {
     }
 }
 
-fn master_key_from_password(password: &str, salt: &[u8]) -> [u8; 32] {
-    let parameters = active_kdf_parameters();
-    master_key_from_password_with_params(
-        password,
-        salt,
-        parameters.memory_kib,
-        parameters.iterations,
-        parameters.parallelism,
-    )
-    .expect("the built-in Argon2 parameters are valid")
-}
 fn master_key_from_keyfile(keyfile_bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(keyfile_bytes).as_bytes()
 }
-/// Master key from the key file at `key` (resolved under the data directory).
-/// With `new`, a fresh random key file is created there first. Passwords are
-/// derived only with a vault's own random salt; see [`encryption_master`].
+/// The digest of the key file at `key` (resolved under the data directory).
+/// With `new`, a fresh random key file is created there first.
 pub fn try_keyfile_master_key(key: &str, new: bool) -> Result<[u8; 32], String> {
     if new {
         let file_path = new_key_file_path(key)?;
@@ -237,127 +504,227 @@ pub fn try_keyfile_master_key(key: &str, new: bool) -> Result<[u8; 32], String> 
     }
 }
 
-fn encryption_key_from_master(master_key: &[u8; 32]) -> [u8; 32] {
-    blake3::derive_key("vault-encryption-v1", master_key)
+fn keyfile_kek(master: &[u8; 32], salt: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut material = Zeroizing::new([0u8; 32 + SALT_LEN]);
+    material[..32].copy_from_slice(master);
+    material[32..].copy_from_slice(salt);
+    Zeroizing::new(blake3::derive_key(KEY_FILE_KEK, &*material))
 }
 
-/// Mobile adapters supply key-file contents from the system document picker;
-/// resolving desktop data paths would be invalid in an application sandbox.
-pub(crate) fn credentials_from_keyfile_bytes(
-    encrypted: &[u8],
-    bytes: &[u8],
-) -> Result<VaultCredentials, String> {
-    let header = VaultHeader::parse(encrypted)?;
-    if header.kdf != KDF_KEYFILE || bytes.is_empty() || bytes.len() > MAX_KEY_FILE_BYTES as usize {
-        return Err("This vault does not accept the supplied key file".into());
-    }
-    let master = Zeroizing::new(master_key_from_keyfile(bytes));
-    Ok(header.session(encryption_key_from_master(&master)))
-}
-
-/// New sandboxed vault/key change from document-picker key bytes; no filesystem path.
-pub(crate) fn new_keyfile_credentials(bytes: &[u8]) -> Result<VaultCredentials, String> {
+/// Credentials from key-file contents supplied by a host (the mobile document
+/// picker); no filesystem path is resolved.
+pub(crate) fn keyfile_bytes_credentials(bytes: &[u8]) -> Result<VaultCredentials, String> {
     if bytes.is_empty() || bytes.len() > MAX_KEY_FILE_BYTES as usize {
         return Err("Invalid key file size".into());
     }
-    let master = Zeroizing::new(master_key_from_keyfile(bytes));
-    let parameters = active_kdf_parameters();
+    Ok(VaultCredentials::KeyFile(Zeroizing::new(
+        master_key_from_keyfile(bytes),
+    )))
+}
+
+/// The key-encryption key `credentials` derive for `block`, or why not.
+/// Never runs a KDF for a profile the credential cannot open.
+fn kek_for(
+    credentials: &VaultCredentials,
+    profile: KdfProfile,
+    salt: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, DecryptError> {
+    match (credentials, profile.argon2()) {
+        (VaultCredentials::Unlock(PasswordType::Password(password)), Some(parameters)) => {
+            argon2id(password.as_bytes(), salt, parameters)
+        }
+        (VaultCredentials::Unlock(PasswordType::Key(path)), None) => {
+            let master = Zeroizing::new(
+                try_keyfile_master_key(path, false).map_err(|_| DecryptError::WrongKey)?,
+            );
+            Ok(keyfile_kek(&master, salt))
+        }
+        (VaultCredentials::KeyFile(master), None) => Ok(keyfile_kek(master, salt)),
+        _ => Err(DecryptError::WrongKey),
+    }
+}
+
+/// Session credentials for `block`: the cached data key when `credentials`
+/// already hold it, otherwise the key `credentials` unwrap from `block`.
+fn session_for(
+    credentials: &VaultCredentials,
+    block: &KeyBlock,
+) -> Result<VaultCredentials, DecryptError> {
+    if let VaultCredentials::Session { data_key, .. } = credentials {
+        return Ok(VaultCredentials::Session {
+            data_key: *data_key,
+            key_block: *block,
+        });
+    }
+    let kek = kek_for(credentials, block.profile(), block.salt())?;
+    let data_key = block.unwrap_key(&kek).ok_or(DecryptError::WrongKey)?;
     Ok(VaultCredentials::Session {
-        encryption_key: encryption_key_from_master(&master),
-        salt: <[u8; SALT_LEN]>::generate(),
-        kdf: KDF_KEYFILE,
-        memory_kib: parameters.memory_kib,
-        iterations: parameters.iterations,
-        parallelism: parameters.parallelism,
+        data_key: *data_key,
+        key_block: *block,
     })
 }
 
-/// Bind an already-derived key-file master key to this vault's header, so
-/// unlocking does not read and hash the key file a second time. Returns
-/// `None` when the vault is not protected by a key file.
-pub(crate) fn keyfile_session(encrypted: &[u8], master: &[u8; 32]) -> Option<VaultCredentials> {
-    let header = VaultHeader::parse(encrypted).ok()?;
-    (header.kdf == KDF_KEYFILE).then(|| header.session(encryption_key_from_master(master)))
+/// A key block wrapping `data_key` under supplied `credentials`, with a fresh salt.
+fn new_key_block(
+    credentials: &VaultCredentials,
+    data_key: &[u8; KEY_LEN],
+) -> Result<KeyBlock, String> {
+    let profile = match credentials {
+        VaultCredentials::Unlock(PasswordType::Password(_)) => password_profile(),
+        VaultCredentials::Unlock(PasswordType::Key(_)) | VaultCredentials::KeyFile(_) => {
+            KdfProfile::KeyFile
+        }
+        _ => return Err("an unlock credential is required".into()),
+    };
+    let salt = <[u8; SALT_LEN]>::generate();
+    let kek = kek_for(credentials, profile, &salt).map_err(|error| match error {
+        DecryptError::WrongKey => "could not read the key file".to_string(),
+        other => other.to_string(),
+    })?;
+    KeyBlock::wrap(profile, salt, &kek, data_key)
 }
 
-/// Whether this unlocked session came from a master password, so the person can
-/// be re-verified with `password_matches`. Key-file sessions cannot.
+/// Turn supplied credentials into a session with a **new random data key**
+/// (a new vault or backup). Cached sessions are unchanged.
+pub(crate) fn ensure_session(credentials: &mut VaultCredentials) -> Result<(), String> {
+    if credentials.cached() {
+        return Ok(());
+    }
+    let data_key = Zeroizing::new(<[u8; KEY_LEN]>::generate());
+    let key_block = new_key_block(credentials, &data_key)?;
+    *credentials = VaultCredentials::Session {
+        data_key: *data_key,
+        key_block,
+    };
+    Ok(())
+}
+
+/// Credential change: the same data key wrapped under `replacement` (a
+/// password or key file) with a fresh salt. Nothing encrypted under the data
+/// key changes, so storage, sync anchors and passkey PINs stay valid.
+pub(crate) fn rewrap(
+    current: &VaultCredentials,
+    replacement: &VaultCredentials,
+) -> Result<VaultCredentials, String> {
+    let VaultCredentials::Session { data_key, .. } = current else {
+        return Err("an unlocked session is required".into());
+    };
+    let key_block = new_key_block(replacement, data_key)?;
+    Ok(VaultCredentials::Session {
+        data_key: *data_key,
+        key_block,
+    })
+}
+
+/// Data-key rotation: a new random data key wrapped under `credential`, which
+/// must open the current session's key block. Everything encrypted under the
+/// old data key must then be rewritten by the caller.
+pub(crate) fn rotate(
+    current: &VaultCredentials,
+    credential: &PasswordType,
+) -> Result<VaultCredentials, String> {
+    if !credentials_match(current, credential) {
+        return Err("the password or key file does not open this vault".into());
+    }
+    let mut rotated = VaultCredentials::from(credential.clone());
+    ensure_session(&mut rotated)?;
+    Ok(rotated)
+}
+
+/// Session credentials from a data key a host kept (biometric unlock): the
+/// file's own key block, so a later commit keeps the same wrapping. The key
+/// is checked when the file is decrypted.
+pub(crate) fn data_key_session(
+    encrypted: &[u8],
+    data_key: [u8; KEY_LEN],
+) -> Result<VaultCredentials, String> {
+    Ok(VaultCredentials::Session {
+        data_key,
+        key_block: Header::parse(encrypted)?.key_block,
+    })
+}
+
+/// Whether this unlocked session's data key is wrapped by a master password,
+/// so the person can be re-verified with `password_matches`.
 pub(crate) fn password_session(credentials: &VaultCredentials) -> bool {
-    matches!(credentials, VaultCredentials::Session { kdf, .. } if *kdf != KDF_KEYFILE)
+    matches!(credentials, VaultCredentials::Session { key_block, .. } if key_block.profile() != KdfProfile::KeyFile)
 }
 
-/// Whether `password` derives this unlocked session's key: re-verifies the person
-/// without reading or decrypting the vault. Key-file sessions never match.
+/// Whether `password` unwraps this unlocked session's data key: re-verifies
+/// the person without reading or decrypting the vault.
 pub(crate) fn password_matches(credentials: &VaultCredentials, password: &str) -> bool {
+    credentials_match(credentials, &PasswordType::Password(password.into()))
+}
+
+/// Whether `key` (the master password, or the key file at a path) unwraps
+/// this unlocked session's data key. A password never matches a key-file
+/// session, and a key file never matches a password session.
+pub(crate) fn credentials_match(credentials: &VaultCredentials, key: &PasswordType) -> bool {
     let VaultCredentials::Session {
-        encryption_key,
-        salt,
-        kdf,
-        memory_kib,
-        iterations,
-        parallelism,
+        data_key,
+        key_block,
     } = credentials
     else {
         return false;
     };
-    if *kdf == KDF_KEYFILE {
-        return false;
-    }
-    let Some(master) = master_key_from_password_with_params(
-        password,
-        salt,
-        *memory_kib,
-        *iterations,
-        *parallelism,
-    ) else {
+    let supplied = VaultCredentials::Unlock(key.clone());
+    let Ok(kek) = kek_for(&supplied, key_block.profile(), key_block.salt()) else {
         return false;
     };
-    let mut master = Zeroizing::new(master);
-    let derived = Zeroizing::new(encryption_key_from_master(&master));
-    master.zeroize();
-    subtle::ConstantTimeEq::ct_eq(&derived[..], &encryption_key[..]).into()
+    key_block.unwrap_key(&kek).is_some_and(|unwrapped| {
+        subtle::ConstantTimeEq::ct_eq(&unwrapped[..], &data_key[..]).into()
+    })
 }
 
-/// Whether `key` (the master password, or the key file at a path) derives
-/// this unlocked session's key: re-verifies the person before an irreversible
-/// change without reading or decrypting the vault. A password never matches a
-/// key-file session, and a key file never matches a password session.
-pub(crate) fn credentials_match(credentials: &VaultCredentials, key: &PasswordType) -> bool {
-    match key {
-        PasswordType::Password(password) => password_matches(credentials, password),
-        PasswordType::Key(path) => {
-            let VaultCredentials::Session {
-                encryption_key,
-                kdf,
-                ..
-            } = credentials
-            else {
-                return false;
-            };
-            if *kdf != KDF_KEYFILE {
-                return false;
-            }
-            let Ok(master) = try_keyfile_master_key(path, false) else {
-                return false;
-            };
-            let master = Zeroizing::new(master);
-            let derived = Zeroizing::new(encryption_key_from_master(&master));
-            subtle::ConstantTimeEq::ct_eq(&derived[..], &encryption_key[..]).into()
-        }
+/// Whether two credentials are the same data key and the same wrapping.
+#[cfg(test)]
+pub(crate) fn same_session(left: &VaultCredentials, right: &VaultCredentials) -> bool {
+    same_data_key(left, right)
+        && matches!(
+            (left, right),
+            (
+                VaultCredentials::Session { key_block: a, .. },
+                VaultCredentials::Session { key_block: b, .. },
+            ) if a == b
+        )
+}
+
+/// Whether two sessions hold the same data key (possibly wrapped differently).
+pub(crate) fn same_data_key(left: &VaultCredentials, right: &VaultCredentials) -> bool {
+    match (left, right) {
+        (
+            VaultCredentials::Session { data_key: a, .. },
+            VaultCredentials::Session { data_key: b, .. },
+        ) => subtle::ConstantTimeEq::ct_eq(&a[..], &b[..]).into(),
+        _ => false,
     }
 }
 
-pub(crate) fn cached_credentials(
-    encrypted: &[u8],
-    encryption_key: [u8; 32],
-) -> Result<VaultCredentials, String> {
-    Ok(VaultHeader::parse(encrypted)?.session(encryption_key))
+/// A subkey of the session's data key for `purpose`, bound to `context`.
+pub(crate) fn subkey(
+    credentials: &VaultCredentials,
+    purpose: Purpose,
+    context: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    let VaultCredentials::Session { data_key, .. } = credentials else {
+        return Err("an unlocked session is required".into());
+    };
+    Ok(subkey_of(data_key, purpose, context))
+}
+fn subkey_of(data_key: &[u8; KEY_LEN], purpose: Purpose, context: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new_derive_key(purpose.label());
+    hasher.update(data_key);
+    hasher.update(context);
+    let key = Zeroizing::new(*hasher.finalize().as_bytes());
+    hasher.zeroize();
+    key
 }
 
-fn encryption_master(key_pass: &PasswordType, salt: &[u8]) -> Result<[u8; 32], String> {
-    match key_pass {
-        PasswordType::Password(pass) => Ok(master_key_from_password(pass, salt)),
-        PasswordType::Key(key) => try_keyfile_master_key(key, false),
+/// The key block of an unlocked session.
+pub(crate) fn key_block(credentials: &VaultCredentials) -> Option<KeyBlock> {
+    match credentials {
+        VaultCredentials::Session { key_block, .. } => Some(*key_block),
+        _ => None,
     }
 }
 
@@ -371,15 +738,15 @@ pub fn try_encrypt_file_in_place(
         // Frame within the caller's allocation: no copy or reallocation.
         plaintext.resize(len + HEADER_LEN, 0);
         plaintext.copy_within(..len, HEADER_LEN);
-        return try_encrypt_framed(key_pass, SecretBuffer::from(plaintext));
+        return encrypt_framed(key_pass, SecretBuffer::from(plaintext), KIND_SNAPSHOT);
     }
     let mut framed = framed_plaintext(len);
     framed.extend_from_slice(&plaintext);
     drop(plaintext);
-    try_encrypt_framed(key_pass, framed)
+    encrypt_framed(key_pass, framed, KIND_SNAPSHOT)
 }
 
-/// A plaintext buffer with the vault header reserved in front and room for
+/// A plaintext buffer with the header reserved in front and room for
 /// `payload_capacity` bytes plus the tag, so encryption neither moves nor
 /// reallocates the serialized document.
 pub(crate) fn framed_plaintext(payload_capacity: usize) -> SecretBuffer {
@@ -389,352 +756,146 @@ pub(crate) fn framed_plaintext(payload_capacity: usize) -> SecretBuffer {
     framed
 }
 
-/// The serialized payload length of a buffer from [`framed_plaintext`].
-pub(crate) fn framed_payload_len(framed: &SecretBuffer) -> usize {
-    framed.len().saturating_sub(HEADER_LEN)
-}
-
-/// Encrypt a [`framed_plaintext`] buffer in place, then fill in its header.
-pub(crate) fn try_encrypt_framed(
-    key_pass: &mut VaultCredentials,
-    framed: SecretBuffer,
-) -> Result<Vec<u8>, String> {
-    encrypt_framed_version(key_pass, framed, VAULT_VERSION)
-}
-
-/// Turn supplied credentials into cached session credentials (running the KDF
-/// with a fresh salt, exactly as a save would). Cached credentials are unchanged.
-pub(crate) fn ensure_session(key_pass: &mut VaultCredentials) -> Result<(), String> {
-    if !key_pass.cached() {
-        encrypt_framed_version(key_pass, framed_plaintext(0), VAULT_VERSION)?;
-    }
-    Ok(())
-}
-
-/// Whether two credentials are the same cached key with the same KDF header.
-pub(crate) fn same_session(left: &VaultCredentials, right: &VaultCredentials) -> bool {
-    match (left, right) {
-        (
-            VaultCredentials::Session {
-                encryption_key: a,
-                salt: sa,
-                kdf: ka,
-                memory_kib: ma,
-                iterations: ia,
-                parallelism: pa,
-            },
-            VaultCredentials::Session {
-                encryption_key: b,
-                salt: sb,
-                kdf: kb,
-                memory_kib: mb,
-                iterations: ib,
-                parallelism: pb,
-            },
-        ) => {
-            bool::from(subtle::ConstantTimeEq::ct_eq(&a[..], &b[..]))
-                && (sa, ka, ma, ia, pa) == (sb, kb, mb, ib, pb)
-        }
-        _ => false,
-    }
-}
-
-/// Encrypt a transaction-storage manifest. It reuses the vault header (so the
-/// same password or key file opens it) with its own file version, authenticated
-/// as associated data, and a domain-separated key.
+/// Encrypt a storage manifest under the session's data key and key block.
 pub(crate) fn encrypt_storage_manifest(
-    key_pass: &mut VaultCredentials,
+    key_pass: &VaultCredentials,
     bytes: &[u8],
 ) -> Result<Vec<u8>, String> {
+    if !key_pass.cached() {
+        return Err("an unlocked session is required".into());
+    }
     let mut framed = framed_plaintext(bytes.len());
     framed.extend_from_slice(bytes);
-    encrypt_framed_version(key_pass, framed, STORAGE_MANIFEST_VERSION)
+    encrypt_framed(&mut key_pass.clone(), framed, KIND_MANIFEST)
 }
 
-/// Whether `bytes` start like a transaction-storage manifest (not authenticated).
+/// The header kind of encrypted bytes (not authenticated).
+fn kind_of(bytes: &[u8]) -> Option<u8> {
+    (bytes.starts_with(VAULT_MAGIC) && bytes.get(8) == Some(&FORMAT_VERSION))
+        .then(|| bytes.get(9).copied())
+        .flatten()
+}
+/// Whether `bytes` start like a storage manifest (not authenticated).
 pub(crate) fn is_storage_manifest(bytes: &[u8]) -> bool {
-    bytes.starts_with(VAULT_MAGIC) && bytes.get(8) == Some(&STORAGE_MANIFEST_VERSION)
+    kind_of(bytes) == Some(KIND_MANIFEST)
 }
 
-fn encrypt_framed_version(
+/// Encrypt in place, then fill in the header. Supplied credentials become a
+/// session with a new data key.
+fn encrypt_framed(
     key_pass: &mut VaultCredentials,
     mut framed: SecretBuffer,
-    version: u8,
+    kind: u8,
 ) -> Result<Vec<u8>, String> {
     if framed.len() < HEADER_LEN {
         return Err("encryption failure".to_string());
     }
-    let cached = match key_pass {
-        VaultCredentials::Session {
-            encryption_key,
-            salt,
-            kdf,
-            memory_kib,
-            iterations,
-            parallelism,
-        } => Some((
-            Zeroizing::new(*encryption_key),
-            *salt,
-            *kdf,
-            KdfParameters {
-                memory_kib: *memory_kib,
-                iterations: *iterations,
-                parallelism: *parallelism,
-            },
-        )),
-        _ => None,
+    ensure_session(key_pass)?;
+    let VaultCredentials::Session {
+        data_key,
+        key_block,
+    } = &*key_pass
+    else {
+        unreachable!("ensure_session leaves a session");
     };
-    let parameters = cached
-        .as_ref()
-        .map(|(_, _, _, parameters)| *parameters)
-        .unwrap_or_else(active_kdf_parameters);
-    let salt = cached
-        .as_ref()
-        .map_or_else(<[u8; SALT_LEN]>::generate, |(_, salt, _, _)| *salt);
-    let kdf = match cached.as_ref() {
-        Some((_, _, kdf, _)) => *kdf,
-        None => match key_pass.supplied()? {
-            PasswordType::Password(_) => KDF_ARGON2ID,
-            PasswordType::Key(_) => KDF_KEYFILE,
-        },
-    };
-    let mut enc_key = if let Some((key, _, _, _)) = cached.as_ref() {
-        **key
+    let purpose = if kind == KIND_MANIFEST {
+        Purpose::Manifest
     } else {
-        let mut master_key = encryption_master(key_pass.supplied()?, &salt)?;
-        let key = encryption_key_from_master(&master_key);
-        master_key.zeroize();
-        key
+        Purpose::Snapshot
     };
-    let mut session_key = Zeroizing::new(enc_key);
-    let cipher = XChaCha20Poly1305::new((&*file_key(&enc_key, version)).into());
-    enc_key.zeroize();
+    let cipher = XChaCha20Poly1305::new((&*subkey_of(data_key, purpose, &[])).into());
     let nonce = XNonce::generate();
     let mut header = [0u8; HEADER_LEN];
     header[..8].copy_from_slice(VAULT_MAGIC);
-    header[8] = version;
-    header[9] = kdf;
-    header[10..14].copy_from_slice(&parameters.memory_kib.to_be_bytes());
-    header[14..18].copy_from_slice(&parameters.iterations.to_be_bytes());
-    header[18..22].copy_from_slice(&parameters.parallelism.to_be_bytes());
-    header[22..22 + SALT_LEN].copy_from_slice(&salt);
-    header[22 + SALT_LEN..HEADER_LEN].copy_from_slice(&nonce);
+    header[8] = FORMAT_VERSION;
+    header[9] = kind;
+    header[10..10 + KEY_BLOCK_LEN].copy_from_slice(&key_block.0);
+    header[10 + KEY_BLOCK_LEN..].copy_from_slice(&nonce);
     // Reserve the tag while the buffer still holds plaintext; growth wipes.
-    framed.reserve(ENCRYPTED_FILE_OVERHEAD - HEADER_LEN);
-    let Ok(tag) =
-        cipher.encrypt_inout_detached(&nonce, &header, (&mut framed[HEADER_LEN..]).into())
-    else {
-        session_key.zeroize();
-        return Err("encryption failure".to_string());
-    };
+    framed.reserve(TAG_LEN);
+    let tag = cipher
+        .encrypt_inout_detached(&nonce, &header, (&mut framed[HEADER_LEN..]).into())
+        .map_err(|_| "encryption failure".to_string())?;
     framed[..HEADER_LEN].copy_from_slice(&header);
     framed.extend_from_slice(&tag);
-    if !matches!(key_pass, VaultCredentials::Session { .. }) {
-        *key_pass = VaultCredentials::Session {
-            encryption_key: *session_key,
-            salt,
-            kdf,
-            memory_kib: parameters.memory_kib,
-            iterations: parameters.iterations,
-            parallelism: parameters.parallelism,
-        };
-    }
-    session_key.zeroize();
     Ok(std::mem::take(&mut *framed.into_inner()))
 }
 
-/// The authenticated vault header: magic, version, KDF parameters, salt, and
-/// nonce, followed by the ciphertext and tag. Parsing validates untrusted
-/// metadata without running the password KDF.
-struct VaultHeader<'a> {
-    kdf: u8,
-    parameters: KdfParameters,
-    salt: [u8; SALT_LEN],
-    nonce: XNonce,
-    /// The complete header, authenticated as associated data.
-    header: &'a [u8],
-    ciphertext: &'a [u8],
-}
-impl<'a> VaultHeader<'a> {
-    fn parse(encrypted: &'a [u8]) -> Result<Self, &'static str> {
-        if encrypted.len() < HEADER_LEN + 16 || !encrypted.starts_with(VAULT_MAGIC) {
-            return Err("invalid or truncated encrypted vault header");
-        }
-        if !matches!(encrypted[8], VAULT_VERSION | STORAGE_MANIFEST_VERSION) {
-            return Err("unsupported encrypted vault version");
-        }
-        let (header, ciphertext) = encrypted.split_at(HEADER_LEN);
-        let word = |at: usize| {
-            u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
-        };
-        let parameters = KdfParameters {
-            memory_kib: word(10),
-            iterations: word(14),
-            parallelism: word(18),
-        };
-        let kdf = header[9];
-        if !matches!(kdf, KDF_KEYFILE | KDF_ARGON2ID)
-            || !(8 * 1024..=1024 * 1024).contains(&parameters.memory_kib)
-            || !(1..=10).contains(&parameters.iterations)
-            || !(1..=16).contains(&parameters.parallelism)
-        {
-            return Err("unsupported or unsafe vault KDF parameters");
-        }
-        let (salt, nonce) = header[22..].split_at(SALT_LEN);
-        Ok(Self {
-            kdf,
-            parameters,
-            salt: salt.try_into().map_err(|_| "invalid vault salt")?,
-            nonce: XNonce::try_from(nonce).map_err(|_| "invalid vault nonce")?,
-            header,
-            ciphertext,
-        })
-    }
-    /// Cached credentials binding `encryption_key` to this header.
-    fn session(&self, encryption_key: [u8; 32]) -> VaultCredentials {
-        VaultCredentials::Session {
-            encryption_key,
-            salt: self.salt,
-            kdf: self.kdf,
-            memory_kib: self.parameters.memory_kib,
-            iterations: self.parameters.iterations,
-            parallelism: self.parameters.parallelism,
-        }
-    }
-    /// Whether cached credentials were derived for exactly this header.
-    fn matches(&self, credentials: &VaultCredentials) -> Option<Zeroizing<[u8; 32]>> {
-        match credentials {
-            VaultCredentials::Session {
-                encryption_key,
-                salt,
-                kdf,
-                memory_kib,
-                iterations,
-                parallelism,
-            } if *salt == self.salt
-                && *kdf == self.kdf
-                && *memory_kib == self.parameters.memory_kib
-                && *iterations == self.parameters.iterations
-                && *parallelism == self.parameters.parallelism =>
-            {
-                Some(Zeroizing::new(*encryption_key))
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Inspect untrusted format metadata without running the password KDF. Only
-/// single-file snapshots pass: a transaction-storage manifest is never a
-/// portable, uploadable, or transferable vault.
+/// Inspect untrusted format metadata without running a KDF. Only portable
+/// snapshots pass: a storage manifest is never uploadable or transferable.
 pub fn validate_vault_header(encrypted: &[u8]) -> Result<(), &'static str> {
-    if is_storage_manifest(encrypted) {
-        return Err(TRANSACTION_STORAGE_UNSUPPORTED);
+    match Header::parse(encrypted) {
+        Ok(header) if header.kind == KIND_SNAPSHOT => Ok(()),
+        Ok(_) => Err(MANIFEST_NOT_PORTABLE),
+        Err(DecryptError::Invalid(message)) => Err(message),
+        Err(_) => Err("invalid encrypted vault header"),
     }
-    VaultHeader::parse(encrypted).map(|_| ())
 }
 
 /// [`validate_vault_header`] for a vault in the host's own storage, which may
-/// also be a transaction-storage manifest. Never for transferred files.
+/// be a manifest or a portable snapshot not yet opened.
 pub(crate) fn validate_stored_vault_header(encrypted: &[u8]) -> Result<(), &'static str> {
-    VaultHeader::parse(encrypted).map(|_| ())
+    match Header::parse(encrypted) {
+        Ok(_) => Ok(()),
+        Err(DecryptError::Invalid(message)) => Err(message),
+        Err(_) => Err("invalid encrypted vault header"),
+    }
 }
 
-/// The key that encrypts a file of `version`; manifests never share the
-/// snapshot key.
-fn file_key(encryption_key: &[u8; 32], version: u8) -> Zeroizing<[u8; 32]> {
-    Zeroizing::new(if version == STORAGE_MANIFEST_VERSION {
-        blake3::derive_key(STORAGE_MANIFEST_KEY, encryption_key)
-    } else {
-        *encryption_key
-    })
-}
-
+/// Decrypt a portable snapshot. Supplied credentials become the session (the
+/// data key and this file's key block); a session that already holds the data
+/// key adopts this file's key block, so a credential change made on another
+/// device arrives with its snapshot.
 pub fn decrypt_file(
     key_pass: &mut VaultCredentials,
     encrypted: &[u8],
-) -> Option<Zeroizing<Vec<u8>>> {
-    decrypt_version(key_pass, encrypted, VAULT_VERSION)
+) -> Result<Zeroizing<Vec<u8>>, DecryptError> {
+    decrypt_kind(key_pass, encrypted, KIND_SNAPSHOT)
 }
 
-/// Decrypt a transaction-storage manifest, deriving and caching the session
-/// exactly like [`decrypt_file`].
+/// Decrypt a storage manifest exactly like [`decrypt_file`].
 pub(crate) fn decrypt_storage_manifest(
     key_pass: &mut VaultCredentials,
     encrypted: &[u8],
-) -> Option<Zeroizing<Vec<u8>>> {
-    decrypt_version(key_pass, encrypted, STORAGE_MANIFEST_VERSION)
+) -> Result<Zeroizing<Vec<u8>>, DecryptError> {
+    decrypt_kind(key_pass, encrypted, KIND_MANIFEST)
 }
 
-fn decrypt_version(
+fn decrypt_kind(
     key_pass: &mut VaultCredentials,
     encrypted: &[u8],
-    version: u8,
-) -> Option<Zeroizing<Vec<u8>>> {
-    let header = VaultHeader::parse(encrypted).ok()?;
-    if header.header[8] != version {
-        return None;
+    kind: u8,
+) -> Result<Zeroizing<Vec<u8>>, DecryptError> {
+    let header = Header::parse(encrypted)?;
+    if header.kind != kind {
+        return Err(DecryptError::Invalid(if kind == KIND_SNAPSHOT {
+            MANIFEST_NOT_PORTABLE
+        } else {
+            "not a vault storage manifest"
+        }));
     }
-    let cached_key = header.matches(key_pass);
-    let mut enc_key = if let Some(key) = cached_key.as_ref() {
-        **key
-    } else {
-        let mut master = match (&*key_pass, header.kdf) {
-            (VaultCredentials::Unlock(PasswordType::Password(password)), KDF_ARGON2ID) => {
-                master_key_from_password_with_params(
-                    password,
-                    &header.salt,
-                    header.parameters.memory_kib,
-                    header.parameters.iterations,
-                    header.parameters.parallelism,
-                )?
-            }
-            (VaultCredentials::Unlock(PasswordType::Key(key)), KDF_KEYFILE) => {
-                try_keyfile_master_key(key, false).ok()?
-            }
-            _ => return None,
-        };
-        let key = encryption_key_from_master(&master);
-        master.zeroize();
-        key
+    let session = session_for(key_pass, &header.key_block)?;
+    let VaultCredentials::Session { data_key, .. } = &session else {
+        unreachable!("session_for returns a session");
     };
-    let session_key = Zeroizing::new(enc_key);
-    let cipher = XChaCha20Poly1305::new((&*file_key(&enc_key, version)).into());
-    enc_key.zeroize();
+    let purpose = if kind == KIND_MANIFEST {
+        Purpose::Manifest
+    } else {
+        Purpose::Snapshot
+    };
     let plaintext = Zeroizing::new(
-        cipher
+        XChaCha20Poly1305::new((&*subkey_of(data_key, purpose, &[])).into())
             .decrypt(
                 &header.nonce,
                 Payload {
                     msg: header.ciphertext,
-                    aad: header.header,
+                    aad: header.bytes,
                 },
             )
-            .ok()?,
+            .map_err(|_| DecryptError::WrongKey)?,
     );
-    if !matches!(key_pass, VaultCredentials::Session { .. }) {
-        *key_pass = header.session(*session_key);
-    }
-    Some(plaintext)
-}
-
-/// A transaction-storage subkey for `purpose`, bound to the vault identity and
-/// key epoch. Fixed, versioned BLAKE3 contexts keep every purpose, the manifest
-/// key, and the portable snapshot key independent of each other.
-pub(crate) fn storage_key(
-    credentials: &VaultCredentials,
-    purpose: &'static str,
-    vault_id: &[u8; 16],
-    epoch: &[u8; 16],
-) -> Result<Zeroizing<[u8; 32]>, String> {
-    let VaultCredentials::Session { encryption_key, .. } = credentials else {
-        return Err("transaction storage requires an unlocked session".into());
-    };
-    let mut material = Zeroizing::new([0u8; 64]);
-    material[..32].copy_from_slice(encryption_key);
-    material[32..48].copy_from_slice(vault_id);
-    material[48..].copy_from_slice(epoch);
-    Ok(Zeroizing::new(blake3::derive_key(purpose, &*material)))
+    *key_pass = session;
+    Ok(plaintext)
 }
 
 /// One independently authenticated storage object: a fresh random 192-bit
@@ -745,7 +906,7 @@ pub(crate) fn seal_storage(
     plaintext: &[u8],
 ) -> Result<Vec<u8>, String> {
     let nonce = XNonce::generate();
-    let mut sealed = Vec::with_capacity(NONCE_LEN + plaintext.len() + 16);
+    let mut sealed = Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);
     sealed.extend_from_slice(&nonce);
     sealed.extend_from_slice(plaintext);
     // Capacity is reserved for the tag, so the plaintext is never reallocated.
@@ -771,7 +932,7 @@ pub(crate) fn open_storage(
     aad: &[u8],
     sealed: &[u8],
 ) -> Option<Zeroizing<Vec<u8>>> {
-    if sealed.len() < NONCE_LEN + 16 {
+    if sealed.len() < NONCE_LEN + TAG_LEN {
         return None;
     }
     let nonce = XNonce::try_from(&sealed[..NONCE_LEN]).ok()?;
@@ -795,17 +956,27 @@ pub(crate) fn open_storage_in_place<'a>(
     aad: &[u8],
     sealed: &'a mut [u8],
 ) -> Option<&'a [u8]> {
-    if sealed.len() < NONCE_LEN + 16 {
+    if sealed.len() < NONCE_LEN + TAG_LEN {
         return None;
     }
     let (nonce, rest) = sealed.split_at_mut(NONCE_LEN);
-    let (body, tag) = rest.split_at_mut(rest.len() - 16);
+    let (body, tag) = rest.split_at_mut(rest.len() - TAG_LEN);
     let nonce = XNonce::try_from(&nonce[..]).ok()?;
     let tag = chacha20poly1305::Tag::try_from(&tag[..]).ok()?;
     XChaCha20Poly1305::new(key.into())
         .decrypt_inout_detached(&nonce, aad, body.into(), &tag)
         .ok()?;
-    Some(&sealed[NONCE_LEN..sealed.len() - 16])
+    Some(&sealed[NONCE_LEN..sealed.len() - TAG_LEN])
+}
+
+/// Synthetic session credentials for fixtures: data key `[seed; 32]` and a
+/// key block no credential opens.
+#[cfg(any(test, feature = "fixtures", feature = "fuzzing"))]
+pub fn synthetic_session(seed: u8, password: bool) -> VaultCredentials {
+    VaultCredentials::Session {
+        data_key: [seed; 32],
+        key_block: KeyBlock::synthetic(password, seed),
+    }
 }
 
 #[cfg(test)]

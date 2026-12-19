@@ -5,14 +5,13 @@
 //! the full snapshot it follows, so the server stores it opaquely and cannot
 //! reorder, drop, splice or replay records without detection.
 use super::*;
-use crate::encryption::{open_storage, seal_storage, storage_key};
+use crate::encryption::{Purpose, key_block, open_storage, seal_storage, subkey};
 use std::collections::BTreeSet;
 
 const DELTA_MAGIC: &[u8; 4] = b"PMSD";
 const BASE_MAGIC: &[u8; 4] = b"PMSB";
-const FORMAT: u8 = 1;
-const DELTA_KEY: &str = "password-manager 2026-12 sync delta v1";
-const BASE_KEY: &str = "password-manager 2026-12 sync base v1";
+/// Format 2: keys are subkeys of the vault's data key (encryption format 3).
+const FORMAT: u8 = 2;
 const SUMMARY_KEY: &str = "password-manager 2026-12 sync state summary v1";
 /// Cleartext delta header (the AEAD associated data): magic, format, three
 /// reserved bytes, vault ID, sequence, anchor and previous-record digests.
@@ -118,16 +117,26 @@ fn listing(data: &VaultData) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// The delta key depends only on the data key and vault, so a credential
+/// change (a new key block) keeps every chain readable. The local base also
+/// binds the key block: after a credential change it no longer opens, so the
+/// next upload is a full snapshot that carries the new key block to the cloud
+/// anchor (and to devices that download it).
 fn sync_key(
     credentials: &VaultCredentials,
-    purpose: &'static str,
+    purpose: Purpose,
     vault_id: &[u8; 16],
 ) -> Result<Zeroizing<[u8; 32]>, String> {
-    let VaultCredentials::Session { salt, .. } = credentials else {
-        return Err("delta sync requires an unlocked session".into());
-    };
-    // The KDF salt changes with every rekey, as does the key itself.
-    storage_key(credentials, purpose, vault_id, salt)
+    match purpose {
+        Purpose::SyncBase => {
+            let block = key_block(credentials).ok_or("delta sync requires an unlocked session")?;
+            let mut context = [0u8; 48];
+            context[..16].copy_from_slice(vault_id);
+            context[16..].copy_from_slice(&block.digest());
+            subkey(credentials, purpose, &context)
+        }
+        _ => subkey(credentials, purpose, vault_id),
+    }
 }
 
 /// BLAKE3 over a state's identity, revision, next item ID and item revisions.
@@ -239,7 +248,7 @@ impl SyncBase {
             put_varint(&mut plain, revision);
             previous = id;
         }
-        let key = sync_key(credentials, BASE_KEY, vault_id)?;
+        let key = sync_key(credentials, Purpose::SyncBase, vault_id)?;
         let aad = base_aad(vault_id);
         let mut file = aad.to_vec();
         file.extend(seal_storage(&key, &aad, &plain)?);
@@ -252,7 +261,7 @@ impl SyncBase {
     ) -> Option<Self> {
         let aad = base_aad(vault_id);
         let sealed = file.strip_prefix(&aad[..])?;
-        let key = sync_key(credentials, BASE_KEY, vault_id).ok()?;
+        let key = sync_key(credentials, Purpose::SyncBase, vault_id).ok()?;
         let plain = open_storage(&key, &aad, sealed)?;
         let mut bytes = &plain[..];
         let version = hex::encode(take::<16>(&mut bytes)?);
@@ -358,7 +367,8 @@ fn fold(
     mut position: Position,
     records: &[Vec<u8>],
 ) -> Result<(Overlay, Position, u64, u64), ChainError> {
-    let key = sync_key(credentials, DELTA_KEY, &live.vault_id).map_err(|_| ChainError::Gap)?;
+    let key =
+        sync_key(credentials, Purpose::SyncDelta, &live.vault_id).map_err(|_| ChainError::Gap)?;
     let mut overlay = Overlay::default();
     let (mut revision, mut next_item_id) = (live.revision, live.next_item_id);
     for record in records {
@@ -554,7 +564,7 @@ impl Vault {
         if !position.room_for(HEADER + SEAL + plain.len()) {
             return Ok(None);
         }
-        let key = sync_key(credentials, DELTA_KEY, &self.data.vault_id)
+        let key = sync_key(credentials, Purpose::SyncDelta, &self.data.vault_id)
             .map_err(VaultError::Persistence)?;
         let header = header(
             &self.data.vault_id,
@@ -626,10 +636,9 @@ impl Vault {
                 self.store
                     .replace(&self.data, &full, &bytes, &mut candidate)
             }
-            // A single-file vault is its snapshot.
-            _ => self
-                .store
-                .replace(&self.data, &self.data, &bytes, &mut candidate),
+            _ => Err(VaultError::Persistence(
+                "Only saved vaults can synchronize".into(),
+            )),
         };
         if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
             let ids = selected.len();
@@ -665,9 +674,7 @@ impl Vault {
         records: &[Vec<u8>],
     ) -> Result<(VaultData, Position), String> {
         let mut key = credentials.clone();
-        let plaintext = decrypt_file(&mut key, snapshot).ok_or(
-            "Cannot decrypt cloud update with this session key; the password/key may have changed on another device. Download a comparison copy with the new credentials; local vault preserved.",
-        )?;
+        let plaintext = decrypt_file(&mut key, snapshot).map_err(|_| sync::ROTATED_ELSEWHERE)?;
         let mut data = persistence::decode_document(&plaintext).map_err(|e| e.to_string())?;
         drop(plaintext);
         if data.vault_id != self.vault_id() {

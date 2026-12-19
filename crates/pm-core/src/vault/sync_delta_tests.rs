@@ -57,14 +57,10 @@ fn second_device(host: &Host, remote_url: &str) -> (tempfile::TempDir, Host) {
     )
     .unwrap();
     let mut credentials = host.vault.lock().unwrap().1.clone();
-    let (_, vault) = persistence::lookup_vault_with(
-        directory.path(),
-        &mut credentials,
-        Some("device.enc"),
-        true,
-    )
-    .unwrap()
-    .unwrap();
+    let (_, vault) =
+        persistence::lookup_vault_in(directory.path(), &mut credentials, Some("device.enc"))
+            .unwrap()
+            .unwrap();
     (
         directory,
         Host {
@@ -76,19 +72,8 @@ fn second_device(host: &Host, remote_url: &str) -> (tempfile::TempDir, Host) {
 
 /// Device A with `count` items, connected to a chain-capable server.
 async fn connected(count: usize) -> (tempfile::TempDir, Host, Arc<Mutex<Remote>>) {
-    connected_with(count, false).await
-}
-
-/// `migrate`: device A uses transaction storage (docs/storage-log.md).
-async fn connected_with(
-    count: usize,
-    migrate: bool,
-) -> (tempfile::TempDir, Host, Arc<Mutex<Remote>>) {
     let vault = Vault::from_entries(entries(count), None);
-    let (directory, mut vault, credentials) = crate::vault::test::persist_fixture(vault, "a.enc");
-    if migrate {
-        vault.migrate_storage(&credentials).unwrap();
-    }
+    let (directory, vault, credentials) = crate::vault::test::persist_fixture(vault, "a.enc");
     let remote = Arc::new(Mutex::new(Remote::default()));
     let host = Host {
         url: serve(remote.clone()),
@@ -159,11 +144,10 @@ async fn one_item_changes_travel_as_small_deltas_in_both_directions() {
     let reopened = {
         let (vault, credentials) = &*a.vault.lock().unwrap();
         let mut credentials = credentials.clone();
-        let (_, reopened) = persistence::lookup_vault_with(
+        let (_, reopened) = persistence::lookup_vault_in(
             _a_dir.path(),
             &mut credentials,
             Some(&vault.metadata.filename),
-            true,
         )
         .unwrap()
         .unwrap();
@@ -185,7 +169,7 @@ async fn one_item_changes_travel_as_small_deltas_in_both_directions() {
 /// several revisions replaces its committed state in one step.
 #[tokio::test(flavor = "multi_thread")]
 async fn transaction_storage_vaults_exchange_deltas() {
-    let (a_dir, a, remote) = connected_with(300, true).await;
+    let (a_dir, a, remote) = connected(300).await;
     let (_b_dir, b) = second_device(&a, &a.url);
     rename(&a, 5, "Edited on migrated A");
     requests(&remote);
@@ -205,10 +189,9 @@ async fn transaction_storage_vaults_exchange_deltas() {
     assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(2))]);
     assert_eq!(data(&a), data(&b));
     let mut credentials = a.vault.lock().unwrap().1.clone();
-    let (_, reopened) =
-        persistence::lookup_vault_with(a_dir.path(), &mut credentials, Some("a.enc"), true)
-            .unwrap()
-            .unwrap();
+    let (_, reopened) = persistence::lookup_vault_in(a_dir.path(), &mut credentials, Some("a.enc"))
+        .unwrap()
+        .unwrap();
     assert!(reopened.uses_transaction_storage());
     assert_eq!(reopened.data, data(&b));
     assert_eq!(
@@ -228,7 +211,7 @@ async fn a_new_device_installs_the_anchor_and_applies_the_chain() {
     let filename = download.install(directory.path()).unwrap();
     let mut credentials = a.vault.lock().unwrap().1.clone();
     let (_, vault) =
-        persistence::lookup_vault_with(directory.path(), &mut credentials, Some(&filename), true)
+        persistence::lookup_vault_in(directory.path(), &mut credentials, Some(&filename))
             .unwrap()
             .unwrap();
     let c = Host {
@@ -608,4 +591,58 @@ fn delta_records_are_never_vault_files() {
     let record = [DELTA_MAGIC.as_slice(), &[0; HEADER + SEAL + PREFIX]].concat();
     assert!(is_delta(&record));
     assert!(crate::encryption::validate_vault_header(&record).is_err());
+}
+
+/// A credential change rewraps the data key: it travels as one full snapshot
+/// carrying the new key block, which a device holding the data key adopts (its
+/// local storage then opens with the new password), and deltas resume. After
+/// a rotation the other device's session cannot read the cloud copy at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn credential_changes_travel_as_one_snapshot_and_rotations_need_credentials() {
+    let (_a_dir, a, remote) = connected(300).await;
+    let (b_dir, b) = second_device(&a, &a.url);
+    let password = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
+    {
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        vault.rekey(credentials, password.clone()).unwrap();
+    }
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(1))]);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    requests(&remote);
+    assert_eq!(data(&b), data(&a));
+    let filename = b.vault.lock().unwrap().0.metadata.filename.clone();
+    let (_, reopened) =
+        persistence::lookup_vault_in(b_dir.path(), &mut password.clone().into(), Some(&filename))
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        reopened.data,
+        data(&a),
+        "B's storage took the new key block"
+    );
+
+    rename(&a, 4, "After the credential change");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(2))]
+    );
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    requests(&remote);
+    assert_eq!(data(&b), data(&a));
+
+    {
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        vault.rotate_data_key(credentials, &password).unwrap();
+    }
+    rename(&a, 5, "After rotation");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(3))]);
+    let before = data(&b);
+    let error = engine::sync(&b, None, Bind::Existing).await.unwrap_err();
+    assert!(error.contains("rotated on another device"), "{error}");
+    assert_eq!(data(&b), before, "local vault preserved");
 }

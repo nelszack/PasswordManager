@@ -28,10 +28,10 @@ fn path(dir: &Path) -> PathBuf {
     dir.join(FILE)
 }
 
-fn pin_key(encryption_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+fn pin_key(pin_subkey: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(blake3::derive_key(
         "password-manager passkey pin v1",
-        encryption_key,
+        pin_subkey,
     ))
 }
 
@@ -60,18 +60,13 @@ fn entry(dir: &Path, vault_id: &[u8; 16], key: &[u8; 32]) -> Option<Entry> {
 }
 
 /// Whether a PIN is set for this vault key on this device.
-pub(crate) fn is_set(dir: &Path, vault_id: &[u8; 16], encryption_key: &[u8; 32]) -> bool {
-    entry(dir, vault_id, &pin_key(encryption_key)).is_some()
+pub(crate) fn is_set(dir: &Path, vault_id: &[u8; 16], pin_subkey: &[u8; 32]) -> bool {
+    entry(dir, vault_id, &pin_key(pin_subkey)).is_some()
 }
 
 /// Whether `pin` is this vault's passkey PIN, compared in constant time.
-pub(crate) fn matches(
-    dir: &Path,
-    vault_id: &[u8; 16],
-    encryption_key: &[u8; 32],
-    pin: &str,
-) -> bool {
-    let key = pin_key(encryption_key);
+pub(crate) fn matches(dir: &Path, vault_id: &[u8; 16], pin_subkey: &[u8; 32], pin: &str) -> bool {
+    let key = pin_key(pin_subkey);
     let Some(entry) = entry(dir, vault_id, &key) else {
         return false;
     };
@@ -93,17 +88,17 @@ pub static TEST_FILE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 pub fn set_for_tests(
     dir: &Path,
     vault_id: &[u8; 16],
-    encryption_key: &[u8; 32],
+    pin_subkey: &[u8; 32],
     pin: Option<&str>,
 ) -> Result<(), String> {
-    set(dir, vault_id, encryption_key, pin)
+    set(dir, vault_id, pin_subkey, pin)
 }
 
 /// Set, replace, or (with `None`) remove the PIN for this vault.
 pub(crate) fn set(
     dir: &Path,
     vault_id: &[u8; 16],
-    encryption_key: &[u8; 32],
+    pin_subkey: &[u8; 32],
     pin: Option<&str>,
 ) -> Result<(), String> {
     let mut entries = read(dir);
@@ -123,7 +118,7 @@ pub(crate) fn set(
             if pin.len() > MAX_PIN_BYTES {
                 return Err("The passkey PIN is too long.".into());
             }
-            let key = pin_key(encryption_key);
+            let key = pin_key(pin_subkey);
             let salt: [u8; 16] = rand::random();
             entries.insert(
                 name,

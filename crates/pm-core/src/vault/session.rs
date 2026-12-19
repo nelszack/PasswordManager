@@ -1,6 +1,6 @@
 use super::{Vault, VaultError};
 use crate::types::PasswordType;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Local encryption state. Supplied credentials never contain a cached key and
 /// cannot represent a live session on the wire. Successful encryption/unlock
@@ -10,35 +10,22 @@ pub enum VaultCredentials {
     #[default]
     Locked,
     Unlock(PasswordType),
+    /// The BLAKE3 digest of key-file contents a host already read (the mobile
+    /// document picker, or one desktop key file tried against several vaults).
+    KeyFile(Zeroizing<[u8; 32]>),
+    /// An unlocked session: the vault's random data key and the public key
+    /// block that wraps it (docs/storage-log.md, "Keys").
     Session {
-        encryption_key: [u8; 32],
-        salt: [u8; 16],
-        kdf: u8,
-        memory_kib: u32,
-        iterations: u32,
-        parallelism: u32,
+        data_key: [u8; 32],
+        key_block: crate::encryption::KeyBlock,
     },
 }
 impl Drop for VaultCredentials {
     fn drop(&mut self) {
         match self {
-            Self::Locked => {}
+            Self::Locked | Self::KeyFile(_) => {}
             Self::Unlock(credential) => credential.zeroize(),
-            Self::Session {
-                encryption_key,
-                salt,
-                kdf,
-                memory_kib,
-                iterations,
-                parallelism,
-            } => {
-                encryption_key.zeroize();
-                salt.zeroize();
-                kdf.zeroize();
-                memory_kib.zeroize();
-                iterations.zeroize();
-                parallelism.zeroize();
-            }
+            Self::Session { data_key, .. } => data_key.zeroize(),
         }
     }
 }
@@ -52,6 +39,7 @@ impl std::fmt::Debug for VaultCredentials {
         f.write_str(match self {
             Self::Locked => "Locked",
             Self::Unlock(_) => "Unlock(<redacted>)",
+            Self::KeyFile(_) => "KeyFile(<redacted>)",
             Self::Session { .. } => "Session(<redacted>)",
         })
     }
@@ -64,12 +52,6 @@ impl From<PasswordType> for VaultCredentials {
 impl VaultCredentials {
     pub fn is_locked(&self) -> bool {
         matches!(self, Self::Locked)
-    }
-    pub(crate) fn supplied(&mut self) -> Result<&mut PasswordType, String> {
-        match self {
-            Self::Unlock(credential) => Ok(credential),
-            _ => Err("an unlock credential is required".into()),
-        }
     }
     pub(crate) fn cached(&self) -> bool {
         matches!(self, Self::Session { .. })
@@ -148,14 +130,20 @@ impl VaultSession {
             Self::Unlocked(live) => Some(&live.credentials),
         }
     }
-    fn pin_key(&self) -> Option<([u8; 16], &[u8; 32])> {
+    /// The vault ID and this device's passkey-PIN key: a subkey of the data
+    /// key, so it survives a credential change and ends with a rotation.
+    fn pin_key(&self) -> Option<([u8; 16], Zeroizing<[u8; 32]>)> {
         match self {
-            Self::Unlocked(live) => match &live.credentials {
-                VaultCredentials::Session { encryption_key, .. } => {
-                    Some((live.vault.vault_id(), encryption_key))
-                }
-                _ => None,
-            },
+            Self::Unlocked(live) => {
+                let id = live.vault.vault_id();
+                let key = crate::encryption::subkey(
+                    &live.credentials,
+                    crate::encryption::Purpose::PasskeyPin,
+                    &id,
+                )
+                .ok()?;
+                Some((id, key))
+            }
             Self::Locked => None,
         }
     }
@@ -169,15 +157,15 @@ impl VaultSession {
     /// Whether a passkey PIN is set for the unlocked vault (PINs live in `dir`).
     pub fn passkey_pin(&self, dir: &std::path::Path) -> bool {
         self.pin_key()
-            .is_some_and(|(id, key)| super::passkey_pin::is_set(dir, &id, key))
+            .is_some_and(|(id, key)| super::passkey_pin::is_set(dir, &id, &key))
     }
     /// Identifies the vault and key a passkey PIN belongs to, without
-    /// revealing the key. It changes when the vault's credentials change
-    /// within an unlock session (a rekey or an adopted key), so a cached
+    /// revealing the key. It changes when the vault's data key changes
+    /// within an unlock session (a rotation), so a cached
     /// [`Self::passkey_pin`] result can be keyed by it.
     pub fn passkey_pin_scope(&self) -> Option<[u8; 32]> {
         self.pin_key()
-            .map(|(id, key)| *blake3::keyed_hash(key, &id).as_bytes())
+            .map(|(id, key)| *blake3::keyed_hash(&key, &id).as_bytes())
     }
     /// Whether `secret` confirms the person for a passkey request: this
     /// device's passkey PIN, or the vault's master password.
@@ -186,7 +174,7 @@ impl VaultSession {
             return false;
         };
         self.pin_key()
-            .is_some_and(|(id, key)| super::passkey_pin::matches(dir, &id, key, secret))
+            .is_some_and(|(id, key)| super::passkey_pin::matches(dir, &id, &key, secret))
             || crate::encryption::password_matches(&live.credentials, secret)
     }
     /// Whether `key` re-verifies the person for an irreversible change to the
@@ -200,7 +188,7 @@ impl VaultSession {
     /// Set or remove this device's passkey PIN for the unlocked vault.
     pub fn set_passkey_pin(&self, dir: &std::path::Path, pin: Option<&str>) -> Result<(), String> {
         let (id, key) = self.pin_key().ok_or("Vault locked.")?;
-        super::passkey_pin::set(dir, &id, key, pin)
+        super::passkey_pin::set(dir, &id, &key, pin)
     }
     /// Borrow complete unlocked state. A panic drops it and leaves this session
     /// locked; normal reads and mutations retain the same capability and epoch.
@@ -225,42 +213,17 @@ impl VaultSession {
 mod tests {
     use super::*;
     fn key() -> VaultCredentials {
-        VaultCredentials::Session {
-            encryption_key: [42; 32],
-            salt: [42; 16],
-            kdf: 1,
-            memory_kib: 8192,
-            iterations: 1,
-            parallelism: 1,
-        }
+        crate::encryption::synthetic_session(42, true)
     }
     #[test]
     fn only_password_sessions_report_a_password_to_check() {
         assert!(!VaultSession::Locked.password_check());
         assert!(VaultSession::unlock(Vault::memory(), key()).password_check());
-        let VaultCredentials::Session {
-            encryption_key,
-            salt,
-            memory_kib,
-            iterations,
-            parallelism,
-            ..
-        } = key()
-        else {
-            unreachable!()
-        };
-        let key_file = VaultCredentials::Session {
-            encryption_key,
-            salt,
-            kdf: 0,
-            memory_kib,
-            iterations,
-            parallelism,
-        };
+        let key_file = crate::encryption::synthetic_session(42, false);
         assert!(!VaultSession::unlock(Vault::memory(), key_file).password_check());
     }
     #[test]
-    fn passkey_pin_scope_follows_the_vault_key_without_exposing_it() {
+    fn passkey_pin_scope_follows_the_data_key_without_exposing_it() {
         assert_eq!(VaultSession::Locked.passkey_pin_scope(), None);
         let mut session = VaultSession::unlock(Vault::memory(), key());
         let scope = session.passkey_pin_scope().unwrap();
@@ -268,8 +231,8 @@ mod tests {
         assert_eq!(session.passkey_pin_scope(), Some(scope));
         session
             .with_unlocked(|_, credentials| {
-                if let VaultCredentials::Session { encryption_key, .. } = credentials {
-                    *encryption_key = [7; 32];
+                if let VaultCredentials::Session { data_key, .. } = credentials {
+                    *data_key = [7; 32];
                 }
                 Ok(())
             })
@@ -277,7 +240,7 @@ mod tests {
         assert_ne!(
             session.passkey_pin_scope(),
             Some(scope),
-            "a rekey changes it"
+            "a data-key rotation changes it"
         );
     }
     #[test]

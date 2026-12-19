@@ -1,9 +1,20 @@
 use super::*;
-use proptest::prelude::*;
 use std::fs;
 
+fn password(text: &str) -> VaultCredentials {
+    VaultCredentials::from(PasswordType::Password(text.into()))
+}
+fn data_key(credentials: &VaultCredentials) -> [u8; 32] {
+    match credentials {
+        VaultCredentials::Session { data_key, .. } => *data_key,
+        _ => panic!("expected a session"),
+    }
+}
+/// Offset of the key block's salt in a format-3 header.
+const SALT_OFFSET: usize = 8 + 1 + 1 + 1;
+
 #[test]
-fn owned_argon2_memory_preserves_derived_keys_and_rejects_invalid_salts() {
+fn owned_argon2_memory_matches_the_reference_and_rejects_invalid_salts() {
     let password = " synthetic password 🔐 ";
     let salt = b"synthetic salt!!";
     for (memory, iterations, parallelism) in [(32, 1, 1), (33, 2, 2)] {
@@ -13,18 +24,16 @@ fn owned_argon2_memory_preserves_derived_keys_and_rejects_invalid_salts() {
             .hash_password_into(password.as_bytes(), salt, &mut expected)
             .unwrap();
         assert_eq!(
-            master_key_from_password_with_params(password, salt, memory, iterations, parallelism),
-            Some(expected)
+            *argon2id(password.as_bytes(), salt, (memory, iterations, parallelism)).unwrap(),
+            expected
         );
         assert!(
-            master_key_from_password_with_params(
-                password,
+            argon2id(
+                password.as_bytes(),
                 b"short",
-                memory,
-                iterations,
-                parallelism
+                (memory, iterations, parallelism)
             )
-            .is_none()
+            .is_err()
         );
     }
 }
@@ -91,91 +100,61 @@ fn new_master_passwords_require_length_and_strength() {
 }
 
 #[test]
-fn session_rewrites_preserve_the_parameters_that_derived_the_key() {
-    let original_parameters = KdfParameters {
-        memory_kib: 8 * 1024,
-        iterations: 1,
-        parallelism: 1,
-    };
-    let newer_parameters = KdfParameters {
-        memory_kib: 16 * 1024,
-        iterations: 2,
-        parallelism: 2,
-    };
-    let password = "parameter-migration-test";
-    let mut session = VaultCredentials::from(PasswordType::Password(password.into()));
-    let first = with_test_kdf_parameters(original_parameters, || {
-        try_encrypt_file_in_place(&mut session, b"first".to_vec()).unwrap()
-    });
-    assert!(matches!(session, VaultCredentials::Session { .. }));
-    assert!(!format!("{session:?}").contains(password));
-    assert_eq!(
-        u32::from_be_bytes(first[10..14].try_into().unwrap()),
-        original_parameters.memory_kib
+fn new_vaults_get_a_random_data_key_wrapped_by_a_salted_credential_key() {
+    let plaintext = b"same plaintext";
+    let mut first = password("test123");
+    let mut second = password("test123");
+    let e1 = try_encrypt_file_in_place(&mut first, plaintext.to_vec()).unwrap();
+    let e2 = try_encrypt_file_in_place(&mut second, plaintext.to_vec()).unwrap();
+    let e3 = try_encrypt_file_in_place(&mut first, plaintext.to_vec()).unwrap();
+    assert_ne!(
+        data_key(&first),
+        data_key(&second),
+        "every vault has its own data key"
     );
-
-    let rewritten = with_test_kdf_parameters(newer_parameters, || {
-        try_encrypt_file_in_place(&mut session, b"rewritten".to_vec()).unwrap()
-    });
-    assert_eq!(
-        u32::from_be_bytes(rewritten[10..14].try_into().unwrap()),
-        original_parameters.memory_kib
+    assert_ne!(
+        &e1[SALT_OFFSET..SALT_OFFSET + SALT_LEN],
+        &e2[SALT_OFFSET..SALT_OFFSET + SALT_LEN]
     );
     assert_eq!(
-        u32::from_be_bytes(rewritten[14..18].try_into().unwrap()),
-        original_parameters.iterations
+        &e1[10..10 + KEY_BLOCK_LEN],
+        &e3[10..10 + KEY_BLOCK_LEN],
+        "a session keeps its key block"
     );
-    assert_eq!(
-        u32::from_be_bytes(rewritten[18..22].try_into().unwrap()),
-        original_parameters.parallelism
-    );
-
-    let mut fresh_password = VaultCredentials::from(PasswordType::Password(password.into()));
-    assert_eq!(
-        decrypt_file(&mut fresh_password, &rewritten)
-            .as_deref()
-            .map(Vec::as_slice),
-        Some(b"rewritten".as_slice())
-    );
-    assert!(matches!(fresh_password, VaultCredentials::Session { .. }));
-    fresh_password.zeroize();
-    assert!(fresh_password.is_locked());
-    assert!(decrypt_file(&mut fresh_password, &rewritten).is_none());
-    assert!(try_encrypt_file_in_place(&mut fresh_password, b"locked".to_vec()).is_err());
+    assert_ne!(e1, e3, "every write still requires a fresh nonce");
+    assert_eq!(e1[8], FORMAT_VERSION);
+    assert_eq!(e1[9], KIND_SNAPSHOT);
+    assert_eq!(e1[10], KdfProfile::Test.id());
+    for (label, plaintext) in [
+        ("ordinary", b"this is a test".to_vec()),
+        ("empty", Vec::new()),
+        ("large", vec![0u8; 10000]),
+    ] {
+        let encrypted = try_encrypt_file_in_place(&mut first, plaintext.clone()).unwrap();
+        for mut credential in [first.clone(), password("test123")] {
+            assert_eq!(
+                *decrypt_file(&mut credential, &encrypted).unwrap(),
+                plaintext,
+                "{label}"
+            );
+            assert!(same_session(&credential, &first), "{label}");
+        }
+    }
 }
 
-proptest! {
-    #[test]
-    fn arbitrary_encrypted_inputs_never_panic(
-        bytes in proptest::collection::vec(any::<u8>(), 0..4096)
-    ) {
-        let mut session = VaultCredentials::Session {
-            encryption_key: [0; 32],
-            salt: [0; 16],
-            kdf: KDF_ARGON2ID,
-            memory_kib: FAST_TEST_KDF_PARAMETERS.memory_kib,
-            iterations: FAST_TEST_KDF_PARAMETERS.iterations,
-            parallelism: FAST_TEST_KDF_PARAMETERS.parallelism,
-        };
-        let _ = decrypt_file(&mut session, &bytes);
-    }
-
-    #[test]
-    fn out_of_policy_kdf_headers_are_rejected_without_derivation(
-        memory_kib in prop_oneof![0u32..8192, 1_048_577u32..u32::MAX],
-        iterations in 0u32..=10,
-        parallelism in 0u32..=16,
-    ) {
-        let mut header = vec![0u8; HEADER_LEN + 16];
-        header[..8].copy_from_slice(VAULT_MAGIC);
-        header[8] = VAULT_VERSION;
-        header[9] = KDF_ARGON2ID;
-        header[10..14].copy_from_slice(&memory_kib.to_be_bytes());
-        header[14..18].copy_from_slice(&iterations.to_be_bytes());
-        header[18..22].copy_from_slice(&parallelism.to_be_bytes());
-        let mut password = VaultCredentials::from(PasswordType::Password("parser-test".into()));
-        prop_assert!(decrypt_file(&mut password, &header).is_none());
-    }
+#[test]
+fn in_place_encryption_reuses_a_sufficiently_sized_buffer() {
+    let expected = b"plaintext kept in the original allocation";
+    let mut plaintext = Vec::with_capacity(expected.len() + ENCRYPTED_FILE_OVERHEAD);
+    plaintext.extend_from_slice(expected);
+    let allocation = plaintext.as_ptr();
+    let mut pass = password("test123");
+    let encrypted = try_encrypt_file_in_place(&mut pass, plaintext).unwrap();
+    assert_eq!(encrypted.as_ptr(), allocation);
+    assert_eq!(
+        decrypt_file(&mut pass, &encrypted).unwrap().as_slice(),
+        expected
+    );
 }
 
 #[test]
@@ -228,153 +207,203 @@ fn key_file_round_trips_preserve_derivation_and_enforce_file_limits() {
 }
 
 #[test]
-fn in_place_encryption_reuses_a_sufficiently_sized_buffer() {
-    let expected = b"plaintext kept in the original allocation";
-    let mut plaintext = Vec::with_capacity(expected.len() + HEADER_LEN + 16);
-    plaintext.extend_from_slice(expected);
-    let allocation = plaintext.as_ptr();
-    let mut pass = VaultCredentials::from(PasswordType::Password("test123".into()));
-    let encrypted = try_encrypt_file_in_place(&mut pass, plaintext).unwrap();
-    assert_eq!(encrypted.as_ptr(), allocation);
+fn key_file_bytes_open_what_a_key_file_path_wrote() {
+    crate::file::init_test_data_dir();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("bytes.key");
+    try_keyfile_master_key(path.to_str().unwrap(), true).unwrap();
+    let mut by_path = VaultCredentials::from(PasswordType::Key(path.to_str().unwrap().into()));
+    let encrypted = try_encrypt_file_in_place(&mut by_path, b"payload".to_vec()).unwrap();
+    let mut by_bytes = keyfile_bytes_credentials(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(
-        decrypt_file(&mut pass, &encrypted).unwrap().as_slice(),
-        expected
+        decrypt_file(&mut by_bytes, &encrypted).unwrap().as_slice(),
+        b"payload"
     );
+    assert!(same_session(&by_bytes, &by_path));
+    assert!(keyfile_bytes_credentials(&[]).is_err());
+    assert!(keyfile_bytes_credentials(&vec![1; MAX_KEY_FILE_BYTES as usize + 1]).is_err());
+    // A key file never opens a password vault, and no password opens a key-file vault.
+    let mut keyed = keyfile_bytes_credentials(b"other key").unwrap();
+    let encrypted_password = try_encrypt_file_in_place(&mut password("pw"), b"x".to_vec()).unwrap();
+    assert_eq!(
+        decrypt_file(&mut keyed.clone(), &encrypted_password).unwrap_err(),
+        DecryptError::WrongKey
+    );
+    assert_eq!(
+        decrypt_file(&mut password("pw"), &encrypted).unwrap_err(),
+        DecryptError::WrongKey
+    );
+    keyed.zeroize();
 }
-#[test]
-fn password_sessions_round_trip_boundaries_with_independent_salts_and_fresh_nonces() {
-    let plaintext = b"same plaintext";
-    let mut first_session = VaultCredentials::from(PasswordType::Password("test123".into()));
-    let mut second_session = VaultCredentials::from(PasswordType::Password("test123".into()));
-    let e1 = try_encrypt_file_in_place(&mut first_session, plaintext.to_vec()).unwrap();
-    let e2 = try_encrypt_file_in_place(&mut second_session, plaintext.to_vec()).unwrap();
-    let e3 = try_encrypt_file_in_place(&mut first_session, plaintext.to_vec()).unwrap();
-    const SALT_OFFSET: usize = 8 + 1 + 1 + 4 + 4 + 4;
-    assert_ne!(
-        &e1[SALT_OFFSET..SALT_OFFSET + SALT_LEN],
-        &e2[SALT_OFFSET..SALT_OFFSET + SALT_LEN]
-    );
-    assert_eq!(
-        &e1[SALT_OFFSET..SALT_OFFSET + SALT_LEN],
-        &e3[SALT_OFFSET..SALT_OFFSET + SALT_LEN]
-    );
-    assert_ne!(e1, e3, "every write still requires a fresh nonce");
 
-    // Reuse the established session for write boundaries; a fresh credential
-    // must also reopen each result through the uncached derivation path.
-    for (label, plaintext) in [
-        ("ordinary", b"this is a test".to_vec()),
-        ("empty", Vec::new()),
-        ("large", vec![0u8; 10000]),
-    ] {
-        let encrypted = try_encrypt_file_in_place(&mut first_session, plaintext.clone()).unwrap();
-        for mut credential in [
-            first_session.clone(),
-            VaultCredentials::from(PasswordType::Password("test123".into())),
-        ] {
-            assert_eq!(
-                *decrypt_file(&mut credential, &encrypted).unwrap(),
-                plaintext,
-                "{label}"
-            );
-        }
-    }
-}
 #[test]
-fn decryption_rejects_wrong_credentials_invalid_headers_and_modified_ciphertext() {
-    let mut pass = VaultCredentials::from(PasswordType::Password("test123".into()));
+fn decryption_rejects_wrong_credentials_invalid_headers_and_modified_bytes() {
+    let mut pass = password("test123");
     let encrypted = try_encrypt_file_in_place(&mut pass, b"sensitive vault data".to_vec()).unwrap();
-    assert!(
-        decrypt_file(
-            &mut VaultCredentials::from(PasswordType::Password("wrong-password".into())),
-            &encrypted
-        )
-        .is_none(),
-        "wrong password"
+    assert_eq!(
+        decrypt_file(&mut password("wrong-password"), &encrypted).unwrap_err(),
+        DecryptError::WrongKey
+    );
+    // A different data key with this key block authenticates nothing.
+    let mut stranger = data_key_session(&encrypted, [9; 32]).unwrap();
+    assert_eq!(
+        decrypt_file(&mut stranger, &encrypted).unwrap_err(),
+        DecryptError::WrongKey
     );
     for (label, invalid) in [
         ("truncated header", b"short".as_slice()),
         ("unversioned data", &[0; HEADER_LEN + 16]),
     ] {
-        let mut uncached = VaultCredentials::from(PasswordType::Password("test123".into()));
-        assert!(decrypt_file(&mut uncached, invalid).is_none(), "{label}");
+        assert!(
+            decrypt_file(&mut password("test123"), invalid).is_err(),
+            "{label}"
+        );
     }
-    for offset in [8, 9, 10, 22, HEADER_LEN - 1] {
+    // Every header byte is authenticated: the key block by its wrap, the
+    // whole header as the payload's associated data.
+    for offset in (8..HEADER_LEN).step_by(7).chain([HEADER_LEN - 1]) {
         let mut tampered = encrypted.clone();
         tampered[offset] ^= 1;
         assert!(
-            decrypt_file(&mut pass, &tampered).is_none(),
-            "tampered header byte {offset} was accepted"
+            decrypt_file(&mut pass.clone(), &tampered).is_err(),
+            "header byte {offset}"
+        );
+        assert!(
+            decrypt_file(&mut password("test123"), &tampered).is_err(),
+            "header byte {offset}"
         );
     }
     let mut tampered = encrypted.clone();
     *tampered.last_mut().unwrap() ^= 1;
     assert!(
-        decrypt_file(&mut pass, &tampered).is_none(),
+        decrypt_file(&mut pass, &tampered).is_err(),
         "modified authentication tag"
     );
     assert!(
-        decrypt_file(&mut pass, &encrypted[..encrypted.len() - 1]).is_none(),
-        "truncated ciphertext"
+        decrypt_file(&mut pass, &encrypted[..encrypted.len() - 1]).is_err(),
+        "truncated"
     );
-    for memory_kib in [0, 1024 * 1024 + 1] {
+    // A manifest is not a portable snapshot, and the reverse.
+    let manifest = encrypt_storage_manifest(&pass, b"manifest").unwrap();
+    assert!(is_storage_manifest(&manifest) && !is_storage_manifest(&encrypted));
+    assert!(decrypt_file(&mut pass.clone(), &manifest).is_err());
+    assert!(decrypt_storage_manifest(&mut pass.clone(), &encrypted).is_err());
+    assert_eq!(
+        decrypt_storage_manifest(&mut pass.clone(), &manifest)
+            .unwrap()
+            .as_slice(),
+        b"manifest"
+    );
+    assert_eq!(validate_vault_header(&manifest), Err(MANIFEST_NOT_PORTABLE));
+    assert!(validate_stored_vault_header(&manifest).is_ok());
+}
+
+#[test]
+fn unsupported_profiles_and_older_formats_are_refused_before_any_allocation() {
+    let mut pass = password("test123");
+    let encrypted = try_encrypt_file_in_place(&mut pass, b"data".to_vec()).unwrap();
+    let before = ARGON2_ALLOCATIONS.get();
+    for profile in [2u8, 3, 0x7f, 0xff] {
         let mut hostile = encrypted.clone();
-        hostile[10..14].copy_from_slice(&(memory_kib as u32).to_be_bytes());
-        assert!(
-            decrypt_file(&mut pass, &hostile).is_none(),
-            "unsafe memory limit {memory_kib}"
+        hostile[10] = profile;
+        assert_eq!(
+            decrypt_file(&mut password("test123"), &hostile).unwrap_err(),
+            DecryptError::Invalid("unsupported vault KDF profile"),
+            "profile {profile}"
+        );
+        assert!(validate_vault_header(&hostile).is_err());
+    }
+    // Formats 1 and 2 carried raw Argon2 parameters (up to 1 GiB) in the header.
+    for version in [1u8, 2] {
+        let mut legacy = encrypted.clone();
+        legacy[8] = version;
+        legacy[10..14].copy_from_slice(&(1024u32 * 1024).to_be_bytes());
+        assert_eq!(
+            decrypt_file(&mut password("test123"), &legacy).unwrap_err(),
+            DecryptError::Invalid(LEGACY_FORMAT)
         );
     }
-}
-
-#[test]
-fn parsed_header_matches_the_written_header_and_its_session() {
-    let mut credentials = VaultCredentials::Session {
-        encryption_key: [9; 32],
-        salt: [3; SALT_LEN],
-        kdf: KDF_ARGON2ID,
-        memory_kib: 9 * 1024,
-        iterations: 2,
-        parallelism: 3,
-    };
-    let encrypted = try_encrypt_file_in_place(&mut credentials, b"synthetic".to_vec()).unwrap();
-    let header = VaultHeader::parse(&encrypted).unwrap();
-    assert_eq!(header.kdf, KDF_ARGON2ID);
+    let mut newer = encrypted.clone();
+    newer[8] = 4;
+    let error = validate_vault_header(&newer).unwrap_err();
+    assert!(error.contains("newer release"), "{error}");
     assert_eq!(
-        (
-            header.parameters.memory_kib,
-            header.parameters.iterations,
-            header.parameters.parallelism
-        ),
-        (9 * 1024, 2, 3)
+        ARGON2_ALLOCATIONS.get(),
+        before,
+        "no hostile header reached Argon2"
     );
-    assert_eq!(header.salt, [3; SALT_LEN]);
-    assert_eq!(header.header, &encrypted[..HEADER_LEN]);
-    assert_eq!(header.ciphertext.len(), b"synthetic".len() + 16);
-    assert!(header.matches(&credentials).is_some());
-    let VaultCredentials::Session { encryption_key, .. } =
-        cached_credentials(&encrypted, [5; 32]).unwrap()
-    else {
-        panic!("cached credentials must be a session")
-    };
-    assert_eq!(encryption_key, [5; 32]);
-    assert!(header.matches(&header.session([5; 32])).is_some());
-    let plaintext: zeroize::Zeroizing<Vec<u8>> =
-        decrypt_file(&mut credentials, &encrypted).unwrap();
-    assert_eq!(plaintext.as_slice(), b"synthetic");
+    // The allowlisted profile does run.
+    decrypt_file(&mut password("test123"), &encrypted).unwrap();
+    assert_eq!(ARGON2_ALLOCATIONS.get(), before + 1);
+    // Production builds know only the key-file and 64 MiB Argon2id profiles.
+    assert_eq!(KdfProfile::Argon2idV1.argon2(), Some((64 * 1024, 3, 4)));
+    assert_eq!(KdfProfile::from_id(1), Some(KdfProfile::Argon2idV1));
+    assert_eq!(KdfProfile::KeyFile.argon2(), None);
 }
 
 #[test]
-fn a_session_reverifies_only_its_own_password_without_the_vault_file() {
-    let parameters = KdfParameters {
-        memory_kib: 8 * 1024,
-        iterations: 1,
-        parallelism: 1,
-    };
-    let mut session = VaultCredentials::from(PasswordType::Password("reverify-test-pass".into()));
-    with_test_kdf_parameters(parameters, || {
-        try_encrypt_file_in_place(&mut session, b"payload".to_vec()).unwrap()
-    });
+fn rewrap_keeps_the_data_key_and_only_the_new_credential_opens_the_new_block() {
+    let mut old = password("old-password");
+    let before = try_encrypt_file_in_place(&mut old, b"payload".to_vec()).unwrap();
+    let new = rewrap(&old, &password("new-password")).unwrap();
+    assert!(same_data_key(&old, &new));
+    assert!(!same_session(&old, &new), "a new key block");
+    let after = try_encrypt_file_in_place(&mut new.clone(), b"payload".to_vec()).unwrap();
+    assert!(decrypt_file(&mut password("old-password"), &after).is_err());
+    let mut reopened = password("new-password");
+    decrypt_file(&mut reopened, &after).unwrap();
+    assert!(same_session(&reopened, &new));
+    // A session holding the data key reads either wrapping and adopts the file's.
+    let mut session = old.clone();
+    decrypt_file(&mut session, &after).unwrap();
+    assert!(same_session(&session, &new));
+    decrypt_file(&mut session, &before).unwrap();
+    assert!(same_session(&session, &old));
+    // Subkeys depend only on the data key.
+    assert_eq!(
+        *subkey(&old, Purpose::SyncDelta, b"id").unwrap(),
+        *subkey(&new, Purpose::SyncDelta, b"id").unwrap()
+    );
+    assert!(password_matches(&new, "new-password") && !password_matches(&new, "old-password"));
+}
+
+#[test]
+fn rotation_needs_the_sessions_own_credential_and_replaces_the_data_key() {
+    let mut session = password("rotate-me");
+    try_encrypt_file_in_place(&mut session, b"payload".to_vec()).unwrap();
+    assert!(rotate(&session, &PasswordType::Password("wrong".into())).is_err());
+    let rotated = rotate(&session, &PasswordType::Password("rotate-me".into())).unwrap();
+    assert!(!same_data_key(&session, &rotated));
+    assert!(password_matches(&rotated, "rotate-me"));
+    let encrypted = try_encrypt_file_in_place(&mut rotated.clone(), b"new".to_vec()).unwrap();
+    assert!(
+        decrypt_file(&mut session.clone(), &encrypted).is_err(),
+        "the old data key is useless"
+    );
+}
+
+#[test]
+fn subkeys_are_independent_per_purpose_and_context() {
+    let session = synthetic_session(3, true);
+    let mut seen = std::collections::HashSet::new();
+    for purpose in Purpose::ALL {
+        for context in [&b""[..], b"a", b"b"] {
+            assert!(
+                seen.insert(*subkey(&session, purpose, context).unwrap()),
+                "{purpose:?}"
+            );
+        }
+    }
+    assert!(seen.insert(*subkey(&synthetic_session(4, true), Purpose::Snapshot, b"").unwrap()));
+    assert!(subkey(&VaultCredentials::Locked, Purpose::Snapshot, b"").is_err());
+}
+
+#[test]
+fn a_session_reverifies_only_its_own_password_or_key_file() {
+    crate::file::init_test_data_dir();
+    let mut session = password("reverify-test-pass");
+    try_encrypt_file_in_place(&mut session, b"payload".to_vec()).unwrap();
+    assert!(password_session(&session));
     assert!(password_matches(&session, "reverify-test-pass"));
     assert!(!password_matches(&session, "reverify-test-Pass"));
     assert!(!password_matches(&session, ""));
@@ -382,24 +411,7 @@ fn a_session_reverifies_only_its_own_password_without_the_vault_file() {
         &VaultCredentials::Locked,
         "reverify-test-pass"
     ));
-    let mut keyed = VaultCredentials::Session {
-        encryption_key: [1; 32],
-        salt: [2; 16],
-        kdf: 0,
-        memory_kib: 8 * 1024,
-        iterations: 1,
-        parallelism: 1,
-    };
-    assert!(
-        !password_matches(&keyed, "anything"),
-        "key-file sessions never match a password"
-    );
-    keyed.zeroize();
-}
 
-#[test]
-fn storage_reverification_accepts_only_the_sessions_own_password_or_key_file() {
-    crate::file::init_test_data_dir();
     let directory = tempfile::tempdir().unwrap();
     let key = |name: &str| {
         let path = directory.path().join(name);
@@ -409,6 +421,7 @@ fn storage_reverification_accepts_only_the_sessions_own_password_or_key_file() {
     let (own, other) = (key("own.key"), key("other.key"));
     let mut keyed = VaultCredentials::from(PasswordType::Key(own.clone()));
     try_encrypt_file_in_place(&mut keyed, b"payload".to_vec()).unwrap();
+    assert!(!password_session(&keyed));
     assert!(credentials_match(&keyed, &PasswordType::Key(own.clone())));
     assert!(!credentials_match(&keyed, &PasswordType::Key(other)));
     assert!(!credentials_match(
@@ -423,24 +436,22 @@ fn storage_reverification_accepts_only_the_sessions_own_password_or_key_file() {
         &VaultCredentials::Locked,
         &PasswordType::Key(own.clone())
     ));
+    // A key file never confirms a password vault.
+    assert!(!credentials_match(&session, &PasswordType::Key(own)));
+    // Synthetic fixture blocks open with no credential.
+    assert!(!password_matches(&synthetic_session(1, true), "anything"));
+}
 
-    let parameters = KdfParameters {
-        memory_kib: 8 * 1024,
-        iterations: 1,
-        parallelism: 1,
-    };
-    let mut password = VaultCredentials::from(PasswordType::Password("storage-check".into()));
-    with_test_kdf_parameters(parameters, || {
-        try_encrypt_file_in_place(&mut password, b"payload".to_vec()).unwrap()
+#[test]
+fn production_profile_round_trips_through_the_kdf_budget() {
+    with_test_kdf_profile(KdfProfile::Argon2idV1, || {
+        let mut session = password("Cedar-Lantern-Quartz-9274!");
+        let encrypted = try_encrypt_file_in_place(&mut session, b"payload".to_vec()).unwrap();
+        assert_eq!(encrypted[10], KdfProfile::Argon2idV1.id());
+        let mut reopened = password("Cedar-Lantern-Quartz-9274!");
+        assert_eq!(
+            decrypt_file(&mut reopened, &encrypted).unwrap().as_slice(),
+            b"payload"
+        );
     });
-    assert!(credentials_match(
-        &password,
-        &PasswordType::Password("storage-check".into())
-    ));
-    assert!(!credentials_match(
-        &password,
-        &PasswordType::Password("storage-Check".into())
-    ));
-    // A key file never confirms a password vault, even one whose bytes match.
-    assert!(!credentials_match(&password, &PasswordType::Key(own)));
 }

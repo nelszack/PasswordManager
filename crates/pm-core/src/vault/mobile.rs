@@ -39,15 +39,17 @@ const SYNC_TURN_WAIT: Duration = Duration::from_secs(15);
 const MAX_REQUEST_BYTES: usize = 180 * 1024 * 1024;
 /// Largest key material: key files are small, and a password is far shorter.
 const MAX_KEY_BYTES: usize = 1024 * 1024;
-/// Biometric material is a 32-byte key followed by the vault's authenticated
-/// 38-byte format/KDF/salt prefix, so a re-keyed vault invalidates it.
+/// Biometric material is the vault's 32-byte data key followed by its 16-byte
+/// vault ID. It opens the vault until the data key is rotated; a credential
+/// change (a new key block) leaves it valid, though the app asks for a new
+/// enrollment after one.
 const KEY_BYTES: usize = 32;
-const HEADER_PREFIX_BYTES: usize = 38;
-/// A system file picker hands over one document; transaction storage is a
+const MATERIAL_BYTES: usize = KEY_BYTES + 16;
+/// A system file picker hands over one document; local storage is a
 /// manifest plus a directory, so its manifest alone is refused.
-const MANIFEST_IMPORT: &str = "This file is the manifest of a vault that uses transaction \
-storage and cannot be imported on its own. On the desktop, export an encrypted vault snapshot \
-or an encrypted backup and import that file instead";
+const MANIFEST_IMPORT: &str = "This file is the manifest of a vault's local storage and cannot \
+be imported on its own. On the desktop, export an encrypted vault snapshot or an encrypted \
+backup and import that file instead";
 
 /// File content sent with a request: raw bytes from [`MobileVault::call_binary`],
 /// or the base64url `data` field of a JSON request, decoded before routing.
@@ -1325,8 +1327,9 @@ impl MobileState {
         Ok(self.directory.join(name))
     }
 
-    /// A vault's file in app-private storage (the manifest of a migrated
-    /// vault): a regular file, never a symlink, read once per unlock.
+    /// A vault's file in app-private storage (its manifest, or a portable
+    /// snapshot not opened yet): a regular file, never a symlink, read once
+    /// per unlock.
     fn read_vault_file(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, String> {
         persistence::read_vault_contents(&self.directory, name).map_err(|error| match error {
             VaultError::NotFound(_) => "Vault not found".into(),
@@ -1336,8 +1339,10 @@ impl MobileState {
     }
 
     /// Opens `name` from `contents`, the bytes `read_vault_file` returned.
-    /// App-private vaults may use transaction storage (docs/storage-log.md):
-    /// only this process's Rust core ever reads or writes that directory.
+    /// App-private vaults use transaction storage (docs/storage-log.md): only
+    /// this process's Rust core ever reads or writes that directory. A
+    /// downloaded, picked or restored portable file is converted on its first
+    /// unlock.
     fn unlock_contents(
         &mut self,
         name: &str,
@@ -1346,9 +1351,8 @@ impl MobileState {
         primary: bool,
     ) -> Result<(), String> {
         self.lock();
-        let vault =
-            persistence::open_vault_contents(&self.directory, name, contents, &mut key, true)
-                .map_err(|e| e.to_string())?;
+        let vault = persistence::open_vault_contents(&self.directory, name, contents, &mut key)
+            .map_err(|e| e.to_string())?;
         self.adopt(vault, key, primary).map_err(|e| e.to_string())
     }
 
@@ -1375,12 +1379,7 @@ impl MobileState {
     fn create_with_key(&mut self, mut key: VaultCredentials) -> Result<Value, VaultError> {
         let mut vault = Vault::memory();
         let name = format!("{}.enc", hex::encode(vault.vault_id()));
-        vault.store = VaultStore::File {
-            directory: self.directory.clone(),
-            filename: name.clone(),
-        };
-        vault.metadata.filename = name.clone();
-        write_vault_with_key(&vault, &mut key)?;
+        vault.install_new(&self.directory, &name, &mut key)?;
         self.adopt(vault, key, true)?;
         Ok(json!({ "vault": name }))
     }
@@ -1452,10 +1451,9 @@ impl MobileState {
                 key,
             } => {
                 self.lock();
-                // One read: the key file binds to this header and the same
-                // bytes are decrypted.
+                // One read: the same bytes are checked and decrypted.
                 let encrypted = self.read_vault_file(&vault)?;
-                let key = tools::existing_credentials(credential, key, &encrypted)?;
+                let key = tools::existing_credentials(credential, key)?;
                 self.unlock_contents(&vault, &encrypted, key, true)?;
                 Ok(json!({}))
             }
@@ -1785,19 +1783,18 @@ impl MobileState {
             .collect())
     }
 
-    /// Reads the vault once: the header check, the staleness check and the
-    /// decryption all use the same bytes, so no other file can be swapped in
-    /// between them. No key derivation runs.
+    /// Reads the vault once: the header check and the decryption use the
+    /// same bytes, so no other file can be swapped in between them. No key
+    /// derivation runs: the material is the data key itself.
     fn biometric_unlock(&mut self, name: &str, data: &[u8]) -> Result<(), String> {
+        const STALE: &str = "Biometric key is stale; use password or key file";
         self.lock();
         let encrypted = self.read_vault_file(name)?;
         crate::encryption::validate_stored_vault_header(&encrypted)?;
-        if data.len() != KEY_BYTES + HEADER_PREFIX_BYTES
-            || data[KEY_BYTES..] != encrypted[..HEADER_PREFIX_BYTES]
-        {
-            return Err("Biometric key is stale; use password or key file".into());
+        if data.len() != MATERIAL_BYTES {
+            return Err(STALE.into());
         }
-        let key = crate::encryption::cached_credentials(
+        let key = crate::encryption::data_key_session(
             &encrypted,
             data[..KEY_BYTES].try_into().map_err(|_| "Invalid key")?,
         )?;
@@ -1807,7 +1804,14 @@ impl MobileState {
         } else {
             encrypted
         };
+        // A rotated data key no longer authenticates the vault.
         self.unlock_contents(name, &encrypted, key, false)
+            .map_err(|_| STALE.to_owned())?;
+        if self.vault()?.vault_id()[..] != data[KEY_BYTES..] {
+            self.lock();
+            return Err(STALE.into());
+        }
+        Ok(())
     }
 
     fn biometric_material(&self) -> Result<Value, String> {
@@ -1817,16 +1821,12 @@ impl MobileState {
             );
         }
         let vault = self.vault()?;
-        // The file biometric unlock reads: for transaction storage the
-        // manifest, whose header (format 2) differs from a portable snapshot's.
-        let encrypted = self.read_vault_file(&vault.metadata.filename)?;
-        let Some(VaultCredentials::Session { encryption_key, .. }) = self.session.credentials()
-        else {
+        let Some(VaultCredentials::Session { data_key, .. }) = self.session.credentials() else {
             return Err(LOCKED.into());
         };
-        let mut material = Zeroizing::new(Vec::with_capacity(KEY_BYTES + HEADER_PREFIX_BYTES));
-        material.extend_from_slice(&encryption_key[..]);
-        material.extend_from_slice(&encrypted[..HEADER_PREFIX_BYTES]);
+        let mut material = Zeroizing::new(Vec::with_capacity(MATERIAL_BYTES));
+        material.extend_from_slice(&data_key[..]);
+        material.extend_from_slice(&vault.vault_id());
         let mut reply = binary_reply(material);
         reply["vault"] = json!(vault.metadata.filename);
         Ok(reply)
@@ -3284,14 +3284,11 @@ mod tests {
         let key_path = external.path().join("external.key");
         fs::write(&key_path, material).unwrap();
         let mut vault = Vault::memory();
-        vault.metadata.filename = "key-vault.enc".into();
-        vault.store = VaultStore::File {
-            directory: directory.path().into(),
-            filename: "key-vault.enc".into(),
-        };
         let mut key =
             VaultCredentials::from(PasswordType::Key(key_path.to_string_lossy().into_owned()));
-        persistence::write_vault_with_key(&vault, &mut key).unwrap();
+        vault
+            .install_new(directory.path(), "key-vault.enc", &mut key)
+            .unwrap();
         let mut mobile = MobileVault::new(directory.path().into()).unwrap();
         keyed(
             &mobile,
@@ -3319,7 +3316,12 @@ mod tests {
         .unwrap();
         let registration = json!({"op":"passkey_create","origin":"https://example.com","request":{"rp":{"id":"example.com","name":"Example"},"user":{"id":passkey::encode(b"alice"),"name":"alice","displayName":"Alice"},"challenge":passkey::encode([4;32]),"pubKeyCredParams":[{"type":"public-key","alg":-7}]}});
         let response = api.call(&registration.to_string()).unwrap();
-        let raw = fs::read(temp.path().join(created["vault"].as_str().unwrap())).unwrap();
+        assert!(
+            temp.path()
+                .join(created["vault"].as_str().unwrap())
+                .is_file()
+        );
+        let raw = fs::read(api.state().vault().unwrap().sync_path().unwrap()).unwrap();
         assert!(
             !raw.windows(b"private_key".len())
                 .any(|w| w == b"private_key")
@@ -3511,7 +3513,7 @@ mod tests {
         let (reply, material) = binary(json!({"op":"biometric_material"}), None).unwrap();
         assert_eq!(reply, json!({ "vault": vault }));
         let material = material.unwrap();
-        assert_eq!(material.len(), KEY_BYTES + HEADER_PREFIX_BYTES);
+        assert_eq!(material.len(), MATERIAL_BYTES);
         let (reply, key_file) = binary(json!({"op":"new_key_file"}), None).unwrap();
         assert_eq!((reply, key_file.unwrap().len()), (json!({}), 32));
 

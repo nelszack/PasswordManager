@@ -211,7 +211,7 @@ pub(super) fn new_credentials(
     key: Payload,
 ) -> Result<VaultCredentials, String> {
     match credential {
-        Credential::KeyFile => crate::encryption::new_keyfile_credentials(&key),
+        Credential::KeyFile => crate::encryption::keyfile_bytes_credentials(&key),
         Credential::Password => {
             let password = password(key)?;
             validate_new_password(&password)?;
@@ -224,10 +224,9 @@ pub(super) fn new_credentials(
 pub(super) fn existing_credentials(
     credential: Credential,
     key: Payload,
-    encrypted: &[u8],
 ) -> Result<VaultCredentials, String> {
     match credential {
-        Credential::KeyFile => crate::encryption::credentials_from_keyfile_bytes(encrypted, &key),
+        Credential::KeyFile => crate::encryption::keyfile_bytes_credentials(&key),
         Credential::Password => Ok(password_credentials(password(key)?)),
     }
 }
@@ -249,11 +248,9 @@ impl MobileState {
         if bytes.len() < BACKUP_HEADER_BYTES {
             return Err("Invalid backup".into());
         }
-        let mut key = existing_credentials(credential, key, &bytes[BACKUP_HEADER_BYTES..])?;
-        let vault = backup::decode_backup(bytes, &mut key, self.directory.clone())
-            .map_err(|e| e.to_string())?;
-        let name = vault.metadata.filename.clone();
-        write_vault_with_key(&vault, &mut key).map_err(|e| e.to_string())?;
+        let mut key = existing_credentials(credential, key)?;
+        let name =
+            backup::decode_backup(bytes, &mut key, &self.directory).map_err(|e| e.to_string())?;
         self.lock();
         Ok(json!({ "vault": name }))
     }
@@ -324,9 +321,9 @@ impl MobileState {
         transfer(Zeroizing::new(bytes), "File")
     }
 
-    /// Re-encrypts with new credentials after saving a recovery copy, then locks.
-    /// The copy is still encrypted with the old credentials; the app offers to
-    /// delete it once the new ones have unlocked the vault.
+    /// Rewraps the data key under new credentials after saving a recovery
+    /// copy, then locks. The copy still opens with the old credentials; the app
+    /// offers to delete it once the new ones have unlocked the vault.
     pub(super) fn rekey(&mut self, candidate: VaultCredentials) -> Result<Value, String> {
         if !self.primary_unlock() {
             return Err(
@@ -343,8 +340,10 @@ impl MobileState {
         ));
         let original = fs::read(&path).map_err(|_| "Could not read recovery snapshot")?;
         crate::file::write_private(&recovery, &original, false)?;
-        let result = self
-            .with_unlocked(|vault, credentials| vault.rekey_credentials(credentials, candidate));
+        let result = self.with_unlocked(|vault, credentials| {
+            let replacement = crate::encryption::rewrap(credentials, &candidate)?;
+            vault.rekey_credentials(credentials, replacement)
+        });
         self.lock();
         result?;
         Ok(json!({ "locked": true }))
@@ -393,21 +392,14 @@ impl MobileState {
             return Err("Original credential and confirmation required".into());
         }
         let vault = self.vault()?;
-        let (name, migrated) = (
-            vault.metadata.filename.clone(),
-            vault.uses_transaction_storage(),
-        );
-        // Removing the vault's file (a manifest for transaction storage)
-        // deletes the vault; its storage directory and snapshot go next.
+        let name = vault.metadata.filename.clone();
+        // Removing the vault's manifest deletes the vault; its storage
+        // directory and snapshot go next.
         let path = self.path(&name)?;
         fs::remove_file(&path).map_err(|_| "Could not remove vault")?;
         self.lock();
-        let storage = if migrated {
-            persistence::remove_transaction_storage(&self.directory, &name)
-                .map_err(|_| "Vault deleted, but its storage files could not all be removed")
-        } else {
-            Ok(())
-        };
+        let storage = persistence::remove_transaction_storage(&self.directory, &name)
+            .map_err(|_| "Vault deleted, but its storage files could not all be removed");
         crate::cloud::remove_binding(&path)?;
         storage?;
         Ok(json!({ "deleted": true }))
@@ -551,7 +543,7 @@ mod tests {
             .unwrap();
         // The copy still opens with the old password until it is deleted.
         let mut old = VaultCredentials::from(PasswordType::Password(PASSWORD.into()));
-        assert!(decrypt_file(&mut old, &fs::read(&copy).unwrap()).is_some());
+        assert!(decrypt_file(&mut old, &fs::read(&copy).unwrap()).is_ok());
         // While the copy itself is the open vault, it is never listed or deleted.
         let copy_name = copy.file_name().unwrap().to_str().unwrap();
         request(

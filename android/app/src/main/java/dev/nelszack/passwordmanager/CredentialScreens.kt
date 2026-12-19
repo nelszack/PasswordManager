@@ -90,8 +90,9 @@ internal class CredentialScreens(private val host: ManagementActivity) {
             val vault = selectedVault
             val context = applicationContext
             // Rekeying locks the vault; the result still lands after the screen clears for it.
-            // The biometric enrollment wraps the old credentials, so it goes once the rekey
-            // succeeds, before anything else can fail; a failed rekey keeps it.
+            // A credential change retires the biometric enrollment (which holds the data key a
+            // rewrap keeps) once the rekey succeeds, before anything else can fail; a failed
+            // rekey keeps it.
             keyTask(key, {
                 Vault.requestWithKey("rekey", it, "credential" to credential)
                 DeviceKeys.disable(context, vault)
