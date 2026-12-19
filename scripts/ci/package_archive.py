@@ -78,11 +78,18 @@ def main():
     parser.add_argument("output", type=Path, help="Archive path ending in .tar.gz or .zip")
     parser.add_argument("--executable", action="append", default=[],
                         help="File name to mark executable even where the filesystem has no mode bits")
+    parser.add_argument("--require", action="append", default=[], metavar="PATH",
+                        help="Path, relative to the directory, that must be a non-empty file "
+                             "(such as a license the binary's embedded assets need)")
     args = parser.parse_args()
     epoch = int(os.environ["SOURCE_DATE_EPOCH"])
     root = args.directory.resolve()
     if not root.is_dir():
         parser.error(f"{args.directory} is not a directory")
+    missing = [path for path in args.require
+               if not (root / path).is_file() or (root / path).stat().st_size == 0]
+    if missing:
+        parser.error(f"{args.directory} lacks required files: {', '.join(missing)}")
     name = args.output.name
     if name.endswith(".tar.gz"):
         write_tar_gz(root, args.output, epoch, set(args.executable))
