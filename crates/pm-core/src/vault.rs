@@ -67,7 +67,6 @@ pub use persistence::unlock_selected_vault;
 pub use persistence::with_write_fault;
 #[cfg(test)]
 use persistence::write_vault;
-use persistence::write_vault_with_key;
 pub use persistence::{LogStore, VaultStore};
 pub use persistence::{create_vault, delete_vault};
 pub use persistence::{list_vaults, validate_vault_filename};
@@ -507,15 +506,12 @@ impl Vault {
             ..Self::default()
         }
     }
-    fn file(data: VaultData, directory: std::path::PathBuf, filename: String) -> Self {
+    fn stored(data: VaultData, store: LogStore, filename: &str) -> Self {
         Self {
             data,
-            store: VaultStore::File {
-                directory,
-                filename: filename.clone(),
-            },
+            store: VaultStore::Log(Box::new(store)),
             metadata: VaultMetadata {
-                filename,
+                filename: filename.to_owned(),
                 duo_session: None,
                 changes: None,
             },
@@ -853,12 +849,16 @@ impl Vault {
             item.revision = 1;
             vault.data.items.insert(id, item);
         }
+        // A named fixture is saved in the data directory under the synthetic
+        // session `crate::encryption::synthetic_session(42, true)`.
         if let Some(filename) = filename {
-            vault.metadata.filename = filename.clone();
-            vault.store = VaultStore::File {
-                directory: data_dir(),
-                filename,
-            };
+            vault
+                .install_new(
+                    &data_dir(),
+                    &filename,
+                    &mut crate::encryption::synthetic_session(42, true),
+                )
+                .expect("fixture vault saves");
         }
         vault
     }

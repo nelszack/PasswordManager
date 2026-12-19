@@ -5,6 +5,11 @@ use super::*;
 /// the local vault. The full message points the user to a conflict review;
 /// no host matches on this prefix.
 pub(crate) const ROLLBACK_PREFIX: &str = "Cloud copy is not newer than this vault";
+/// A cloud copy whose data key this session does not hold: the data key was
+/// rotated (or the vault re-created) on another device.
+pub(crate) const ROTATED_ELSEWHERE: &str = "Cannot decrypt cloud update with this session's data \
+key; it may have been rotated on another device. Download a comparison copy and unlock it with \
+its current credentials; local vault preserved.";
 
 /// Constructed only from authenticated remote data or this vault's validated merge.
 pub(crate) struct PreparedCloud {
@@ -34,9 +39,9 @@ pub(super) fn check_fresh(local: &VaultData, data: &VaultData) -> Result<(), Str
 
 impl Vault {
     /// The encrypted portable snapshot that cloud sync compares, uploads, and
-    /// replaces. A single-file vault is its own snapshot; transaction storage
-    /// materializes one for the committed state (docs/storage-log.md), so its
-    /// cloud binding and wire format are unchanged.
+    /// replaces: transaction storage materializes one for the committed state
+    /// (docs/storage-log.md). It carries the vault's key block, so a
+    /// credential change reaches other devices with the next full upload.
     pub fn sync_path(&self) -> Result<std::path::PathBuf, String> {
         self.store
             .snapshot_path(&self.data)
@@ -48,9 +53,7 @@ impl Vault {
         bytes: &[u8],
     ) -> Result<(), String> {
         let mut key = credentials.clone();
-        let plaintext = decrypt_file(&mut key, bytes).ok_or(
-            "Cannot decrypt cloud update with this session key; the password/key may have changed on another device. Download a comparison copy with the new credentials; local vault preserved.",
-        )?;
+        let plaintext = decrypt_file(&mut key, bytes).map_err(|_| ROTATED_ELSEWHERE)?;
         let data = persistence::decode_document(&plaintext).map_err(|e| e.to_string())?;
         if data.vault_id != self.vault_id() {
             return Err("Cloud update has the wrong encrypted vault identity".into());
@@ -102,7 +105,7 @@ mod tests {
 
     #[test]
     fn cloud_snapshots_must_advance_the_authenticated_revision() {
-        let vault = Vault::from_entries(
+        let mut vault = Vault::from_entries(
             vec![VaultEntry {
                 id: 1,
                 name: "Current".into(),
@@ -110,6 +113,7 @@ mod tests {
             }],
             None,
         );
+        vault.data.revision = 5;
         let (directory, mut vault, mut credentials) =
             crate::vault::test::persist_fixture(vault, "rollback.enc");
         let path = directory.path().join("rollback.enc");
@@ -117,7 +121,6 @@ mod tests {
             let plaintext = persistence::encode_document(data, None).unwrap();
             try_encrypt_file_in_place(&mut credentials.clone(), plaintext.to_vec()).unwrap()
         };
-        vault.data.revision = 5;
         let original_file = fs::read(&path).unwrap();
         let original = vault.data.clone();
         // An older snapshot, and a different snapshot claiming the same revision.
@@ -136,7 +139,7 @@ mod tests {
         // Re-encrypting the same state at the same revision is harmless.
         let same = encrypt(&vault.data, &credentials);
         vault.apply_cloud(&mut credentials, &same).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), same);
+        assert_eq!(fs::read(vault.sync_path().unwrap()).unwrap(), same);
         let mut newer = older;
         newer.revision = 6;
         let bytes = encrypt(&newer, &credentials);
@@ -229,10 +232,11 @@ mod tests {
                     result.unwrap();
                 }
                 assert_eq!(vault.data, expected);
-                assert_eq!(
+                assert_ne!(
                     fs::read(directory.path().join("test.enc")).unwrap(),
-                    expected_file
+                    original_file
                 );
+                assert_eq!(fs::read(vault.sync_path().unwrap()).unwrap(), expected_file);
                 let decoded = decrypt_file(&mut credentials, &expected_file).unwrap();
                 assert_eq!(persistence::decode_document(&decoded).unwrap(), expected);
             }
@@ -547,10 +551,10 @@ pub(super) mod engine_tests {
         );
     }
 
-    /// The unchanged engine syncs a migrated vault through its materialized
+    /// The engine syncs transaction storage through its materialized
     /// snapshot: upload, download/apply, then a local edit uploads again.
     #[tokio::test(flavor = "multi_thread")]
-    async fn migrated_vault_syncs_through_the_unchanged_engine() {
+    async fn transaction_storage_syncs_through_the_engine() {
         let vault = Vault::from_entries(
             vec![VaultEntry {
                 id: 1,
@@ -559,9 +563,8 @@ pub(super) mod engine_tests {
             }],
             None,
         );
-        let (directory, mut vault, credentials) =
+        let (directory, vault, credentials) =
             crate::vault::test::persist_fixture(vault, "engine.enc");
-        vault.migrate_storage(&credentials).unwrap();
         let remote = Arc::new(Mutex::new(Remote::default()));
         let host = Host {
             url: serve(remote.clone()),
@@ -582,11 +585,10 @@ pub(super) mod engine_tests {
         publish(&remote, encrypt(&newer, &credentials));
         engine::sync(&host, None, Bind::Existing).await.unwrap();
         assert_eq!(host.vault.lock().unwrap().0.data, newer);
-        let (_, reopened) = persistence::lookup_vault_with(
+        let (_, reopened) = persistence::lookup_vault_in(
             directory.path(),
             &mut credentials.clone(),
             Some("engine.enc"),
-            true,
         )
         .unwrap()
         .unwrap();

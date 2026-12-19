@@ -54,17 +54,7 @@ fn test_worker(session: VaultSession, state: &ConnectionState) -> VaultWorker {
     )
 }
 fn session(vault: Vault) -> VaultSession {
-    VaultSession::unlock(
-        vault,
-        VaultCredentials::Session {
-            encryption_key: [42; 32],
-            salt: [42; 16],
-            kdf: 1,
-            memory_kib: 8192,
-            iterations: 1,
-            parallelism: 1,
-        },
-    )
+    VaultSession::unlock(vault, crate::encryption::synthetic_session(42, true))
 }
 async fn send(stream: &mut TcpStream, token: &str, request: RequestEnvelope) -> RpcResponse {
     stream.write_all(SECURE_PREFACE).await.unwrap();
@@ -348,14 +338,7 @@ fn unlock_succeeds_and_warns_when_purging_expired_trash_fails() {
     init_test_data_dir();
     let mut state = test_connection_state();
     state.trash_retention_days = 30;
-    let credentials = || VaultCredentials::Session {
-        encryption_key: [42; 32],
-        salt: [42; 16],
-        kdf: 1,
-        memory_kib: 8192,
-        iterations: 1,
-        parallelism: 1,
-    };
+    let credentials = || crate::encryption::synthetic_session(42, true);
     for (fault, warning, purged) in [
         (0, None, true),
         (1, Some("Could not purge expired trash"), false),
@@ -1690,14 +1673,7 @@ async fn passkey_proof_waits_for_a_desktop_confirmation_with_the_pin() {
     // A key-file session: no master password to check.
     let key_file = VaultSession::unlock(
         Vault::memory(),
-        VaultCredentials::Session {
-            encryption_key: [43; 32],
-            salt: [43; 16],
-            kdf: 0,
-            memory_kib: 8192,
-            iterations: 1,
-            parallelism: 1,
-        },
+        crate::encryption::synthetic_session(43, false),
     );
     let worker = test_worker(key_file, &state);
     let origin = "https://login.example.com".to_string();
@@ -1991,31 +1967,9 @@ async fn create_and_open_matches_creating_then_unlocking() {
     assert!(worker.session_id().is_some());
 }
 
-#[test]
-fn new_vault_storage_is_read_without_writing_and_defaults_to_single_file() {
-    use crate::types::StorageFormat;
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.toml");
-    assert_eq!(
-        commands::new_vault_storage_at(&path),
-        StorageFormat::SingleFile
-    );
-    assert!(!path.exists(), "reading must not create a configuration");
-    std::fs::write(&path, "[storage]\nnew_vaults = \"transaction\"\n").unwrap();
-    assert_eq!(
-        commands::new_vault_storage_at(&path),
-        StorageFormat::Transaction
-    );
-    std::fs::write(&path, "[storage]\nnew_vaults = \"unknown\"\n").unwrap();
-    assert_eq!(
-        commands::new_vault_storage_at(&path),
-        StorageFormat::SingleFile
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn storage_commands_reverify_the_person_and_report_the_format() {
-    use crate::types::{StorageCommand, StorageFormat};
+async fn storage_commands_reverify_the_person_and_rotate_the_data_key() {
+    use crate::types::StorageCommand;
     init_test_data_dir();
     let state = test_connection_state();
     let worker = test_worker(VaultSession::Locked, &state);
@@ -2046,44 +2000,11 @@ async fn storage_commands_reverify_the_person_and_report_the_format() {
             other => panic!("expected storage status, got {other:?}"),
         }
     };
+    // Every new vault is transaction storage.
     let before = status().await;
     assert_eq!(before.vault_file, created.vault_file);
+    assert_eq!(before.frames, 0);
     assert!(before.footprint_bytes > 0);
-    // Whatever the local configuration chose for new vaults, start from a
-    // single file (the default) to exercise migration.
-    if before.format == StorageFormat::Transaction {
-        return;
-    }
-    assert_eq!((before.frames, before.recovery_copy), (0, false));
-    let compact = send(StorageCommand::Compact).await;
-    assert!(compact.error_message().contains("Only transaction storage"));
-
-    // Wrong credentials change nothing.
-    for wrong in [
-        PasswordType::Key(other.clone()),
-        PasswordType::Password("synthetic-wrong".into()),
-    ] {
-        let refused = send(StorageCommand::Migrate { key: wrong }).await;
-        assert_ne!(refused.code, ResponseCode::Success as i32);
-        assert!(refused.error_message().contains("does not open"));
-    }
-    state.unlock_throttle.lock().unwrap().succeeded();
-    assert_eq!(status().await.format, StorageFormat::SingleFile);
-
-    let migrated = send(StorageCommand::Migrate {
-        key: PasswordType::Key(key.clone()),
-    })
-    .await;
-    assert_eq!(
-        migrated.code,
-        ResponseCode::Success as i32,
-        "{}",
-        migrated.error_message()
-    );
-    let after = status().await;
-    assert_eq!(after.format, StorageFormat::Transaction);
-    assert!(after.recovery_copy);
-    assert_eq!(after.vault_file, created.vault_file);
 
     // Saves append frames; compaction folds them into a checkpoint.
     let added = in_session(
@@ -2115,20 +2036,29 @@ async fn storage_commands_reverify_the_person_and_report_the_format() {
     assert_eq!(compacted.code, ResponseCode::Success as i32);
     assert_eq!(status().await.frames, 0);
 
-    let refused = send(StorageCommand::DiscardRecovery {
-        key: PasswordType::Key(other),
-    })
-    .await;
-    assert!(refused.error_message().contains("does not open"));
-    assert!(status().await.recovery_copy);
-    let discarded = send(StorageCommand::DiscardRecovery {
+    // Rotation re-verifies the person: wrong credentials change nothing.
+    for wrong in [
+        PasswordType::Key(other.clone()),
+        PasswordType::Password("synthetic-wrong".into()),
+    ] {
+        let refused = send(StorageCommand::RotateKey { key: wrong }).await;
+        assert_ne!(refused.code, ResponseCode::Success as i32);
+        assert!(refused.error_message().contains("does not open"));
+    }
+    state.unlock_throttle.lock().unwrap().succeeded();
+    let rotated = send(StorageCommand::RotateKey {
         key: PasswordType::Key(key.clone()),
     })
     .await;
-    assert_eq!(discarded.code, ResponseCode::Success as i32);
-    assert!(!status().await.recovery_copy);
+    assert_eq!(
+        rotated.code,
+        ResponseCode::Success as i32,
+        "{}",
+        rotated.error_message()
+    );
+    assert_eq!(status().await.vault_file, created.vault_file);
 
-    // The migrated vault opens again with the same key and keeps its item.
+    // The rotated vault opens again with the same key and keeps its item.
     worker.lock().await;
     let locked = send(StorageCommand::Status).await;
     assert!(locked.error_message().contains("locked"));
@@ -2143,7 +2073,7 @@ async fn storage_commands_reverify_the_person_and_report_the_format() {
     )
     .await;
     assert_eq!(unlocked.code, ResponseCode::Success as i32);
-    assert_eq!(status().await.format, StorageFormat::Transaction);
+    assert_eq!(status().await.frames, 0);
 }
 
 /// A hand-driven persistent channel, to send records a correct client never would.

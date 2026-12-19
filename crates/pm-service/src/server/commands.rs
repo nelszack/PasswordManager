@@ -229,11 +229,7 @@ fn handle_command(
                 // The created file, so the client names and opens exactly it.
                 Ok(vault_file) => {
                     if let Some(mut vault) = created {
-                        let warning = new_vault_storage(&mut vault, &credentials);
                         vault.zeroize();
-                        if warning.is_some() {
-                            *state.background_error.blocking_lock() = warning;
-                        }
                     }
                     credentials.zeroize();
                     respond_ok(
@@ -255,17 +251,11 @@ fn handle_command(
             let mut created = None;
             match create_vault(&mut created, &mut credentials, false) {
                 Ok(vault_file) => {
-                    let warning = created
-                        .as_mut()
-                        .and_then(|vault| new_vault_storage(vault, &credentials));
                     let opened = created
                         .ok_or(crate::vault::VaultError::Locked)
                         .and_then(|vault| install_unlocked(&state, session, vault, credentials));
                     if opened.is_ok() {
                         state.inactivity_timeout.store(timeout, Ordering::Release);
-                    }
-                    if warning.is_some() {
-                        *state.background_error.blocking_lock() = warning;
                     }
                     respond_ok(
                         ResponsePayload::CreatedVault(crate::protocol::CreatedVault {
@@ -415,42 +405,8 @@ fn handle_command(
         }
     }
 }
-/// The configured format for vaults this desktop creates, read when one is
-/// created (so changing it needs no restart). Never writes the file; an
-/// unreadable configuration means the single-file default.
-fn configured_new_vault_storage() -> crate::types::StorageFormat {
-    new_vault_storage_at(&crate::file::config_dir().join("config.toml"))
-}
-pub(super) fn new_vault_storage_at(path: &std::path::Path) -> crate::types::StorageFormat {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| toml::from_str::<crate::config::Config>(&text).ok())
-        .map(|config| config.storage.new_vaults)
-        .unwrap_or_default()
-}
-
-/// Apply `storage.new_vaults` to a vault that was just created durably as a
-/// single file. A new vault has nothing to recover, so the pre-migration copy
-/// is removed at once. Creation already succeeded, so a failure here leaves a
-/// working vault (single-file, or migrated with uncertain durability) and is
-/// returned as a status warning instead of failing the creation.
-fn new_vault_storage(vault: &mut Vault, credentials: &VaultCredentials) -> Option<String> {
-    if configured_new_vault_storage() != crate::types::StorageFormat::Transaction {
-        return None;
-    }
-    vault
-        .migrate_storage(credentials)
-        .and_then(|()| vault.discard_storage_recovery().map(drop))
-        .err()
-        .map(|error| {
-            format!(
-                "The new vault was created, but switching it to transaction storage failed: {error}"
-            )
-        })
-}
-
-/// Storage format management (docs/storage-log.md). Migration and discarding
-/// the recovery copy cannot be undone, so they first re-verify the person
+/// Local storage maintenance (docs/storage-log.md). Rotating the data key
+/// cannot be undone for older copies, so it first re-verifies the person
 /// against the unlocked session, with the same throttle as unlocking.
 fn storage_command(
     state: &ConnectionState,
@@ -464,16 +420,15 @@ fn storage_command(
         respond_failure(crate::protocol::VAULT_LOCKED, reply);
         return;
     }
-    if let StorageCommand::Migrate { key } | StorageCommand::DiscardRecovery { key } = &mut command
-    {
+    if let StorageCommand::RotateKey { key } = &mut command {
         if throttled(state, reply) {
             key.zeroize();
             return;
         }
         let confirmed = session.confirms_credentials(key);
-        key.zeroize();
         record_attempt(state, confirmed);
         if !confirmed {
+            key.zeroize();
             respond_failure(
                 "That master password or key file does not open the unlocked vault; nothing \
                  was changed.",
@@ -484,45 +439,30 @@ fn storage_command(
     }
     let context = match &command {
         StorageCommand::Status => "Could not read storage status",
-        StorageCommand::Migrate { .. } => "Migration failed",
         StorageCommand::Compact => "Compaction failed",
-        StorageCommand::DiscardRecovery { .. } => "Could not discard the recovery copy",
+        StorageCommand::RotateKey { .. } => "Data key rotation failed",
     };
     let result = session.with_unlocked(|vault, credentials| {
-        Ok(match command {
+        Ok(match &mut command {
             StorageCommand::Status => ResponsePayload::Storage(vault.storage_status()?),
-            StorageCommand::Migrate { .. } => {
-                if vault.uses_transaction_storage() {
-                    ResponsePayload::Message("The vault already uses transaction storage.".into())
-                } else {
-                    vault.migrate_storage(credentials)?;
-                    ResponsePayload::Message(
-                        "Vault moved to transaction storage. An encrypted recovery copy of the \
-                         previous file is kept until you discard it."
-                            .into(),
-                    )
-                }
-            }
             StorageCommand::Compact => {
-                if !vault.uses_transaction_storage() {
-                    return Err(crate::vault::VaultError::InvalidInput(
-                        "Only transaction storage can be compacted; this vault is a single file."
-                            .into(),
-                    ));
-                }
                 vault.compact_storage(credentials)?;
                 ResponsePayload::Message("Transaction storage compacted.".into())
             }
-            StorageCommand::DiscardRecovery { .. } => ResponsePayload::Message(
-                if vault.discard_storage_recovery()? {
-                    "Pre-migration recovery copy deleted."
-                } else {
-                    "No pre-migration recovery copy is kept."
-                }
-                .into(),
-            ),
+            StorageCommand::RotateKey { key } => {
+                let rotated = vault.rotate_data_key(credentials, key);
+                key.zeroize();
+                rotated?;
+                ResponsePayload::Message(
+                    "Data key rotated; every stored object was rewritten under the new key. \
+                     Backups and other devices keep their copies under the old key until they \
+                     sync or are replaced."
+                        .into(),
+                )
+            }
         })
     });
+    command.zeroize();
     match result {
         Ok(payload) => respond_ok(payload, reply),
         Err(error) => respond_failed(context, &error, reply),

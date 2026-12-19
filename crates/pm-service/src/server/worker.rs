@@ -722,14 +722,7 @@ mod tests {
     fn live() -> VaultSession {
         VaultSession::unlock(
             Vault::memory(),
-            VaultCredentials::Session {
-                encryption_key: [42; 32],
-                salt: [42; 16],
-                kdf: 1,
-                memory_kib: 8192,
-                iterations: 1,
-                parallelism: 1,
-            },
+            crate::encryption::synthetic_session(42, true),
         )
     }
     fn worker() -> VaultWorker {

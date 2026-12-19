@@ -532,17 +532,7 @@ mod tests {
         let path = vault.sync_path().unwrap();
         // Probing must work without opening or decoding the snapshot contents.
         std::fs::write(&path, b"synthetic ciphertext").unwrap();
-        let session = VaultSession::unlock(
-            vault,
-            VaultCredentials::Session {
-                encryption_key: [42; 32],
-                salt: [7; 16],
-                kdf: 1,
-                memory_kib: 8192,
-                iterations: 1,
-                parallelism: 1,
-            },
-        );
+        let session = VaultSession::unlock(vault, crate::encryption::synthetic_session(42, true));
         let worker = VaultWorker::start(
             session,
             Arc::new(AtomicU64::new(0)),

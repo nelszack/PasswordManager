@@ -170,7 +170,7 @@ fn proxy(port: u16, up: Arc<AtomicUsize>, down: Arc<AtomicUsize>) -> String {
 
 fn open(directory: &Path, filename: &str, credentials: &VaultCredentials) -> Vault {
     let mut credentials = credentials.clone();
-    crate::vault::persistence::lookup_vault_with(directory, &mut credentials, Some(filename), true)
+    crate::vault::persistence::lookup_vault_in(directory, &mut credentials, Some(filename))
         .unwrap()
         .unwrap()
         .1

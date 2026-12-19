@@ -14,11 +14,7 @@ const MIN_DOCUMENT_VERSION: u16 = 2;
 pub enum VaultStore {
     Detached,
     Memory,
-    File {
-        directory: std::path::PathBuf,
-        filename: String,
-    },
-    /// A vault migrated to authenticated transaction storage
+    /// Authenticated transaction storage, the only local format
     /// (docs/storage-log.md). It holds the unlocked session's cached
     /// credentials for snapshot materialization; they drop with the vault.
     Log(Box<LogStore>),
@@ -420,16 +416,13 @@ impl VaultStore {
         match self {
             Self::Memory => Ok(()),
             Self::Detached => Err(VaultError::Persistence("vault has no durable store".into())),
-            Self::File { .. } | Self::Log(_) => run_blocking_io(|| {
+            Self::Log(store) => run_blocking_io(|| {
                 let failed = |e: std::io::Error| {
                     VaultError::Persistence(format!("vault directory is not writable: {e}"))
                 };
-                let path = self.path().expect("saved vault");
+                let path = store.path();
                 let directory = path.parent().expect("vault paths have a parent");
-                let mut left = match self {
-                    Self::Log(store) => store.footprint(),
-                    _ => fs::metadata(&path).map_or(0, |metadata| metadata.len()),
-                } + HEADROOM;
+                let mut left = store.footprint() + HEADROOM;
                 let mut probe = NamedTempFile::new_in(directory).map_err(failed)?;
                 let chunk = [0u8; 64 * 1024];
                 while left > 0 {
@@ -452,10 +445,6 @@ impl VaultStore {
         match self {
             Self::Memory => Ok(()),
             Self::Detached => Err(VaultError::Persistence("vault has no durable store".into())),
-            Self::File {
-                directory,
-                filename,
-            } => persist_document(directory, filename, data, overlay, credentials, max_bytes),
             Self::Log(store) => {
                 let change = match overlay {
                     Some((staged, selected)) => log::Change::Overlay(staged, selected),
@@ -465,13 +454,9 @@ impl VaultStore {
             }
         }
     }
-    /// The vault file (or transaction-storage manifest) of a saved vault.
+    /// The manifest of a saved vault.
     pub(super) fn path(&self) -> Option<std::path::PathBuf> {
         match self {
-            Self::File {
-                directory,
-                filename,
-            } => Some(directory.join(filename)),
             Self::Log(store) => Some(store.path()),
             _ => None,
         }
@@ -486,10 +471,6 @@ impl VaultStore {
         credentials: &mut VaultCredentials,
     ) -> Result<(), VaultError> {
         match self {
-            Self::File {
-                directory,
-                filename,
-            } => persist_ciphertext(directory, filename, snapshot),
             Self::Log(store) => store.commit(
                 live,
                 log::Change::Replace(data, Some(snapshot)),
@@ -501,10 +482,6 @@ impl VaultStore {
     }
     pub(super) fn snapshot_path(&self, data: &VaultData) -> Result<std::path::PathBuf, VaultError> {
         match self {
-            Self::File {
-                directory,
-                filename,
-            } => Ok(directory.join(filename)),
             Self::Log(store) => store.snapshot_path(data),
             _ => Err(VaultError::Persistence(
                 "Only saved vaults can synchronize".into(),
@@ -528,6 +505,10 @@ pub(super) fn active_vault_limit() -> u64 {
     }
 }
 impl Vault {
+    /// Change the vault's credentials: the data key is rewrapped under
+    /// `new_key` and only the small manifest is rewritten, so storage, sync
+    /// anchors and passkey PINs stay valid. Anyone who already captured the
+    /// data key keeps it; see [`Self::rotate_data_key`].
     pub fn rekey(
         &mut self,
         credentials: &mut VaultCredentials,
@@ -552,7 +533,9 @@ impl Vault {
                 material.zeroize();
             }
         }
-        let result = self.rekey_credentials(credentials, VaultCredentials::from(new_key));
+        let result = crate::encryption::rewrap(credentials, &VaultCredentials::from(new_key))
+            .map_err(VaultError::from)
+            .and_then(|replacement| self.rekey_credentials(credentials, replacement));
         if result.as_ref().is_err_and(|e| !e.committed())
             && let Some(path) = generated
         {
@@ -560,12 +543,34 @@ impl Vault {
         }
         result
     }
+    /// Rotate the data key: a new random key wrapped under `credential`,
+    /// which must be this vault's own password or key file, and every stored
+    /// object rewritten under it. Revokes anyone holding the old data key from
+    /// this device's storage and from snapshots made from now on; copies made
+    /// before (backups, other devices, old server snapshots) keep the old key.
+    pub fn rotate_data_key(
+        &mut self,
+        credentials: &mut VaultCredentials,
+        credential: &PasswordType,
+    ) -> Result<(), VaultError> {
+        if credentials.is_locked() {
+            return Err(VaultError::Locked);
+        }
+        let rotated =
+            crate::encryption::rotate(credentials, credential).map_err(VaultError::Validation)?;
+        self.rekey_credentials(credentials, rotated)
+    }
+    /// Commit session `replacement` (a rewrapped or rotated data key) as one
+    /// revision. The store rewrites everything only when the data key changed.
     pub(crate) fn rekey_credentials(
         &mut self,
         credentials: &mut VaultCredentials,
         mut replacement: VaultCredentials,
     ) -> Result<(), VaultError> {
         if !matches!(self.store, VaultStore::Memory) && credentials.is_locked() {
+            return Err(VaultError::Locked);
+        }
+        if !replacement.cached() {
             return Err(VaultError::Locked);
         }
         let next_revision = next_revision(self.data.revision)
@@ -588,34 +593,33 @@ impl Vault {
         }
         result
     }
-    /// Move a saved single-file vault to authenticated transaction storage
-    /// (docs/storage-log.md): later saves append small encrypted records
-    /// instead of rewriting the whole vault. An encrypted recovery copy of the
-    /// original file is kept until [`Self::discard_storage_recovery`]. Clients
-    /// that do not support transaction storage refuse the migrated vault.
-    pub fn migrate_storage(&mut self, credentials: &VaultCredentials) -> Result<(), VaultError> {
-        let VaultStore::File {
+    /// Store this vault as a new transaction-storage layout `filename` in
+    /// `directory`, under `credentials` (supplied ones get a new data key).
+    pub(crate) fn install_new(
+        &mut self,
+        directory: &Path,
+        filename: &str,
+        credentials: &mut VaultCredentials,
+    ) -> Result<(), VaultError> {
+        validate_vault_filename(filename)?;
+        let mut candidate = credentials.clone();
+        crate::encryption::ensure_session(&mut candidate)?;
+        let (store, result) = log::create(
             directory,
             filename,
-        } = &self.store
-        else {
-            return match self.store {
-                VaultStore::Log(_) => Ok(()),
-                _ => Err(VaultError::Persistence("vault has no durable store".into())),
-            };
-        };
-        let (store, result) = log::migrate(directory, filename, &self.data, credentials);
+            &self.data,
+            &candidate,
+            log::Origin::New,
+        );
         if let Some(store) = store {
             self.store = VaultStore::Log(Box::new(store));
+            self.metadata.filename = filename.to_owned();
+            *credentials = candidate;
         }
         result
     }
-    /// Whether this vault is saved in transaction storage.
-    pub fn uses_transaction_storage(&self) -> bool {
-        matches!(self.store, VaultStore::Log(_))
-    }
     /// Rewrite transaction storage as one fresh checkpoint, removing the
-    /// superseded log. Single-file vaults need no compaction.
+    /// superseded log.
     pub fn compact_storage(
         &mut self,
         credentials: &mut VaultCredentials,
@@ -630,43 +634,26 @@ impl Vault {
             _ => Ok(()),
         }
     }
+    #[cfg(test)]
+    pub(crate) fn uses_transaction_storage(&self) -> bool {
+        matches!(self.store, VaultStore::Log(_))
+    }
     /// How this vault is saved on disk (`pm storage status`).
     pub fn storage_status(&self) -> Result<crate::vault::StorageStatus, VaultError> {
-        use crate::types::StorageFormat;
-        let path = self
-            .store
+        let VaultStore::Log(store) = &self.store else {
+            return Err(VaultError::Persistence("vault has no durable store".into()));
+        };
+        let vault_file = store
             .path()
-            .ok_or_else(|| VaultError::Persistence("vault has no durable store".into()))?;
-        let vault_file = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        Ok(match &self.store {
-            VaultStore::Log(store) => {
-                let (frames, footprint_bytes, recovery_copy) = store.status()?;
-                crate::vault::StorageStatus {
-                    vault_file,
-                    format: StorageFormat::Transaction,
-                    frames,
-                    footprint_bytes,
-                    recovery_copy,
-                }
-            }
-            _ => crate::vault::StorageStatus {
-                vault_file,
-                format: StorageFormat::SingleFile,
-                frames: 0,
-                footprint_bytes: run_blocking_io(|| fs::metadata(&path).map_or(0, |m| m.len())),
-                recovery_copy: false,
-            },
+        let (frames, footprint_bytes) = store.status()?;
+        Ok(crate::vault::StorageStatus {
+            vault_file,
+            frames,
+            footprint_bytes,
         })
-    }
-    /// Delete the encrypted pre-migration copy kept by [`Self::migrate_storage`].
-    pub fn discard_storage_recovery(&self) -> Result<bool, VaultError> {
-        match &self.store {
-            VaultStore::Log(store) => store.discard_recovery(),
-            _ => Ok(false),
-        }
     }
 }
 /// List opaque vault IDs without opening or decrypting their contents.
@@ -693,41 +680,27 @@ pub fn validate_vault_filename(name: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// Desktop lookup (CLI and server): opens single-file and transaction storage.
+/// Desktop lookup (CLI and server) in the data directory.
 pub(super) fn lookup_vault(
     key_pass: &mut VaultCredentials,
     selected: Option<&str>,
 ) -> Result<Option<(String, Vault)>, VaultError> {
-    lookup_vault_with(&data_dir(), key_pass, selected, true)
+    lookup_vault_in(&data_dir(), key_pass, selected)
 }
 
-/// Single-file lookup for hosts that only understand portable single-file
-/// vaults. A migrated vault fails closed with a clear error. (The mobile host
-/// opens its app-private vaults with `open_vault_contents` instead.)
-#[cfg(test)]
 pub(super) fn lookup_vault_in(
     directory: &Path,
     key_pass: &mut VaultCredentials,
     selected: Option<&str>,
 ) -> Result<Option<(String, Vault)>, VaultError> {
-    lookup_vault_with(directory, key_pass, selected, false)
-}
-
-pub(super) fn lookup_vault_with(
-    directory: &Path,
-    key_pass: &mut VaultCredentials,
-    selected: Option<&str>,
-    transactional: bool,
-) -> Result<Option<(String, Vault)>, VaultError> {
-    // Read the key file before the vault so its errors stay specific; the
-    // derived key is reused for decryption instead of reading the file again.
-    let keyfile_master = if let VaultCredentials::Unlock(PasswordType::Key(key)) = &*key_pass {
-        Some(Zeroizing::new(
+    // Read the key file before the vault so its errors stay specific; its
+    // digest is reused for every vault tried instead of reading it again.
+    if let VaultCredentials::Unlock(PasswordType::Key(key)) = &*key_pass {
+        *key_pass = VaultCredentials::KeyFile(Zeroizing::new(
             try_keyfile_master_key(key, false).map_err(VaultError::Persistence)?,
-        ))
-    } else {
-        None
-    };
+        ));
+    }
+    let keyfile = matches!(key_pass, VaultCredentials::KeyFile(_));
     let filename = match selected {
         Some(name) => {
             validate_vault_filename(name)?;
@@ -738,7 +711,7 @@ pub(super) fn lookup_vault_with(
             match names.as_slice() {
                 [] => return Ok(None),
                 [name] => name.clone(),
-                many if keyfile_master.is_some() => {
+                many if keyfile => {
                     // A key file opens exactly one vault; find it instead of asking.
                     // A wrong key is expected for the others, but any other problem
                     // (unreadable file, identity mismatch, damage) is the real answer.
@@ -746,13 +719,7 @@ pub(super) fn lookup_vault_with(
                     for name in many {
                         let mut candidate = key_pass.clone();
                         let opened = validate_vault_filename(name).and_then(|()| {
-                            open_vault_file(
-                                directory,
-                                name.clone(),
-                                &mut candidate,
-                                keyfile_master.as_deref(),
-                                transactional,
-                            )
+                            open_vault_file(directory, name.clone(), &mut candidate)
                         });
                         match opened {
                             Ok(Some(found)) => {
@@ -781,40 +748,23 @@ pub(super) fn lookup_vault_with(
             }
         }
     };
-    open_vault_file(
-        directory,
-        filename,
-        key_pass,
-        keyfile_master.as_deref(),
-        transactional,
-    )
+    open_vault_file(directory, filename, key_pass)
 }
 
-/// Open one named vault file. `keyfile_master` is the key file's derived key,
-/// read once by the caller so trying several vaults never rereads the file.
+/// Open one named vault file.
 fn open_vault_file(
     directory: &Path,
     filename: String,
     key_pass: &mut VaultCredentials,
-    keyfile_master: Option<&[u8; 32]>,
-    transactional: bool,
 ) -> Result<Option<(String, Vault)>, VaultError> {
     let contents = read_vault_contents(directory, &filename)?;
-    let mut candidate = keyfile_master
-        .and_then(|master| crate::encryption::keyfile_session(&contents, master))
-        .unwrap_or_else(|| key_pass.clone());
-    let vault = open_vault_contents(
-        directory,
-        &filename,
-        &contents,
-        &mut candidate,
-        transactional,
-    )?;
+    let mut candidate = key_pass.clone();
+    let vault = open_vault_contents(directory, &filename, &contents, &mut candidate)?;
     *key_pass = candidate;
     Ok(Some((filename, vault)))
 }
 
-/// Read a vault's file (a manifest for transaction storage) once: a regular
+/// Read a vault's file (its manifest, or a portable snapshot not yet opened) once: a regular
 /// file, never a symlink, at most `MAX_VAULT_BYTES`. Hosts that inspect the
 /// header before unlocking (mobile key files and biometrics) pass these same
 /// bytes to [`open_vault_contents`] instead of reading the file again.
@@ -843,29 +793,55 @@ pub(super) fn read_vault_contents(
 /// Open `filename` in `directory` from `contents`, its bytes as returned by
 /// [`read_vault_contents`]. The header is validated before any key
 /// derivation. On success `candidate` holds the session credentials; on
-/// failure the caller discards it. Without `transactional`, a migrated vault
-/// fails closed.
+/// failure the caller discards it.
+///
+/// A portable snapshot at a vault name (a cloud download, a picked file, a
+/// recovery copy) is converted to transaction storage on its first unlock;
+/// no vault is ever saved as a single file.
 pub(super) fn open_vault_contents(
     directory: &Path,
     filename: &str,
     contents: &[u8],
     candidate: &mut VaultCredentials,
-    transactional: bool,
 ) -> Result<Vault, VaultError> {
     let path = directory.join(filename);
-    if transactional && crate::encryption::is_storage_manifest(contents) {
+    crate::encryption::validate_stored_vault_header(contents)
+        .map_err(|e| VaultError::Validation(e.into()))?;
+    if crate::encryption::is_storage_manifest(contents) {
         let (data, store) = log::open(directory, filename, contents, candidate)?;
         crate::cloud::verify_identity(&path, data.vault_id).map_err(VaultError::Validation)?;
-        let mut vault = Vault::file(data, directory.to_owned(), filename.to_owned());
-        vault.store = VaultStore::Log(Box::new(store));
-        return Ok(vault);
+        return Ok(Vault::stored(data, store, filename));
     }
-    crate::encryption::validate_vault_header(contents)
-        .map_err(|e| VaultError::Validation(e.into()))?;
-    let plaintext = decrypt_file(candidate, contents).ok_or(VaultError::WrongKey)?;
+    let plaintext = decrypt_file(candidate, contents)?;
     let data = decode_document(&plaintext)?;
+    drop(plaintext);
     crate::cloud::verify_identity(&path, data.vault_id).map_err(VaultError::Validation)?;
-    Ok(Vault::file(data, directory.to_owned(), filename.to_owned()))
+    let (store, result) = log::create(
+        directory,
+        filename,
+        &data,
+        candidate,
+        log::Origin::Snapshot(contents),
+    );
+    match (store, result) {
+        (Some(store), Ok(()) | Err(VaultError::Durability(_))) => {
+            Ok(Vault::stored(data, store, filename))
+        }
+        // Another process converted it first: open what it stored.
+        (_, Err(VaultError::Conflict(_))) => {
+            let contents = read_vault_contents(directory, filename)?;
+            if !crate::encryption::is_storage_manifest(&contents) {
+                return Err(VaultError::Conflict(
+                    "vault file changed while it was opened; open it again".into(),
+                ));
+            }
+            let (data, store) = log::open(directory, filename, &contents, candidate)?;
+            crate::cloud::verify_identity(&path, data.vault_id).map_err(VaultError::Validation)?;
+            Ok(Vault::stored(data, store, filename))
+        }
+        (_, Err(error)) => Err(error),
+        (None, Ok(())) => unreachable!("a committed layout returns its store"),
+    }
 }
 
 #[cfg(any(test, feature = "fixtures"))]
@@ -942,8 +918,11 @@ pub fn create_vault(
         }
         data.vault_id = rand::random();
     };
-    let created = Vault::file(data, data_dir(), filename.clone());
-    let result = write_vault(&created, credentials);
+    let mut created = Vault {
+        data,
+        ..Vault::memory()
+    };
+    let result = created.install_new(&data_dir(), &filename, credentials);
     if let Err(error) = result {
         if !error.committed()
             && let Some(path) = generated
@@ -960,6 +939,7 @@ pub fn create_vault(
     }
     Ok(filename)
 }
+#[cfg(test)]
 pub(super) fn write_vault(
     vault: &Vault,
     credentials: &mut VaultCredentials,
@@ -967,15 +947,9 @@ pub(super) fn write_vault(
     if !matches!(vault.store, VaultStore::Memory) && credentials.is_locked() {
         return Err(VaultError::Locked);
     }
-    write_vault_with_key(vault, credentials)
-}
-pub(super) fn write_vault_with_key(
-    vault: &Vault,
-    key: &mut VaultCredentials,
-) -> Result<(), VaultError> {
     vault
         .store
-        .persist(&vault.data, None, key, active_vault_limit())
+        .persist(&vault.data, None, credentials, active_vault_limit())
 }
 #[cfg(test)]
 thread_local! {static TEST_MAX_VAULT_BYTES:std::cell::Cell<u64>=const {std::cell::Cell::new(MAX_VAULT_BYTES)};}
@@ -986,94 +960,6 @@ fn write_vault_with_limit(
     max_bytes: u64,
 ) -> Result<(), VaultError> {
     vault.store.persist(&vault.data, None, key, max_bytes)
-}
-
-/// Encrypt a candidate without advancing credentials until replacement commits.
-fn persist_document(
-    directory: &Path,
-    filename: &str,
-    data: &VaultData,
-    overlay: Option<(&VaultData, &HashSet<ItemId>)>,
-    credentials: &mut VaultCredentials,
-    max_bytes: u64,
-) -> Result<(), VaultError> {
-    // The current file size (a non-secret length) sizes the buffer, so a
-    // typical save serializes and encrypts without reallocating plaintext.
-    let previous = fs::metadata(directory.join(filename)).map_or(0, |m| m.len().min(max_bytes));
-    let previous = usize::try_from(previous).unwrap_or(0);
-    let mut plaintext =
-        crate::encryption::framed_plaintext(previous.saturating_add(previous / 16 + 4096));
-    write_document(&mut plaintext, data, overlay)?;
-    validate_encrypted_size(
-        crate::encryption::framed_payload_len(&plaintext),
-        0,
-        max_bytes,
-        "vault",
-    )?;
-    let mut candidate = credentials.clone();
-    let ciphertext = crate::encryption::try_encrypt_framed(&mut candidate, plaintext)?;
-    let result = persist_ciphertext(directory, filename, &ciphertext);
-    if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
-        *credentials = candidate;
-    }
-    result
-}
-
-pub(crate) fn persist_ciphertext(
-    directory: &Path,
-    filename: &str,
-    txt: &[u8],
-) -> Result<(), VaultError> {
-    validate_vault_filename(filename)?;
-    let file_path = directory.join(filename);
-    run_blocking_io(|| {
-        refuse_migrated(&file_path)?;
-        let mut temporary = NamedTempFile::new_in(directory).map_err(|e| {
-            VaultError::Persistence(format!("could not create vault temp file: {e}"))
-        })?;
-        set_private_perms(temporary.path()).map_err(|e| {
-            VaultError::Persistence(format!("could not protect vault temp file: {e}"))
-        })?;
-        temporary.write_all(txt).map_err(|e| {
-            VaultError::Persistence(format!("could not write encrypted vault: {e}"))
-        })?;
-        temporary
-            .as_file()
-            .sync_all()
-            .map_err(|e| VaultError::Persistence(format!("could not sync encrypted vault: {e}")))?;
-        before_vault_replace()?;
-        temporary.persist(&file_path).map_err(|e| {
-            VaultError::Persistence(format!(
-                "could not atomically replace vault file: {}",
-                e.error
-            ))
-        })?;
-        sync_vault_parent(&file_path).map_err(|e| {
-            VaultError::Durability(format!(
-                "vault replacement committed, but durability could not be confirmed: {e}; \
-                 the new state is active; do not blindly retry this operation"
-            ))
-        })?;
-        Ok(())
-    })
-}
-
-/// A single-file writer opened before another session migrated the vault must
-/// never replace the manifest (which would discard every later commit).
-fn refuse_migrated(path: &Path) -> Result<(), VaultError> {
-    let mut header = [0u8; 9];
-    let read = match fs::File::open(path) {
-        Ok(mut file) => file.read(&mut header).unwrap_or(0),
-        Err(_) => 0,
-    };
-    if crate::encryption::is_storage_manifest(&header[..read]) {
-        return Err(VaultError::Conflict(
-            "this vault was migrated to transaction storage by another session; reopen it \
-             before saving"
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 pub(super) fn validate_encrypted_size(
@@ -1212,7 +1098,6 @@ pub fn delete_vault(
     }
     let (filename, mut vault) = lookup_vault(&mut key.into(), selected)?
         .ok_or_else(|| "could not delete vault (is the key correct?)".to_string())?;
-    let migrated = vault.uses_transaction_storage();
     vault.zeroize();
     drop(vault);
     let path = data.join(&filename);
@@ -1220,16 +1105,12 @@ pub fn delete_vault(
         VaultError::Persistence(format!("could not delete vault (is the key correct?): {e}"))
     })?;
     // Removing the manifest deleted the vault; then remove its storage.
-    let storage = if migrated {
-        log::remove(&data, &filename)
-    } else {
-        Ok(())
-    };
+    let storage = log::remove(&data, &filename);
     remove_deleted_vault_files(&path, key_to_remove)?;
     storage
 }
 
-/// After a migrated vault's manifest was removed (the vault is deleted),
+/// After a vault's manifest was removed (the vault is deleted),
 /// remove its storage directory and snapshot cache.
 pub(super) fn remove_transaction_storage(
     directory: &Path,
@@ -1449,6 +1330,8 @@ mod tests {
     fn oversized_staged_change_and_rekey_leave_file_key_and_live_state_unchanged() {
         let (directory, mut vault, mut credentials) = stored();
         let before = vault.clone();
+        // The limit applies to the portable size, whatever the storage layout.
+        let portable = fs::read(vault.sync_path().unwrap()).unwrap().len();
         let bytes = fs::read(directory.path().join("vault.enc")).unwrap();
         struct Restore(u64);
         impl Drop for Restore {
@@ -1456,7 +1339,7 @@ mod tests {
                 TEST_MAX_VAULT_BYTES.set(self.0);
             }
         }
-        let _restore = Restore(TEST_MAX_VAULT_BYTES.replace(bytes.len() as u64));
+        let _restore = Restore(TEST_MAX_VAULT_BYTES.replace(portable as u64));
         let result = vault.transaction(TransactionScope::Entry(1), &mut credentials, |v| {
             v.item_mut(1).unwrap().entry.notes = Some("x".repeat(1024).into());
             Ok((true, ()))
@@ -1471,37 +1354,86 @@ mod tests {
             replacement,
             VaultCredentials::Unlock(PasswordType::Password(_))
         ));
-        write_vault_with_limit(&vault, &mut credentials, bytes.len() as u64).unwrap();
+        write_vault_with_limit(&vault, &mut credentials, portable as u64).unwrap();
+    }
+    /// The checkpoint and log files of the layout, with their bytes.
+    fn data_files(directory: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+        fs::read_dir(directory.join("vault.enc.storage"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext == "checkpoint" || ext == "log")
+            })
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect()
+    }
+    fn opens(directory: &Path, credential: &PasswordType) -> Option<VaultData> {
+        let mut credentials = VaultCredentials::from(credential.clone());
+        lookup_vault_in(directory, &mut credentials, Some("vault.enc"))
+            .ok()
+            .flatten()
+            .map(|(_, vault)| vault.data)
     }
     #[test]
-    fn rekey_adopts_new_key_only_after_atomic_replace_including_uncertain_durability() {
+    fn rekey_rewrites_only_the_manifest_and_every_crash_leaves_exactly_one_credential() {
         let (directory, mut vault, mut credentials) = stored();
+        let old = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
+        let new = PasswordType::Password("Harbor-Violet-Ember-6153!".into());
+        vault.rekey(&mut credentials, old.clone()).unwrap();
+        let data_key = credentials.clone();
+        let data = data_files(directory.path());
+        // A credential change is a tiny header write: the checkpoint and log
+        // keep their bytes and the vault keeps its data key.
+        let (result, steps) =
+            log::with_storage_fault(None, || vault.rekey(&mut credentials, new.clone()));
+        result.unwrap();
+        assert_eq!(data_files(directory.path()), data);
+        assert!(crate::encryption::same_data_key(&credentials, &data_key));
+        assert_eq!(opens(directory.path(), &new).unwrap(), vault.data);
+        assert!(opens(directory.path(), &old).is_none());
+        vault.rekey(&mut credentials, old.clone()).unwrap();
+        // A failure at any storage boundary, or before or after the atomic
+        // manifest replacement, opens with exactly one of the two credentials.
+        let faults = (0..steps)
+            .map(|at| (Some(at), 0))
+            .chain([(None, 1), (None, 2)]);
+        for (at, write) in faults {
+            let (result, _) = log::with_storage_fault(at, || {
+                with_write_fault(write, || vault.rekey(&mut credentials, new.clone()))
+            });
+            let committed = result.as_ref().map_or_else(VaultError::committed, |_| true);
+            let with_old = opens(directory.path(), &old);
+            let with_new = opens(directory.path(), &new);
+            assert_eq!(
+                (with_old.is_some(), with_new.is_some()),
+                (!committed, committed),
+                "fault {at:?}/{write}: {result:?}"
+            );
+            assert_eq!(with_old.or(with_new).unwrap(), vault.data, "{at:?}/{write}");
+            assert!(crate::encryption::same_data_key(&credentials, &data_key));
+            if committed {
+                vault.rekey(&mut credentials, old.clone()).unwrap();
+            }
+        }
+        // A key file replaces the password the same way, and a failed attempt
+        // removes the key file it generated.
         let key_path = directory.path().join("replacement.key");
-        let replacement = PasswordType::Key(key_path.display().to_string());
-        let before = fs::read(directory.path().join("vault.enc")).unwrap();
-        let error =
-            with_write_fault(1, || vault.rekey(&mut credentials, replacement.clone())).unwrap_err();
+        let key = PasswordType::Key(key_path.display().to_string());
+        let error = with_write_fault(1, || vault.rekey(&mut credentials, key.clone())).unwrap_err();
         assert!(!error.committed());
         assert!(!key_path.exists());
-        assert_eq!(
-            fs::read(directory.path().join("vault.enc")).unwrap(),
-            before
-        );
-        let error =
-            with_write_fault(2, || vault.rekey(&mut credentials, replacement.clone())).unwrap_err();
-        assert!(error.committed());
+        vault.rekey(&mut credentials, key.clone()).unwrap();
         assert!(key_path.exists());
-        let after = fs::read(directory.path().join("vault.enc")).unwrap();
-        assert!(decrypt_file(&mut session(42), &after).is_none());
-        let plaintext = decrypt_file(&mut replacement.clone().into(), &after).unwrap();
-        assert_eq!(decode_document(&plaintext).unwrap(), vault.data);
-        assert!(decrypt_file(&mut credentials, &after).is_some());
-        write_vault(&vault, &mut credentials).unwrap();
+        assert_eq!(data_files(directory.path()), data);
+        assert_eq!(opens(directory.path(), &key).unwrap(), vault.data);
+        assert!(opens(directory.path(), &old).is_none());
     }
     #[test]
     fn key_file_lookup_without_selection_skips_other_vaults_and_reports_the_real_problem() {
         let (directory, mut vault, mut credentials) = stored();
-        let other_key = fs::read(directory.path().join("vault.enc")).unwrap();
+        // A portable vault under another key (the fixture's synthetic one).
+        let other_key = fs::read(vault.sync_path().unwrap()).unwrap();
         let key_path = directory.path().join("vault.key").display().to_string();
         vault
             .rekey(&mut credentials, PasswordType::Key(key_path.clone()))
@@ -1534,7 +1466,8 @@ mod tests {
     #[test]
     fn selected_lookup_checks_structure_authentication_and_independent_document_schema() {
         let (directory, vault, _) = stored();
-        let valid = fs::read(directory.path().join("vault.enc")).unwrap();
+        // Portable copies: each converts to its own layout when it opens.
+        let valid = fs::read(vault.sync_path().unwrap()).unwrap();
         fs::write(directory.path().join("broken.enc"), b"broken").unwrap();
         assert!(
             lookup_vault_in(directory.path(), &mut session(42), None).is_err(),
@@ -1688,8 +1621,9 @@ mod tests {
                 );
                 lookup_vault_in(directory.path(), &mut session(42), Some("vault.enc"))
             } else {
+                // The data key is unchanged; only its wrapping moved to the key file.
                 assert!(
-                    lookup_vault_in(directory.path(), &mut session(42), Some("vault.enc")).is_err()
+                    lookup_vault_in(directory.path(), &mut session(42), Some("vault.enc")).is_ok()
                 );
                 lookup_vault_in(
                     directory.path(),

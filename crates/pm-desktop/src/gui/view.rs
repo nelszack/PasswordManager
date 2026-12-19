@@ -3025,25 +3025,6 @@ fn security_settings<'a>(app: &'a App, form: Column<'a, Message>) -> Column<'a, 
         .size(14),
     )
     .push(passkey_pin_settings(app))
-    .push(label("Storage format for new vaults"))
-    .push(
-        pick_list(
-            pm_service::types::StorageFormat::ALL,
-            Some(app.settings.new_vault_storage),
-            Message::NewVaultStorage,
-        )
-        .placeholder("Storage format for new vaults")
-        .width(Fill)
-        .padding(12),
-    )
-    .push(
-        text(
-            "Transaction storage saves large vaults faster, but older releases of this app \
-             cannot open it. Existing vaults keep their format; switch one under Vault \
-             credentials & security tools.",
-        )
-        .size(14),
-    )
     .push(action(
         "Vault credentials & security tools",
         Message::OpenTools(workflows::Section::Security),

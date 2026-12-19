@@ -34,14 +34,7 @@ fn memory() -> Vault {
     )
 }
 pub(super) fn key(byte: u8) -> VaultCredentials {
-    VaultCredentials::Session {
-        encryption_key: [byte; 32],
-        salt: [7; 16],
-        kdf: 1,
-        memory_kib: 8192,
-        iterations: 1,
-        parallelism: 1,
-    }
+    crate::encryption::synthetic_session(byte, true)
 }
 fn credentials() -> VaultCredentials {
     key(42)
@@ -56,13 +49,10 @@ pub(super) fn persist_fixture(
     filename: &str,
 ) -> (tempfile::TempDir, Vault, VaultCredentials) {
     let directory = tempfile::tempdir().unwrap();
-    vault.metadata.filename = filename.into();
-    vault.store = VaultStore::File {
-        directory: directory.path().to_owned(),
-        filename: filename.into(),
-    };
     let mut credentials = credentials();
-    write_vault(&vault, &mut credentials).unwrap();
+    vault
+        .install_new(directory.path(), filename, &mut credentials)
+        .unwrap();
     (directory, vault, credentials)
 }
 fn update(id: usize, password: &str) -> TypedUpdate {
@@ -93,17 +83,15 @@ fn hotp(counter: u64) -> String {
     format!("otpauth://hotp/Test?secret={SECRET}&counter={counter}")
 }
 fn reopen(vault: &Vault) -> Vault {
-    let VaultStore::File {
-        directory,
-        filename,
-    } = &vault.store
-    else {
-        panic!("persistent fixture")
-    };
-    persistence::lookup_vault_in(directory, &mut key(42), Some(filename))
-        .unwrap()
-        .unwrap()
-        .1
+    let path = vault.store.path().expect("persistent fixture");
+    persistence::lookup_vault_in(
+        path.parent().unwrap(),
+        &mut key(42),
+        Some(path.file_name().unwrap().to_str().unwrap()),
+    )
+    .unwrap()
+    .unwrap()
+    .1
 }
 
 #[test]
@@ -1831,8 +1819,13 @@ fn schema_two_documents_remain_readable_and_save_as_schema_three() {
     let mut backup = BACKUP_MAGIC.to_vec();
     backup.push(2);
     backup.extend(try_encrypt_file_in_place(&mut credentials(), bytes).unwrap());
+    let mut restored_key = credentials();
+    let filename = backup::decode_backup(&backup, &mut restored_key, directory.path()).unwrap();
     let restored =
-        backup::decode_backup(&backup, &mut credentials(), directory.path().to_path_buf()).unwrap();
+        persistence::lookup_vault_in(directory.path(), &mut restored_key, Some(&filename))
+            .unwrap()
+            .unwrap()
+            .1;
     assert_eq!(restored.data.items, data.items);
     assert_ne!(restored.data.vault_id, data.vault_id);
 

@@ -408,15 +408,14 @@ pub enum CliCommands {
         #[arg(long, value_parser = parse_operation_id)]
         id: String,
     },
-    /// Show or change how the unlocked vault is saved on disk.
+    /// Inspect or maintain how the unlocked vault is stored on disk.
     ///
-    /// Single-file vaults rewrite the whole encrypted file on every save.
-    /// Transaction storage saves each change as a small encrypted record and
-    /// rewrites the vault only when it compacts. See `pm storage migrate --help`.
+    /// Every vault uses transaction storage: each save writes a small
+    /// encrypted record, and the vault is rewritten only when it compacts or
+    /// its data key is rotated. See `pm storage rotate-key --help`.
     #[command(
-        after_help = "Examples:\n  pm storage status\n  pm storage migrate\n  pm storage \
-                      migrate --key ./keys/work.key --yes\n  pm storage compact\n  pm storage \
-                      discard-recovery"
+        after_help = "Examples:\n  pm storage status\n  pm storage compact\n  pm storage \
+                      rotate-key\n  pm storage rotate-key --key ./keys/work.key --yes"
     )]
     Storage {
         #[command(subcommand)]
@@ -599,10 +598,13 @@ pub enum CliCommands {
         #[arg(long)]
         locked: bool,
     },
-    /// Re-encrypt the unlocked vault with a new master password or key file.
+    /// Protect the unlocked vault with a new master password or key file.
     ///
-    /// Atomically replaces ciphertext at the same vault filename. Existing
-    /// external key files are never overwritten or removed.
+    /// Rewraps the vault's data key under the new credentials: only the small
+    /// key header is rewritten, so sync and passkey PINs keep working and other
+    /// devices receive the change with the next full upload. Someone who
+    /// already copied the data key keeps it; see `pm storage rotate-key`.
+    /// Existing external key files are never overwritten or removed.
     Rekey {
         /// Create a key outside application data; relative paths use the current directory.
         #[arg(long = "key", value_hint = ValueHint::FilePath)]
@@ -902,8 +904,7 @@ macro_rules! config_args {
                 "server_port",
                 "default_vault",
                 "ssh_agent",
-                "sync_automatic",
-                "new_vault_storage"
+                "sync_automatic"
             ])]
             pub reset: bool,
             $($(#[$meta])* pub $field: $ty,)*
@@ -968,11 +969,6 @@ config_args! {
     /// Vault opened by default when unlocking: its .enc file from `pm vaults`.
     #[arg(long)]
     pub default_vault: Option<String>,
-    /// Storage format of vaults created from now on. Transaction storage saves
-    /// faster but older releases of this app cannot open it; existing
-    /// vaults keep their format (see `pm storage migrate`).
-    #[arg(long, value_enum)]
-    pub new_vault_storage: Option<crate::types::StorageFormat>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Args)]
@@ -1403,45 +1399,27 @@ mod test;
 
 #[derive(Subcommand, Debug)]
 pub enum StorageCommands {
-    /// Show the unlocked vault's storage format, size on disk, saves since the
-    /// last compaction, and whether a pre-migration recovery copy is kept.
+    /// Show the unlocked vault's file, size on disk and saves since the last
+    /// compaction.
     Status,
-    /// Switch the unlocked vault to transaction storage (faster saves).
-    ///
-    /// Each later save writes one small encrypted record instead of rewriting
-    /// the whole vault. The vault keeps its master password or key file and its
-    /// file name; backups, exports and cloud sync still produce portable
-    /// copies, which is how the Android app receives it. Older releases of this
-    /// app cannot open a migrated vault, and there is no command to switch back (restore an
-    /// encrypted backup to get a single-file vault). An encrypted copy of the
-    /// vault as it was before migration is kept until `pm storage
-    /// discard-recovery`. Asks you to type `yes` and to re-enter the vault's
-    /// master password (or uses --key).
-    #[command(
-        after_help = "Examples:\n  pm storage migrate\n  pm storage migrate --key ./keys/work.key \
-                      --yes"
-    )]
-    Migrate {
-        /// The unlocked vault's key file; otherwise prompts for its master password.
-        #[arg(long, value_hint = ValueHint::FilePath)]
-        key: Option<String>,
-        /// Confirm without prompting (required for scripts).
-        #[arg(long)]
-        yes: bool,
-    },
     /// Rewrite transaction storage as one fresh checkpoint and remove the
     /// superseded log. Saves compact automatically; this is rarely needed.
     Compact,
-    /// Delete the encrypted copy of the vault kept from before migration.
+    /// Replace the vault's random data key and rewrite everything under it.
     ///
-    /// The copy still opens with the credentials the vault had before
-    /// migration. Asks you to type `yes` and to re-enter the vault's master
+    /// Changing the master password (`pm rekey`) only rewraps the data key, so
+    /// someone who already copied the data key (for example from a stolen
+    /// unlocked device) keeps access to later versions. Rotation creates a new
+    /// data key, rewrites this device's storage under it and makes the next
+    /// sync upload a full snapshot. Other devices then need the vault's
+    /// password to download it again; backups and old server snapshots keep
+    /// the old key. Asks you to type `yes` and to re-enter the vault's master
     /// password (or uses --key).
     #[command(
-        after_help = "Examples:\n  pm storage discard-recovery\n  pm storage discard-recovery \
-                      --key ./keys/work.key --yes"
+        after_help = "Examples:\n  pm storage rotate-key\n  pm storage rotate-key --key \
+                      ./keys/work.key --yes"
     )]
-    DiscardRecovery {
+    RotateKey {
         /// The unlocked vault's key file; otherwise prompts for its master password.
         #[arg(long, value_hint = ValueHint::FilePath)]
         key: Option<String>,

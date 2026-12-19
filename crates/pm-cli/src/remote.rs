@@ -859,29 +859,17 @@ fn storage_command(command: pm_service::cli::StorageCommands, console: &Output) 
     ServerCommand::Storage(match command {
         StorageCommands::Status => StorageCommand::Status,
         StorageCommands::Compact => StorageCommand::Compact,
-        StorageCommands::Migrate { key: path, yes } => {
+        StorageCommands::RotateKey { key: path, yes } => {
             confirm_irreversible(
                 yes,
-                "Switch the unlocked vault to transaction storage? Saves become small encrypted \
-                 records instead of rewriting the whole vault. Older releases of this app cannot \
-                 open it afterwards (other devices get it through backups, exports or cloud sync), \
-                 and it cannot be switched back (restore an \
-                 encrypted backup for a single-file copy). An encrypted copy of the current vault \
-                 is kept until `pm storage discard-recovery`.",
-                "Migration canceled; nothing was changed.",
+                "Rotate this vault's data key? Everything stored on this device is rewritten \
+                 under a new random key and the next sync uploads a full copy. Other devices \
+                 must download the vault again with its password; backups and older server \
+                 copies keep the old key.",
+                "Rotation canceled; nothing was changed.",
                 console,
             );
-            StorageCommand::Migrate { key: key(path) }
-        }
-        StorageCommands::DiscardRecovery { key: path, yes } => {
-            confirm_irreversible(
-                yes,
-                "Delete the encrypted copy of this vault kept from before migration? It still \
-                 opens with the credentials the vault had then.",
-                "Canceled; the recovery copy was kept.",
-                console,
-            );
-            StorageCommand::DiscardRecovery { key: key(path) }
+            StorageCommand::RotateKey { key: key(path) }
         }
     })
 }
