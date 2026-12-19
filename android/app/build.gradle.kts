@@ -35,7 +35,7 @@ android {
             abiFilters +=
                 providers.gradleProperty("pmAbis").orElse("arm64-v8a,x86_64").get().split(',')
         }
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "dev.nelszack.passwordmanager.SyntheticTestRunner"
     }
     signingConfigs {
         create("privateRelease") {

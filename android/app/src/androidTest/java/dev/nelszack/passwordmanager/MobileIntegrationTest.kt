@@ -71,6 +71,8 @@ class MobileIntegrationTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
         drainWorker()
+        // Never against real vaults: the runner bound synthetic storage (see SyntheticStorage).
+        SyntheticStorage.verify(context)
         Vault.context = context
         Vault.request("lock")
         val created = Vault.json("create", "password" to "Cedar-Lantern-Quartz-9274!")
@@ -197,7 +199,7 @@ class MobileIntegrationTest {
             assertThrows(IllegalStateException::class.java) { Vault.request("biometric_material") }
         } finally {
             Vault.request("lock")
-            context.filesDir.resolve("vaults").resolve(created.getString("vault")).delete()
+            SyntheticStorage.directory.resolve(created.getString("vault")).delete()
         }
     }
 
