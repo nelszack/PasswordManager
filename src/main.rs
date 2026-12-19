@@ -15,7 +15,15 @@ use std::fs;
 fn main() {
     // Before anything reads a secret: every `pm` process may hold one.
     if let Err(error) = process::harden() {
-        eprintln!("Error: could not protect this process's memory from inspection: {error}");
+        let message = format!("could not protect this process's memory from inspection: {error}");
+        eprintln!("Error: {message}");
+        // A GUI launch has no terminal; the native host and helpers keep stderr.
+        #[cfg(target_os = "windows")]
+        if !native_messaging::invoked_directly()
+            && desktop::opens_desktop_app(std::env::args_os().skip(1))
+        {
+            desktop::show_startup_error(&format!("Password Manager cannot start: {message}"));
+        }
         std::process::exit(1);
     }
     let invoked_as_native_host = native_messaging::invoked_directly();
