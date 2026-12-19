@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const service = require("./background_duo.js");
 const detection = require("./duo_detection.js");
 
-function environment() {
+function environment({ sessionStore = null, deferRead = null } = {}) {
     const sender = { url: "https://login.example/duo", origin: "https://login.example", tab: { id: 7 }, frameId: 0, documentId: "doc-one" };
     const popup = { id: "extension", url: "chrome-extension://extension/duo_prompt.html" };
     const created = [], removed = [], calls = [], timers = [], arms = [], updateListeners = new Set();
@@ -15,6 +15,14 @@ function environment() {
         summary: "Login", expires_at: Math.floor(Date.now() / 1000) + 300,
         code_digits: null, unsupported: null, fingerprint: "a".repeat(128) }];
     const chrome = { runtime: { id: "extension", getURL: path => `chrome-extension://extension/${path}` },
+        // A session storage area shared by successive workers of one browser session.
+        ...(sessionStore ? { storage: { session: {
+            get(key, callback) {
+                const read = () => callback({ [key]: sessionStore[key] && JSON.parse(JSON.stringify(sessionStore[key])) });
+                if (deferRead) deferRead.push(read); else read();
+            },
+            set(value, callback) { Object.assign(sessionStore, JSON.parse(JSON.stringify(value))); callback?.(); },
+        } } } : {}),
         tabs: { get: async () => { if (holdTab) await holdTab; return { url: origin }; }, sendMessage: async (tab, message, options) => {
             if (message.action === "pmDuoArm") {
                 arms.push(tab);
@@ -194,14 +202,14 @@ test("a new login without Duo clears a previous account's redirect context", asy
 
 test("a Duo-enrolled login arms its tab now and after each page load until it expires", async () => {
     const env = environment();
+    assert.equal(env.updateListeners.size, 1, "page loads are heard from worker start");
     env.duo.rememberLogin({ sender: env.sender, accounts: [{ id: 2, has_duo: false }] });
+    env.tabUpdated(7, { status: "complete" });
     await flush();
     assert.deepEqual(env.arms, [], "a login without Duo arms nothing");
-    assert.equal(env.updateListeners.size, 0, "and listens to no page loads");
     env.duo.rememberLogin({ sender: env.sender, accounts: [{ id: 1, name: "Work", hasDuo: true, sessionId: "a".repeat(64) }] });
     await flush();
     assert.deepEqual(env.arms, [7], "the current document is armed for a step without a page load");
-    assert.equal(env.updateListeners.size, 1);
     env.tabUpdated(8, { status: "complete" });
     env.tabUpdated(7, { status: "loading" });
     await flush();
@@ -217,14 +225,64 @@ test("a Duo-enrolled login arms its tab now and after each page load until it ex
     }
     assert.equal(env.arms.length, 6);
     assert.equal(env.timers.some(timer => timer.delay === 500), false, "retries are bounded");
-    // Expiry stops arming and removes the page-load listener.
+    // Expiry stops arming.
     env.setArmAnswer({ success: true });
     env.timers.find(timer => timer.delay === 5 * 60_000).callback();
-    assert.equal(env.updateListeners.size, 0);
+    env.tabUpdated(7, { status: "complete" });
+    await flush();
+    assert.equal(env.arms.length, 6);
     env.duo.rememberLogin({ sender: env.sender, accounts: [{ id: 1, name: "Work", hasDuo: true, sessionId: "a".repeat(64) }] });
-    assert.equal(env.updateListeners.size, 1);
+    await flush();
+    assert.equal(env.arms.length, 7);
     env.duo.invalidate();
-    assert.equal(env.updateListeners.size, 0, "locking forgets armed tabs");
+    env.tabUpdated(7, { status: "complete" });
+    await flush();
+    assert.equal(env.arms.length, 7, "locking forgets armed tabs");
+});
+
+test("a worker restarted between the sign-in and the Duo step still arms the tab", async () => {
+    const store = {};
+    const first = environment({ sessionStore: store });
+    first.duo.rememberLogin({ sender: first.sender, accounts: [{ id: 1, name: "Work", hasDuo: true, sessionId: "a".repeat(64) }] });
+    await flush();
+    assert.deepEqual(Object.keys(store.pmDuoArmedTabs), ["7"], "the armed tab is kept in session storage");
+    // The browser stops the worker; a page load starts a new one.
+    const restarted = environment({ sessionStore: store });
+    restarted.tabUpdated(8, { status: "complete" });
+    restarted.tabUpdated(7, { status: "complete" });
+    await flush();
+    assert.deepEqual(restarted.arms, [7]);
+    assert.equal(restarted.timers.some(timer => timer.delay > 0 && timer.delay <= 5 * 60_000), true, "the restored arming still expires");
+    // A Duo-hosted redirect in the restarted worker still finds the remembered login.
+    restarted.setItems([]); restarted.setOrigin("https://api-test.duosecurity.com");
+    restarted.sender.url = restarted.sender.origin = "https://api-test.duosecurity.com";
+    await restarted.duo.observe({}, restarted.sender);
+    assert.equal(restarted.created.length, 1);
+    assert.equal((await restarted.duo.data({ token: restarted.token() }, restarted.popup)).sourceOrigin, "https://login.example");
+    // Locking clears it for later workers too; expired or malformed records are ignored.
+    restarted.duo.invalidate();
+    assert.deepEqual(store.pmDuoArmedTabs, {});
+    store.pmDuoArmedTabs = {
+        7: { origin: "https://login.example", items: [{ id: 1, name: "Work", sessionId: null }], expiresAt: Date.now() - 1 },
+        8: { origin: "https://login.example", items: [{ id: "1", name: "Work" }], expiresAt: Date.now() + 60_000 },
+        x: { origin: "https://login.example", items: [{ id: 1, name: "Work" }], expiresAt: Date.now() + 60_000 },
+    };
+    const later = environment({ sessionStore: store });
+    later.tabUpdated(7, { status: "complete" });
+    later.tabUpdated(8, { status: "complete" });
+    await flush();
+    assert.deepEqual(later.arms, []);
+    // A lock before the stored records are read also discards them.
+    store.pmDuoArmedTabs = { 7: { origin: "https://login.example", items: [{ id: 1, name: "Work" }], expiresAt: Date.now() + 60_000 } };
+    const reads = [];
+    const locked = environment({ sessionStore: store, deferRead: reads });
+    locked.duo.invalidate();
+    assert.deepEqual(store.pmDuoArmedTabs, {});
+    store.pmDuoArmedTabs = { 7: { origin: "https://login.example", items: [{ id: 1, name: "Work" }], expiresAt: Date.now() + 60_000 } };
+    locked.tabUpdated(7, { status: "complete" });
+    reads.shift()();
+    await flush();
+    assert.deepEqual(locked.arms, [], "records read after a lock are not restored");
 });
 
 test("an uncertain decision preserves an error window and blocks retries until a fresh page review", async () => {

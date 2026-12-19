@@ -3253,10 +3253,14 @@ module.exports.create = function create({ chrome, security, protocol, detection,
     // Content scripts watch for a challenge only in Duo-hosted documents and in
     // documents armed here (content_duo.js). A Duo-enrolled login selected or
     // submitted in a tab arms that tab's top-level document now and after each
-    // page load for five minutes. The page-load listener exists only while a tab
-    // is armed, so ordinary browsing never wakes the worker for it.
+    // page load for five minutes. The armed tabs are kept in storage.session
+    // (trusted extension contexts only: nothing here grants content scripts
+    // access), so a worker stopped between the sign-in and the Duo step still
+    // arms the next page and still finds the login for a Duo-hosted redirect.
     const ARM_RETRIES = 4,
-        ARM_RETRY_MS = 500;
+        ARM_RETRY_MS = 500,
+        ARMED_KEY = "pmDuoArmedTabs";
+    const session = chrome.storage?.session;
     function arm(tabId, retries = ARM_RETRIES) {
         if (!(recentLogins.get(tabId)?.expiresAt > Date.now())) return;
         Promise.resolve()
@@ -3269,21 +3273,55 @@ module.exports.create = function create({ chrome, security, protocol, detection,
                 if (retries > 0) setTimeout(() => arm(tabId, retries - 1), ARM_RETRY_MS);
             });
     }
-    function tabUpdated(tabId, change) {
-        if (change?.status === "complete" && recentLogins.has(tabId)) arm(tabId);
+    function persistArmed() {
+        session?.set({ [ARMED_KEY]: Object.fromEntries(recentLogins) }, () => void chrome.runtime.lastError);
     }
-    let following = false;
-    function followArmedTabs() {
-        const wanted = recentLogins.size > 0;
-        if (wanted === following || !chrome.tabs.onUpdated) return;
-        following = wanted;
-        if (wanted) chrome.tabs.onUpdated.addListener(tabUpdated);
-        else chrome.tabs.onUpdated.removeListener(tabUpdated);
+    function expireAt(tabId, record) {
+        setTimeout(() => forgetLogin(tabId, record), Math.max(0, record.expiresAt - Date.now()));
     }
+    const validItem = item =>
+        Number.isSafeInteger(item?.id) &&
+        typeof item.name === "string" &&
+        (item.sessionId == null || typeof item.sessionId === "string");
+    const validRecord = record =>
+        typeof record?.origin === "string" &&
+        Array.isArray(record.items) &&
+        record.items.length > 0 &&
+        record.items.every(validItem) &&
+        Number.isFinite(record.expiresAt) &&
+        record.expiresAt > Date.now() &&
+        record.expiresAt <= Date.now() + lifetime;
+    // Armed tabs a previous worker left. A sign-in or lock in this worker before
+    // they load wins over them.
+    let restoring = true;
+    const restoreEpoch = generation;
+    const restored = !session
+        ? Promise.resolve()
+        : new Promise(resolve => {
+              session.get(ARMED_KEY, stored => {
+                  void chrome.runtime.lastError;
+                  if (generation === restoreEpoch) {
+                      for (const [key, record] of Object.entries(stored?.[ARMED_KEY] || {})) {
+                          const tabId = Number(key);
+                          if (!Number.isSafeInteger(tabId) || recentLogins.has(tabId) || !validRecord(record)) continue;
+                          recentLogins.set(tabId, record);
+                          expireAt(tabId, record);
+                      }
+                  }
+                  resolve();
+              });
+          }).finally(() => {
+              restoring = false;
+          });
+    // Registered when the worker starts, so a restarted worker hears page loads
+    // too. With nothing armed it returns before any other work.
+    chrome.tabs.onUpdated?.addListener((tabId, change) => {
+        if (change?.status !== "complete" || (!restoring && !recentLogins.size)) return;
+        restored.then(() => arm(tabId));
+    });
     function forgetLogin(tabId, record) {
         if (record && recentLogins.get(tabId) !== record) return;
-        recentLogins.delete(tabId);
-        followArmedTabs();
+        if (recentLogins.delete(tabId)) persistArmed();
     }
 
     // Accounts are vault_items.js summaries with the session that listed them.
@@ -3300,8 +3338,8 @@ module.exports.create = function create({ chrome, security, protocol, detection,
         }
         const record = { origin: security.senderOrigin(sender), items, expiresAt: Date.now() + lifetime };
         recentLogins.set(sender.tab.id, record);
-        followArmedTabs();
-        setTimeout(() => forgetLogin(sender.tab.id, record), lifetime);
+        persistArmed();
+        expireAt(sender.tab.id, record);
         // A sign-in that shows its Duo step without a page load.
         arm(sender.tab.id);
     }
@@ -3317,8 +3355,11 @@ module.exports.create = function create({ chrome, security, protocol, detection,
         generation++;
         for (const session of sessions.values()) dismiss(session);
         sessions.clear();
-        recentLogins.clear();
-        followArmedTabs();
+        // Also clears armed tabs a previous worker left and this one has not read yet.
+        if (recentLogins.size || restoring) {
+            recentLogins.clear();
+            persistArmed();
+        }
         windows.invalidate();
         unenrolled.clear();
     }
@@ -3383,6 +3424,8 @@ module.exports.create = function create({ chrome, security, protocol, detection,
     async function beginObserve(_request, sender) {
         const origin = security.senderDocument(sender)?.origin;
         if (!origin) throw new Error("Invalid Duo page request");
+        // A Duo-hosted redirect can depend on a login remembered by a previous worker.
+        await restored;
         const key = keyFor(sender);
         const existing = sessions.get(key);
         // While a Duo window is open it polls for itself; a failed decision
