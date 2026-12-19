@@ -700,15 +700,38 @@ publish them.
 
 ### Release builds
 
-Shipped artifacts (the release workflow's archives and `scripts/build_android.py
---release`) use the `dist` profile in `Cargo.toml`: the release profile with
-whole-program (fat) LTO. The release profile itself, used by everyday
-`cargo build --release`, `npm run bench` and fuzzing, keeps thin LTO so those
-builds stay fast. Both use one codegen unit, keep `panic = "unwind"` (drop-time
-secret wiping depends on it) and integer overflow checks, and strip symbols. To
-build the same binary locally that a release ships, use
+Shipped desktop archives (the release workflow) use the `dist` profile in
+`Cargo.toml`: the release profile with whole-program (fat) LTO. The release
+profile itself, used by everyday `cargo build --release`, `npm run bench` and
+fuzzing, keeps thin LTO so those builds stay fast. Both use one codegen unit,
+keep integer overflow checks, strip symbols, and set `panic = "abort"`, which
+drops about 2.5 MB of unwind tables from `pm`. Test harnesses unwind
+regardless. To build the same binary locally that a release ships, use
 `cargo build --profile dist --locked`; the output is in `target/dist/` (or
 `target/<triple>/dist/` with `--target`).
+
+Aborting is safe for secrets because `pm` hardens itself before anything else
+(`crates/pm-platform/src/process.rs`): on Linux it is non-dumpable (no core
+dump, and same-user processes cannot `ptrace` it or read `/proc/<pid>/mem`) with
+a zero core-size limit; on macOS the core limit is zero and release builds deny
+debugger attachment; on Windows, Windows Error Reporting collects no heap and
+shows no dialog, and a panic or unhandled exception terminates the process
+directly. The OS clears an ended process's memory, so nothing remains for
+unwinding to wipe. Set `PM_DEV_ALLOW_DEBUGGING=1` to skip hardening in a debug
+build (for a debugger, `strace` or a core dump); release builds ignore it.
+
+A panic in the daemon therefore ends it, where unwinding used to lock only the
+session. Clients treat that exactly like `pm stop`: the desktop app's status
+subscription ends and it returns to the start and unlock screen, the extension
+shows the "server not running" badge and fails pending requests, and the CLI
+reports that the server is not running. Vault files are replaced atomically, so
+the vault on disk is the last committed state. Start the server and unlock again.
+
+Android libraries (`scripts/build_android.py --release`) use the `android`
+profile: `dist` with `panic = "unwind"`, because `MobileVault::request` catches
+a panic before it would cross JNI and locks the vault instead of killing the
+app. `pm-mobile` refuses to compile for Android under `panic = "abort"`, and
+debug Android builds use the unwinding dev profile.
 
 Dependencies whose code runs once per window, command, connection or file are
 built with `opt-level = "s"`: the D-Bus/AT-SPI accessibility stack, windowing,
@@ -936,7 +959,8 @@ cloud HTTP API, and Android APK versions are independent.
 
 Session lifecycle commands run before unlocked dispatch. Other commands borrow a
 complete vault and its cached credentials through `with_unlocked`; ordinary errors
-retain the same session epoch, while a panic leaves the session locked. Desktop
+retain the same session epoch, while a panic leaves the session locked (in a debug
+build or on Android; release desktop builds abort, see [Release builds](#release-builds)). Desktop
 request activity is one `RequestState`; edit/view refreshes share an `ItemIntent`.
 The persistence encoder streams ordered item references with the existing schema.
 

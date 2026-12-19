@@ -85,16 +85,21 @@ opt-level = 2
 [profile.dev.package.fontdb]
 opt-level = 2
 
-# Optimized builds: thin LTO and one codegen unit. Keep the default
-# `panic = "unwind"`: aborting would skip the drop-time wiping of secrets during
-# a panic. Optimized binaries drop symbol tables (panic messages keep file/line
-# locations) and keep integer overflow checks, turning a silent wraparound into
-# a panic. Shipped artifacts use the `dist` profile below.
+# Optimized builds: thin LTO and one codegen unit. A panic aborts the process:
+# `pm` disables core dumps and same-user inspection at startup
+# (pm-platform/src/process.rs) and the OS clears the memory of an ended
+# process, so unwinding to wipe secrets on the way out bought nothing and cost
+# about 2.5 MB of unwind tables. Clients treat a daemon that died this way like
+# a stopped one. Optimized binaries drop symbol tables (panic messages keep
+# file/line locations) and keep integer overflow checks, turning a silent
+# wraparound into a panic. Shipped artifacts use the `dist` profile below.
+# Test harnesses always unwind, whatever this says.
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
 overflow-checks = true
+panic = "abort"
 
 # Release archives and APKs: the release profile (including the per-package
 # opt-levels below) with whole-program (fat) LTO, which makes `pm` about 8%
@@ -103,6 +108,13 @@ overflow-checks = true
 [profile.dist]
 inherits = "release"
 lto = "fat"
+
+# Shipped Android libraries: the dist profile, but panics unwind so the JNI
+# adapter can catch them before they reach the JVM (`MobileVault::request`).
+# `pm-mobile` refuses to build for Android with `panic = "abort"`.
+[profile.android]
+inherits = "dist"
+panic = "unwind"
 
 # Code that runs once per window, command, connection or file is optimized for
 # size; everything else (the workspace crates, vault and transport encryption,
