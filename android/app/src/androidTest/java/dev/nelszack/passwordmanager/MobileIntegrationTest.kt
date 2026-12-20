@@ -246,6 +246,70 @@ class MobileIntegrationTest {
         }
     }
 
+    /**
+     * Attachments added, viewed and removed through the bridge are encrypted blobs in the app's
+     * private storage, read back after a lock, and collected once removed.
+     */
+    @Test
+    fun attachmentsAreAppPrivateBlobsAcrossLockAndRemoval() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        drainWorker()
+        Vault.context = context
+        Vault.request("lock")
+        val password = "Cedar-Lantern-Quartz-9274!"
+        val created = SyntheticKeys.create(password)
+        val name = created.getString("vault")
+        val vaults = context.filesDir.resolve("vaults")
+        val blobs = vaults.resolve("$name.storage").resolve("blobs")
+        try {
+            Vault.command(VaultCommands.add("Synthetic holder", "alice", "synthetic-secret"))
+            val content = ByteArray(300_000) { (it % 251).toByte() }
+            val revision = Vault.commandJson(VaultCommands.item(1L)).getLong("revision")
+            Vault.transfer(
+                    "attachment_add",
+                    content.copyOf(),
+                    "id" to 1L,
+                    "name" to "scan.png",
+                    "expected_revision" to revision,
+                )
+                .wipe()
+            val listed = Vault.commandJson(VaultCommands.item(1L)).getJSONArray("attachments")
+            assertEquals(1, listed.length())
+            assertEquals(content.size.toLong(), listed.getJSONObject(0).getLong("size"))
+            val files = blobs.listFiles().orEmpty()
+            assertEquals(1, files.size)
+            assertEquals(content.size + 48L, files[0].length())
+            assertFalse(
+                "Blob files hold no plaintext",
+                String(files[0].readBytes(), Charsets.ISO_8859_1)
+                    .contains(String(content.copyOfRange(1000, 1100), Charsets.ISO_8859_1)),
+            )
+            // An edit next to the attachment leaves its blob untouched.
+            val modified = files[0].lastModified()
+            Vault.command(VaultCommands.update(1L, "Renamed holder", "alice", "edited-secret"))
+            assertEquals(modified, blobs.listFiles().orEmpty().single().lastModified())
+            Vault.request("lock")
+            SyntheticKeys.unlock(name, password)
+            val read =
+                Vault.transfer("attachment_data", null, "id" to 1L, "name" to "SCAN.png")
+                    .takeBytes()
+            assertArrayEquals(content, read)
+            read.fill(0)
+            Vault.command(VaultCommands.removeAttachment(1L, "scan.png"))
+            assertEquals(0, blobs.listFiles().orEmpty().size)
+            assertEquals(
+                0,
+                Vault.commandJson(VaultCommands.item(1L)).getJSONArray("attachments").length(),
+            )
+        } finally {
+            Vault.request("lock")
+            vaults.resolve(name).delete()
+            vaults.resolve("$name.storage").deleteRecursively()
+            vaults.resolve(name.removeSuffix(".enc") + ".snapshot").delete()
+        }
+    }
+
     private fun drainWorker() {
         val drained = java.util.concurrent.CountDownLatch(1)
         Vault.worker.execute { drained.countDown() }
