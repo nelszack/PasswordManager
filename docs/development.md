@@ -620,7 +620,8 @@ emulator needs, type-checks and lints arm64-v8a with Clippy, runs JVM
 tests/lint, and uploads an x86_64 debug APK. A second
 job installs the app and test APKs on an API 34 emulator and runs
 `scripts/android_instrumentation.sh`: every unattended instrumentation class in
-its own process, including the emulator-only `MobileIntegrationTest` and
+its own process, including the emulator-only `MobileIntegrationTest`,
+`SyncCredentialKeyTest` (sets and clears a test screen-lock PIN) and
 `CredentialEntryTest`, plus
 `MobileRedesignTest` in light and dark with screenshots. The screenshots and
 per-class logs are uploaded as the `android-instrumentation` artifact. The
