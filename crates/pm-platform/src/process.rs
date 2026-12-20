@@ -9,9 +9,18 @@
 //!   no longer `ptrace` it or read `/proc/<pid>/mem`, `environ` or `maps`) and
 //!   a zero core-size limit, which systemd-coredump also honours.
 //! - macOS: a zero core-size limit and, in release builds, `PT_DENY_ATTACH`.
-//! - Windows: no Windows Error Reporting dialog or heap in any report, and an
-//!   unhandled exception or panic terminates the process at once instead of
-//!   handing it to the error-reporting service.
+//! - Windows: the executable is excluded from Windows Error Reporting for the
+//!   current user (`WerAddExcludedApplication`), which also covers fail-fast
+//!   crashes that bypass exception filters; reports that are still made carry
+//!   no heap and show no dialog; and an unhandled exception or panic
+//!   terminates the process at once instead of handing it to the service.
+//!   The exclusion fails closed: `pm` refuses to start unless it registered
+//!   or an existing HKCU or HKLM exclusion already covers the executable. It
+//!   persists in the user's registry and applies to any program named like
+//!   this one (`pm.exe`) that the user runs.
+//!   `LocalDumps` (`HKLM`/`HKCU\Software\Microsoft\Windows\Windows Error
+//!   Reporting\LocalDumps`) is administrator policy that `pm` does not
+//!   change; leave it unset for `pm.exe` on machines that hold a vault.
 //!
 //! Debug builds skip all of it when [`DEVELOPER_OPT_OUT`] is `1`, so debuggers,
 //! `strace` and core dumps keep working during development. Release builds
@@ -37,6 +46,34 @@ pub fn harden() -> std::io::Result<Hardening> {
     }
     platform::harden()?;
     Ok(Hardening::Applied)
+}
+
+/// Where Windows Error Reporting keeps excluded executables, under HKCU (what
+/// `pm` registers) or HKLM (machine policy).
+#[cfg_attr(not(windows), allow(dead_code))]
+const EXCLUDED_APPLICATIONS: &str =
+    r"Software\Microsoft\Windows\Windows Error Reporting\ExcludedApplications";
+
+/// The Windows exclusion fails closed: continue only when registering it
+/// succeeded or an existing exclusion already covers this executable name.
+/// Otherwise a fail-fast crash, which skips the exception filter and panic
+/// hook, could still be reported with stack memory that may hold keys.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn require_exclusion(
+    name: &str,
+    registered: Result<(), String>,
+    already_excluded: impl FnOnce() -> bool,
+) -> std::io::Result<()> {
+    match registered {
+        Ok(()) => Ok(()),
+        Err(_) if already_excluded() => Ok(()),
+        Err(error) => Err(std::io::Error::other(format!(
+            "could not exclude {name} from Windows Error Reporting ({error}), and no existing \
+             exclusion covers it, so a crash could be reported with memory contents. Allow \
+             writes to HKCU\\{EXCLUDED_APPLICATIONS}, or add a DWORD value named {name} set \
+             to 1 there or under HKLM"
+        ))),
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -79,14 +116,19 @@ mod platform {
     }
 }
 
+/// Windows specifics, public for the hardening test.
 #[cfg(windows)]
-mod platform {
+pub mod platform {
     use windows_sys::Win32::System::{
         Diagnostics::Debug::{
             EXCEPTION_POINTERS, GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX,
             SetErrorMode, SetUnhandledExceptionFilter,
         },
-        ErrorReporting::{WER_FAULT_REPORTING_FLAG_NOHEAP, WER_FAULT_REPORTING_NO_UI, WerSetFlags},
+        ErrorReporting::{
+            WER_FAULT_REPORTING_FLAG_NOHEAP, WER_FAULT_REPORTING_NO_UI, WerAddExcludedApplication,
+            WerSetFlags,
+        },
+        Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW},
         Threading::{GetCurrentProcess, TerminateProcess},
     };
 
@@ -103,6 +145,65 @@ mod platform {
         terminate()
     }
 
+    /// The name Windows Error Reporting excludes: the executable's file name,
+    /// which is how it matches crashing processes.
+    pub fn excluded_name() -> std::io::Result<std::ffi::OsString> {
+        std::env::current_exe()?
+            .file_name()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| std::io::Error::other("the executable path has no file name"))
+    }
+
+    /// Exclude this executable from error reporting for the current user
+    /// (`HKCU\...\Windows Error Reporting\ExcludedApplications`). Unlike the
+    /// in-process settings it also covers fail-fast crashes (`__fastfail`,
+    /// some out-of-memory and abort paths), which skip exception filters.
+    /// The registration persists in the user's registry and applies to every
+    /// program of that file name the user runs.
+    fn exclude_from_reporting() -> std::io::Result<()> {
+        let name = excluded_name()?;
+        let wide = wide(&name);
+        let register = || {
+            // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
+            let status = unsafe { WerAddExcludedApplication(wide.as_ptr(), 0) };
+            if status < 0 {
+                return Err(std::io::Error::from_raw_os_error(status).to_string());
+            }
+            Ok(())
+        };
+        let already_excluded = || {
+            [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+                .into_iter()
+                .any(|hive| excluded_in(hive, &wide))
+        };
+        super::require_exclusion(&name.to_string_lossy(), register(), already_excluded)
+    }
+
+    fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        text.encode_wide().chain([0]).collect()
+    }
+
+    /// Whether `hive`'s ExcludedApplications has a non-zero DWORD for `name`.
+    fn excluded_in(hive: HKEY, name: &[u16]) -> bool {
+        let key = wide(super::EXCLUDED_APPLICATIONS.as_ref());
+        let (mut value, mut size) = (0u32, 4u32);
+        // SAFETY: both strings are NUL-terminated and the output buffers
+        // outlive the call.
+        let status = unsafe {
+            RegGetValueW(
+                hive,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&raw mut value).cast(),
+                &mut size,
+            )
+        };
+        status == 0 && value != 0
+    }
+
     pub(super) fn harden() -> std::io::Result<()> {
         // SAFETY: these calls change process-wide error-reporting settings
         // only and take no pointers.
@@ -114,6 +215,7 @@ mod platform {
             }
             SetUnhandledExceptionFilter(Some(unhandled));
         }
+        exclude_from_reporting()?;
         // A panic aborts, and a Windows abort is a fail-fast report to Windows
         // Error Reporting. Print the message, then end the process directly.
         let report = std::panic::take_hook();
@@ -129,5 +231,23 @@ mod platform {
 mod platform {
     pub(super) fn harden() -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reporting_exclusion_fails_closed() {
+        let failed = || Err("access denied".to_string());
+        assert!(require_exclusion("pm.exe", Ok(()), || unreachable!()).is_ok());
+        // Registration failed, but policy or an earlier run already excludes it.
+        assert!(require_exclusion("pm.exe", failed(), || true).is_ok());
+        let error = require_exclusion("pm.exe", failed(), || false).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("access denied"), "{message}");
+        assert!(message.contains("ExcludedApplications"), "{message}");
+        assert!(message.contains("pm.exe"), "{message}");
     }
 }

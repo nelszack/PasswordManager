@@ -805,6 +805,15 @@ mod tests {
     }
 
     #[test]
+    fn attachment_sizes_exclude_base64_padding() {
+        assert_eq!(decoded_len(""), Some(0));
+        assert_eq!(decoded_len("YQ=="), Some(1));
+        assert_eq!(decoded_len("YWI="), Some(2));
+        assert_eq!(decoded_len("YWJj"), Some(3));
+        assert_eq!(decoded_len("YWJ"), None);
+    }
+
+    #[test]
     fn bitwarden_preserves_all_supported_types_and_reports_unsupported_data_without_secrets() {
         let document = json!({ "encrypted": false, "folders": [{ "id": "folder", "name": "Work" }], "items": [
             { "type": 1, "name": "Account", "folderId": "folder", "favorite": true,

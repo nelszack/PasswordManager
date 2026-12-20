@@ -716,9 +716,15 @@ Aborting is safe for secrets because `pm` hardens itself before anything else
 (`crates/pm-platform/src/process.rs`): on Linux it is non-dumpable (no core
 dump, and same-user processes cannot `ptrace` it or read `/proc/<pid>/mem`) with
 a zero core-size limit; on macOS the core limit is zero and release builds deny
-debugger attachment; on Windows, Windows Error Reporting collects no heap and
-shows no dialog, and a panic or unhandled exception terminates the process
-directly. The OS clears an ended process's memory, so nothing remains for
+debugger attachment; on Windows, the executable is excluded from Windows Error
+Reporting for the current user (`WerAddExcludedApplication`, which also covers
+fail-fast crashes that skip exception filters), any report still made collects
+no heap and shows no dialog, and a panic or unhandled exception terminates the
+process directly. The exclusion fails closed: if it cannot be registered and no
+existing HKCU or HKLM `ExcludedApplications` value covers the executable name,
+`pm` refuses to start (see [SECURITY.md](../SECURITY.md#limits)). `LocalDumps`
+under `Windows Error Reporting` (HKLM or HKCU) is administrator policy that `pm`
+leaves alone: keep it unset for `pm.exe` where a vault is used. The OS clears an ended process's memory, so nothing remains for
 unwinding to wipe. Set `PM_DEV_ALLOW_DEBUGGING=1` to skip hardening in a debug
 build (for a debugger, `strace` or a core dump); release builds ignore it.
 
@@ -1168,9 +1174,11 @@ JSON imports never build a tree of the whole document
 (`crates/pm-core/src/vault/import/json.rs`). A first pass checks every budget
 without building anything: at most 100,000 items (each counted before it is
 read), 32 nesting levels, 16,384 JSON values per item, strings no longer than a
-maximum-size attachment in base64, and no repeated property at any level. It
+maximum-size attachment in base64, at most 256 root properties, and no
+repeated property at any level (each object keeps only hashes of its names). It
 also collects the root facts conversion needs wherever they appear (portable
-format and version, Bitwarden encryption flags and folders). A second pass
+format and version, Bitwarden encryption flags and folders), keeping at most 16
+MiB of that metadata. A second pass
 streams the items one at a time into a bounded `Value` that is wiped on drop,
 and converts each before reading the next; portable attachments are counted
 against the per-vault attachment budget before each is decoded. Tests compare
