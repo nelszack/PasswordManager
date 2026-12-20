@@ -498,17 +498,43 @@ impl Vault {
         .seal(credentials, &self.data.vault_id)
     }
 
-    /// Whether this session's key block is the one this device last
-    /// synchronized: the sealed sync base `base_file` binds the key block, so
-    /// it opens only until a local credential change. Without a base the
-    /// answer is `false`, so a merge keeps the local credentials.
-    pub(crate) fn key_block_synced(
+    /// The authenticated revision this device last synchronized, from the
+    /// sealed sync base `base_file` of checkpoint `(version, digest)`. The base
+    /// binds the key block, so it opens only while this session's key block is
+    /// the one last synchronized: `None` after a local credential change, and
+    /// when there is no base for this checkpoint.
+    pub(crate) fn synced_revision(
         &self,
         credentials: &VaultCredentials,
         base_file: Option<&[u8]>,
-    ) -> bool {
+        checkpoint: (Option<&str>, Option<&str>),
+    ) -> Option<u64> {
         base_file
-            .is_some_and(|file| SyncBase::open(credentials, &self.data.vault_id, file).is_some())
+            .and_then(|file| SyncBase::open(credentials, &self.data.vault_id, file))
+            .filter(|base| checkpoint == (Some(base.version.as_str()), Some(base.digest.as_str())))
+            .map(|base| base.state.revision)
+    }
+
+    /// The sync base for this unchanged local state, if the cloud chain
+    /// (`snapshot` and `records`) opens to exactly it under this session's own
+    /// key block: the same data key and wrapping, revision and contents. A
+    /// position is never guessed, because other devices verify every
+    /// record's chain position.
+    pub(crate) fn verified_cloud_base(
+        &self,
+        credentials: &VaultCredentials,
+        snapshot: &[u8],
+        records: &[Vec<u8>],
+    ) -> Option<BaseState> {
+        let (data, position, key) = self.open_chain(credentials, snapshot, records).ok()?;
+        let same_key = matches!(
+            (key_block(&key), key_block(credentials)),
+            (Some(cloud), Some(local)) if cloud.digest() == local.digest()
+        );
+        (same_key
+            && data.revision == self.data.revision
+            && super::conflicts::equivalent(&self.data, &data))
+        .then(|| BaseState::of(&self.data, position))
     }
 
     /// Prepares the upload of this (committed, changed) state. `base_file`
@@ -630,7 +656,7 @@ impl Vault {
         )?;
         let mut candidate = credentials.clone();
         let bytes = try_encrypt_file_in_place(&mut candidate, std::mem::take(&mut *plaintext))
-            .map_err(ChainError::Rejected)?;
+            .map_err(|e| ChainError::Rejected(e.to_string()))?;
         let digest = crate::cloud::digest(&bytes);
         let staging = self.store.adopt(overlay.items.values_mut(), &candidate)?;
         let result = match &self.store {

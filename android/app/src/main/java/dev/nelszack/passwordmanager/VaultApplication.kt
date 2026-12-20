@@ -578,6 +578,7 @@ abstract class SecureActivity : FragmentActivity() {
         return when ((error as? VaultException)?.code) {
             "wrong_key" -> "That password or key file doesn't open this vault. Check it and try again."
             "locked" -> "Your vault locked. Unlock it, then try again."
+            "busy" -> "Too many unlock attempts are running. Wait a moment, then try again."
             "changed" -> "This changed since you opened it. Go back, review it, then try again."
             "unreachable" ->
                 "The sync server couldn't be reached. Check your connection; your local vault still works."

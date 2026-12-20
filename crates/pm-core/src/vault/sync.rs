@@ -199,7 +199,7 @@ mod tests {
                 side: crate::cloud::Side::Remote,
             }];
             let prepared = vault
-                .merge_cloud(&credentials, &bytes, &choices, false)
+                .merge_cloud(&credentials, &bytes, &choices, None)
                 .unwrap();
             let mut expected = prepared.data.clone();
             assert!(
@@ -279,6 +279,10 @@ pub(super) mod engine_tests {
         /// Request and response body bytes.
         pub(in crate::vault) up: usize,
         pub(in crate::vault) down: usize,
+        /// Holds the next upload once its body arrived: signals the first
+        /// channel, then answers only after the second one is signalled.
+        pub(in crate::vault) hold:
+            Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     }
     pub(in crate::vault) fn tag(version: u64) -> String {
         format!("\"{version:032x}\"")
@@ -316,6 +320,13 @@ pub(super) mod engine_tests {
                 let mut words = head.split_whitespace();
                 let method = words.next().unwrap().to_uppercase();
                 let delta = words.next().unwrap().ends_with("/delta");
+                let hold = (method == "PUT")
+                    .then(|| remote.lock().unwrap().hold.take())
+                    .flatten();
+                if let Some((arrived, release)) = hold {
+                    let _ = arrived.send(());
+                    let _ = release.recv();
+                }
                 let mut remote = remote.lock().unwrap();
                 remote.up += body.len();
                 let current = tag(remote.version);
@@ -458,7 +469,7 @@ pub(super) mod engine_tests {
         try_encrypt_file_in_place(&mut credentials.clone(), plaintext.to_vec()).unwrap()
     }
     /// Another device publishes `data` as the next cloud version.
-    fn publish(remote: &Mutex<Remote>, bytes: Vec<u8>) -> String {
+    pub(in crate::vault) fn publish(remote: &Mutex<Remote>, bytes: Vec<u8>) -> String {
         let mut remote = remote.lock().unwrap();
         remote.bytes = bytes;
         remote.version += 1;

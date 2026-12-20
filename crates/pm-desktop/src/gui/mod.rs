@@ -2083,6 +2083,9 @@ impl App {
             }
             self.report_error(response.error_message());
             self.hide_secrets();
+            // `Busy` (too many key derivations at once) is not a conflict:
+            // nothing was checked, so the session, drafts and any pending
+            // passkey confirmation stay as they are for a retry.
             if response.code == ResponseCode::Conflict as i32 {
                 self.stop_tool_watches();
                 self.workspace.prepared = None;

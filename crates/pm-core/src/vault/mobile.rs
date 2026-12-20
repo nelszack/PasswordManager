@@ -2298,6 +2298,9 @@ fn error_code(message: &str) -> &'static str {
         "changed"
     } else if message == VaultError::WrongKey.to_string() {
         "wrong_key"
+    } else if message == VaultError::Busy.to_string() {
+        // Too many key derivations at once: retry, nothing was checked.
+        "busy"
     } else if crate::cloud::unreachable(message) {
         "unreachable"
     } else {

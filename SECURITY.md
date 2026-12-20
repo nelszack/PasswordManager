@@ -269,6 +269,11 @@ in app-private storage. It does not expose the desktop server to the network or
 host a web vault. Screenshot capture and Android cloud/device-transfer backups
 are disabled. Explicit encrypted vault exports remain available.
 
+The sync device credential is wrapped by a separate Keystore key that needs an
+unlocked device when the phone has a secure screen lock. Without one there is no
+locked state (and some Android versions cannot create such keys), so it uses a
+key without that rule, replaced by the stricter key once a screen lock is set.
+
 Optional biometric unlock stores the vault's data key wrapped by an Android
 Keystore key requiring strong biometric authentication for each use and an
 unlocked device, backed by StrongBox where the phone has one. The prompt
