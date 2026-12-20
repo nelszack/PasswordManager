@@ -32,3 +32,10 @@ path = "fuzz_targets/imports.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "attachment_blobs"
+path = "fuzz_targets/attachment_blobs.rs"
+test = false
+doc = false
+bench = false

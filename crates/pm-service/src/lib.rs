@@ -37,4 +37,8 @@ pub mod fuzz_support {
             pm_core::fuzz_support::imports(text);
         }
     }
+
+    pub fn attachment_blobs(data: &[u8]) {
+        pm_core::fuzz_support::attachment_blobs(data);
+    }
 }
