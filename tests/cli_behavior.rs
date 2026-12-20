@@ -453,6 +453,13 @@ fn disabled_dynamic_completion_preserves_normal_cli_help() {
     }
 }
 
+/// The browser's registered native host: the bridge, not `pm`.
+const BRIDGE: &str = if cfg!(windows) {
+    "pm-bridge.exe"
+} else {
+    "pm-bridge"
+};
+
 #[test]
 fn native_host_updates_are_explicit_and_preserve_browser_manifests() {
     let root = tempfile::tempdir().unwrap();
@@ -461,11 +468,7 @@ fn native_host_updates_are_explicit_and_preserve_browser_manifests() {
     assert!(String::from_utf8_lossy(&missing.stderr).contains("install first"));
     let host_dir = root.path().join("data/native-messaging");
     std::fs::create_dir_all(&host_dir).unwrap();
-    let host = host_dir.join(if cfg!(windows) {
-        "pm-native-host.exe"
-    } else {
-        "pm-native-host"
-    });
+    let host = host_dir.join(BRIDGE);
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.path().join("old-pm"), &host).unwrap();
     #[cfg(windows)]
@@ -477,16 +480,17 @@ fn native_host_updates_are_explicit_and_preserve_browser_manifests() {
         let output = run(root.path(), &["native-host", "update"]);
         assert_success(&output);
         assert_eq!(std::fs::read(&manifest).unwrap(), original);
+        // The registration names the bridge built beside this pm.
         #[cfg(unix)]
         assert_eq!(
             std::fs::read_link(&host).unwrap(),
-            std::fs::canonicalize(env!("CARGO_BIN_EXE_pm")).unwrap()
+            std::fs::canonicalize(env!("CARGO_BIN_EXE_pm-bridge")).unwrap()
         );
         #[cfg(windows)]
         {
             assert_eq!(
                 std::fs::read(&host).unwrap(),
-                std::fs::read(env!("CARGO_BIN_EXE_pm")).unwrap()
+                std::fs::read(env!("CARGO_BIN_EXE_pm-bridge")).unwrap()
             );
             let desktop: std::path::PathBuf = serde_json::from_slice(
                 &std::fs::read(host_dir.join("desktop-executable.json")).unwrap(),
@@ -512,7 +516,7 @@ fn native_host_updates_are_explicit_and_preserve_browser_manifests() {
 }
 
 #[test]
-fn running_native_host_does_not_lock_the_build_executable() {
+fn running_native_host_does_not_lock_the_build_executables() {
     use std::io::Write;
 
     let root = tempfile::tempdir().unwrap();
@@ -520,13 +524,12 @@ fn running_native_host_does_not_lock_the_build_executable() {
         .path()
         .join(if cfg!(windows) { "pm.exe" } else { "pm" });
     std::fs::copy(env!("CARGO_BIN_EXE_pm"), &build_binary).unwrap();
+    // `pm native-host update` registers the bridge built beside it.
+    let build_bridge = root.path().join(BRIDGE);
+    std::fs::copy(env!("CARGO_BIN_EXE_pm-bridge"), &build_bridge).unwrap();
     let host_dir = root.path().join("data/native-messaging");
     std::fs::create_dir_all(&host_dir).unwrap();
-    let host = host_dir.join(if cfg!(windows) {
-        "pm-native-host.exe"
-    } else {
-        "pm-native-host"
-    });
+    let host = host_dir.join(BRIDGE);
     #[cfg(windows)]
     std::fs::write(&host, b"old launcher").unwrap();
     #[cfg(unix)]
@@ -571,8 +574,11 @@ fn running_native_host_does_not_lock_the_build_executable() {
         .write_all(&(request.len() as u32).to_ne_bytes())
         .and_then(|_| child.stdin.as_mut().unwrap().write_all(request));
     let response = receiver.recv_timeout(Duration::from_secs(10));
+    // Rebuilding replaces both executables while the browser's bridge runs.
     let rebuilt = std::fs::remove_file(&build_binary)
-        .and_then(|_| std::fs::copy(env!("CARGO_BIN_EXE_pm"), &build_binary));
+        .and_then(|_| std::fs::copy(env!("CARGO_BIN_EXE_pm"), &build_binary))
+        .and_then(|_| std::fs::remove_file(&build_bridge))
+        .and_then(|_| std::fs::copy(env!("CARGO_BIN_EXE_pm-bridge"), &build_bridge));
     let still_running = child.try_wait();
     let _ = child.kill();
     let _ = child.wait();
@@ -583,7 +589,7 @@ fn running_native_host_does_not_lock_the_build_executable() {
     assert_eq!(response["id"], 1);
     assert_eq!(response["success"], false);
     assert!(still_running.unwrap().is_none());
-    rebuilt.expect("running browser host must allow replacing the build executable");
+    rebuilt.expect("a running browser bridge must allow replacing the build executables");
 }
 
 struct ServerGuard {

@@ -2,7 +2,9 @@ use super::*;
 use crate::frame::{MAX_NATIVE_MESSAGE, read_message, write_message};
 use pm_contracts::protocol::OperationReceipt;
 use proptest::prelude::*;
-use std::io::{Cursor, Read, Write};
+use std::io::Cursor;
+#[cfg(unix)]
+use std::io::{Read, Write};
 
 fn read_json_frame(reader: &mut impl std::io::Read) -> Value {
     serde_json::from_slice(&read_message(reader).unwrap().unwrap()).unwrap()
