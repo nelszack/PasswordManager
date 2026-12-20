@@ -63,9 +63,9 @@ function openBridge() {
             if (!response.success) done.reject(Error(response.error)); else done.resolve();
         }
     });
-    const request = action => new Promise((resolve, reject) => {
+    const request = (action, fields = {}) => new Promise((resolve, reject) => {
         const id = nextId++;
-        const body = Buffer.from(JSON.stringify({ id, action }));
+        const body = Buffer.from(JSON.stringify({ ...fields, id, action }));
         const header = Buffer.alloc(4);
         if (os.endianness() === "LE") header.writeUInt32LE(body.length); else header.writeUInt32BE(body.length);
         const timer = setTimeout(() => reject(Error("native response timed out")), 10000);
@@ -74,14 +74,16 @@ function openBridge() {
     });
     return { request, close: () => { host.stdin.end(); host.kill(); } };
 }
-async function nativeSamples(action) {
+// A listing needs its filter: the vault's payment cards (none here, so one small page).
+const CARDS = { kind: "payment-card" };
+async function nativeSamples(action, fields) {
     const bridge = openBridge();
     try {
         const times = [];
         // The first exchange is an untimed warmup.
         for (let i = 0; i <= samples; i++) {
             const started = now();
-            await bridge.request(action);
+            await bridge.request(action, fields);
             if (i > 0) times.push(Number(now() - started));
         }
         record(action === "status" ? "native_status_warm" : `native_${action}_warm`, times);
@@ -91,7 +93,7 @@ async function nativeSamples(action) {
 async function nativeStatusUnderLoad() {
     const bridge = openBridge();
     let running = true;
-    const bulk = Array.from({ length: 4 }, async () => { while (running) await bridge.request("getAutofillItems"); });
+    const bulk = Array.from({ length: 4 }, async () => { while (running) await bridge.request("getAutofillItems", CARDS); });
     try {
         await bridge.request("status");
         const times = [];
@@ -137,7 +139,7 @@ async function nativeStatusUnderLoad() {
             record(`cli_${name}_process`, times);
         }
         await nativeSamples("status");
-        await nativeSamples("getAutofillItems");
+        await nativeSamples("getAutofillItems", CARDS);
         await nativeStatusUnderLoad();
         const raw = JSON.parse(run(driver, [String(samples * 40), path.join(env.PM_DATA_DIR, file), password]));
         records.push(...raw);
