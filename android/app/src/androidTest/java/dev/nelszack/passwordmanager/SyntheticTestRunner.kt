@@ -1,6 +1,8 @@
 package dev.nelszack.passwordmanager
 
+import android.app.Activity
 import android.app.Application
+import android.os.Bundle
 import android.util.Log
 import androidx.test.runner.AndroidJUnitRunner
 import java.util.concurrent.CountDownLatch
@@ -41,8 +43,28 @@ class SyntheticTestRunner : AndroidJUnitRunner() {
         SyntheticStorage.awaitBound()
         StartupProbes.openGateOnceWaiting()
         // Tests (and the rule's own probe file) start only after the startup probes took their
-        // listing of the still-empty synthetic root.
-        if (!StartupProbes.awaitFinished()) Log.w(TAG, "Startup probes did not finish in time")
+        // listing of the still-empty synthetic root. A probe still running could list files
+        // tests create, or hold native state the rule needs: then no test runs at all.
+        if (!StartupProbes.awaitFinished()) {
+            refuse(
+                "Startup probes did not finish in time (" +
+                    StartupProbes.all.filterNot { it.finished }.joinToString { it.name } +
+                    "); refusing to run tests"
+            )
+            return
+        }
         super.onStart()
+    }
+
+    /** Ends the instrumentation run without starting JUnit, reporting [message]. */
+    private fun refuse(message: String) {
+        Log.e(TAG, message)
+        finish(
+            Activity.RESULT_CANCELED,
+            Bundle().apply {
+                putString(REPORT_KEY_STREAMRESULT, "$message\n")
+                putString("shortMsg", message)
+            },
+        )
     }
 }
