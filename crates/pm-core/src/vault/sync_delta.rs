@@ -632,7 +632,7 @@ impl Vault {
         let bytes = try_encrypt_file_in_place(&mut candidate, std::mem::take(&mut *plaintext))
             .map_err(ChainError::Rejected)?;
         let digest = crate::cloud::digest(&bytes);
-        self.store.adopt(overlay.items.values_mut(), &candidate)?;
+        let staging = self.store.adopt(overlay.items.values_mut(), &candidate)?;
         let result = match &self.store {
             VaultStore::Log(_) => {
                 // Transaction storage replaces its committed state and caches
@@ -654,6 +654,7 @@ impl Vault {
                 "Only saved vaults can synchronize".into(),
             )),
         };
+        drop(staging);
         if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
             let ids = selected.len();
             let changes = (ids <= 256).then(|| {

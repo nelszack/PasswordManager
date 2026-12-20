@@ -6,10 +6,12 @@ pub use log::LogStore;
 pub(super) use log::blobs::BLOB_OVERHEAD;
 #[cfg(feature = "fuzzing")]
 pub(super) use log::blobs::fuzz as fuzz_attachment_blobs;
-pub(crate) use log::blobs::{BlobDir, BlobId, BlobRef};
+pub(crate) use log::blobs::{BlobDir, BlobId, BlobRef, Staging};
 /// Storage fault injection for hosts' tests (mobile).
 #[cfg(test)]
-pub(super) use log::{bytes_written, spill_frames, with_storage_fault};
+pub(super) use log::{
+    bytes_written, fail_next_sync_of, spill_frames, take_durability_events, with_storage_fault,
+};
 
 /// New saves always use schema 3. Schema 2 remains readable for existing
 /// vaults, encrypted backups, and synced snapshots.
@@ -596,6 +598,15 @@ pub(super) fn decode_sync_record(
     log::decode_record(plain, vault_id)
 }
 impl VaultStore {
+    /// Plaintext bytes staged in the session's blob handles (current and
+    /// next data key), for tests that check nothing outlives an attempt.
+    #[cfg(test)]
+    pub(super) fn staged_bytes(&self) -> usize {
+        match self {
+            Self::Log(store) => store.staged_bytes(),
+            _ => 0,
+        }
+    }
     pub(super) fn commit_overlay(
         &self,
         live: &VaultData,
@@ -646,26 +657,33 @@ impl VaultStore {
     /// vaults keep content inline. Every change that brings in content (an
     /// added attachment, an import, a cloud copy, a merge) passes through here
     /// before it commits.
+    ///
+    /// The returned guard owns what was staged: hold it until the commit has
+    /// run. Dropping it, including on an error here (a blob that cannot be
+    /// read for re-encryption) or a panic, drops every staged buffer.
     pub(super) fn adopt<'a>(
         &self,
         items: impl IntoIterator<Item = &'a mut Item>,
         credentials: &VaultCredentials,
-    ) -> Result<(), VaultError> {
+    ) -> Result<Staging, VaultError> {
+        let mut staging = Staging::default();
         let Self::Log(store) = self else {
-            return Ok(());
+            return Ok(staging);
         };
         let mut blobs = None;
         for item in items {
             for attachment in &mut item.attachments {
                 if blobs.is_none() {
-                    blobs = Some(store.blob_dir(credentials)?);
+                    let dir = store.blob_dir(credentials)?;
+                    staging.cover(&dir);
+                    blobs = Some(dir);
                 }
                 attachment
                     .content
                     .adopt(blobs.as_ref().expect("set above"))?;
             }
         }
-        Ok(())
+        Ok(staging)
     }
     /// Store a sealed blob from another device of this vault (see
     /// [`Vault::import_blob`]).
@@ -852,7 +870,7 @@ impl Vault {
         data.vault_id = self.data.vault_id;
         data.next_item_id = self.data.next_item_id;
         data.revision = revision;
-        self.store.adopt(data.items.values_mut(), &replacement)?;
+        let staging = self.store.adopt(data.items.values_mut(), &replacement)?;
         let VaultStore::Log(store) = &self.store else {
             unreachable!("only stored vaults rotate their blobs");
         };
@@ -862,6 +880,7 @@ impl Vault {
             &mut replacement,
             active_vault_limit(),
         );
+        drop(staging);
         if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
             let old = std::mem::replace(&mut self.data.items, std::mem::take(&mut data.items));
             for mut item in old.into_values() {

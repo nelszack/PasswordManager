@@ -291,11 +291,16 @@ decoded snapshot, delta or merge) and is staged as a pending blob of the
 layout just before the commit. Under the writer lock, before the record that
 names it, the commit publishes each pending blob: an existing file that
 verifies is reused (blobs are never modified); otherwise the blob is sealed,
-written to a private temporary file, fsynced and renamed into place, and the
-directory is fsynced. A damaged file is replaced, which cannot break a valid
-state, because only this exact content authenticates under this ID. Pending
-content is dropped after every commit attempt; the committed session holds
-references only.
+written to a private temporary file, fsynced and renamed into place. Then
+`blobs/` and the storage directory are fsynced, whether or not anything was
+written: a reused file may be left by an attempt that failed after its rename
+but before that sync, and no commit may name a blob a power loss can still
+drop (an imported blob gets the same treatment). A damaged file is replaced,
+which cannot break a valid state, because only this exact content
+authenticates under this ID. Staged content belongs to one adopt-and-commit
+attempt: a guard drops it when the attempt ends, including when adoption
+itself fails (a rotation that cannot read one attachment drops the ones it
+already decrypted). The committed session holds references only.
 
 **Garbage collection** runs under the writer lock, only after a fully durable
 commit (not after a durability error: the previous manifest may still be the
@@ -320,7 +325,11 @@ commit anyway.
 
 **Data-key rotation** re-encrypts every attachment as a new blob under the new
 data key (its ID changes with the key), commits all items in the new epoch and
-then collects the old blobs. A credential change keeps the data key, so blobs
+then collects the old blobs. The commit derives the blob handle the session
+keeps from exactly the new credentials (also when there is no attachment to
+re-encrypt), and a new key's handle that an attempt did not commit is wiped
+with that attempt, so a failed rotation cannot leave keys behind for a later
+one to adopt. A credential change keeps the data key, so blobs
 stay as they are.
 
 **Portable formats are self-contained and unchanged.** Snapshots (sync,

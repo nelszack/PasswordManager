@@ -359,6 +359,20 @@ thread_local! {
     static LOCK_WAIT: std::cell::Cell<u32> = const { std::cell::Cell::new(200) };
     static TAIL_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_TAIL_BYTES) };
     static WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Directory syncs and manifest replacements, in order.
+    static DURABLE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A directory whose next sync fails.
+    static FAIL_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+/// Take the directory syncs and manifest replacements this thread made.
+#[cfg(test)]
+pub(in crate::vault) fn take_durability_events() -> Vec<PathBuf> {
+    DURABLE.take()
+}
+/// Fail the next sync of directory `path` like an I/O error.
+#[cfg(test)]
+pub(in crate::vault) fn fail_next_sync_of(path: &Path) {
+    FAIL_SYNC.set(Some(path.to_owned()));
 }
 /// Bytes this thread wrote to vault files (manifests, checkpoints, frames,
 /// blobs, snapshot caches), for tests that measure what an edit costs.
@@ -511,8 +525,18 @@ fn install(path: &Path, bytes: &[u8], replace: bool) -> Result<(), VaultError> {
 }
 fn sync_directory(path: &Path) -> Result<(), VaultError> {
     step()?;
+    #[cfg(test)]
+    if FAIL_SYNC.with_borrow(|fail| fail.as_deref() == Some(path)) {
+        FAIL_SYNC.set(None);
+        return Err(VaultError::Persistence(
+            "transaction storage: injected directory sync failure".into(),
+        ));
+    }
     // `sync_parent` syncs the directory containing its argument.
-    sync_parent(&path.join("entry")).map_err(io("sync directory"))
+    sync_parent(&path.join("entry")).map_err(io("sync directory"))?;
+    #[cfg(test)]
+    DURABLE.with_borrow_mut(|events| events.push(path.to_owned()));
+    Ok(())
 }
 
 /// The commit point: replace the manifest atomically, then sync its directory.
@@ -546,6 +570,8 @@ fn commit_manifest(
         file.persist(&paths.manifest)
             .map_err(|e| io("commit manifest")(e.error))?;
     }
+    #[cfg(test)]
+    DURABLE.with_borrow_mut(|events| events.push(paths.manifest.clone()));
     step()
         .and_then(|()| sync_vault_parent(&paths.manifest).map_err(io("sync vault directory")))
         .map_err(|error| {
@@ -793,6 +819,15 @@ impl LogStore {
     pub(super) fn path(&self) -> PathBuf {
         self.directory.join(&self.filename)
     }
+    #[cfg(test)]
+    pub(super) fn staged_bytes(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        state.blobs.pending_bytes()
+            + state
+                .next_blobs
+                .as_ref()
+                .map_or(0, |next| next.pending_bytes())
+    }
     pub(super) fn wipe(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.credentials = VaultCredentials::Locked;
@@ -814,11 +849,14 @@ impl LogStore {
         }
         let dir = BlobDir::new(&self.paths().root, state.blobs.vault_id(), credentials)?;
         if let Some(next) = &state.next_blobs
-            && next.same_keys(&dir)
+            && next.same_store(&dir)
         {
             return Ok(next.clone());
         }
-        state.next_blobs = Some(dir.clone());
+        // A handle for another key is from an abandoned attempt.
+        if let Some(abandoned) = state.next_blobs.replace(dir.clone()) {
+            abandoned.wipe();
+        }
         Ok(dir)
     }
     /// Store a sealed blob received from another device of this vault (the
@@ -875,11 +913,13 @@ impl LogStore {
     ) -> Result<(), VaultError> {
         run_blocking_io(|| {
             let result = self.commit_locked(live, change, credentials, max_bytes);
-            // Pending content belongs to this attempt only: published or dropped.
-            if let Ok(state) = self.state() {
+            // Pending content belongs to this attempt only: published or
+            // dropped. A new key's handle that this attempt did not adopt is
+            // abandoned: a later attempt selects its own (`blob_dir`).
+            if let Ok(mut state) = self.state() {
                 state.blobs.clear_pending();
-                if let Some(next) = &state.next_blobs {
-                    next.clear_pending();
+                if let Some(abandoned) = state.next_blobs.take() {
+                    abandoned.wipe();
                 }
             }
             result
@@ -902,12 +942,18 @@ impl LogStore {
             return Err(VaultError::Locked);
         }
         let same_key = same_data_key(&candidate, &state.credentials);
+        // A new data key gets the blob handle derived from exactly these
+        // credentials (on every rotation, with or without attachments): the
+        // one this change adopted its content into, or a fresh one. The
+        // session keeps it once the commit lands, so a handle under any
+        // other key would store later attachments unreadably.
         let blobs = if same_key {
             state.blobs.clone()
         } else {
+            let fresh = BlobDir::new(&paths.root, old.vault_id, &candidate)?;
             match &state.next_blobs {
-                Some(next) => next.clone(),
-                None => BlobDir::new(&paths.root, old.vault_id, &candidate)?,
+                Some(next) if next.same_store(&fresh) => next.clone(),
+                _ => fresh,
             }
         };
 
@@ -982,11 +1028,11 @@ impl LogStore {
             Change::Replace(data, _) => Box::new(data.items.values()),
             Change::Compact => Box::new(live.items.values()),
         };
-        let referenced: Vec<_> = changed
-            .flat_map(|item| &item.attachments)
-            .filter_map(|attachment| attachment.content.reference())
-            .collect();
-        blobs.publish(&referenced)?;
+        blobs.publish(
+            changed
+                .flat_map(|item| &item.attachments)
+                .filter_map(|attachment| attachment.content.stored()),
+        )?;
         let encoding = Encoding::Stored(&blobs);
         if compact {
             next.generation = rand::random();
@@ -1422,6 +1468,8 @@ fn create_layout(
     // Store attachments in this layout's blobs, on copies of the items so a
     // failed creation leaves `data` as it was.
     let blobs = BlobDir::new(&paths.root, data.vault_id, credentials)?;
+    let mut staging = blobs::Staging::default();
+    staging.cover(&blobs);
     let mut adopted = VaultData::default();
     adopted.vault_id = data.vault_id;
     adopted.next_item_id = data.next_item_id;
@@ -1460,15 +1508,13 @@ fn create_layout(
         active_vault_limit(),
         "vault",
     )?;
-    let referenced: Vec<_> = live
-        .items
-        .values()
-        .flat_map(|item| &item.attachments)
-        .filter_map(|attachment| attachment.content.reference())
-        .collect();
-    let published = blobs.publish(&referenced);
-    blobs.clear_pending();
-    published?;
+    blobs.publish(
+        live.items
+            .values()
+            .flat_map(|item| &item.attachments)
+            .filter_map(|attachment| attachment.content.stored()),
+    )?;
+    drop(staging);
     write_checkpoint(
         paths,
         &mut manifest,

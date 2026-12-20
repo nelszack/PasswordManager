@@ -2,7 +2,9 @@
 //! loading, reference integrity, garbage collection, the cost of an edit,
 //! rotation, and the portable formats that still carry content inline.
 use super::*;
-use crate::vault::persistence::{BLOB_OVERHEAD, bytes_written, with_storage_fault};
+use crate::vault::persistence::{
+    BLOB_OVERHEAD, bytes_written, fail_next_sync_of, take_durability_events, with_storage_fault,
+};
 use crate::vault::test::{key, persist_fixture};
 
 const MIB: usize = 1024 * 1024;
@@ -427,6 +429,134 @@ fn rotation_reencrypts_every_blob_under_new_ids_and_removes_the_old_ones() {
     assert_eq!(
         *reopened.attachment_data(&Target::Id(1), "doc.bin").unwrap(),
         *data
+    );
+}
+
+/// A publish that renamed a blob into place but failed to sync `blobs/`
+/// leaves a valid file a power loss can still drop. A retry reuses that file,
+/// so it must sync the directory entries before committing a reference to
+/// it; so must an import that finds a valid copy.
+#[test]
+fn a_retry_that_reuses_an_unsynced_blob_makes_it_durable_before_committing() {
+    let (directory, mut vault, mut credentials) = stored(&["Holder"]);
+    let blobs = blob_dir(directory.path());
+    let storage = directory.path().join("vault.enc.storage");
+    let manifest = directory.path().join("vault.enc");
+    let data = content(11, 4000);
+    fail_next_sync_of(&blobs);
+    let error = vault
+        .add_attachment(&Target::Id(1), "scan.pdf", data.clone(), &mut credentials)
+        .unwrap_err();
+    assert!(!error.committed(), "{error}");
+    assert!(vault.item(1).unwrap().attachments.is_empty());
+    assert_eq!(blob_files(directory.path()).len(), 1, "renamed, not synced");
+
+    take_durability_events();
+    attach(&mut vault, &mut credentials, 1, "scan.pdf", &data);
+    let events = take_durability_events();
+    let commit = events
+        .iter()
+        .position(|path| *path == manifest)
+        .expect("the retry commits");
+    for directory in [&blobs, &storage] {
+        assert!(
+            events[..commit].contains(directory),
+            "{directory:?} synced before the commit: {events:?}"
+        );
+    }
+
+    // The sync protocol's import: same guarantee when a copy is reused.
+    let reference = *vault.referenced_blobs().first().unwrap();
+    let sealed = vault.export_blob(&reference).unwrap();
+    vault
+        .remove_attachment(&Target::Id(1), "scan.pdf", &mut credentials)
+        .unwrap();
+    assert!(blob_files(directory.path()).is_empty());
+    fail_next_sync_of(&blobs);
+    vault.import_blob(&reference, &sealed).unwrap_err();
+    take_durability_events();
+    vault.import_blob(&reference, &sealed).unwrap();
+    let events = take_durability_events();
+    assert!(
+        events.contains(&blobs) && events.contains(&storage),
+        "{events:?}"
+    );
+}
+
+/// A rotation that failed after adopting attachments under its new key must
+/// not leave that key's blob handle behind: a later rotation without
+/// attachments would otherwise make it the session's, and attachments added
+/// afterwards would be stored under a key no reopened session derives.
+#[test]
+fn a_failed_rotation_leaves_no_blob_handle_for_later_attachments() {
+    let (directory, mut vault, mut credentials) = stored(&["Holder"]);
+    let password = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
+    vault.rekey(&mut credentials, password.clone()).unwrap();
+    attach(
+        &mut vault,
+        &mut credentials,
+        1,
+        "old.bin",
+        &content(1, 2000),
+    );
+    let (result, _) = with_storage_fault(Some(0), || {
+        vault.rotate_data_key(&mut credentials, &password)
+    });
+    let error = result.unwrap_err();
+    assert!(!error.committed(), "{error}");
+    vault
+        .remove_attachment(&Target::Id(1), "old.bin", &mut credentials)
+        .unwrap();
+    vault.rotate_data_key(&mut credentials, &password).unwrap();
+    let data = content(2, 3000);
+    attach(&mut vault, &mut credentials, 1, "new.bin", &data);
+    drop(vault);
+    drop(credentials);
+
+    let mut unlock: VaultCredentials = password.into();
+    let (_, reopened) =
+        persistence::lookup_vault_in(directory.path(), &mut unlock, Some("vault.enc"))
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        *reopened.attachment_data(&Target::Id(1), "new.bin").unwrap(),
+        *data
+    );
+}
+
+/// Rotation decrypts each attachment to re-encrypt it under the new key. If
+/// a later one cannot be read, the content already staged is dropped with
+/// the failed attempt instead of staying in the session.
+#[test]
+fn a_rotation_that_cannot_read_an_attachment_keeps_no_plaintext() {
+    let (directory, mut vault, mut credentials) = stored(&["Holder"]);
+    let password = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
+    vault.rekey(&mut credentials, password.clone()).unwrap();
+    let readable = content(3, 5000);
+    attach(&mut vault, &mut credentials, 1, "readable.bin", &readable);
+    attach(
+        &mut vault,
+        &mut credentials,
+        1,
+        "lost.bin",
+        &content(4, 6000),
+    );
+    let lost = vault.item(1).unwrap().attachments[1]
+        .content
+        .reference()
+        .unwrap();
+    fs::remove_file(blob_dir(directory.path()).join(hex::encode(lost.id))).unwrap();
+
+    let error = vault
+        .rotate_data_key(&mut credentials, &password)
+        .unwrap_err();
+    assert!(error.to_string().contains("missing"), "{error}");
+    assert_eq!(vault.store.staged_bytes(), 0, "no staged plaintext remains");
+    assert_eq!(
+        *vault
+            .attachment_data(&Target::Id(1), "readable.bin")
+            .unwrap(),
+        *readable
     );
 }
 
