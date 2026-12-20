@@ -68,10 +68,21 @@ class MobileIntegrationTest {
 
     /** Uses the app's real device-key storage, so it runs on an emulator only. */
     @Test
-    fun syncCredentialKeyNeedsAnUnlockedDeviceAndLegacyKeysAreRetired() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
+    fun syncCredentialKeyFollowsTheScreenLockAndLegacyKeysAreRetired() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val keyguard = context.getSystemService(android.app.KeyguardManager::class.java)
         val store = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         val legacyPrefs = java.io.File(context.dataDir, "shared_prefs/device-keys.xml")
+        val strict = "pm.v2.sync-token"
+        val open = "pm.v2.sync-token.no-lock"
+        fun shell(command: String) =
+            instrumentation.uiAutomation.executeShellCommand(command).use {
+                android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes().decodeToString()
+            }
+        fun reload() = store.load(null)
+        // A PIN this test sets on the emulator, and so must clear again.
+        var pin: String? = null
         try {
             // What an earlier version left: a key without the unlocked-device rule, and its data.
             javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
@@ -100,20 +111,68 @@ class MobileIntegrationTest {
             DeviceKeys.retireLegacy(context)
             assertFalse(store.containsAlias("pm.sync-token"))
             assertFalse(legacyPrefs.exists())
-            // The new key works while the device is unlocked (as during this test).
-            assertFalse(
-                context.getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked
-            )
-            DeviceKeys.saveToken(context, "synthetic-device-credential")
-            assertTrue(store.containsAlias("pm.v2.sync-token"))
+            assertFalse(keyguard.isDeviceLocked)
+
+            if (!keyguard.isDeviceSecure) {
+                // No screen lock (CI and the local emulator): the credential is still saved,
+                // under the key without the unlocked-device rule.
+                DeviceKeys.saveToken(context, "synthetic-device-credential")
+                reload()
+                assertTrue(store.containsAlias(open))
+                assertFalse(store.containsAlias(strict))
+                assertEquals("synthetic-device-credential", DeviceKeys.token(context))
+                // Setting a screen lock moves it to the stricter key on the next read.
+                shell("locksettings set-pin 1111")
+                pin = "1111"
+                assertTrue("The emulator must accept a test PIN", keyguard.isDeviceSecure)
+                assertFalse(keyguard.isDeviceLocked)
+                assertEquals("synthetic-device-credential", DeviceKeys.token(context))
+                reload()
+                assertTrue(store.containsAlias(strict))
+                assertFalse(store.containsAlias(open))
+            } else {
+                DeviceKeys.saveToken(context, "synthetic-device-credential")
+                reload()
+                assertTrue(store.containsAlias(strict))
+            }
+            // With a screen lock the key needs the device unlocked; unlocked, it works.
             assertEquals("synthetic-device-credential", DeviceKeys.token(context))
+            DeviceKeys.saveToken(context, "synthetic-device-credential-2")
+            assertEquals("synthetic-device-credential-2", DeviceKeys.token(context))
+
+            pin?.let {
+                // Removing the lock again: the credential still reads, or the app says why it
+                // must be saved again. API 34 deletes the key, API 35 keeps one that cannot
+                // decrypt; both must end in the same message, never a raw Keystore failure.
+                shell("locksettings clear --old $it")
+                pin = null
+                assertFalse(keyguard.isDeviceSecure)
+                runCatching { DeviceKeys.token(context) }
+                    .onSuccess { assertEquals("synthetic-device-credential-2", it) }
+                    .onFailure { error ->
+                        assertTrue("$error", error is IllegalStateException)
+                        assertTrue(
+                            "$error",
+                            error.message.orEmpty().startsWith("The screen lock was removed"),
+                        )
+                    }
+                // Saving again works without a screen lock.
+                DeviceKeys.saveToken(context, "synthetic-device-credential-3")
+                assertEquals("synthetic-device-credential-3", DeviceKeys.token(context))
+                reload()
+                assertTrue(store.containsAlias(open))
+                assertFalse(store.containsAlias(strict))
+            }
         } finally {
+            pin?.let { shell("locksettings clear --old $it") }
             context
                 .getSharedPreferences("device-keys-v2", android.content.Context.MODE_PRIVATE)
                 .edit()
-                .remove("pm.v2.sync-token")
+                .remove(strict)
+                .remove(open)
                 .commit()
-            for (alias in listOf("pm.sync-token", "pm.v2.sync-token"))
+            reload()
+            for (alias in listOf("pm.sync-token", strict, open))
                 if (store.containsAlias(alias)) store.deleteEntry(alias)
         }
     }
