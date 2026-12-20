@@ -18,10 +18,13 @@ pub use pm_contracts::cloud::{
 };
 
 pub const MAX_BYTES: u64 = pm_contracts::vault::MAX_VAULT_BYTES;
-/// Total deadline for small requests (metadata, acknowledgements, events).
-/// It must exceed the sync server's event long-poll (`eventsLongPoll` in
+/// Total deadline for small requests (metadata, acknowledgements). It must
+/// exceed the sync server's longest waiting download (`maxWait` in
 /// `sync-server/main.go`, 25 s), so a quiet wait ends normally; a test checks.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
+/// How long a waiting download asks the server to hold the request
+/// (`Prefer: wait`): the server's maximum.
+pub const WAIT: Duration = Duration::from_secs(25);
 /// A vault transfer fails only when no progress is made for this long, so a
 /// large vault on a slow link is not cut off by a fixed total deadline.
 const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
@@ -33,11 +36,45 @@ const MIN_UPLOAD_BYTES_PER_SECOND: u64 = 32 * 1024;
 /// lose the rejection).
 pub(crate) const DIRECT_UPLOAD_BYTES: usize = 192 * 1024;
 
-/// Delta sync format (docs/sync-deltas.md), requested on every download.
-const CHAIN: &str = "chain-v1";
+/// Sync protocol (docs/sync-deltas.md), requested on every download.
+const PROTOCOL: &str = "sync-v2";
 const ACCEPT_HEADER: &str = "pm-sync-accept";
+/// Write authorization: the vault's write key, and on a rotation the key
+/// that replaces it (docs/sync-deltas.md, "Write key").
+const WRITE_KEY_HEADER: &str = "pm-write-key";
+const NEW_WRITE_KEY_HEADER: &str = "pm-new-write-key";
 /// The server's limit on records after one full snapshot.
 const MAX_CHAIN: usize = 64;
+/// The largest sealed attachment blob: a 5 MiB attachment and its seal.
+const MAX_BLOB: u64 =
+    crate::vault::attachments::MAX_ATTACHMENT_BYTES as u64 + crate::vault::BLOB_OVERHEAD;
+
+/// The cloud version of record bytes: their SHA-256, as the server names
+/// every record it stores.
+pub(crate) fn version_of(bytes: &[u8]) -> [u8; 32] {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
+        .as_ref()
+        .try_into()
+        .expect("a SHA-256 digest")
+}
+/// [`version_of`] in hex, as the server reports it.
+pub fn version(bytes: &[u8]) -> String {
+    hex::encode(version_of(bytes))
+}
+/// Whether `version` is a cloud version (64 lowercase hex digits).
+pub fn valid_version(version: &str) -> bool {
+    version.len() == 64
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The write keys an upload presents.
+pub(crate) struct WriteAuth<'a> {
+    pub key: &'a [u8; 32],
+    /// A new write key that replaces `key` (full snapshots only).
+    pub replace: Option<&'a [u8; 32]>,
+}
 
 /// The cloud records a download returned.
 #[derive(Debug, PartialEq, Eq)]
@@ -83,17 +120,22 @@ pub(crate) enum DeltaUploaded {
     Stale,
     /// Upload a full snapshot instead (server policy).
     Snapshot,
+    /// The server refused the write key.
+    Refused,
+    /// The server lacks these blobs the delta references.
+    MissingBlobs(Vec<crate::vault::BlobId>),
 }
 
 /// An optional anchor snapshot (version, bytes) and the delta records after it.
 type Chain = (Option<(String, Vec<u8>)>, Vec<Vec<u8>>);
 
-/// Parses a chain-v1 body: `PMC1`, then per record kind (1 snapshot, 2
-/// delta) ‖ version[16] ‖ length u64 BE ‖ bytes. A snapshot may only come
-/// first, and the last record must be the cloud version.
+/// Parses a sync-v2 chain body: `PMC2`, then per record kind (1 snapshot, 2
+/// delta) ‖ version[32] ‖ length u64 BE ‖ bytes. Every record must hash to
+/// its version, a snapshot may only come first, and the last record must be
+/// the cloud version.
 fn parse_chain(mut body: Vec<u8>, head: &str) -> Result<Chain, String> {
     const INVALID: &str = "Invalid cloud change chain";
-    if !body.starts_with(b"PMC1") {
+    if !body.starts_with(b"PMC2") {
         return Err(INVALID.into());
     }
     let mut rest = &body[4..];
@@ -101,11 +143,14 @@ fn parse_chain(mut body: Vec<u8>, head: &str) -> Result<Chain, String> {
     let mut deltas = Vec::new();
     let mut last = None;
     while !rest.is_empty() {
-        let (prefix, tail) = rest.split_at_checked(25).ok_or(INVALID)?;
-        let length = usize::try_from(u64::from_be_bytes(prefix[17..25].try_into().expect("8")))
+        let (prefix, tail) = rest.split_at_checked(41).ok_or(INVALID)?;
+        let length = usize::try_from(u64::from_be_bytes(prefix[33..41].try_into().expect("8")))
             .map_err(|_| INVALID)?;
         let (bytes, tail) = tail.split_at_checked(length).ok_or(INVALID)?;
-        let version = hex::encode(&prefix[1..17]);
+        if version_of(bytes)[..] != prefix[1..33] {
+            return Err(INVALID.into());
+        }
+        let version = hex::encode(&prefix[1..33]);
         match prefix[0] {
             1 if last.is_none() => {
                 crate::encryption::validate_vault_header(bytes).map_err(str::to_owned)?;
@@ -132,6 +177,8 @@ pub(crate) enum Uploaded {
     Committed(String),
     /// The cloud version no longer matches the base; nothing was replaced.
     Stale,
+    /// The server refused the write key.
+    Refused,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -206,7 +253,7 @@ pub fn binding(vault: &Path) -> Result<Option<Binding>, String> {
     let state: Binding =
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid sync checkpoint: {e}"))?;
     validate_server_url(&state.server_url)?;
-    if !valid_id(&state.vault_id) || state.version.as_ref().is_some_and(|v| !valid_id(v)) {
+    if !valid_id(&state.vault_id) || state.version.as_ref().is_some_and(|v| !valid_version(v)) {
         return Err("Invalid vault identity/version in sync checkpoint".into());
     }
     Ok(Some(state))
@@ -375,7 +422,8 @@ impl CloudClient {
     fn checked(response: reqwest::Response) -> Result<reqwest::Response, String> {
         match response.status().as_u16() {
             200..=299 => Ok(response),
-            401 | 403 => Err("Sync device is unauthorized or revoked".into()),
+            401 => Err("Sync device is unauthorized or revoked".into()),
+            403 => Err(WRITE_REFUSED.into()),
             412 => Err(
                 "Sync conflict: another device uploaded changes; both copies have been preserved"
                     .into(),
@@ -408,7 +456,9 @@ impl CloudClient {
                 .map_err(|e| e.to_string())?;
         if vaults
             .iter()
-            .any(|v| !valid_id(&v.id) || !valid_id(&v.version) || v.size == 0 || v.size > MAX_BYTES)
+            .any(|v| {
+                !valid_id(&v.id) || !valid_version(&v.version) || v.size == 0 || v.size > MAX_BYTES
+            })
         {
             return Err("Invalid cloud vault metadata".into());
         }
@@ -421,7 +471,7 @@ impl CloudClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix('"'))
             .and_then(|v| v.strip_suffix('"'))
-            .filter(|v| valid_id(v))
+            .filter(|v| valid_version(v))
             .map(str::to_owned)
             .ok_or_else(|| "Missing or invalid cloud version".into())
     }
@@ -455,7 +505,7 @@ impl CloudClient {
     /// Downloads the complete cloud copy: one snapshot, or a full snapshot
     /// and the delta records after it.
     pub(crate) async fn download(&self, id: &str) -> Result<Remote, String> {
-        match self.fetch(id, None).await? {
+        match self.fetch(id, None, None).await? {
             Fetched::Remote(remote) if remote.snapshot.is_some() => Ok(remote),
             Fetched::Missing => Err("Sync server returned HTTP 404".into()),
             _ => Err("Unexpected cloud response".into()),
@@ -463,15 +513,26 @@ impl CloudClient {
     }
     /// Downloads what changed since `known` (If-None-Match) in one
     /// response: nothing, the delta records after it, or the full copy.
-    pub(crate) async fn fetch(&self, id: &str, known: Option<&str>) -> Result<Fetched, String> {
-        if !valid_id(id) || known.is_some_and(|v| !valid_id(v)) {
+    /// With `wait`, the server holds the request until the vault changes or
+    /// `wait` passes (at most [`WAIT`], below the request deadlines).
+    pub(crate) async fn fetch(
+        &self,
+        id: &str,
+        known: Option<&str>,
+        wait: Option<Duration>,
+    ) -> Result<Fetched, String> {
+        if !valid_id(id) || known.is_some_and(|v| !valid_version(v)) {
             return Err("Invalid cloud vault ID".into());
         }
         let mut request = self
             .transfer(reqwest::Method::GET, &format!("/v1/vaults/{id}"))
-            .header(ACCEPT_HEADER, CHAIN);
+            .header(ACCEPT_HEADER, PROTOCOL);
         if let Some(known) = known {
             request = request.header(reqwest::header::IF_NONE_MATCH, format!("\"{known}\""));
+            if let Some(wait) = wait {
+                let seconds = wait.min(WAIT).as_secs().max(1);
+                request = request.header("prefer", format!("wait={seconds}"));
+            }
         }
         let response = idle(request.send()).await?;
         match response.status() {
@@ -497,32 +558,47 @@ impl CloudClient {
         id: &str,
         version: &str,
         bytes: Vec<u8>,
+        write: &WriteAuth<'_>,
     ) -> Result<DeltaUploaded, String> {
-        if !valid_id(id) || !valid_id(version) || bytes.len() as u64 > MAX_BYTES {
+        if !valid_id(id) || !valid_version(version) || bytes.len() as u64 > MAX_BYTES {
             return Err("Invalid sync upload".into());
         }
+        let expected = self::version(&bytes);
         let response = self
             .transfer(reqwest::Method::PUT, &format!("/v1/vaults/{id}/delta"))
             .timeout(upload_deadline(bytes.len()))
             .header(reqwest::header::IF_MATCH, format!("\"{version}\""))
+            .header(WRITE_KEY_HEADER, write_header(write.key).as_str())
             .body(bytes)
             .send()
             .await
             .map_err(transport_error)?;
-        match response.status() {
-            reqwest::StatusCode::PRECONDITION_FAILED => return Ok(DeltaUploaded::Stale),
-            reqwest::StatusCode::CONFLICT => return Ok(DeltaUploaded::Snapshot),
+        match response.status().as_u16() {
+            412 => return Ok(DeltaUploaded::Stale),
+            409 => return Ok(DeltaUploaded::Snapshot),
+            403 => return Ok(DeltaUploaded::Refused),
+            424 => {
+                #[derive(Deserialize)]
+                struct Missing {
+                    missing: Vec<String>,
+                }
+                let body: Missing = serde_json::from_slice(&Self::read(response, 64 * 1024).await?)
+                    .map_err(|_| "Invalid missing-blob list")?;
+                let ids = body
+                    .missing
+                    .iter()
+                    .map(|id| hex::decode(id).ok().and_then(|id| id.try_into().ok()))
+                    .collect::<Option<Vec<_>>>()
+                    .filter(|ids| !ids.is_empty() && ids.len() <= 1024)
+                    .ok_or("Invalid missing-blob list")?;
+                return Ok(DeltaUploaded::MissingBlobs(ids));
+            }
             _ => {}
         }
         let response = Self::checked(response)?;
-        let value: serde_json::Value = serde_json::from_slice(&Self::read(response, 4096).await?)
-            .map_err(|e| e.to_string())?;
-        value
-            .get("version")
-            .and_then(|v| v.as_str())
-            .filter(|v| valid_id(v))
-            .map(|v| DeltaUploaded::Committed(v.to_owned()))
-            .ok_or("Invalid upload acknowledgement".into())
+        Self::acknowledged(response, &expected)
+            .await
+            .map(DeltaUploaded::Committed)
     }
     /// Replaces the snapshot only if the cloud version still equals `version`
     /// (or, without one, if no snapshot exists yet).
@@ -531,53 +607,106 @@ impl CloudClient {
         id: &str,
         version: Option<&str>,
         bytes: Vec<u8>,
+        write: &WriteAuth<'_>,
     ) -> Result<Uploaded, String> {
-        if !valid_id(id) || bytes.len() as u64 > MAX_BYTES || version.is_some_and(|v| !valid_id(v))
+        if !valid_id(id) || bytes.len() as u64 > MAX_BYTES || version.is_some_and(|v| !valid_version(v))
         {
             return Err("Invalid sync upload".into());
         }
+        let expected = self::version(&bytes);
         let mut request = self
             .transfer(reqwest::Method::PUT, &format!("/v1/vaults/{id}"))
-            .timeout(upload_deadline(bytes.len()));
+            .timeout(upload_deadline(bytes.len()))
+            .header(WRITE_KEY_HEADER, write_header(write.key).as_str());
+        if let Some(replace) = write.replace {
+            request = request.header(NEW_WRITE_KEY_HEADER, write_header(replace).as_str());
+        }
         request = if let Some(version) = version {
             request.header(reqwest::header::IF_MATCH, format!("\"{version}\""))
         } else {
             request.header(reqwest::header::IF_NONE_MATCH, "*")
         };
         let response = request.body(bytes).send().await.map_err(transport_error)?;
-        if response.status() == reqwest::StatusCode::PRECONDITION_FAILED {
-            return Ok(Uploaded::Stale);
+        match response.status().as_u16() {
+            412 => return Ok(Uploaded::Stale),
+            403 => return Ok(Uploaded::Refused),
+            _ => {}
         }
         let response = Self::checked(response)?;
+        Self::acknowledged(response, &expected)
+            .await
+            .map(Uploaded::Committed)
+    }
+    /// The version an upload acknowledgement names, which must be the
+    /// content digest of what was sent.
+    async fn acknowledged(response: reqwest::Response, expected: &str) -> Result<String, String> {
         let value: serde_json::Value = serde_json::from_slice(&Self::read(response, 4096).await?)
             .map_err(|e| e.to_string())?;
         value
             .get("version")
             .and_then(|v| v.as_str())
-            .filter(|v| valid_id(v))
-            .map(|v| Uploaded::Committed(v.to_owned()))
+            .filter(|v| *v == expected)
+            .map(str::to_owned)
             .ok_or("Invalid upload acknowledgement".into())
     }
-    pub async fn events(&self, since: &str) -> Result<String, String> {
-        if !since.is_empty() && !valid_id(since) {
-            return Err("Invalid event cursor".into());
+    /// Stores one sealed attachment blob of vault `id`.
+    pub(crate) async fn put_blob(
+        &self,
+        id: &str,
+        blob: &crate::vault::BlobId,
+        sealed: Vec<u8>,
+        write: &WriteAuth<'_>,
+    ) -> Result<(), String> {
+        if !valid_id(id) || sealed.len() as u64 > MAX_BLOB {
+            return Err("Invalid sync upload".into());
         }
-        let response = Self::checked(
-            self.request(reqwest::Method::GET, &format!("/v1/events?since={since}"))
-                .send()
-                .await
-                .map_err(transport_error)?,
-        )?;
-        let value: serde_json::Value = serde_json::from_slice(&Self::read(response, 4096).await?)
-            .map_err(|e| e.to_string())?;
-        value
-            .get("generation")
-            .and_then(|v| v.as_str())
-            .filter(|v| valid_id(v))
-            .map(str::to_owned)
-            .ok_or("Invalid change notification".into())
+        let response = self
+            .transfer(
+                reqwest::Method::PUT,
+                &format!("/v1/vaults/{id}/blobs/{}", hex::encode(blob)),
+            )
+            .timeout(upload_deadline(sealed.len()))
+            .header(WRITE_KEY_HEADER, write_header(write.key).as_str())
+            .body(sealed)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        Self::checked(response).map(drop)
+    }
+    /// Downloads one sealed attachment blob of vault `id` (verified when it
+    /// is imported).
+    pub(crate) async fn get_blob(
+        &self,
+        id: &str,
+        blob: &crate::vault::BlobId,
+    ) -> Result<Vec<u8>, String> {
+        if !valid_id(id) {
+            return Err("Invalid cloud vault ID".into());
+        }
+        let response = idle(
+            self.transfer(
+                reqwest::Method::GET,
+                &format!("/v1/vaults/{id}/blobs/{}", hex::encode(blob)),
+            )
+            .send(),
+        )
+        .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err("Sync server is missing an attachment of this vault".into());
+        }
+        Self::read(Self::checked(response)?, MAX_BLOB).await
     }
 }
+
+/// A write key as a request header value.
+fn write_header(key: &[u8; 32]) -> Zeroizing<String> {
+    Zeroizing::new(hex::encode(key))
+}
+
+/// The server refused this vault's write key.
+pub(crate) const WRITE_REFUSED: &str = "The sync server refused this vault's write key: the \
+cloud copy belongs to another vault key (rotated or re-created on another device); local vault \
+preserved";
 
 /// Fails a transfer step that makes no progress within the idle limit.
 async fn idle<T>(
@@ -656,15 +785,22 @@ mod tests {
             MAX_BYTES,
             "sync-server/main.go maxVault must equal pm_contracts::vault::MAX_VAULT_BYTES"
         );
-        let long_poll = server
+        let max_wait = server
             .lines()
-            .find_map(|line| line.trim().strip_prefix("const eventsLongPoll = "))
+            .find_map(|line| line.trim().strip_prefix("const maxWait = "))
             .and_then(|value| value.strip_suffix(" * time.Second"))
             .and_then(|seconds| seconds.parse::<u64>().ok())
-            .expect("sync-server/main.go declares eventsLongPoll in seconds");
+            .expect("sync-server/main.go declares maxWait in seconds");
         assert!(
-            Duration::from_secs(long_poll) < REQUEST_TIMEOUT,
-            "the server's event long-poll must end before the client's request timeout"
+            Duration::from_secs(max_wait) < REQUEST_TIMEOUT
+                && Duration::from_secs(max_wait) < TRANSFER_IDLE_TIMEOUT,
+            "the server's longest wait must end before the client's request deadlines"
+        );
+        assert_eq!(WAIT, Duration::from_secs(max_wait), "clients ask for the whole wait");
+        let blobs = include_str!("../../../sync-server/blobs.go");
+        assert!(
+            blobs.contains("maxBlob = 5<<20 + 48") && MAX_BLOB == (5 << 20) + 48,
+            "sync-server/blobs.go maxBlob must equal the client's sealed attachment limit"
         );
     }
 
@@ -798,7 +934,7 @@ mod metadata_tests {
         for (status, headers, expected) in [
             (
                 "200 OK",
-                format!("ETag: \"{}\"\r\nContent-Length: 42\r\n", "b".repeat(32)),
+                format!("ETag: \"{}\"\r\nContent-Length: 42\r\n", "b".repeat(64)),
                 1,
             ),
             ("404 Not Found", "Content-Length: 0\r\n".into(), 0),
@@ -809,7 +945,7 @@ mod metadata_tests {
             ),
             (
                 "200 OK",
-                format!("ETag: \"{}\"\r\nContent-Length: 0\r\n", "b".repeat(32)),
+                format!("ETag: \"{}\"\r\nContent-Length: 0\r\n", "b".repeat(64)),
                 -1,
             ),
         ] {
@@ -827,7 +963,7 @@ mod metadata_tests {
     }
     #[tokio::test]
     async fn downloads_reject_unquoted_weak_and_repeatedly_quoted_versions() {
-        let hash = "b".repeat(32);
+        let hash = "b".repeat(64);
         for etag in [
             hash.clone(),
             format!("W/\"{hash}\""),

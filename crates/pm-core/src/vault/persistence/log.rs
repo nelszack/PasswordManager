@@ -225,12 +225,13 @@ pub(super) fn encode_record(
     Ok(bytes)
 }
 
-/// A portable record (cloud deltas): attachments inline.
-pub(super) fn decode_record(
+/// A cloud delta record: attachments reference blobs of `blobs`.
+pub(super) fn decode_sync_record(
     plain: &[u8],
     vault_id: [u8; 16],
+    blobs: &Arc<BlobDir>,
 ) -> Result<(VaultData, Vec<ItemId>), VaultError> {
-    decode::<PortableAttachment>(plain, vault_id, None)
+    decode_stored_record(plain, vault_id, blobs)
 }
 /// A storage record: attachments reference blobs of `blobs`.
 fn decode_stored_record(
@@ -633,6 +634,64 @@ fn load(
             "transaction storage checkpoint does not match its manifest",
         ));
     }
+    let (sequence, previous) = for_each_frame(paths, manifest, credentials, |_, plain| {
+        let (mut delta, removed) = decode_stored_record(plain, manifest.vault_id, blobs)?;
+        if Some(delta.revision) != next_revision(data.revision)
+            || delta.next_item_id < data.next_item_id
+        {
+            return Err(invalid(
+                "transaction frame does not follow the previous revision",
+            ));
+        }
+        let mut seen = HashSet::new();
+        for id in &removed {
+            if !seen.insert(*id)
+                || delta.items.contains_key(id)
+                || data.items.remove(id).is_none()
+            {
+                return Err(invalid("transaction frame has an invalid deletion"));
+            }
+        }
+        if delta.items.iter().any(|(id, item)| {
+            data.items
+                .get(id)
+                .is_some_and(|old| item.revision < old.revision)
+        }) {
+            return Err(invalid("transaction frame regresses an item revision"));
+        }
+        data.items.append(&mut delta.items);
+        data.revision = delta.revision;
+        data.next_item_id = delta.next_item_id;
+        Ok(())
+    })?;
+    let highest = data.items.keys().next_back().map_or(0, |id| id.0);
+    if sequence != manifest.sequence
+        || previous != manifest.digest
+        || data.revision != manifest.revision
+        || data.next_item_id != manifest.next_item_id
+        || highest >= data.next_item_id
+        || data.items.len() as u64 != manifest.item_count
+        || data
+            .items
+            .values()
+            .map(Item::attachment_bytes)
+            .sum::<usize>()
+            > attachments::MAX_VAULT_ATTACHMENT_BYTES
+    {
+        return Err(invalid("transaction log does not match its commit point"));
+    }
+    Ok(data)
+}
+
+/// Authenticates every committed frame of `manifest` in order (the log's
+/// committed prefix, then the manifest's tail) and hands each one's sequence
+/// and plaintext to `visit`. Returns the last sequence and chain digest.
+fn for_each_frame(
+    paths: &Paths,
+    manifest: &Manifest,
+    credentials: &VaultCredentials,
+    mut visit: impl FnMut(u64, &[u8]) -> Result<(), VaultError>,
+) -> Result<(u64, [u8; 32]), VaultError> {
     // Only the committed prefix is read; later bytes are uncommitted. An
     // empty committed log (every frame is in the manifest) is not opened.
     let mut committed = Vec::new();
@@ -680,55 +739,23 @@ fn load(
                     "transaction frame failed authentication (modified, reordered, or replayed)",
                 )
             })?;
-            let (mut delta, removed) = decode_stored_record(&plain, manifest.vault_id, blobs)?;
+            visit(sequence, &plain)?;
             drop(plain);
-            if Some(delta.revision) != next_revision(data.revision)
-                || delta.next_item_id < data.next_item_id
-            {
-                return Err(invalid(
-                    "transaction frame does not follow the previous revision",
-                ));
-            }
-            let mut seen = HashSet::new();
-            for id in &removed {
-                if !seen.insert(*id)
-                    || delta.items.contains_key(id)
-                    || data.items.remove(id).is_none()
-                {
-                    return Err(invalid("transaction frame has an invalid deletion"));
-                }
-            }
-            if delta.items.iter().any(|(id, item)| {
-                data.items
-                    .get(id)
-                    .is_some_and(|old| item.revision < old.revision)
-            }) {
-                return Err(invalid("transaction frame regresses an item revision"));
-            }
-            data.items.append(&mut delta.items);
-            data.revision = delta.revision;
-            data.next_item_id = delta.next_item_id;
             previous = digest(&[&length[..], frame]);
             rest = tail;
         }
     }
-    let highest = data.items.keys().next_back().map_or(0, |id| id.0);
-    if sequence != manifest.sequence
-        || previous != manifest.digest
-        || data.revision != manifest.revision
-        || data.next_item_id != manifest.next_item_id
-        || highest >= data.next_item_id
-        || data.items.len() as u64 != manifest.item_count
-        || data
-            .items
-            .values()
-            .map(Item::attachment_bytes)
-            .sum::<usize>()
-            > attachments::MAX_VAULT_ATTACHMENT_BYTES
-    {
-        return Err(invalid("transaction log does not match its commit point"));
-    }
-    Ok(data)
+    Ok((sequence, previous))
+}
+
+/// Where a committed state sits in its layout's transaction log: what a
+/// sync base records so the next upload can be built from the frames
+/// committed since (docs/sync-deltas.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommitPoint {
+    pub(crate) epoch: [u8; 16],
+    pub(crate) generation: [u8; 16],
+    pub(crate) sequence: u64,
 }
 
 /// Cached session state: the credentials this unlocked vault already holds
@@ -816,7 +843,7 @@ impl LogStore {
     fn state(&self) -> Result<std::sync::MutexGuard<'_, State>, VaultError> {
         self.state.lock().map_err(|_| VaultError::Locked)
     }
-    pub(super) fn path(&self) -> PathBuf {
+    pub(crate) fn path(&self) -> PathBuf {
         self.directory.join(&self.filename)
     }
     #[cfg(test)]
@@ -874,6 +901,56 @@ impl LogStore {
             let _lock = lock(&paths)?;
             let blobs = self.state()?.blobs.clone();
             blobs.import_sealed(reference, sealed)
+        })
+    }
+
+    /// The commit point of the state this session last committed or opened.
+    pub(super) fn commit_point(&self) -> Option<CommitPoint> {
+        let state = self.state().ok()?;
+        Some(CommitPoint {
+            epoch: state.commit.epoch,
+            generation: state.commit.generation,
+            sequence: state.commit.sequence,
+        })
+    }
+
+    /// The IDs of the items that frames committed after `since` changed or
+    /// removed, up to the commit this session holds; `None` when the log no
+    /// longer has those frames (compacted into a new generation, another
+    /// epoch) or the layout changed outside this session.
+    pub(super) fn changed_since(
+        &self,
+        since: CommitPoint,
+    ) -> Result<Option<std::collections::BTreeSet<ItemId>>, VaultError> {
+        run_blocking_io(|| {
+            let paths = self.paths();
+            let state = self.state()?;
+            let mut key = state.credentials.clone();
+            let manifest = match read_manifest(&paths, &mut key) {
+                Ok(manifest) => manifest,
+                Err(VaultError::WrongKey) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if manifest.commit() != state.commit
+                || manifest.epoch != since.epoch
+                || manifest.generation != since.generation
+                || since.sequence < manifest.base_sequence
+                || since.sequence > manifest.sequence
+            {
+                return Ok(None);
+            }
+            let blobs = state.blobs.clone();
+            drop(state);
+            let mut changed = std::collections::BTreeSet::new();
+            for_each_frame(&paths, &manifest, &key, |sequence, plain| {
+                if sequence > since.sequence {
+                    let (data, removed) = decode_stored_record(plain, manifest.vault_id, &blobs)?;
+                    changed.extend(data.items.keys().copied());
+                    changed.extend(removed);
+                }
+                Ok(())
+            })?;
+            Ok(Some(changed))
         })
     }
 

@@ -199,7 +199,7 @@ mod tests {
                 side: crate::cloud::Side::Remote,
             }];
             let prepared = vault
-                .merge_cloud(&credentials, &bytes, &choices, false)
+                .merge_cloud(&credentials, &bytes, &choices, None)
                 .unwrap();
             let mut expected = prepared.data.clone();
             assert!(
@@ -266,28 +266,78 @@ pub(super) mod engine_tests {
         sync::{Arc, Mutex},
     };
 
-    /// A scripted sync server speaking the delta protocol (docs/sync-deltas.md).
-    /// Version numbers count every committed record.
+    /// A scripted sync server speaking sync protocol v2
+    /// (docs/sync-deltas.md). Versions are the SHA-256 of each record; the
+    /// log names them by commit number, as [`tag`] does, so tests read as
+    /// "the second record".
     #[derive(Default)]
     pub(in crate::vault) struct Remote {
         /// The anchor snapshot of the current chain.
         pub(in crate::vault) bytes: Vec<u8>,
+        /// The commit number of the head record (0: no vault).
         pub(in crate::vault) version: u64,
         pub(in crate::vault) anchor: u64,
         pub(in crate::vault) deltas: Vec<(u64, Vec<u8>)>,
+        /// Every committed record's version, by commit number.
+        pub(in crate::vault) names: std::collections::HashMap<String, u64>,
+        /// The vault's write key header value, set by the first upload.
+        pub(in crate::vault) write_key: Option<String>,
+        pub(in crate::vault) blobs: std::collections::BTreeMap<String, Vec<u8>>,
         pub(in crate::vault) log: Vec<String>,
         /// Request and response body bytes.
         pub(in crate::vault) up: usize,
         pub(in crate::vault) down: usize,
     }
-    pub(in crate::vault) fn tag(version: u64) -> String {
-        format!("\"{version:032x}\"")
+    impl Remote {
+        /// The version (content digest) of the head record.
+        pub(in crate::vault) fn head(&self) -> Option<String> {
+            (self.version > 0).then(|| {
+                crate::cloud::version(self.deltas.last().map_or(&self.bytes, |(_, bytes)| bytes))
+            })
+        }
+        /// The version of commit `number`.
+        pub(in crate::vault) fn hash(&self, number: u64) -> String {
+            self.names
+                .iter()
+                .find_map(|(hash, n)| (*n == number).then(|| hash.clone()))
+                .expect("a committed record")
+        }
+        /// The commit number of `hash`, preferring the records served now.
+        fn number(&self, hash: &str) -> Option<u64> {
+            let current = std::iter::once((self.anchor, &self.bytes))
+                .chain(self.deltas.iter().map(|(n, bytes)| (*n, bytes)))
+                .find(|(_, bytes)| crate::cloud::version(bytes) == hash);
+            current
+                .map(|(n, _)| n)
+                .or_else(|| self.names.get(hash).copied())
+        }
+        /// Records `bytes` as commit `number`.
+        pub(in crate::vault) fn commit(&mut self, number: u64, bytes: &[u8]) -> String {
+            let hash = crate::cloud::version(bytes);
+            self.names.entry(hash.clone()).or_insert(number);
+            hash
+        }
+        /// A header value with versions written as [`tag`]s.
+        fn label(&self, value: &str) -> String {
+            match value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .and_then(|v| self.number(v))
+            {
+                Some(number) => tag(number),
+                None => value.to_owned(),
+            }
+        }
     }
-    fn chain_body(records: &[(u8, u64, &[u8])]) -> Vec<u8> {
-        let mut body = b"PMC1".to_vec();
-        for (kind, version, bytes) in records {
+    /// How the log writes the version of commit `number`.
+    pub(in crate::vault) fn tag(number: u64) -> String {
+        format!("\"v{number}\"")
+    }
+    fn chain_body(records: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut body = b"PMC2".to_vec();
+        for (kind, bytes) in records {
             body.push(*kind);
-            body.extend(hex::decode(format!("{version:032x}")).unwrap());
+            body.extend(crate::cloud::version_of(bytes));
             body.extend((bytes.len() as u64).to_be_bytes());
             body.extend_from_slice(bytes);
         }
@@ -315,70 +365,111 @@ pub(super) mod engine_tests {
                 stream.read_exact(&mut body).unwrap();
                 let mut words = head.split_whitespace();
                 let method = words.next().unwrap().to_uppercase();
-                let delta = words.next().unwrap().ends_with("/delta");
+                let target = words.next().unwrap().to_owned();
+                let delta = target.ends_with("/delta");
+                let blob = target.rsplit_once("/blobs/").map(|(_, id)| id.to_owned());
                 let mut remote = remote.lock().unwrap();
                 remote.up += body.len();
-                let current = tag(remote.version);
+                let current = remote.head().map(|v| format!("\"{v}\""));
                 let condition = header("if-match")
-                    .map(|v| format!(" if-match {v}"))
-                    .or_else(|| header("if-none-match").map(|v| format!(" if-none-match {v}")))
+                    .map(|v| format!(" if-match {}", remote.label(&v)))
+                    .or_else(|| {
+                        header("if-none-match")
+                            .map(|v| format!(" if-none-match {}", remote.label(&v)))
+                    })
                     .unwrap_or_default();
-                let kind = if delta { " delta" } else { "" };
-                remote.log.push(format!("{method}{kind}{condition}"));
-                let chain = header("pm-sync-accept").as_deref() == Some("chain-v1");
+                let kind = match (&blob, delta) {
+                    (Some(_), _) => " blob",
+                    (None, true) => " delta",
+                    _ => "",
+                };
+                let wait = if header("prefer").is_some() { " wait" } else { "" };
+                remote
+                    .log
+                    .push(format!("{method}{kind}{wait}{condition}"));
+                let key = header("pm-write-key");
+                let key_refused =
+                    key.is_none() || (remote.write_key.is_some() && remote.write_key != key);
                 let (code, response) = match method.as_str() {
-                    "PUT" if delta => {
-                        if remote.version == 0 || header("if-match") != Some(current) {
-                            (412, vec![])
+                    "PUT" if blob.is_some() => {
+                        if key_refused {
+                            (403, vec![])
                         } else {
-                            remote.version += 1;
-                            let version = remote.version;
-                            remote.deltas.push((version, body));
-                            (
-                                200,
-                                format!("{{\"version\":\"{version:032x}\"}}").into_bytes(),
-                            )
+                            remote.blobs.insert(blob.unwrap(), body);
+                            (204, vec![])
                         }
                     }
-                    "HEAD" | "GET" if remote.version == 0 => (404, vec![]),
-                    "GET" if header("if-none-match") == Some(current.clone()) => (304, vec![]),
-                    "GET" if chain => {
-                        let since = header("if-none-match");
-                        let start = if since == Some(tag(remote.anchor)) {
+                    "GET" if blob.is_some() => match remote.blobs.get(&blob.unwrap()) {
+                        Some(bytes) => (200, bytes.clone()),
+                        None => (404, vec![]),
+                    },
+                    "PUT" if delta => {
+                        let missing: Vec<String> = crate::vault::declared_blobs(&[body.clone()])
+                            .iter()
+                            .map(hex::encode)
+                            .filter(|id| !remote.blobs.contains_key(id))
+                            .collect();
+                        if current.is_none() || header("if-match") != current {
+                            (412, vec![])
+                        } else if key_refused {
+                            (403, vec![])
+                        } else if !missing.is_empty() {
+                            let list = serde_json::json!({ "missing": missing });
+                            (424, list.to_string().into_bytes())
+                        } else {
+                            remote.version += 1;
+                            let number = remote.version;
+                            let version = remote.commit(number, &body);
+                            remote.deltas.push((number, body));
+                            (200, format!("{{\"version\":\"{version}\"}}").into_bytes())
+                        }
+                    }
+                    "HEAD" | "GET" if current.is_none() => (404, vec![]),
+                    "GET" if header("if-none-match") == current => (304, vec![]),
+                    "GET" if header("pm-sync-accept").as_deref() == Some("sync-v2") => {
+                        let since = header("if-none-match").map(|v| v.trim_matches('"').to_owned());
+                        let anchor = crate::cloud::version(&remote.bytes);
+                        let start = if since.as_deref() == Some(anchor.as_str()) {
                             Some(0)
                         } else {
                             remote
                                 .deltas
                                 .iter()
-                                .position(|(v, _)| since == Some(tag(*v)))
+                                .position(|(_, bytes)| {
+                                    since.as_deref() == Some(crate::cloud::version(bytes).as_str())
+                                })
                                 .map(|i| i + 1)
                         };
-                        let mut records: Vec<(u8, u64, &[u8])> = Vec::new();
+                        let mut records: Vec<(u8, &[u8])> = Vec::new();
                         if start.is_none() {
-                            records.push((1, remote.anchor, &remote.bytes));
+                            records.push((1, &remote.bytes));
                         }
-                        for (version, bytes) in &remote.deltas[start.unwrap_or(0)..] {
-                            records.push((2, *version, bytes));
+                        for (_, bytes) in &remote.deltas[start.unwrap_or(0)..] {
+                            records.push((2, bytes));
                         }
                         (200, chain_body(&records))
                     }
                     "GET" => (400, vec![]),
                     "HEAD" => (200, remote.bytes.clone()),
                     "PUT" => {
-                        let allowed = if remote.version == 0 {
-                            header("if-none-match").as_deref() == Some("*")
-                        } else {
-                            header("if-match") == Some(current)
+                        let allowed = match &current {
+                            None => header("if-none-match").as_deref() == Some("*"),
+                            Some(_) => header("if-match") == current,
                         };
-                        if allowed {
-                            remote.bytes = body;
-                            remote.version += 1;
-                            remote.anchor = remote.version;
-                            remote.deltas.clear();
-                            let ack = format!("{{\"version\":\"{:032x}\"}}", remote.version);
-                            (200, ack.into_bytes())
-                        } else {
+                        let replace = header("pm-new-write-key");
+                        if !allowed {
                             (412, vec![])
+                        } else if key_refused || (current.is_none() && replace.is_some()) {
+                            (if key.is_none() { 400 } else { 403 }, vec![])
+                        } else {
+                            remote.write_key = replace.or(key);
+                            remote.version += 1;
+                            let number = remote.version;
+                            let version = remote.commit(number, &body);
+                            remote.bytes = body;
+                            remote.anchor = number;
+                            remote.deltas.clear();
+                            (200, format!("{{\"version\":\"{version}\"}}").into_bytes())
                         }
                     }
                     _ => (405, vec![]),
@@ -386,11 +477,12 @@ pub(super) mod engine_tests {
                 if method != "HEAD" {
                     remote.down += response.len();
                 }
+                let etag = remote.head().map_or_else(String::new, |version| {
+                    format!("ETag: \"{version}\"\r\n")
+                });
                 let reply = format!(
-                    "HTTP/1.1 {code} Reply\r\nConnection: close\r\nContent-Length: {}\r\nETag: \
-                     {}\r\n\r\n",
+                    "HTTP/1.1 {code} Reply\r\nConnection: close\r\nContent-Length: {}\r\n{etag}\r\n",
                     response.len(),
-                    tag(remote.version)
                 );
                 let _ = stream.write_all(reply.as_bytes());
                 if method != "HEAD" {
@@ -457,14 +549,16 @@ pub(super) mod engine_tests {
         let plaintext = persistence::encode_document(data, None).unwrap();
         try_encrypt_file_in_place(&mut credentials.clone(), plaintext.to_vec()).unwrap()
     }
-    /// Another device publishes `data` as the next cloud version.
-    fn publish(remote: &Mutex<Remote>, bytes: Vec<u8>) -> String {
+    /// Another device publishes `bytes` as the next cloud version.
+    pub(in crate::vault) fn publish(remote: &Mutex<Remote>, bytes: Vec<u8>) -> String {
         let mut remote = remote.lock().unwrap();
-        remote.bytes = bytes;
         remote.version += 1;
-        remote.anchor = remote.version;
+        let number = remote.version;
+        let version = remote.commit(number, &bytes);
+        remote.bytes = bytes;
+        remote.anchor = number;
         remote.deltas.clear();
-        format!("{:032x}", remote.version)
+        version
     }
     pub(in crate::vault) fn requests(remote: &Mutex<Remote>) -> Vec<String> {
         std::mem::take(&mut remote.lock().unwrap().log)
@@ -551,7 +645,7 @@ pub(super) mod engine_tests {
         );
         assert_eq!(
             binding(&path).unwrap().unwrap().version,
-            Some(format!("{:032x}", 2))
+            Some(remote.lock().unwrap().hash(2))
         );
     }
 
@@ -611,13 +705,25 @@ pub(super) mod engine_tests {
             assert!(vault.delete_entry(Target::Id(1), credentials).unwrap());
         }
         engine::sync(&host, None, Bind::Existing).await.unwrap();
-        // A one-item vault is smaller than any worthwhile delta, so the
-        // upload is a full snapshot (docs/sync-deltas.md).
-        assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
-        let uploaded = remote.lock().unwrap().bytes.clone();
+        // Even a one-item vault's snapshot is padded to 64 KiB, so its
+        // change travels as a delta (docs/sync-deltas.md).
+        assert_eq!(
+            requests(&remote),
+            [format!("PUT delta if-match {}", tag(2))]
+        );
+        let (anchor, deltas) = {
+            let remote = remote.lock().unwrap();
+            let deltas: Vec<_> = remote.deltas.iter().map(|(_, d)| d.clone()).collect();
+            (remote.bytes.clone(), deltas)
+        };
+        let guard = host.vault.lock().unwrap();
+        let cloud = guard
+            .0
+            .materialize_cloud(&guard.1, &anchor, &deltas, &[])
+            .unwrap();
         let mut key = credentials.clone();
         let data =
-            persistence::decode_document(&decrypt_file(&mut key, &uploaded).unwrap()).unwrap();
-        assert_eq!(data, host.vault.lock().unwrap().0.data);
+            persistence::decode_document(&decrypt_file(&mut key, &cloud).unwrap()).unwrap();
+        assert_eq!(data, guard.0.data);
     }
 }

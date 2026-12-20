@@ -379,18 +379,20 @@ impl Vault {
     }
     /// Merges the cloud copy into this vault by `choices`. Items merge field
     /// by field, but the credential cannot: the merged vault keeps the cloud
-    /// copy's key block when `local_key_block_synced` (this device's key
-    /// block is still the one it last synchronized, so only the cloud side
-    /// changed credentials), and this vault's own key block otherwise (a
-    /// credential change made here since the last sync wins).
+    /// copy's key block only when `synced_revision` is the revision this
+    /// device last synchronized under its current key block (so it changed
+    /// no credentials since) and the cloud copy is newer than that revision
+    /// (so the cloud side changed them, rather than a rolled-back server
+    /// serving an older key block). Otherwise it keeps its own key block.
     pub(crate) fn merge_cloud(
         &self,
         credentials: &VaultCredentials,
         bytes: &[u8],
         choices: &[Choice],
-        local_key_block_synced: bool,
+        synced_revision: Option<u64>,
     ) -> Result<sync::PreparedCloud, String> {
         let (cloud, cloud_key) = self.conflict_data(credentials, bytes)?;
+        let cloud_newer = synced_revision.is_some_and(|synced| cloud.revision > synced);
         let data = merge(&self.data, &cloud, choices)?;
         drop(cloud);
         let mut plaintext = persistence::encode_document(&data, None).map_err(|e| e.to_string())?;
@@ -402,7 +404,7 @@ impl Vault {
             "merged vault",
         )
         .map_err(|e| e.to_string())?;
-        let mut key = if local_key_block_synced {
+        let mut key = if cloud_newer {
             cloud_key
         } else {
             credentials.clone()
@@ -681,7 +683,7 @@ mod tests {
         let bytes = encrypt(&remote.data);
         let selected = choices(&local.data, &remote.data, Side::Remote);
         let merged = local
-            .merge_cloud(&credentials, &bytes, &selected, false)
+            .merge_cloud(&credentials, &bytes, &selected, None)
             .unwrap();
         let data = local.conflict_data(&credentials, &merged.bytes).unwrap().0;
         assert_eq!(
@@ -700,7 +702,7 @@ mod tests {
         *corrupt.last_mut().unwrap() ^= 1;
         assert!(
             local
-                .merge_cloud(&credentials, &corrupt, &selected, false)
+                .merge_cloud(&credentials, &corrupt, &selected, None)
                 .is_err()
         );
     }

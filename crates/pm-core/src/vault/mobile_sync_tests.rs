@@ -14,8 +14,14 @@ use std::{
 #[derive(Default)]
 struct Remote {
     bytes: Vec<u8>,
+    /// Committed uploads; the version on the wire is the content digest.
     version: u64,
     lose_ack: bool,
+}
+impl Remote {
+    fn tag(&self) -> String {
+        crate::cloud::version(&self.bytes)
+    }
 }
 struct Peer {
     url: String,
@@ -82,9 +88,9 @@ impl Peer {
                     "HEAD" | "GET" if remote.version == 0 => (404, vec![]),
                     "HEAD" => (200, vec![]),
                     "GET" => {
-                        // One chain-v1 snapshot record (docs/sync-deltas.md).
-                        let mut body = b"PMC1\x01".to_vec();
-                        body.extend(hex::decode(format!("{:032x}", remote.version)).unwrap());
+                        // One sync-v2 snapshot record (docs/sync-deltas.md).
+                        let mut body = b"PMC2\x01".to_vec();
+                        body.extend(crate::cloud::version_of(&remote.bytes));
                         body.extend((remote.bytes.len() as u64).to_be_bytes());
                         body.extend_from_slice(&remote.bytes);
                         (200, body)
@@ -95,9 +101,9 @@ impl Peer {
                         let expected = if remote.version == 0 {
                             "if-none-match: *".into()
                         } else {
-                            format!("if-match: \"{:032x}\"", remote.version)
+                            format!("if-match: \"{}\"", remote.tag())
                         };
-                        if !lower.contains(&expected) {
+                        if !lower.contains(&expected) || !lower.contains("pm-write-key: ") {
                             (412, vec![])
                         } else {
                             remote.bytes = body;
@@ -108,7 +114,7 @@ impl Peer {
                             }
                             (
                                 200,
-                                json!({"version":format!("{:032x}",remote.version)})
+                                json!({ "version": remote.tag() })
                                     .to_string()
                                     .into_bytes(),
                             )
@@ -123,8 +129,8 @@ impl Peer {
                 };
                 let header = format!(
                     "HTTP/1.1 {code} Result\r\nConnection: close\r\nContent-Length: \
-                     {size}\r\nETag: \"{:032x}\"\r\n\r\n",
-                    remote.version
+                     {size}\r\nETag: \"{}\"\r\n\r\n",
+                    remote.tag()
                 );
                 let _ = stream.write_all(header.as_bytes());
                 let _ = stream.write_all(&response);

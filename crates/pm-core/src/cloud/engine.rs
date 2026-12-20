@@ -4,12 +4,14 @@
 //! hold the vault: every change is rechecked against the snapshot it came from.
 use super::{
     Binding, CloudClient, ConflictReview, DIRECT_UPLOAD_BYTES, DeltaUploaded, Fetched, MAX_BYTES,
-    Remote, RemoteVault, Resolution, Uploaded, base_path, binding, digest, install_download,
-    read_base, save_binding,
+    Remote, RemoteVault, Resolution, Uploaded, WRITE_REFUSED, WriteAuth, base_path, binding,
+    digest, install_download, read_base, save_binding, version,
 };
 use crate::file::read_bounded_file;
 use crate::operations::VaultHost;
-use crate::vault::{BaseState, ChainError, Outgoing, Vault, VaultCredentials, VaultError};
+use crate::vault::{
+    BaseState, BlobId, ChainError, Outgoing, Vault, VaultCredentials, VaultError, declared_blobs,
+};
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -248,6 +250,41 @@ pub async fn sync<H: SyncHost>(
         .map_err(|error| error.message)
 }
 
+/// What a waiting download returned for the version a vault last
+/// synchronized: hand it to [`sync_prefetched`].
+pub struct Prefetched {
+    known: String,
+    fetched: Fetched,
+}
+
+impl Prefetched {
+    /// The cloud version it carries, or `None` when the cloud vault is gone.
+    pub fn version(&self) -> Option<&str> {
+        match &self.fetched {
+            Fetched::Remote(remote) => Some(&remote.version),
+            _ => None,
+        }
+    }
+}
+
+/// Waits (at most [`super::WAIT`]) for cloud vault `id` to move past version
+/// `known`. `None` means it did not; otherwise the records already
+/// downloaded, which [`sync_prefetched`] applies instead of downloading them
+/// again when `known` is still the version the vault last synchronized.
+pub async fn wait_remote(
+    client: &CloudClient,
+    id: &str,
+    known: &str,
+) -> Result<Option<Prefetched>, String> {
+    match client.fetch(id, Some(known), Some(super::WAIT)).await? {
+        Fetched::NotModified => Ok(None),
+        fetched => Ok(Some(Prefetched {
+            known: known.to_owned(),
+            fetched,
+        })),
+    }
+}
+
 /// One request in the common cases: a conditional download (If-None-Match)
 /// when only the cloud may have changed, or a conditional upload (If-Match)
 /// when the local vault changed. With a server that stores delta chains
@@ -258,6 +295,25 @@ pub async fn sync_checked<H: SyncHost>(
     host: &H,
     expected: Option<&str>,
     bind: Bind,
+) -> Result<Synced, SyncError> {
+    sync_inner(host, expected, bind, None).await
+}
+
+/// [`sync_checked`] after a waiting download: `prefetched` stands in for the
+/// download when the local vault is still at the version it was fetched
+/// for, and is discarded otherwise.
+pub async fn sync_prefetched<H: SyncHost>(
+    host: &H,
+    prefetched: Prefetched,
+) -> Result<Synced, SyncError> {
+    sync_inner(host, None, Bind::Existing, Some(prefetched)).await
+}
+
+async fn sync_inner<H: SyncHost>(
+    host: &H,
+    expected: Option<&str>,
+    bind: Bind,
+    prefetched: Option<Prefetched>,
 ) -> Result<Synced, SyncError> {
     let mut snap = current(host, expected).await?;
     let client = host.client().await?;
@@ -282,6 +338,9 @@ pub async fn sync_checked<H: SyncHost>(
         return Err("Sync is disabled for this vault".into());
     }
     let local_digest = digest(&snap.bytes);
+    // The local file's cloud version: equal to the checkpoint's version
+    // exactly when the local file is the cloud snapshot itself.
+    let local_version = version(&snap.bytes);
     let local_changed = state.digest.as_deref() != Some(&local_digest);
     let in_place = |message: &str, binding: &Binding| Synced {
         message: message.to_owned(),
@@ -296,22 +355,32 @@ pub async fn sync_checked<H: SyncHost>(
         }),
     };
     let fetched = if local_changed {
-        let outgoing = prepare(host, &snap, checkpoint.clone(), &state, &local_digest).await;
+        let outgoing = prepare(host, &snap, checkpoint.clone(), &state, &local_version).await;
+        let write = outgoing
+            .write
+            .ok_or("Unlock the vault before synchronizing it")?;
+        let auth = WriteAuth {
+            key: &write.authorize,
+            replace: write.replace.as_deref(),
+        };
         let mut stale = false;
-        if let (Some((delta, after)), Some(base)) = (outgoing.delta, state.version.clone()) {
-            match client.try_upload_delta(&snap.id, &base, delta).await? {
+        let mut refused = false;
+        if let (Some(delta), Some(base)) = (outgoing.delta, state.version.clone()) {
+            let after = delta.after.clone();
+            match upload_delta(host, &client, &snap, &base, delta, &auth).await? {
                 DeltaUploaded::Committed(version) => {
                     state.version = Some(version);
                     state.digest = Some(local_digest.clone());
-                    commit(host, &snap, &state, Some(after)).await?;
+                    commit(host, &snap, &state, Some(after), outgoing.session).await?;
                     return Ok(in_place("Uploaded encrypted vault changes", &state));
                 }
                 DeltaUploaded::Stale => stale = true,
-                DeltaUploaded::Snapshot => {}
+                DeltaUploaded::Refused => refused = true,
+                DeltaUploaded::Snapshot | DeltaUploaded::MissingBlobs(_) => {}
             }
         }
         // Large bodies check the version first instead of risking a doomed transfer.
-        let attempt = if stale {
+        let attempt = if stale || refused {
             false
         } else if snap.bytes.len() > DIRECT_UPLOAD_BYTES {
             let remote = client.head(&snap.id).await?.map(|remote| remote.version);
@@ -327,25 +396,44 @@ pub async fn sync_checked<H: SyncHost>(
                     &snap.id,
                     state.version.as_deref(),
                     std::mem::take(&mut snap.bytes),
+                    &auth,
                 )
                 .await?
             {
                 Uploaded::Committed(version) => {
                     state.version = Some(version);
                     state.digest = Some(local_digest.clone());
-                    commit(host, &snap, &state, outgoing.full).await?;
+                    commit(host, &snap, &state, outgoing.full, outgoing.session).await?;
                     return Ok(in_place("Uploaded encrypted vault changes", &state));
                 }
                 // The cloud changed or vanished: compare before declaring a conflict.
                 Uploaded::Stale => {}
+                Uploaded::Refused => refused = true,
             }
         }
-        client.fetch(&snap.id, None).await?
+        if refused {
+            // A refused write key on the version this vault synchronized
+            // stays refused: the cloud vault belongs to another vault key.
+            // If the cloud moved on, compare as for any concurrent change.
+            let remote = client.head(&snap.id).await?.map(|remote| remote.version);
+            if remote == state.version {
+                return Err(stuck(remote.as_deref(), WRITE_REFUSED.into()));
+            }
+        }
+        client.fetch(&snap.id, None, None).await?
     } else {
-        client.fetch(&snap.id, state.version.as_deref()).await?
+        match prefetched {
+            Some(prefetched) if state.version.as_ref() == Some(&prefetched.known) => {
+                prefetched.fetched
+            }
+            _ => client.fetch(&snap.id, state.version.as_deref(), None).await?,
+        }
     };
     let mut remote = match fetched {
-        Fetched::NotModified => return Ok(in_place(UP_TO_DATE, &state)),
+        Fetched::NotModified => {
+            ensure_base(host, &snap, &state, &local_version).await;
+            return Ok(in_place(UP_TO_DATE, &state));
+        }
         Fetched::Missing if state.version.is_none() && !local_changed => {
             return Ok(in_place(UP_TO_DATE, &state));
         }
@@ -358,13 +446,15 @@ pub async fn sync_checked<H: SyncHost>(
         if local_changed {
             return Err("Unexpected cloud response".into());
         }
+        let blobs = fetch_blobs(host, &client, &snap, &remote.deltas).await?;
         match apply_deltas(
             host,
             &snap,
             checkpoint.clone(),
             &state,
-            &local_digest,
+            (&local_digest, &local_version),
             remote,
+            blobs,
         )
         .await?
         {
@@ -374,7 +464,7 @@ pub async fn sync_checked<H: SyncHost>(
             }
             Err((_, ChainError::Gap)) => {}
         }
-        remote = match client.fetch(&snap.id, None).await? {
+        remote = match client.fetch(&snap.id, None, None).await? {
             Fetched::Remote(remote) if remote.snapshot.is_some() => remote,
             Fetched::Missing => return Err(stuck(None, REMOTE_MISSING.into())),
             _ => return Err("Unexpected cloud response".into()),
@@ -391,12 +481,13 @@ pub async fn sync_checked<H: SyncHost>(
         Comparison::Same => {
             state.version = Some(version);
             state.digest = Some(local_digest.clone());
-            commit(host, &snap, &state, None).await?;
+            commit(host, &snap, &state, None, None).await?;
             return Ok(in_place(UP_TO_DATE, &state));
         }
         Comparison::Conflict => return Err(stuck(Some(&version), CONFLICT.into())),
         Comparison::Download => {}
     }
+    let blobs = fetch_blobs(host, &client, &snap, &deltas).await?;
     // The version arrived with these records, so a concurrent upload cannot mismatch them.
     state.version = Some(version.clone());
     let path = snap.path;
@@ -405,12 +496,12 @@ pub async fn sync_checked<H: SyncHost>(
         unchanged_since(&path, &unchanged, checkpoint.as_ref())
             .map_err(|_| "Local vault changed during download; both copies preserved")?;
         // A chain that cannot be applied stays unapplicable until it changes.
-        let applied = match vault.apply_cloud_chain(key, &bytes, &deltas) {
+        let applied = match vault.apply_cloud_chain(key, &bytes, &deltas, &blobs) {
             Ok(applied) => applied,
             Err(error) => return Ok(Err(error)),
         };
         state.digest = Some(applied.digest);
-        write_base(vault, key, &path, &state, applied.base);
+        write_base(vault, key, None, &path, &state, applied.base);
         save_binding(&path, &state)?;
         // Read under the vault owner, so no later edit can be mistaken for it.
         let local = Local::Replaced {
@@ -427,19 +518,122 @@ pub async fn sync_checked<H: SyncHost>(
     applied.map_err(|message| stuck(Some(&version), message))
 }
 
-/// Seals `base` as the sync base of checkpoint `state`. Best effort: a
-/// missing base only means the next transfer is a full snapshot. Written
-/// before the checkpoint, so a base never names a checkpoint that was not
-/// saved after it.
+/// Uploads a delta, first storing any blob it references that the server
+/// lacks (one retry: the server names them).
+async fn upload_delta<H: SyncHost>(
+    host: &H,
+    client: &CloudClient,
+    snap: &Snapshot,
+    base: &str,
+    delta: crate::vault::OutgoingDelta,
+    auth: &WriteAuth<'_>,
+) -> Result<DeltaUploaded, String> {
+    let mut sent_blobs = false;
+    loop {
+        match client
+            .try_upload_delta(&snap.id, base, delta.bytes.clone(), auth)
+            .await?
+        {
+            DeltaUploaded::MissingBlobs(missing) if !sent_blobs => {
+                let references = missing
+                    .iter()
+                    .map(|id| delta.blobs.iter().find(|r| &r.id == id).copied())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("Sync server asked for an attachment this change does not use")?;
+                let sealed = with_unlocked(host, snap.session.clone(), move |vault, _| {
+                    references
+                        .iter()
+                        .map(|reference| {
+                            vault
+                                .export_blob(reference)
+                                .map(|bytes| (reference.id, bytes))
+                                .map_err(|error| error.to_string())
+                        })
+                        .collect::<Result<Vec<_>, String>>()
+                })
+                .await?;
+                for (id, bytes) in sealed {
+                    client.put_blob(&snap.id, &id, bytes, auth).await?;
+                }
+                sent_blobs = true;
+            }
+            DeltaUploaded::MissingBlobs(_) => {
+                return Err("Sync server did not keep this change's attachments".into());
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
+/// Downloads the blobs `records` declare that this device does not hold.
+async fn fetch_blobs<H: SyncHost>(
+    host: &H,
+    client: &CloudClient,
+    snap: &Snapshot,
+    records: &[Vec<u8>],
+) -> Result<Vec<(BlobId, Vec<u8>)>, String> {
+    let declared = declared_blobs(records);
+    if declared.is_empty() {
+        return Ok(Vec::new());
+    }
+    let missing = with_unlocked(host, snap.session.clone(), move |vault, credentials| {
+        vault
+            .missing_blobs(credentials, &declared)
+            .map_err(|error| error.to_string())
+    })
+    .await?;
+    let mut blobs = Vec::with_capacity(missing.len());
+    let mut total = 0u64;
+    for id in missing {
+        let sealed = client.get_blob(&snap.id, &id).await?;
+        total += sealed.len() as u64;
+        if total > 2 * MAX_BYTES {
+            return Err("Cloud changes reference too many attachments".into());
+        }
+        blobs.push((id, sealed));
+    }
+    Ok(blobs)
+}
+
+/// After a sync found the cloud unchanged: a device whose local file is the
+/// cloud snapshot itself (a fresh download) but has no current sync base
+/// gets one, so its next change uploads as a delta.
+async fn ensure_base<H: SyncHost>(host: &H, snap: &Snapshot, state: &Binding, local_version: &str) {
+    if state.version.as_deref() != Some(local_version) {
+        return;
+    }
+    let (path, saved, stamp, len) = (snap.path.clone(), state.clone(), snap.stamp, snap.len);
+    let _ = with_unlocked(host, snap.session.clone(), move |vault, credentials| {
+        let checkpoint = (saved.version.as_deref(), saved.digest.as_deref());
+        let base = read_base(&path);
+        if stamp.is_some()
+            && FileStamp::of(&path).ok() == stamp
+            && !vault.sync_base_current(credentials, base.as_deref(), checkpoint)
+            && let Some(version) = saved.version.as_deref()
+            && let Some(base) = vault.sync_base_at_anchor(version, len)
+        {
+            write_base(vault, credentials, None, &path, &saved, base);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// Seals `base` as the sync base of checkpoint `state`, unless the session
+/// changed credentials since `prepared` (the session an upload was prepared
+/// under). Best effort: a missing base only means the next transfer is a
+/// full snapshot. Written before the checkpoint, so a base never names a
+/// checkpoint that was not saved after it.
 fn write_base(
     vault: &Vault,
     credentials: &VaultCredentials,
+    prepared: Option<&[u8; 32]>,
     path: &Path,
     state: &Binding,
     base: BaseState,
 ) {
     if let (Some(version), Some(digest)) = (&state.version, &state.digest)
-        && let Ok(sealed) = vault.seal_sync_base(credentials, version, digest, base)
+        && let Ok(sealed) = vault.seal_sync_base(credentials, prepared, version, digest, base)
     {
         let _ = crate::file::write_private(&base_path(path), &sealed, true);
     }
@@ -448,23 +642,25 @@ fn write_base(
 /// Saves checkpoint `state` after a sync that left the local snapshot
 /// synchronized, with `base` (or, for `None`, the base of the local snapshot
 /// as a full cloud snapshot when the session still holds exactly it).
+/// `prepared` names the session an upload was prepared under.
 async fn commit<H: SyncHost>(
     host: &H,
     snap: &Snapshot,
     state: &Binding,
     base: Option<BaseState>,
+    prepared: Option<[u8; 32]>,
 ) -> Result<(), String> {
     let (path, saved, stamp) = (snap.path.clone(), state.clone(), snap.stamp);
     let len = snap.len;
     let written = with_unlocked(host, snap.session.clone(), move |vault, credentials| {
         let base = base.or_else(|| {
-            let digest = saved.digest.as_deref()?;
+            let version = saved.version.as_deref()?;
             (stamp.is_some() && FileStamp::of(&path).ok() == stamp)
-                .then(|| vault.sync_base_at_anchor(digest, len))
+                .then(|| vault.sync_base_at_anchor(version, len))
                 .flatten()
         });
         if let Some(base) = base {
-            write_base(vault, credentials, &path, &saved, base);
+            write_base(vault, credentials, prepared.as_ref(), &path, &saved, base);
         }
         save_binding(&path, &saved)
     })
@@ -474,37 +670,41 @@ async fn commit<H: SyncHost>(
 }
 
 /// Under the vault owner: whether the session's state is the local snapshot
-/// this sync read, and if so the delta (or full-snapshot base) to upload.
+/// this sync read, and if so the delta (or full-snapshot base) to upload,
+/// and the write keys either needs.
 async fn prepare<H: SyncHost>(
     host: &H,
     snap: &Snapshot,
     checkpoint: Option<Binding>,
     state: &Binding,
-    local_digest: &str,
+    local_version: &str,
 ) -> Outgoing {
     let (path, stamp, len) = (snap.path.clone(), snap.stamp, snap.len);
     let (version, digest) = (state.version.clone(), state.digest.clone());
-    let local = local_digest.to_owned();
-    with_unlocked(host, snap.session.clone(), move |vault, credentials| {
-        if stamp.is_none() || FileStamp::of(&path).ok() != stamp || binding(&path)? != checkpoint {
-            return Ok(Outgoing {
-                delta: None,
-                full: None,
-            });
-        }
-        let base = read_base(&path);
-        Ok(vault.prepare_sync_upload(
-            credentials,
-            base.as_deref(),
-            (version.as_deref(), digest.as_deref()),
-            (&local, len),
-        ))
-    })
-    .await
-    .unwrap_or(Outgoing {
+    let local = local_version.to_owned();
+    let empty = || Outgoing {
         delta: None,
         full: None,
+        write: None,
+        session: None,
+    };
+    with_unlocked(host, snap.session.clone(), move |vault, credentials| {
+        let mut outgoing = vault.prepare_sync_upload(
+            credentials,
+            read_base(&path).as_deref(),
+            (version.as_deref(), digest.as_deref()),
+            (&local, len),
+        );
+        if stamp.is_none() || FileStamp::of(&path).ok() != stamp || binding(&path)? != checkpoint {
+            // The session no longer holds the file this sync read: upload
+            // it, but record no base for it.
+            outgoing.delta = None;
+            outgoing.full = None;
+        }
+        Ok(outgoing)
     })
+    .await
+    .unwrap_or_else(|_| empty())
 }
 
 /// Applies delta records that follow the synchronized version. `Err` with
@@ -514,11 +714,13 @@ async fn apply_deltas<H: SyncHost>(
     snap: &Snapshot,
     checkpoint: Option<Binding>,
     state: &Binding,
-    local_digest: &str,
+    (local_digest, local_version): (&str, &str),
     remote: crate::cloud::Remote,
+    blobs: Vec<(BlobId, Vec<u8>)>,
 ) -> Result<Result<Synced, (String, ChainError)>, String> {
     let (path, len, stamp) = (snap.path.clone(), snap.len, snap.stamp);
     let unchanged = local_digest.to_owned();
+    let local_version = local_version.to_owned();
     let mut next = state.clone();
     with_unlocked(host, snap.session.clone(), move |vault, key| {
         // Every vault write replaces the file, so the same file identity,
@@ -534,15 +736,16 @@ async fn apply_deltas<H: SyncHost>(
             key,
             base.as_deref(),
             (next.version.as_deref(), next.digest.as_deref()),
-            (&unchanged, len),
+            (&local_version, len),
             &remote.deltas,
+            &blobs,
         ) {
             Ok(applied) => applied,
             Err(error) => return Ok(Err((remote.version, error))),
         };
         next.version = Some(remote.version);
         next.digest = Some(applied.digest);
-        write_base(vault, key, &path, &next, applied.base);
+        write_base(vault, key, None, &path, &next, applied.base);
         save_binding(&path, &next)?;
         let local = Local::Replaced {
             revision: vault.vault_revision(),
@@ -705,12 +908,13 @@ fn materialize(
     vault: &Vault,
     credentials: &VaultCredentials,
     remote: &Remote,
+    blobs: &[(BlobId, Vec<u8>)],
 ) -> Result<Vec<u8>, String> {
     let (_, snapshot) = remote
         .snapshot
         .as_ref()
         .ok_or("Unexpected cloud response")?;
-    vault.materialize_cloud(credentials, snapshot, &remote.deltas)
+    vault.materialize_cloud(credentials, snapshot, &remote.deltas, blobs)
 }
 
 /// Downloads the cloud copy and lists the fields that differ.
@@ -718,12 +922,12 @@ pub async fn review<H: SyncHost>(
     host: &H,
     expected: Option<&str>,
 ) -> Result<ConflictReview, String> {
-    let (snap, url, remote) = fetch_for_review(host, expected).await?;
+    let (snap, url, remote, blobs) = fetch_for_review(host, expected).await?;
     let token = review_token(&snap, &url, &remote);
     let local_digest = digest(&snap.bytes);
     with_unlocked(host, snap.session, move |vault, credentials| {
         unchanged_since(&snap.path, &local_digest, snap.state.as_ref())?;
-        let bytes = materialize(vault, credentials, &remote)?;
+        let bytes = materialize(vault, credentials, &remote, &blobs)?;
         let items = vault.cloud_conflicts(credentials, &bytes)?;
         Ok(ConflictReview { token, items })
     })
@@ -742,7 +946,7 @@ pub async fn resolve<H: SyncHost>(
     expected: Option<&str>,
     resolution: Resolution,
 ) -> Result<Resolved, String> {
-    let (snap, url, remote) = fetch_for_review(host, expected).await?;
+    let (snap, url, remote, blobs) = fetch_for_review(host, expected).await?;
     if resolution.token != review_token(&snap, &url, &remote) {
         return Err(
             "Local or cloud vault changed since review; refresh conflicts and choose again".into(),
@@ -754,8 +958,8 @@ pub async fn resolve<H: SyncHost>(
     let result = with_unlocked(host, session, move |vault, credentials| {
         unchanged_since(&snap.path, &local_digest, snap.state.as_ref())?;
         let version = remote.version.clone();
-        let bytes = materialize(vault, credentials, &remote)?;
-        let synced = vault.key_block_synced(credentials, read_base(&snap.path).as_deref());
+        let bytes = materialize(vault, credentials, &remote, &blobs)?;
+        let synced = vault.synced_revision(credentials, read_base(&snap.path).as_deref());
         let merged = vault.merge_cloud(credentials, &bytes, &resolution.choices, synced)?;
         // Preserve both complete encrypted snapshots, including history and
         // trash, before committing any decision. Recovery copies never auto-sync.
@@ -807,10 +1011,9 @@ pub async fn resolve<H: SyncHost>(
     })
 }
 
-async fn fetch_for_review<H: SyncHost>(
-    host: &H,
-    expected: Option<&str>,
-) -> Result<(Snapshot, String, Remote), String> {
+type Review = (Snapshot, String, Remote, Vec<(BlobId, Vec<u8>)>);
+
+async fn fetch_for_review<H: SyncHost>(host: &H, expected: Option<&str>) -> Result<Review, String> {
     let snap = current(host, expected).await?;
     let client = host.client().await?;
     let state = snap.state.as_ref().ok_or(NOT_BOUND)?;
@@ -818,7 +1021,8 @@ async fn fetch_for_review<H: SyncHost>(
         return Err("Sync binding or connection changed; review again".into());
     }
     let remote = client.download(&snap.id).await?;
-    Ok((snap, client.url, remote))
+    let blobs = fetch_blobs(host, &client, &snap, &remote.deltas).await?;
+    Ok((snap, client.url, remote, blobs))
 }
 
 #[cfg(test)]

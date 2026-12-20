@@ -70,7 +70,10 @@ use persistence::write_vault;
 pub use persistence::{LogStore, VaultStore};
 pub use persistence::{create_vault, delete_vault};
 pub use persistence::{list_vaults, validate_vault_filename};
-pub(crate) use sync_delta::{BaseState, ChainError, Outgoing, is_delta};
+pub(crate) use persistence::{BLOB_OVERHEAD, BlobId};
+pub(crate) use sync_delta::{
+    BaseState, ChainError, Outgoing, OutgoingDelta, declared_blobs, is_delta,
+};
 mod transaction;
 use transaction::TransactionScope;
 
