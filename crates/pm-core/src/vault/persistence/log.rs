@@ -847,6 +847,18 @@ impl LogStore {
         self.directory.join(&self.filename)
     }
     #[cfg(test)]
+    pub(super) fn holds_next_blobs(&self) -> bool {
+        self.state.lock().unwrap().next_blobs.is_some()
+    }
+    /// Wipe a new data key's handle whose attempt ended before its commit.
+    pub(super) fn discard_next_blobs(&self) {
+        if let Ok(mut state) = self.state()
+            && let Some(abandoned) = state.next_blobs.take()
+        {
+            abandoned.wipe();
+        }
+    }
+    #[cfg(test)]
     pub(super) fn staged_bytes(&self) -> usize {
         let state = self.state.lock().unwrap();
         state.blobs.pending_bytes()
@@ -993,12 +1005,10 @@ impl LogStore {
             // Pending content belongs to this attempt only: published or
             // dropped. A new key's handle that this attempt did not adopt is
             // abandoned: a later attempt selects its own (`blob_dir`).
-            if let Ok(mut state) = self.state() {
+            if let Ok(state) = self.state() {
                 state.blobs.clear_pending();
-                if let Some(abandoned) = state.next_blobs.take() {
-                    abandoned.wipe();
-                }
             }
+            self.discard_next_blobs();
             result
         })
     }
@@ -1629,16 +1639,15 @@ fn create_layout(
     result
 }
 
-/// Remove a deleted vault's storage directory and snapshot cache.
+/// Remove a deleted vault's storage directory and snapshot cache. Both are
+/// attempted even when one fails, and the first failure is returned.
 pub(super) fn remove(directory: &Path, filename: &str) -> Result<(), VaultError> {
     let paths = Paths::new(directory, filename);
-    match fs::remove_file(&paths.snapshot) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(io("remove snapshot")(e));
-        }
-        _ => {}
-    }
-    match fs::symlink_metadata(&paths.root) {
+    let snapshot = match fs::remove_file(&paths.snapshot) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io("remove snapshot")(e)),
+        _ => Ok(()),
+    };
+    let storage = match fs::symlink_metadata(&paths.root) {
         Ok(m) if m.file_type().is_dir() => {
             fs::remove_dir_all(&paths.root).map_err(io("remove storage directory"))?;
             sync_directory(directory)
@@ -1646,7 +1655,8 @@ pub(super) fn remove(directory: &Path, filename: &str) -> Result<(), VaultError>
         Ok(_) => Err(invalid("transaction storage must be a real directory")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io("inspect storage directory")(e)),
-    }
+    };
+    snapshot.and(storage)
 }
 
 #[cfg(test)]

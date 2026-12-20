@@ -479,7 +479,11 @@ local/cloud values per field, or use the desktop conflict review workflow. Revie
 are bound to the local revision and remote version; stale reviews are rejected.
 Both original snapshots are saved before applying a merge. The server token is encrypted using a separate Android Keystore
 key that works only while the phone is unlocked, so a sync queued while it is
-locked waits for the next sync after you unlock. Android backup/device-transfer
+locked waits for the next sync after you unlock. Without a screen lock there is
+no locked state, so the token uses a key without that rule; once you set a
+screen lock, the app moves it to the stricter key the next time it reads it. If
+you remove the screen lock later, save the device credential again if the app
+asks. Android backup/device-transfer
 of this app's files is disabled.
 
 Saving a connection clears the credential field before testing the server. New
@@ -656,7 +660,10 @@ with direction-specific XChaCha20-Poly1305 session keys.
 
 Committed mutations with uncertain durability return response code `5`; the
 native bridge marks these outcomes as uncertain so browser controls require
-review before retrying. Upgrade the CLI, native host and server together.
+review before retrying. Response code `6` means too many unlock attempts were
+running at once: nothing was checked or changed, and the same request can be
+retried shortly (the CLI exits with status 6). Upgrade the CLI, native host and
+server together.
 
 Check the server with `pm status`; stop it with `pm kill`. The server holds one
 unlocked vault at a time. Lock it before unlocking a different vault.

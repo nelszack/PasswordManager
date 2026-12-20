@@ -378,12 +378,14 @@ impl Vault {
         ))
     }
     /// Merges the cloud copy into this vault by `choices`. Items merge field
-    /// by field, but the credential cannot: the merged vault keeps the cloud
-    /// copy's key block only when `synced_revision` is the revision this
-    /// device last synchronized under its current key block (so it changed
-    /// no credentials since) and the cloud copy is newer than that revision
-    /// (so the cloud side changed them, rather than a rolled-back server
-    /// serving an older key block). Otherwise it keeps its own key block.
+    /// by field, but the credential cannot. The merged vault takes the cloud
+    /// copy's key block only when the cloud side changed credentials after
+    /// this device last synchronized: `synced_revision` is the authenticated
+    /// revision of that sync, from a sync base that still opens under this
+    /// session's key block (so this device has not changed credentials
+    /// since), and the cloud copy must be newer than it. A restored or
+    /// rolled-back cloud copy is older, so it never brings back a previous
+    /// credential. Otherwise the merge keeps this vault's own key block.
     pub(crate) fn merge_cloud(
         &self,
         credentials: &VaultCredentials,
@@ -392,7 +394,7 @@ impl Vault {
         synced_revision: Option<u64>,
     ) -> Result<sync::PreparedCloud, String> {
         let (cloud, cloud_key) = self.conflict_data(credentials, bytes)?;
-        let cloud_newer = synced_revision.is_some_and(|synced| cloud.revision > synced);
+        let cloud_is_newer = synced_revision.is_some_and(|synced| cloud.revision > synced);
         let data = merge(&self.data, &cloud, choices)?;
         drop(cloud);
         let mut plaintext = persistence::encode_document(&data, None).map_err(|e| e.to_string())?;
@@ -404,7 +406,7 @@ impl Vault {
             "merged vault",
         )
         .map_err(|e| e.to_string())?;
-        let mut key = if cloud_newer {
+        let mut key = if cloud_is_newer {
             cloud_key
         } else {
             credentials.clone()

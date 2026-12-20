@@ -88,12 +88,17 @@ Every Argon2 run in the process goes through one bounded executor
 (`crate::kdf`): concurrent derivations share a memory budget (64 MiB on
 Android, so one at a time; 256 MiB elsewhere, four at a time), at most four
 callers wait for room, each for at most 30 seconds, and the rest fail at once
-with "too many unlock attempts are running" (a conflict, not a wrong
-password). A panicking derivation releases its share. The unlock throttle
+with "too many unlock attempts are running" (`ResponseCode::Busy`, not a
+wrong password or a conflict). A panicking derivation releases its share. The unlock throttle
 still limits guessing; the budget bounds memory. A refused derivation checked
-no credential, so unlock, vault deletion, rotation and passkey confirmation
-return it as a retryable conflict and record no attempt in the throttle
-(`VaultError::Busy`; credential confirmation returns `Result<bool, _>`).
+no credential, so unlock, vault deletion, rotation, password-encrypted backups
+and passkey confirmation return it as the retryable `Busy` response code (6)
+and record no attempt in the throttle (`VaultError::Busy`, kept typed through
+snapshot encryption; credential confirmation returns `Result<bool, _>`).
+Clients treat it as contention, not a changed session: the desktop keeps the
+session, drafts and pending passkey confirmations, and the Android envelope
+reports code `busy`. An Android credential change derives the new key block
+before it writes a recovery copy or locks, so a refusal changes nothing.
 
 A session caches the data key and key block, never the password or KEK. A
 session that holds the data key opens any file whose key block wraps it and
@@ -101,9 +106,20 @@ adopts that file's key block, which is how a credential change made on another
 device arrives with its snapshot. Deltas carry no key block, so a device that
 receives the change as the anchor of a chain (snapshot plus later deltas)
 persists the anchor's key block too, and so do materialized cloud copies. A
-conflict merge cannot merge credentials: it keeps the cloud key block when this
-device's key block is still the one it last synchronized (its sealed sync base
-still opens), and its own when it changed credentials since.
+conflict merge cannot merge credentials: it takes the cloud key block only when
+this device's key block is still the one it last synchronized (its sealed sync
+base for the current checkpoint still opens) and the cloud copy's revision is
+newer than that base's authenticated revision. Otherwise it keeps its own, so a
+local credential change wins and a server restored to an older snapshot cannot
+bring back an older credential.
+
+Every synchronized device needs that base. A fresh download has none, so when
+its first sync finds the cloud unchanged it fetches the chain once and seals a
+base if the chain opens to exactly the local state under the same key block (a
+chain position is never guessed). An upload seals its base only while the
+session still holds the key block it uploaded: when a rewrap or rotation
+finished during the transfer, the base is dropped and the next upload is a full
+snapshot carrying the new key block, never a delta.
 
 ## Credential change (rewrap) and data-key rotation
 
@@ -328,8 +344,9 @@ data key (its ID changes with the key), commits all items in the new epoch and
 then collects the old blobs. The commit derives the blob handle the session
 keeps from exactly the new credentials (also when there is no attachment to
 re-encrypt), and a new key's handle that an attempt did not commit is wiped
-with that attempt, so a failed rotation cannot leave keys behind for a later
-one to adopt. A credential change keeps the data key, so blobs
+with that attempt, whether it failed while adopting (reading an attachment to
+re-encrypt) or while committing, so a failed rotation leaves neither
+plaintext nor keys behind for a later one to adopt. A credential change keeps the data key, so blobs
 stay as they are.
 
 **Portable formats are self-contained and unchanged.** Snapshots (sync,
@@ -477,10 +494,12 @@ arbitrary boundary, which the commit protocol already covers.
   requirement.)
 - Deleting removes the manifest, then the storage directory and snapshot.
   Rekey recovery copies are portable snapshots under the old key block (same
-  data key), converted when unlocked. Deleting them removes each one the same
-  way, because a converted copy's snapshot still carries the old key block, so
-  the old credential would otherwise keep unwrapping the data key; a cleanup
-  failure is reported, not success.
+  data key), converted when unlocked. Deleting them removes each one's storage
+  directory, snapshot and sync checkpoint too, because a converted copy's
+  snapshot still carries the old key block, so the old credential would
+  otherwise keep unwrapping the data key. Those go before the manifest that
+  lists the copy, each attempted even if another fails; a copy with files left
+  keeps its manifest, the failure is reported, and a retry finishes it.
 - A picked document is one file. A manifest picked for import is refused;
   backups and cloud downloads restore as new layouts.
 - Attachment blobs live in the same app-private storage directory

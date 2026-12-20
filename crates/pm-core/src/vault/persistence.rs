@@ -611,6 +611,11 @@ impl VaultStore {
             _ => 0,
         }
     }
+    /// Whether a new data key's blob handle is held for a coming commit.
+    #[cfg(test)]
+    pub(super) fn holds_next_blobs(&self) -> bool {
+        matches!(self, Self::Log(store) if store.holds_next_blobs())
+    }
     pub(super) fn commit_overlay(
         &self,
         live: &VaultData,
@@ -675,18 +680,18 @@ impl VaultStore {
             return Ok(staging);
         };
         let mut blobs = None;
-        for item in items {
-            for attachment in &mut item.attachments {
+        let adopted = items.into_iter().try_for_each(|item| {
+            item.attachments.iter_mut().try_for_each(|attachment| {
                 if blobs.is_none() {
                     let dir = store.blob_dir(credentials)?;
                     staging.cover(&dir);
                     blobs = Some(dir);
                 }
-                attachment
-                    .content
-                    .adopt(blobs.as_ref().expect("set above"))?;
-            }
-        }
+                attachment.content.adopt(blobs.as_ref().expect("set above"))
+            })
+        });
+        // A failed adoption abandons a new key's handle along with its content.
+        adopted.inspect_err(|_| store.discard_next_blobs())?;
         Ok(staging)
     }
     /// The session's blob directory (transaction storage only).

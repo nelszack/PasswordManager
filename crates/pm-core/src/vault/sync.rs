@@ -287,6 +287,10 @@ pub(super) mod engine_tests {
         /// Request and response body bytes.
         pub(in crate::vault) up: usize,
         pub(in crate::vault) down: usize,
+        /// Holds the next upload once its body arrived: signals the first
+        /// channel, then answers only after the second one is signalled.
+        pub(in crate::vault) hold:
+            Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     }
     impl Remote {
         /// The version (content digest) of the head record.
@@ -368,6 +372,13 @@ pub(super) mod engine_tests {
                 let target = words.next().unwrap().to_owned();
                 let delta = target.ends_with("/delta");
                 let blob = target.rsplit_once("/blobs/").map(|(_, id)| id.to_owned());
+                let hold = (method == "PUT")
+                    .then(|| remote.lock().unwrap().hold.take())
+                    .flatten();
+                if let Some((arrived, release)) = hold {
+                    let _ = arrived.send(());
+                    let _ = release.recv();
+                }
                 let mut remote = remote.lock().unwrap();
                 remote.up += body.len();
                 let current = remote.head().map(|v| format!("\"{v}\""));

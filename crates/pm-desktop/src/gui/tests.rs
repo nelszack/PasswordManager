@@ -1950,6 +1950,41 @@ fn revision_conflicts_keep_masked_drafts_and_require_review_before_reapply() {
     assert!(draft.dirty);
 }
 
+/// A saturated key-derivation budget is resource contention, not a changed
+/// session: the vault stays open, the draft and the pending passkey
+/// confirmation are kept, and the message says to retry.
+#[test]
+fn a_busy_reply_keeps_the_session_draft_and_pending_passkey_confirmation() {
+    let mut app = unlocked();
+    app.vault.editor.as_mut().unwrap().name = "My unsaved name".into();
+    app.vault.editor.as_mut().unwrap().dirty = true;
+    let mut status = ServerStatus::new(false, None);
+    status.passkey_requests = vec![pm_service::protocol::PasskeyRequest {
+        id: "1a2b3c4d5e6f".into(),
+        site: "https://login.example.com".into(),
+    }];
+    let _ = app.complete(Job::Status, unlocked_status(status));
+    let session = app.connection.session.clone();
+    assert!(session.is_some());
+    let mut response = RpcResponse::message(
+        ResponseCode::Busy,
+        "too many unlock attempts are running; try again shortly",
+    );
+    response.session_id = session.clone();
+    let _ = app.complete(Job::PasskeyDecision, server_reply(response));
+    assert_eq!(app.connection.session, session, "the session is kept");
+    assert!(app.vault.item.is_some());
+    assert_eq!(app.vault.editor.as_ref().unwrap().name, "My unsaved name");
+    assert!(!app.vault.editor.conflicted());
+    assert_eq!(
+        app.ui.passkey_requests.len(),
+        1,
+        "the confirmation is pending"
+    );
+    assert!(app.notice.contains("try again shortly"), "{}", app.notice);
+    assert!(!app.notice.contains("session changed"), "{}", app.notice);
+}
+
 #[test]
 fn conflict_from_another_session_erases_draft_instead_of_reusing_it() {
     let mut app = unlocked();

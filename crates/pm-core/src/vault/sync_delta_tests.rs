@@ -538,7 +538,7 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
     let state = vault.sync_base_at_anchor(&digest, 4096).unwrap();
     let version = "12".repeat(32);
     let sealed = vault
-        .seal_sync_base(&credentials, None, &version, &digest, state.clone())
+        .seal_sync_base(&credentials, &version, &digest, state.clone())
         .unwrap();
     // A commit point, not an item list: its size does not grow with the vault.
     assert!(sealed.len() < 400, "{} bytes", sealed.len());
@@ -791,7 +791,7 @@ async fn attachments_travel_once_as_blobs_and_deltas_only_reference_them() {
 }
 
 /// Syncs `host` into a conflict and resolves every field for the cloud
-/// side. Returns the recovery copies.
+/// side; returns the recovery copies (LOCAL, CLOUD) it installed.
 async fn resolve(host: &Host) -> [std::path::PathBuf; 2] {
     let error = engine::sync_checked(host, None, Bind::Existing)
         .await
@@ -823,10 +823,10 @@ async fn resolve(host: &Host) -> [std::path::PathBuf; 2] {
     [local, cloud].map(|name| std::env::temp_dir().join(name))
 }
 
-fn remove_copies(copies: [std::path::PathBuf; 2]) {
+fn remove_copies(copies: &[std::path::PathBuf]) {
     for copy in copies {
-        std::fs::remove_file(&copy).unwrap();
-        crate::cloud::remove_binding(&copy).unwrap();
+        std::fs::remove_file(copy).unwrap();
+        crate::cloud::remove_binding(copy).unwrap();
     }
 }
 
@@ -855,10 +855,7 @@ async fn conflict_merges_keep_the_credential_change_of_the_side_that_made_it() {
     assert_eq!(reopen(b_dir.path(), &b, &password), data(&b));
     let mut only_password = VaultCredentials::from(password.clone());
     let opened = decrypt_file(&mut only_password, &std::fs::read(&cloud_copy).unwrap());
-    for copy in [&local_copy, &cloud_copy] {
-        std::fs::remove_file(copy).unwrap();
-        crate::cloud::remove_binding(copy).unwrap();
-    }
+    remove_copies(&[local_copy, cloud_copy]);
     assert!(
         opened.is_ok(),
         "the cloud recovery copy carries the cloud key block"
@@ -873,7 +870,7 @@ async fn conflict_merges_keep_the_credential_change_of_the_side_that_made_it() {
     rename(&b, 3, "From B again");
     rename(&a, 3, "From A again");
     engine::sync(&a, None, Bind::Existing).await.unwrap();
-    remove_copies(resolve(&b).await);
+    remove_copies(&resolve(&b).await);
     assert_ne!(block(&b), block(&a), "B kept its own credential change");
     assert_eq!(reopen(b_dir.path(), &b, &own), data(&b));
     engine::sync(&a, None, Bind::Existing).await.unwrap();
@@ -881,99 +878,124 @@ async fn conflict_merges_keep_the_credential_change_of_the_side_that_made_it() {
     assert_eq!(block(&a), block(&b), "A adopted B's credential change");
 }
 
-/// A server rolled back to a state from before this device's own credential
-/// change cannot bring the older credential back through conflict review:
-/// the cloud key block is kept only when the cloud is newer than what this
-/// device last synchronized.
+/// A freshly downloaded device seals a sync base on its first sync even when
+/// the cloud has not changed since the download (no warm-up edit), by
+/// verifying the cloud chain once. A later merge then knows this device last
+/// synchronized the cloud's credentials and adopts the cloud's change of them.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rolled_back_server_cannot_restore_an_older_credential_through_review() {
-    let (_a_dir, a, remote) = connected(100).await;
-    let (b_dir, b) = second_device(&a, &a.url);
-    let old = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
-    rekey(&a, &old);
-    engine::sync(&a, None, Bind::Existing).await.unwrap();
-    engine::sync(&b, None, Bind::Existing).await.unwrap();
-    assert_eq!(block(&b), block(&a));
-    let saved = {
-        let remote = remote.lock().unwrap();
-        (remote.bytes.clone(), remote.anchor, remote.deltas.clone())
-    };
-    let own = PasswordType::Password("Harbor-Meadow-Violet-6158!".into());
-    rekey(&b, &own);
-    engine::sync(&b, None, Bind::Existing).await.unwrap();
-    {
-        let mut remote = remote.lock().unwrap();
-        (remote.bytes, remote.anchor, remote.deltas) = saved;
-    }
-    rename(&b, 3, "Edited after the rollback");
-    remove_copies(resolve(&b).await);
-    assert_ne!(block(&b), block(&a), "B kept its newer credential");
-    assert_eq!(reopen(b_dir.path(), &b, &own), data(&b));
-}
-
-/// An upload prepared under one set of credentials never seals a sync base
-/// under different ones (a rekey or rotation while the upload ran).
-#[test]
-fn an_upload_prepared_before_a_credential_change_is_never_sealed_under_the_new_one() {
-    let (_directory, mut vault, mut credentials) =
-        crate::vault::test::persist_fixture(Vault::from_entries(entries(10), None), "p.enc");
-    let (version, digest) = ("ab".repeat(32), "cd".repeat(32));
-    let state = vault.sync_base_at_anchor(&version, 1 << 20).unwrap();
-    let prepared = vault
-        .prepare_sync_upload(&credentials, None, (None, None), (&version, 1 << 20))
-        .session
-        .expect("an unlocked session");
-    assert!(
-        vault
-            .seal_sync_base(&credentials, Some(&prepared), &version, &digest, state.clone())
-            .is_ok()
-    );
-    vault
-        .rekey(
-            &mut credentials,
-            PasswordType::Password("Harbor-Meadow-Violet-6158!".into()),
-        )
-        .unwrap();
-    assert!(
-        vault
-            .seal_sync_base(&credentials, Some(&prepared), &version, &digest, state)
-            .is_err()
-    );
-}
-
-/// A device that installed a cloud snapshot keeps a sync base even when its
-/// first sync finds nothing new (304), so its first edit is a delta.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_downloaded_device_gets_a_sync_base_on_the_not_modified_path() {
+async fn a_downloaded_device_seals_its_base_and_adopts_a_later_cloud_credential_change() {
     let (_a_dir, a, remote) = connected(50).await;
     let id = hex::encode(a.vault.lock().unwrap().0.vault_id());
     let download = engine::download(&a, &id, false).await.unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let filename = download.install(directory.path()).unwrap();
+    let c_dir = tempfile::tempdir().unwrap();
+    let filename = download.install(c_dir.path()).unwrap();
     let mut credentials = a.vault.lock().unwrap().1.clone();
-    let (_, vault) =
-        persistence::lookup_vault_in(directory.path(), &mut credentials, Some(&filename))
-            .unwrap()
-            .unwrap();
+    let (_, vault) = persistence::lookup_vault_in(c_dir.path(), &mut credentials, Some(&filename))
+        .unwrap()
+        .unwrap();
     let c = Host {
         url: a.url.clone(),
         vault: Mutex::new((vault, credentials)),
     };
+    assert!(!crate::cloud::base_path(&path(&c)).exists());
     requests(&remote);
-    assert_eq!(
-        engine::sync(&c, None, Bind::Existing).await.unwrap(),
-        "Vault is up to date"
-    );
-    assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(1))]);
-    assert!(crate::cloud::base_path(&path(&c)).is_file());
-    rename(&c, 3, "First edit on C");
     engine::sync(&c, None, Bind::Existing).await.unwrap();
+    // The local file is the cloud snapshot (its digest is the version): its
+    // base is the anchor, without downloading anything.
+    assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(1))]);
+    assert!(crate::cloud::base_path(&path(&c)).exists());
+    engine::sync(&c, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(1))]);
+
+    let password = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
+    rekey(&a, &password);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    rename(&c, 1, "From C");
+    remove_copies(&resolve(&c).await);
+    assert_eq!(block(&c), block(&a), "the cloud credential change survives");
+    assert_eq!(reopen(c_dir.path(), &c, &password), data(&c));
+}
+
+/// An upload that completes after the session changed credentials (here a
+/// rewrap while the upload was in flight) keeps its checkpoint but seals no
+/// base under the new credentials: the next upload is a full snapshot that
+/// carries the new key block, which the other device then adopts.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_finishing_after_a_credential_change_forces_a_full_snapshot_next() {
+    let (_a_dir, a, remote) = connected(100).await;
+    let (b_dir, b) = second_device(&a, &a.url);
+    rename(&a, 1, "Before");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    requests(&remote);
+
+    let (arrived, arrival) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    remote.lock().unwrap().hold = Some((arrived, released));
+    rename(&a, 2, "In flight");
+    let password = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
+    let (synced, ()) = tokio::join!(engine::sync(&a, None, Bind::Existing), async {
+        tokio::task::spawn_blocking(move || arrival.recv().unwrap())
+            .await
+            .unwrap();
+        rekey(&a, &password);
+        release.send(()).unwrap();
+    });
+    synced.unwrap();
     assert_eq!(
         requests(&remote),
-        [format!("PUT delta if-match {}", tag(1))]
+        [format!("PUT delta if-match {}", tag(2))]
     );
+    assert!(
+        !crate::cloud::base_path(&path(&a)).exists(),
+        "no base is sealed under credentials the cloud does not have"
+    );
+
     engine::sync(&a, None, Bind::Existing).await.unwrap();
-    assert_eq!(data(&a), data(&c));
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(3))]);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&b), data(&a));
+    assert_eq!(block(&b), block(&a));
+    assert_eq!(reopen(b_dir.path(), &b, &password), data(&a));
+}
+
+/// A server restored to an older snapshot cannot bring back the credential
+/// it carried: after P0 -> P1 synchronized, a merge against the rolled-back
+/// P0 copy keeps P1, because the cloud copy is not newer than this device's
+/// authenticated synchronized revision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_never_adopts_a_rolled_back_cloud_credential() {
+    let (_a_dir, a, remote) = connected(100).await;
+    let (b_dir, b) = second_device(&a, &a.url);
+    rename(&a, 1, "Warm-up");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    let old = std::fs::read(path(&a)).unwrap();
+    let old_block = block(&a);
+
+    let password = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
+    rekey(&a, &password);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(block(&b), block(&a));
+
+    // The server is restored to the P0 snapshot; B then edits.
+    crate::vault::sync::engine_tests::publish(&remote, old);
+    rename(&b, 2, "From B");
+    remove_copies(&resolve(&b).await);
+    assert_ne!(
+        block(&b),
+        old_block,
+        "the rolled-back credential is ignored"
+    );
+    assert_eq!(block(&b), block(&a));
+    assert_eq!(reopen(b_dir.path(), &b, &password), data(&b));
+    let uploaded = remote.lock().unwrap().bytes.clone();
+    assert_eq!(
+        crate::encryption::file_key_block(&uploaded),
+        Some(block(&a)),
+        "the merged upload carries P1"
+    );
 }
 
 /// A write key the server refuses on the version this device synchronized

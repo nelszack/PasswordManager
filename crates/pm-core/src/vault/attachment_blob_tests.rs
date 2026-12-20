@@ -552,6 +552,7 @@ fn a_rotation_that_cannot_read_an_attachment_keeps_no_plaintext() {
         .unwrap_err();
     assert!(error.to_string().contains("missing"), "{error}");
     assert_eq!(vault.store.staged_bytes(), 0, "no staged plaintext remains");
+    assert!(!vault.store.holds_next_blobs(), "nor the new key's subkeys");
     assert_eq!(
         *vault
             .attachment_data(&Target::Id(1), "readable.bin")

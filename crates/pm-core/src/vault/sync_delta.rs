@@ -164,17 +164,6 @@ pub(crate) fn write_key(
     sync_key(credentials, Purpose::SyncWrite, vault_id)
 }
 
-/// Identifies a session's credentials (data key and key block) without
-/// carrying either: a digest of its write key and key block.
-pub(crate) fn session_id(credentials: &VaultCredentials, vault_id: &[u8; 16]) -> Option<[u8; 32]> {
-    let block = key_block(credentials)?;
-    let key = write_key(credentials, vault_id).ok()?;
-    let mut hasher = blake3::Hasher::new_derive_key("password-manager 2026-12 sync session id v1");
-    hasher.update(&key[..]);
-    hasher.update(&block.digest());
-    Some(*hasher.finalize().as_bytes())
-}
-
 /// BLAKE3 over a state's identity, revision, next item ID and item revisions.
 fn summary(
     vault_id: &[u8; 16],
@@ -611,11 +600,6 @@ pub(crate) struct Outgoing {
     /// The base a full snapshot upload of the local file leaves.
     pub full: Option<BaseState>,
     pub write: Option<WriteKeys>,
-    /// The session the upload was prepared under ([`session_id`]): a base is
-    /// sealed only while the session still holds exactly these credentials,
-    /// so an upload prepared before a credential change or rotation never
-    /// claims the new credentials as synchronized.
-    pub session: Option<[u8; 32]>,
 }
 
 /// The local state after applying cloud records.
@@ -641,21 +625,14 @@ impl Vault {
         Position::anchor(version, len).map(|position| BaseState::of(self, position))
     }
 
-    /// Seals `state` as the base of checkpoint `(version, digest)`, if
-    /// `credentials` are still `prepared` (when given).
+    /// Seals `state` as the base of checkpoint `(version, digest)`.
     pub(crate) fn seal_sync_base(
         &self,
         credentials: &VaultCredentials,
-        prepared: Option<&[u8; 32]>,
         version: &str,
         digest: &str,
         state: BaseState,
     ) -> Result<Vec<u8>, String> {
-        if prepared.is_some_and(|prepared| {
-            session_id(credentials, &self.data.vault_id).as_ref() != Some(prepared)
-        }) {
-            return Err("credentials changed since the upload was prepared".into());
-        }
         SyncBase {
             version: version.to_owned(),
             digest: digest.to_owned(),
@@ -665,37 +642,60 @@ impl Vault {
         .seal(credentials, &self.data.vault_id)
     }
 
-    /// Whether the sealed base `base_file` opens for this session and is
-    /// sealed for checkpoint `(version, digest)`.
-    pub(crate) fn sync_base_current(
-        &self,
-        credentials: &VaultCredentials,
-        base_file: Option<&[u8]>,
-        checkpoint: (Option<&str>, Option<&str>),
-    ) -> bool {
-        base_file
-            .and_then(|file| SyncBase::open(credentials, &self.data.vault_id, file))
-            .is_some_and(|base| {
-                base.write_key.is_none()
-                    && checkpoint == (Some(base.version.as_str()), Some(base.digest.as_str()))
-            })
-    }
-
-    /// The revision this device last synchronized, if this session's key
-    /// block is still the one it synchronized: the sealed sync base binds the
-    /// key block, so it opens only until a local credential change (and a
-    /// rotation's interim base does not count). A merge keeps the cloud key
-    /// block only when the cloud copy is newer than this revision, so a
-    /// rolled-back server cannot bring back an older credential.
+    /// The authenticated revision this device last synchronized, from the
+    /// sealed sync base `base_file` of checkpoint `(version, digest)`. The base
+    /// binds the key block, so it opens only while this session's key block is
+    /// the one last synchronized: `None` after a local credential change, when
+    /// there is no base for this checkpoint, and for a rotation's interim base
+    /// (which only escrows the previous write key).
     pub(crate) fn synced_revision(
         &self,
         credentials: &VaultCredentials,
         base_file: Option<&[u8]>,
+        checkpoint: (Option<&str>, Option<&str>),
     ) -> Option<u64> {
         base_file
             .and_then(|file| SyncBase::open(credentials, &self.data.vault_id, file))
-            .filter(|base| base.write_key.is_none())
+            .filter(|base| {
+                base.write_key.is_none()
+                    && checkpoint == (Some(base.version.as_str()), Some(base.digest.as_str()))
+            })
             .map(|base| base.state.revision)
+    }
+
+    /// The sync base for this unchanged local state, if the cloud chain
+    /// (`snapshot` and `records`) opens to exactly it under this session's own
+    /// key block: the same data key and wrapping, revision and contents. A
+    /// position is never guessed, because other devices verify every
+    /// record's chain position. Blobs the records reference must already be
+    /// local, as they are for a state equal to the chain's.
+    pub(crate) fn verified_cloud_base(
+        &self,
+        credentials: &VaultCredentials,
+        snapshot: &[u8],
+        records: &[Vec<u8>],
+    ) -> Option<BaseState> {
+        let (data, position, key) = self.open_chain(credentials, snapshot, records, &[]).ok()?;
+        let same_key = matches!(
+            (key_block(&key), key_block(credentials)),
+            (Some(cloud), Some(local)) if cloud.digest() == local.digest()
+        );
+        (same_key
+            && data.revision == self.data.revision
+            && super::conflicts::equivalent(&self.data, &data))
+        .then(|| BaseState::of(self, position))
+    }
+
+    /// Whether `base_file` is a rotation's interim base for this session,
+    /// escrowing the write key the server still expects.
+    pub(crate) fn escrows_write_key(
+        &self,
+        credentials: &VaultCredentials,
+        base_file: Option<&[u8]>,
+    ) -> bool {
+        base_file
+            .and_then(|file| SyncBase::open(credentials, &self.data.vault_id, file))
+            .is_some_and(|base| base.write_key.is_some())
     }
 
     /// After a data-key rotation committed (`old` held the previous data
@@ -776,12 +776,7 @@ impl Vault {
                     && base.state.next_item_id <= self.data.next_item_id
             })
             .and_then(|base| self.encode_delta(credentials, base.state).ok().flatten());
-        Outgoing {
-            delta,
-            full,
-            write,
-            session: session_id(credentials, &self.data.vault_id),
-        }
+        Outgoing { delta, full, write }
     }
 
     /// The delta from `base` to this state: every item a transaction
@@ -935,7 +930,7 @@ impl Vault {
         )?;
         let mut candidate = credentials.clone();
         let bytes = try_encrypt_file_in_place(&mut candidate, std::mem::take(&mut *plaintext))
-            .map_err(ChainError::Rejected)?;
+            .map_err(|e| ChainError::Rejected(e.to_string()))?;
         let digest = crate::cloud::digest(&bytes);
         let staging = self.store.adopt(overlay.items.values_mut(), &candidate)?;
         let result = match &self.store {
