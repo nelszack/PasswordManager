@@ -130,18 +130,21 @@ invalidation, HTTPS passkeys, and installation/upgrades.
 
 The JNI adapter fixes its storage root at the first native call and keeps it
 for the process lifetime, and the app makes such a call as it starts. The test
-APK therefore runs under `SyntheticTestRunner`, which binds a fresh
-`cache/synthetic-storage-*` directory as the first task on the app's worker,
-queued before the application is created (the app's startup call waits behind
-it). The binding stays off the main thread: on a cold emulator, loading the
-native library can outlast the process start timeout. Tests start only once it
-is verified.
-`SyntheticStorage.verify` then refuses to run any test unless a uniquely named
-probe file in that directory is what native storage lists, so native requests
-from tests and from app code (which names the real `files/vaults`) stay in
-synthetic storage. Test cleanup (`SyntheticStorage.remove`) deletes only inside
+APK therefore runs under `SyntheticTestRunner`. Before the application is
+created it closes `NativeGate`, which every native entry that can reach storage
+(`NativeBridge.request` and `requestBytes`) passes first; in the app the gate is
+never closed. On a background thread (loading the native library can outlast
+the process start timeout on a cold emulator), the runner binds a fresh
+`cache/synthetic-storage-*` directory through `NativeBridge.bindStorage`, the
+only call allowed past a closed gate. `SyntheticStorage.verify` checks that a
+uniquely named probe file in that directory is what native storage lists. Only
+then does the gate open and do tests start; otherwise the process ends with the
+gate still closed. App threads that reach native code during startup (the app's
+own startup work, the autofill and credential services) wait at the gate, so
+native requests from tests and from app code (which names the real
+`files/vaults`) stay in synthetic storage. Test cleanup (`SyntheticStorage.remove`) deletes only inside
 the app's cache and never follows a symbolic link. `StorageIsolationTest` checks
-both. One race remains, by design: code running as the app that swaps a
+all of this, including service-style native calls fired during startup. One race remains, by design: code running as the app that swaps a
 cache directory for a link mid-delete could redirect that delete. Cleanup
 detects such a change afterwards and fails the run (Android has no
 descriptor-relative deletion). Tests that open files themselves are outside this guard; keep test code

@@ -17,16 +17,45 @@ object NativeBridge {
         System.loadLibrary("pm_mobile")
     }
 
+    /** Signals cancellation to work in flight. Never reaches storage, so it is not gated. */
     @JvmStatic external fun invalidate()
 
-    @JvmStatic external fun call(context: Context, directory: String, request: String): String
+    /** One request; the first one in the process fixes the storage root (see [NativeGate]). */
+    fun request(context: Context, directory: String, request: String): String {
+        NativeGate.pass()
+        return call(context, directory, request)
+    }
 
     /**
-     * [call] with file content as raw bytes: [data] is the request's content, and the reply holds
-     * a 4-byte big-endian JSON length, the JSON reply, then any returned content.
+     * [request] with file content as raw bytes: [data] is the request's content, and the reply
+     * holds a 4-byte big-endian JSON length, the JSON reply, then any returned content.
      */
+    fun requestBytes(
+        context: Context,
+        directory: String,
+        request: String,
+        data: ByteArray?,
+    ): ByteArray {
+        NativeGate.pass()
+        return callBytes(context, directory, request, data)
+    }
+
+    /**
+     * The one call that may pass a closed [NativeGate]: an instrumentation runner binding its
+     * synthetic storage root before anything else can choose one. Refused once the gate is open.
+     */
+    internal fun bindStorage(context: Context, directory: String, request: String): String {
+        check(NativeGate.closed) { "Storage can be bound only while the native gate is closed" }
+        return call(context, directory, request)
+    }
+
+    // The JNI entry points (Java_dev_nelszack_passwordmanager_NativeBridge_*), reachable only
+    // through the gated functions above.
     @JvmStatic
-    external fun callBytes(
+    private external fun call(context: Context, directory: String, request: String): String
+
+    @JvmStatic
+    private external fun callBytes(
         context: Context,
         directory: String,
         request: String,
@@ -148,7 +177,7 @@ object Vault {
         get() = context.filesDir.resolve("vaults").absolutePath
 
     fun request(op: String, vararg args: Pair<String, Any?>): Any =
-        handle(JSONObject(NativeBridge.call(context, directory, body(op, args))))
+        handle(JSONObject(NativeBridge.request(context, directory, body(op, args))))
 
     /**
      * Runs [op] with [content] (imports, restores, attachments) passed as raw bytes rather than
@@ -156,7 +185,7 @@ object Vault {
      * same way, avoiding large string copies of whole files.
      */
     fun transfer(op: String, content: ByteArray?, vararg args: Pair<String, Any?>): FileReply {
-        val frame = NativeBridge.callBytes(context, directory, body(op, args), content)
+        val frame = NativeBridge.requestBytes(context, directory, body(op, args), content)
         try {
             val length = java.nio.ByteBuffer.wrap(frame, 0, 4).int
             val reply = JSONObject(String(frame, 4, length, Charsets.UTF_8))

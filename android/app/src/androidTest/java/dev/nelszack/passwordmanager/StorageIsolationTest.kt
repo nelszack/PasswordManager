@@ -21,6 +21,29 @@ class StorageIsolationTest {
     }
 
     @Test
+    fun servicesCallingNativeCodeDuringStartupWaitForTheSyntheticRoot() {
+        StartupProbes.awaitFinished()
+        for (probe in StartupProbes.all) {
+            assertTrue("${probe.name} must wait at the closed gate", probe.blockedAtGate)
+            assertTrue("${probe.name} must run after the gate opened", probe.finishedAt > StartupProbes.openedAt)
+            assertTrue("${probe.name} failed: ${probe.result}", probe.result?.isSuccess == true)
+        }
+        // The credential probe listed the root it reached: synthetic storage, empty at startup,
+        // and nothing from the real vaults.
+        val listed = StartupProbes.credentials.result!!.getOrThrow() as org.json.JSONArray
+        val names = (0 until listed.length()).map(listed::getString)
+        val real = vault.context.filesDir.resolve("vaults").list()?.toSet().orEmpty()
+        assertTrue("Startup reached real vaults: $names", names.none { it in real })
+        assertEquals(emptyList<String>(), names)
+        SyntheticStorage.verify(vault.context)
+        // The gate is open now, and the binding bypass is refused.
+        assertFalse(NativeGate.closed)
+        assertThrows(IllegalStateException::class.java) {
+            NativeBridge.bindStorage(vault.context, SyntheticStorage.directory.path, "{\"op\":\"status\"}")
+        }
+    }
+
+    @Test
     fun appRequestsAfterStartupStayInSyntheticStorage() {
         // The app's own startup native call has run by now.
         vault.drain()

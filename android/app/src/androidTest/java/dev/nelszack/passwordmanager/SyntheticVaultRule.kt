@@ -50,7 +50,7 @@ class SyntheticVaultRule(private val label: String) : ExternalResource() {
     fun reply(op: String, vararg args: Pair<String, Any?>): JSONObject {
         val request = JSONObject().put("op", op)
         args.forEach { (key, value) -> request.put(key, value) }
-        return JSONObject(NativeBridge.call(context, directory.absolutePath, request.toString()))
+        return JSONObject(NativeBridge.request(context, directory.absolutePath, request.toString()))
     }
 
     fun requireUnlocked() {

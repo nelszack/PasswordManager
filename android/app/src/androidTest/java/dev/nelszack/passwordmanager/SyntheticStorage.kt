@@ -19,9 +19,9 @@ import org.json.JSONObject
 /**
  * The native storage root of a test process. JNI fixes its storage root at the first native call
  * and keeps it for the life of the process, and the app makes such a call as it starts (and
- * passes the real `files/vaults` with every request). So [SyntheticTestRunner] binds this cache
- * directory before the application's own native work can run, and [verify] refuses to go on
- * unless the bound root is provably this directory.
+ * passes the real `files/vaults` with every request). So [SyntheticTestRunner] closes the
+ * [NativeGate] before the application exists, binds this cache directory, and opens the gate
+ * only once [verify] proves the bound root is this directory.
  */
 object SyntheticStorage {
     private const val PREFIX = "synthetic-storage-"
@@ -47,24 +47,30 @@ object SyntheticStorage {
         }
 
     /**
-     * Binds synthetic storage as the first task on [Vault.worker], before the application is
-     * created. Loading the native library can outlast the process start timeout on a cold,
-     * IO-bound boot, so this must not run on the main thread. The worker runs one task at a time
-     * in order, so the app's startup native call queues behind this one. If the binding cannot
-     * be verified, the process is killed at once, before anything else runs on the worker.
+     * Closes the [NativeGate], then binds synthetic storage on a background thread: loading the
+     * native library can outlast the process start timeout on a cold, IO-bound boot, so this
+     * must not run on the main thread. Every other native storage call in the process (the app's
+     * startup work, autofill and credential services, tests) waits at the gate until
+     * [SyntheticTestRunner] opens it after this binding is verified. A binding that cannot be
+     * verified kills the process with the gate still closed. Call before the application exists.
      */
     fun bindFirst(context: Context) {
         check(!started) { "Synthetic storage is already bound" }
         started = true
-        Vault.worker.execute {
-            try {
-                bind(context)
-                ready.countDown()
-            } catch (error: Throwable) {
-                Log.e(TAG, "Refusing to run instrumentation tests", error)
-                android.os.Process.killProcess(android.os.Process.myPid())
-            }
-        }
+        NativeGate.close()
+        Thread(
+                {
+                    try {
+                        bind(context)
+                        ready.countDown()
+                    } catch (error: Throwable) {
+                        Log.e(TAG, "Refusing to run instrumentation tests", error)
+                        android.os.Process.killProcess(android.os.Process.myPid())
+                    }
+                },
+                "synthetic-storage-bind",
+            )
+            .start()
     }
 
     /**
@@ -75,14 +81,15 @@ object SyntheticStorage {
         check(ready.await(5, TimeUnit.MINUTES)) { "Synthetic storage was not bound in time" }
     }
 
-    /** Makes a fresh directory the native storage root. The process's first native call. */
+    /** Makes a fresh directory the native storage root. */
     private fun bind(context: Context) {
         boundOnMainThread = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
         sweep(context)
         val directory = context.cacheDir.resolve(PREFIX + UUID.randomUUID())
         check(directory.mkdirs()) { "Could not create synthetic storage" }
         bound = directory
-        verifyRoot(context, directory)
+        // The process's first native storage call, past the closed gate.
+        verifyRoot(context, directory, NativeBridge::bindStorage)
     }
 
     /**
@@ -91,7 +98,11 @@ object SyntheticStorage {
      */
     fun verify(context: Context) = verifyRoot(context, directory)
 
-    private fun verifyRoot(context: Context, root: File) {
+    private fun verifyRoot(
+        context: Context,
+        root: File,
+        call: (Context, String, String) -> String = NativeBridge::request,
+    ) {
         val directory = root.canonicalFile
         val real = context.filesDir.canonicalFile
         check(!directory.startsWith(real)) { "Synthetic storage must not be inside $real" }
@@ -100,7 +111,7 @@ object SyntheticStorage {
         try {
             val reply =
                 JSONObject(
-                    NativeBridge.call(
+                    call(
                         context,
                         directory.absolutePath,
                         JSONObject().put("op", "vaults").toString(),
