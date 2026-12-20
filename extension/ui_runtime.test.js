@@ -104,7 +104,10 @@ function environment(ids, responses, search = "") {
                     messages.push(message);
                     // A response may depend on the message.
                     const response = responses[message.action];
-                    callback(typeof response === "function" ? response(message) : response);
+                    const value = typeof response === "function" ? response(message) : response;
+                    // A promise answers later, in the order the test settles them.
+                    if (typeof value?.then === "function") value.then(callback);
+                    else callback(value);
                 }
             },
             storage: {
@@ -568,6 +571,34 @@ test("a partial picker listing loads more and searches every match through the w
     search.value = "quok";
     search.dispatch("input");
     assert.equal(status.textContent, "Searching…");
+});
+
+test("a stale picker search that fails later leaves the newer search's results", async () => {
+    const listing = { success: true, kind: "login", origin: "https://example.com", topOrigin: "https://example.com" };
+    let failFirst;
+    const env = await pickerEnvironment([{ id: 1, name: "Alpha" }, { id: 2, name: "Beta" }], {
+        total: 5, complete: false, query: "",
+        searchSecurePicker: message => message.query === "first"
+            ? new Promise(resolve => { failFirst = resolve; })
+            : { ...listing, items: [{ id: 5, name: "Second" }], total: 1, complete: true, query: message.query },
+    });
+    const { items, search, status, recovery } = env.elements;
+    const type = async value => {
+        search.value = value;
+        search.dispatch("input");
+        await new Promise(resolve => setTimeout(resolve, 200));
+        await settle();
+    };
+    await type("first");
+    assert.equal(typeof failFirst, "function", "the first search was sent");
+    await type("second");
+    assert.equal(items.children.length, 1);
+    // The first search fails only now; the newer results stay.
+    failFirst({ success: false, error: "The password manager did not answer in time." });
+    await settle();
+    assert.equal(items.children.length, 1);
+    assert.doesNotMatch(status.textContent, /did not answer/);
+    assert.equal(recovery.hidden, true);
 });
 
 test("a long picker renders a window of keyed rows and keeps keyboard and screen-reader state", async () => {

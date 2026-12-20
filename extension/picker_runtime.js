@@ -104,14 +104,23 @@ function searchesHere() {
 }
 
 // Ask the worker for this search's first page, or with `next` the next page
-// of the listing shown. Only the latest answer for the current search applies.
+// of the listing shown. Only the latest answer for the current search applies,
+// a failure included: a stale search must not clear a newer one's results.
 async function searchWorker(next = false) {
     clearTimeout(searchTimer);
     const query = search.value.trim();
     const ticket = ++searchTicket;
-    const response = await page.request({ action: "searchSecurePicker", query, ...(next ? { more: true } : {}) });
+    const current = () => ticket === searchTicket && query === search.value.trim();
+    let response;
+    try {
+        response = await page.request({ action: "searchSecurePicker", query, ...(next ? { more: true } : {}) });
+    } catch (error) {
+        if (current()) throw error;
+        return;
+    }
+    if (!current()) return;
     if (response.error) throw new Error(response.error);
-    if (ticket !== searchTicket || response.query !== search.value.trim()) return;
+    if (response.query !== query) return;
     apply(response);
     renderItems(next);
 }
