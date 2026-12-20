@@ -478,7 +478,11 @@ local/cloud values per field, or use the desktop conflict review workflow. Revie
 are bound to the local revision and remote version; stale reviews are rejected.
 Both original snapshots are saved before applying a merge. The server token is encrypted using a separate Android Keystore
 key that works only while the phone is unlocked, so a sync queued while it is
-locked waits for the next sync after you unlock. Android backup/device-transfer
+locked waits for the next sync after you unlock. Without a screen lock there is
+no locked state, so the token uses a key without that rule; once you set a
+screen lock, the app moves it to the stricter key the next time it reads it. If
+you remove the screen lock later, save the device credential again if the app
+asks. Android backup/device-transfer
 of this app's files is disabled.
 
 Saving a connection clears the credential field before testing the server. New
