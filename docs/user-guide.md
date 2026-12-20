@@ -656,7 +656,10 @@ with direction-specific XChaCha20-Poly1305 session keys.
 
 Committed mutations with uncertain durability return response code `5`; the
 native bridge marks these outcomes as uncertain so browser controls require
-review before retrying. Upgrade the CLI, native host and server together.
+review before retrying. Response code `6` means too many unlock attempts were
+running at once: nothing was checked or changed, and the same request can be
+retried shortly (the CLI exits with status 6). Upgrade the CLI, native host and
+server together.
 
 Check the server with `pm status`; stop it with `pm kill`. The server holds one
 unlocked vault at a time. Lock it before unlocking a different vault.
