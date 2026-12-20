@@ -1,5 +1,22 @@
 use super::*;
-use pm_contracts::vault::LoginSaveReview;
+use pm_contracts::{
+    types::{BrowserItemQuery, SummaryField},
+    vault::{ItemPage, LoginSaveReview},
+};
+
+/// JSON bytes of one browser listing page's summaries, far below the
+/// browser's 1 MiB message limit.
+pub const BROWSER_PAGE_BYTES: usize = 256 * 1024;
+/// Summaries in one page, however small.
+pub const BROWSER_PAGE_ITEMS: usize = 500;
+pub const LISTING_CHANGED: &str = "The vault changed since this list was loaded; load it again";
+
+fn pad(mac: &[u8]) -> [u8; 32] {
+    let mut padded = [0; 32];
+    let length = mac.len().min(32);
+    padded[..length].copy_from_slice(&mac[..length]);
+    padded
+}
 impl Vault {
     /// Android's legacy browser autofill API omits the page port. These are
     /// metadata-only choices for an explicit account/address picker, never an
@@ -205,6 +222,133 @@ impl Vault {
             username_matches,
             target,
         }
+    }
+    /// One byte-bounded page of a browser listing (see [`BrowserItemQuery`]).
+    /// Without an origin only payment cards and identities are listed. The
+    /// match order is the listing order of [`Self::browser_logins`] and
+    /// [`Self::browser_autofill`], so pages of one revision line up.
+    pub fn browser_items(&mut self, query: &BrowserItemQuery) -> Result<ItemPage, VaultError> {
+        let autofill = |kind: ItemKind| matches!(kind, ItemKind::PaymentCard | ItemKind::Identity);
+        if query.origin.is_none() && query.kind.is_some_and(|kind| !autofill(kind)) {
+            return Err(VaultError::Validation(
+                "Without a site, the browser lists only payment cards and identities".into(),
+            ));
+        }
+        if query.search.len() > 256 || query.fields.len() > 3 {
+            return Err(VaultError::Validation("Invalid browser listing".into()));
+        }
+        let offset = match &query.cursor {
+            Some(cursor) => self
+                .listing_offset(query, cursor)
+                .ok_or_else(|| VaultError::Conflict(LISTING_CHANGED.into()))?,
+            None => 0,
+        };
+        let needle = Zeroizing::new(query.search.trim().to_lowercase());
+        let matches = |item: &Item| {
+            query.kind.is_none_or(|kind| item.metadata.kind == kind)
+                && (!query.authenticator || item.authenticator.is_some())
+                && (needle.is_empty()
+                    || [
+                        Some(item.entry.name.as_str()),
+                        item.entry.username.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .chain(item.urls())
+                    .any(|value| Zeroizing::new(value.to_lowercase()).contains(needle.as_str())))
+        };
+        let listed: Vec<&Item> = match &query.origin {
+            Some(origin) => match parse_site(origin, false) {
+                Some(requested) => self
+                    .origin_candidates(&requested, false)
+                    .into_iter()
+                    .filter_map(|id| self.item(id))
+                    .filter(|i| i.active() && item_matches_site(i, &requested) && matches(i))
+                    .collect(),
+                None => vec![],
+            },
+            None => self
+                .active_items()
+                .filter(|i| autofill(i.metadata.kind) && matches(i))
+                .collect(),
+        };
+        let total = listed.len();
+        if offset > total {
+            return Err(VaultError::Conflict(LISTING_CHANGED.into()));
+        }
+        let mut items = Vec::new();
+        let mut bytes = 0;
+        for item in &listed[offset..] {
+            let mut summary = self.summary(item);
+            if !query.fields.is_empty() {
+                if !query.fields.contains(&SummaryField::Username) {
+                    summary.username = None;
+                }
+                if !query.fields.contains(&SummaryField::Urls) {
+                    summary.urls.clear();
+                }
+                if !query.fields.contains(&SummaryField::Tags) {
+                    summary.tags.clear();
+                }
+            }
+            // A page always makes progress, however large one summary is.
+            let size = serde_json::to_vec(&summary).map_or(usize::MAX, |encoded| encoded.len() + 1);
+            if !items.is_empty()
+                && (bytes + size > BROWSER_PAGE_BYTES || items.len() == BROWSER_PAGE_ITEMS)
+            {
+                break;
+            }
+            bytes += size;
+            items.push(summary);
+        }
+        let end = offset + items.len();
+        let cursor = (end < total).then(|| self.listing_cursor(query, end));
+        Ok(ItemPage {
+            cursor,
+            revision: self.data.revision,
+            facets: None,
+            items,
+            total,
+        })
+    }
+    /// The MAC binding a cursor to this vault, its revision, the query and
+    /// the offset it continues from.
+    fn listing_mac(&mut self, query: &BrowserItemQuery, offset: usize) -> [u8; 16] {
+        let key = *self.metadata.listing_key.get_or_insert_with(rand::random);
+        let unpaged = BrowserItemQuery {
+            cursor: None,
+            ..query.clone()
+        };
+        let mut hasher = blake3::Hasher::new_keyed(&key);
+        hasher.update(&self.data.vault_id);
+        hasher.update(&self.data.revision.to_be_bytes());
+        hasher.update(&(offset as u64).to_be_bytes());
+        hasher.update(&serde_json::to_vec(&unpaged).expect("queries serialize"));
+        let mut unpaged = unpaged;
+        unpaged.zeroize();
+        let mut mac = [0; 16];
+        mac.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+        mac
+    }
+    fn listing_cursor(&mut self, query: &BrowserItemQuery, offset: usize) -> String {
+        format!(
+            "{offset:x}.{}",
+            hex::encode(self.listing_mac(query, offset))
+        )
+    }
+    /// The offset a cursor continues from, if this vault issued it for this
+    /// query at its current revision.
+    fn listing_offset(&mut self, query: &BrowserItemQuery, cursor: &str) -> Option<usize> {
+        let (offset, mac) = cursor.split_once('.')?;
+        if offset.is_empty() || offset.len() > 8 || mac.len() != 32 {
+            return None;
+        }
+        let offset = usize::from_str_radix(offset, 16).ok()?;
+        let mac = hex::decode(mac).ok()?;
+        let expected = self.listing_mac(query, offset);
+        // Constant time, though a cursor is not a secret.
+        (blake3::Hash::from_bytes(pad(&expected)) == blake3::Hash::from_bytes(pad(&mac)))
+            .then_some(offset)
     }
     pub fn browser_autofill(&self) -> Vec<ItemSummary> {
         self.active_items()

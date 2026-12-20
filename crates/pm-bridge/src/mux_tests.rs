@@ -107,6 +107,7 @@ fn request(id: u64, action: NativeAction) -> Value {
             "expectedSession" => json!("a".repeat(64)),
             "domain" => json!("https://example.com"),
             "field" => json!("password"),
+            "kind" => json!("payment-card"),
             "approve" => json!(true),
             other => json!(other),
         };
@@ -151,7 +152,10 @@ fn control_requests_are_answered_while_bulk_work_fills_its_lane() {
         port.next(Duration::from_millis(50)).is_none(),
         "bulk work still waits"
     );
-    assert_eq!(fake.handled(), [100, 101]);
+    // Two control workers: either may reach the service first.
+    let mut handled = fake.handled();
+    handled.sort_unstable();
+    assert_eq!(handled, [100, 101]);
 
     fake.release();
     for id in 1..=bulk {

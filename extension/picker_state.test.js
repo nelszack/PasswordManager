@@ -34,6 +34,12 @@ test("picker ranks name prefixes before substrings and usernames", () => {
     assert.deepEqual(picker.rank(items, " git ").map(item => item.id), [3, 2, 1]);
     assert.deepEqual(picker.rank(items, "").map(item => item.id), [1, 2, 3, 4]);
     assert.deepEqual(picker.rank(undefined, "x"), []);
+    // The server's results for a query keep its address matches, after the ranked ones.
+    const prepared = picker.prepare(items);
+    const kept = picker.rankPrepared(prepared, "git", { keepAll: true }).map(entry => entry.item.id);
+    assert.deepEqual(kept, [3, 2, 1, 4]);
+    assert.deepEqual(picker.rankPrepared(prepared, "", { keepAll: true }).length, 4);
+    assert.match(picker.progress(2, 9), /^Showing 2 of 9\. /);
 });
 
 test("picker keyboard movement wraps and supports Home/End", () => {

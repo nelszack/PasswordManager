@@ -49,7 +49,6 @@ const pendingCredentials = PasswordManagerBackgroundPending.create({
 const duo = PasswordManagerBackgroundDuo.create({
     chrome,
     security: PasswordManagerSecurity,
-    protocol: PasswordManagerNativeProtocol,
     detection: PasswordManagerDuoDetection,
     nativeRequest: native.request,
     // Duo pages report challenges every few seconds; reuse a recent status.
@@ -311,9 +310,15 @@ module.exports = (function () {
     "allowedSenders": [
       "background"
     ],
-    "requiredFields": [],
-    "optionalFields": [],
-    "resultShape": "summaryArray"
+    "requiredFields": [
+      "kind"
+    ],
+    "optionalFields": [
+      "query",
+      "fields",
+      "cursor"
+    ],
+    "resultShape": "itemPage"
   },
   "getDuoItems": {
     "mutates": false,
@@ -354,8 +359,13 @@ module.exports = (function () {
     "requiredFields": [
       "domain"
     ],
-    "optionalFields": [],
-    "resultShape": "summaryArray"
+    "optionalFields": [
+      "query",
+      "fields",
+      "cursor",
+      "authenticator"
+    ],
+    "resultShape": "itemPage"
   },
   "getPasskeyAssertion": {
     "mutates": false,
@@ -651,7 +661,12 @@ module.exports = (function () {
                 case "expectedSession": valid = text(value) && /^[a-fA-F0-9]{64}$/.test(value); break;
                 case "entryId": valid = positive(value); break;
                 case "expectedRevision": valid = integer(value); break;
-                case "approve": case "addDomain": case "logins": valid = typeof value === "boolean"; break;
+                case "approve": case "addDomain": case "logins": case "authenticator": valid = typeof value === "boolean"; break;
+                case "target": valid = positive(value); break;
+                case "kind": valid = ["payment-card", "identity"].includes(value); break;
+                case "fields": valid = Array.isArray(value) && value.length <= 3 && new Set(value).size === value.length
+                    && value.every(field => ["username", "urls", "tags"].includes(field)); break;
+                case "cursor": valid = text(value) && /^[0-9a-f]{1,8}\.[0-9a-f]{32}$/.test(value); break;
                 case "domain": valid = bounded(value, 2048, true) && value.length > 0; break;
                 case "password": valid = bounded(value, 65536); break;
                 case "username": case "name": valid = bounded(value, 4096, true); break;
@@ -708,7 +723,8 @@ module.exports = (function () {
             case "receipt": valid = receipt(data); break;
             case "passkeyArray": valid = Array.isArray(data) && data.every(choice => object(choice) && positive(choice.id) && integer(choice.revision) && text(choice.rp_id) && typeof choice.user_name === "string" && typeof choice.display_name === "string"); break;
             case "loginSaveReview": valid = object(data) && (data.alreadySaved === null || summary(data.alreadySaved)) && Array.isArray(data.candidates) && data.candidates.every(summary) && Array.isArray(data.usernameMatches) && data.usernameMatches.every(positive) && (data.target === null || summary(data.target)) && typeof data.preferUpdate === "boolean"; break;
-            case "itemPage": valid = object(data) && Array.isArray(data.items) && data.items.every(summary) && integer(data.total); break;
+            case "itemPage": valid = object(data) && Array.isArray(data.items) && data.items.every(summary) && integer(data.total)
+                && (data.cursor === undefined || data.cursor === null || text(data.cursor)); break;
             case "passkeyCredential": valid = object(data) && text(data.id) && data.rawId === data.id && data.type === "public-key" && object(data.response) && text(data.response.clientDataJSON) && object(data.clientExtensionResults); break;
         }
         if (!valid) fail("Invalid native operation result");
@@ -983,6 +999,51 @@ function list(response) {
     return protocol.parseItems(response).filter(valid).map(summary);
 }
 
+// ResponseCode::Conflict. For a listing it means the cursor no longer applies:
+// the vault changed, or was unlocked again, since the listing's first page.
+const LISTING_CHANGED = 4;
+
+// One listing page (getLoginItems/getAutofillItems): its summaries, how many
+// items match in all, and the cursor of the next page (null on the last one).
+function page(response) {
+    const items = list(response);
+    const data = Array.isArray(response.data) ? {} : response.data;
+    return {
+        items,
+        total: Number.isSafeInteger(data.total) ? data.total : items.length,
+        cursor: typeof data.cursor === "string" ? data.cursor : null,
+        sessionId: protocol.sessionId(response),
+    };
+}
+
+// Whether a failed page request should start its listing again.
+function listingChanged(response) {
+    return response?.success === false && response.code === LISTING_CHANGED;
+}
+
+// Every matching summary, following cursors to the last page. A listing the
+// vault changed under starts again, so the items are one revision's. Each page
+// holds at least one item, so a listing ends; a vault that keeps changing fails.
+async function listAll(nativeRequest, action, fields) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const items = [];
+        let cursor = null;
+        let first = null;
+        for (;;) {
+            const response = await nativeRequest(action, cursor ? { ...fields, cursor } : fields);
+            if (cursor && listingChanged(response)) break;
+            const current = page(response);
+            first ??= current;
+            // A cursor is bound to its unlock session; another session starts again.
+            if (current.sessionId !== first.sessionId) break;
+            items.push(...current.items);
+            cursor = current.cursor;
+            if (!cursor) return { items, total: first.total, sessionId: first.sessionId };
+        }
+    }
+    throw new Error("The vault kept changing while it was listed; try again");
+}
+
 // What a page may see: revisions bind later requests and stay in the worker.
 function forPage({ revision, ...item }) {
     return item;
@@ -1008,7 +1069,7 @@ async function search(nativeRequest, query, { logins = false, limit } = {}) {
     };
 }
 
-module.exports = { summary, list, forPage, search };
+module.exports = { summary, list, page, listAll, listingChanged, forPage, search };
 
 },
 "native_protocol.js": (module, exports, require) => {
@@ -1055,9 +1116,11 @@ function validateResponse(response, expectedProtocolVersion, expectedOperationId
     return response;
 }
 
+// Summaries from a whole list (getDuoItems) or one listing page (ItemPage).
 function parseItems(response) {
     if (!response?.success) throw new Error(response?.error || "Vault items unavailable");
-    const items = response.data;
+    const data = response.data;
+    const items = Array.isArray(data) ? data : data?.items;
     if (!Array.isArray(items)) throw new Error("Invalid vault item response");
     return items;
 }
@@ -2240,38 +2303,89 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
 
     const pickerSenderAllowed = pickers.owns;
 
-    async function loadSecurePickerItems(kind, domain) {
-        let items, response;
-        if (kind === "login" || kind === "totp") {
-            response = await nativeRequest("getLoginItems", { domain });
-            items = vaultItems.list(response);
-            if (kind === "totp") items = items.filter(item => item.hasTotp);
-        } else {
-            response = await nativeRequest("getAutofillItems");
-            items = vaultItems.list(response).filter(item => item.kind === kind);
+    // The search text the command contract allows in a listing request.
+    const SEARCH_BYTES = 256;
+
+    // One page of the picker's listing, filtered by the server: the site's
+    // logins (with a one-time code for "totp"), or cards or identities. The
+    // picker shows names and usernames only.
+    function listingPage(pending, query, cursor) {
+        const fields = { fields: ["username"], ...(query ? { query } : {}), ...(cursor ? { cursor } : {}) };
+        if (pending.kind === "login" || pending.kind === "totp") {
+            const authenticator = pending.kind === "totp" ? { authenticator: true } : {};
+            return nativeRequest("getLoginItems", { domain: pending.domain, ...authenticator, ...fields });
         }
-        return { items, sessionId: protocol.sessionId(response) };
+        return nativeRequest("getAutofillItems", { kind: pending.kind, ...fields });
+    }
+
+    // The first page for `query`, or with `more` the next page of the current
+    // listing. A next page the vault changed under starts the listing again.
+    async function loadSecurePickerItems(pending, query = "", more = false) {
+        let response = await listingPage(pending, query, more ? pending.cursor : null);
+        if (more && vaultItems.listingChanged(response)) {
+            more = false;
+            response = await listingPage(pending, query, null);
+        }
+        const page = vaultItems.page(response);
+        // Pages of one listing share its unlock session; revisions bind to it.
+        const append = more && page.sessionId === pending.sessionId;
+        return {
+            items: append ? pending.items.concat(page.items) : page.items,
+            total: page.total,
+            cursor: page.cursor,
+            query,
+            sessionId: page.sessionId,
+        };
     }
 
     // Fetch account metadata into the pending picker. The returned promise
     // always settles without rejecting, and a result for a picker that was
     // discarded or replaced in the meantime is ignored.
     function startLoading(token, pending, before = Promise.resolve()) {
-        Object.assign(pending, { loading: true, error: null, items: [], sessionId: null });
-        const current = () => pickers.current(token) === pending;
+        const listing = (pending.listing = (pending.listing || 0) + 1);
+        Object.assign(pending, { loading: true, error: null, items: [], sessionId: null, cursor: null, query: "" });
+        const current = () => pickers.current(token) === pending && pending.listing === listing;
         pending.load = before
-            .then(() => loadSecurePickerItems(pending.kind, pending.domain))
+            .then(() => loadSecurePickerItems(pending))
             .then(
                 result => {
                     if (current()) Object.assign(pending, result, { loading: false });
                 },
                 error => {
-                    if (pickers.get(token) !== pending) return;
+                    if (pickers.get(token) !== pending || pending.listing !== listing) return;
                     pending.loading = false;
                     pending.error = error.message || "Vault items unavailable";
                 }
             );
         return pending.load;
+    }
+
+    // Search the whole matching set on the server, or load the next page of
+    // the current search. Results replace the listing only while they are the
+    // latest request, so a slow search cannot overwrite a newer one. The items
+    // shown stay selectable while a search runs.
+    async function searchSecurePicker(request, sender) {
+        if (!pickerSenderAllowed(sender)) return { success: false, error: "Invalid picker sender" };
+        const pending = pickers.current(request?.token);
+        if (!pending) return { success: false, error: "Secure picker expired" };
+        if (pending.loading) await pending.load;
+        if (pickers.current(request.token) !== pending) return { success: false, error: "Secure picker expired" };
+        if (pending.error) return data({ token: request.token }, sender);
+        const query = typeof request.query === "string" ? request.query.trim() : "";
+        if (new TextEncoder().encode(query).length > SEARCH_BYTES) return { success: false, error: "Search is too long" };
+        const more = request.more === true;
+        // Nothing to add: the listing is complete, or belongs to another search.
+        if (more && (!pending.cursor || pending.query !== query)) return data({ token: request.token }, sender);
+        const listing = (pending.listing = (pending.listing || 0) + 1);
+        let result;
+        try {
+            result = await loadSecurePickerItems(pending, query, more);
+        } catch (error) {
+            return { success: false, error: error.message || "Search failed" };
+        }
+        if (pickers.current(request.token) !== pending) return { success: false, error: "Secure picker expired" };
+        if (pending.listing === listing) Object.assign(pending, result);
+        return data({ token: request.token }, sender);
     }
 
     function discardPicker(token) {
@@ -2458,6 +2572,10 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
                   topOrigin: pending.topOrigin,
                   crossOrigin: pending.crossOrigin,
                   items: pending.items.map(vaultItems.forPage),
+                  // The items are all of `total` matches once nothing is left to load.
+                  total: pending.total ?? pending.items.length,
+                  complete: !pending.cursor,
+                  query: pending.query || "",
                   loading: pending.loading,
                   error: pending.error,
               }
@@ -2480,6 +2598,7 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
         invalidate: invalidateSecurePickers,
         data,
         dataWhenLoaded,
+        search: searchSecurePicker,
         windowRemoved,
         matchesFilledLogin,
         rememberFilled,
@@ -3109,6 +3228,7 @@ module.exports.create = function create({
         openSecurePicker: { handle: (request, sender) => pickers.open(request, sender) },
         getSecurePickerData: { handle: (request, sender) => pickers.dataWhenLoaded(request, sender) },
         completeSecurePicker: { handle: (request, sender) => pickers.complete(request, sender) },
+        searchSecurePicker: { handle: (request, sender) => pickers.search(request, sender) },
         passkeyRequest: { handle: (request, sender) => passkeys.request(request, sender) },
         getPasskeyPromptData: { handle: (request, sender) => passkeys.data(request, sender) },
         completePasskeyPrompt: { handle: (request, sender) => passkeys.complete(request, sender) },
@@ -3254,7 +3374,7 @@ module.exports = { duoOrigin, challenge };
 "background_duo.js": (module, exports, require) => {
 const vaultItems = require("vault_items.js");
 const vaultStatus = require("background_state.js");
-module.exports.create = function create({ chrome, security, protocol, detection, nativeRequest, refreshStatus, crypto, setTimeout, clearTimeout }) {
+module.exports.create = function create({ chrome, security, detection, nativeRequest, refreshStatus, crypto, setTimeout, clearTimeout }) {
     // Sessions are keyed by document (tab, frame, document); a session holds a
     // window token only while its Duo window is open. Ending that window's
     // decision leaves the session, whose requests then count as dismissed.
@@ -3489,9 +3609,9 @@ module.exports.create = function create({ chrome, security, protocol, detection,
         }
     }
     async function lookup(origin, action = "getLoginItems") {
-        const response = await nativeRequest(action, { domain: origin });
-        const items = vaultItems.list(response).filter(item => item.hasDuo);
-        return items.map(({ id, name }) => ({ id, name, sessionId: protocol.sessionId(response) }));
+        const fields = action === "getLoginItems" ? { domain: origin, fields: ["username"] } : { domain: origin };
+        const { items, sessionId } = await vaultItems.listAll(nativeRequest, action, fields);
+        return items.filter(item => item.hasDuo).map(({ id, name }) => ({ id, name, sessionId }));
     }
     // A session whose login page went away is discarded.
     async function stillCurrent(session) {
@@ -4165,10 +4285,13 @@ module.exports.create = function create({
             listing = null;
             return { success: true, site: null, reason: site.reason, host: site.host || null, items: [] };
         }
-        const response = await nativeRequest("getLoginItems", { domain: site.origin });
+        // Every login for the site, however many pages; the popup shows no addresses.
+        const { items, sessionId } = await vaultItems.listAll(nativeRequest, "getLoginItems", {
+            domain: site.origin,
+            fields: ["username"],
+        });
         if (epoch !== generation) throw new Error("The vault locked; try again");
-        const items = vaultItems.list(response);
-        listing = { tabId: tab.id, origin: site.origin, items, sessionId: protocol.sessionId(response) };
+        listing = { tabId: tab.id, origin: site.origin, items, sessionId };
         return {
             success: true,
             site: site.origin,

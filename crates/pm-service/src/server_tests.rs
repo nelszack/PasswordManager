@@ -541,7 +541,7 @@ fn typed_authenticators_preserve_hotp_consumption_and_totp_read_semantics() {
 async fn browser_reads_require_unlock_and_site_selection() {
     for (command, locked, code, secret) in [
         (
-            ServerCommand::BrowserLogins("https://example.com".into()),
+            site_logins("https://example.com"),
             false,
             ResponseCode::Success,
             false,
@@ -574,7 +574,7 @@ async fn browser_reads_require_unlock_and_site_selection() {
             false,
         ),
         (
-            ServerCommand::BrowserLogins("https://example.com".into()),
+            site_logins("https://example.com"),
             true,
             ResponseCode::Failure,
             false,
@@ -1480,14 +1480,9 @@ async fn browser_selections_reject_stale_sessions_revisions_and_unmatched_otp_or
     );
     let original = vault.clone();
     let worker = test_worker(session(vault), &state);
-    let lookup = execute(
-        &worker,
-        &state,
-        ServerCommand::BrowserLogins("https://example.com".into()),
-    )
-    .await;
+    let lookup = execute(&worker, &state, site_logins("https://example.com")).await;
     let session_id = lookup.response().session_id.clone().unwrap();
-    let items = payload!(&lookup.response().payload, Summaries);
+    let items = &payload!(&lookup.response().payload, ItemPage).items;
     let revision = items[0].revision;
     let scoped = |command| {
         let mut request = RequestEnvelope::new(command);
@@ -1586,8 +1581,11 @@ async fn automatic_browser_lookups_do_not_extend_inactivity() {
     for _ in 0..4 {
         tokio::time::sleep(Duration::from_millis(350)).await;
         for command in [
-            ServerCommand::BrowserLogins("https://attacker.example".into()),
-            ServerCommand::BrowserAutofill,
+            site_logins("https://attacker.example"),
+            ServerCommand::BrowserItems(crate::types::BrowserItemQuery {
+                kind: Some(crate::types::ItemKind::PaymentCard),
+                ..Default::default()
+            }),
             ServerCommand::BrowserDuoItems("https://api-test.duosecurity.com".into()),
         ] {
             assert!(!command.extends_unlock());
@@ -2559,4 +2557,12 @@ async fn persistent_clients_reconnect_to_a_restarted_server() {
         0,
         "the next request reconnects to the new server"
     );
+}
+
+/// The browser's first page of logins saved for `origin`.
+fn site_logins(origin: &str) -> ServerCommand {
+    ServerCommand::BrowserItems(crate::types::BrowserItemQuery {
+        origin: Some(origin.into()),
+        ..Default::default()
+    })
 }

@@ -62,7 +62,7 @@ fn native_requests_are_whitelisted_and_use_stable_ids() {
         ..NativeRequest::default()
     };
     assert!(
-        matches!(command_for_request(&mut logins).unwrap(), ServerCommand::BrowserLogins(domain) if domain == "https://example.com")
+        matches!(command_for_request(&mut logins).unwrap(), ServerCommand::BrowserItems(query) if query.origin.as_deref() == Some("https://example.com") && query.kind.is_none() && query.search.is_empty() && query.cursor.is_none())
     );
     let mut login = NativeRequest {
         action: NativeAction::GetLoginItem,
@@ -86,10 +86,42 @@ fn native_requests_are_whitelisted_and_use_stable_ids() {
         action: NativeAction::GetAutofillItems,
         ..NativeRequest::default()
     };
-    assert!(matches!(
-        command_for_request(&mut autofill).unwrap(),
-        ServerCommand::BrowserAutofill
-    ));
+    assert!(
+        command_for_request(&mut autofill).is_err(),
+        "a kind is required"
+    );
+    for (kind, allowed) in [("payment-card", true), ("identity", true), ("login", false)] {
+        let mut request: NativeRequest = serde_json::from_value(json!({
+            "id": 1, "action": "getAutofillItems", "kind": kind, "query": "visa",
+            "fields": ["username"], "cursor": format!("1f.{}", "a".repeat(32)),
+        }))
+        .unwrap();
+        request.validate().unwrap();
+        let command = command_for_request(&mut request);
+        assert_eq!(command.is_ok(), allowed, "{kind}");
+        if let Ok(ServerCommand::BrowserItems(query)) = command {
+            assert!(query.origin.is_none());
+            assert_eq!(query.search, "visa");
+            assert_eq!(query.fields, [pm_contracts::types::SummaryField::Username]);
+            assert_eq!(query.cursor, Some(format!("1f.{}", "a".repeat(32))));
+        }
+    }
+    // Cursors are short lowercase hex; nothing else reaches the service.
+    for cursor in ["1F.AAAA", "../etc", &"a".repeat(42)] {
+        let request: NativeRequest = serde_json::from_value(json!({
+            "id": 1, "action": "getLoginItems", "domain": "https://example.com", "cursor": cursor,
+        }))
+        .unwrap();
+        assert!(request.validate().is_err(), "{cursor}");
+    }
+    let mut totp: NativeRequest = serde_json::from_value(json!({
+        "id": 1, "action": "getLoginItems", "domain": "https://example.com", "authenticator": true,
+    }))
+    .unwrap();
+    totp.validate().unwrap();
+    assert!(
+        matches!(command_for_request(&mut totp).unwrap(), ServerCommand::BrowserItems(query) if query.authenticator)
+    );
 
     let mut selected_autofill = NativeRequest {
         action: NativeAction::GetAutofillItem,

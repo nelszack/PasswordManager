@@ -60,7 +60,8 @@ native port and subscription stay open for 10 seconds (one idle `pm-bridge`
 process per extension instance); an idle port sends nothing, so it never extends
 the vault's inactivity timeout. The picker ranks with keys prepared once per
 listing and renders only the rows near its visible part (`picker_state.js`
-geometry); long popup site lists show 50 logins at a time.
+geometry); long popup site lists show 50 logins at a time. Browser listings
+are paged on the server (see [Browser listings](#browser-listings)).
 
 [Simplified boundaries](#simplified-boundaries) summarizes how the domain,
 protocol, and session layers divide responsibilities.
@@ -941,6 +942,31 @@ process. On that port:
 A browser registered before the bridge still starts `pm` as `pm-native-host`;
 `pm` then answers its first request with an error asking for
 `pm native-host install` and exits.
+
+#### Browser listings
+
+`getLoginItems` (a site's logins) and `getAutofillItems` (payment cards or
+identities, by `kind`) both become `ServerCommand::BrowserItems` and answer an
+`ItemPage` (`Vault::browser_items` in `crates/pm-core/src/vault/browser.rs`):
+
+- **Filters.** `query` searches names, usernames and addresses (case ignored,
+  at most 256 bytes) over every match, not a loaded page; `authenticator`
+  keeps logins with a one-time code; `fields` (`username`, `urls`, `tags`)
+  keeps only those optional summary fields.
+- **Pages.** A page holds at most 500 summaries and 256 KiB of them, and always
+  at least one; `total` counts every match and `cursor` names the next page
+  (absent on the last).
+- **Cursors.** A cursor is the next offset with a keyed BLAKE3 tag over the vault
+  ID, revision, offset and query. Its key is random per unlocked vault, so a
+  cursor from another unlock session, another query, or before any vault
+  change is refused as a conflict ("The vault changed since this list was
+  loaded"), never misread as a page of a different listing.
+
+The popup and Duo follow cursors to the end (`vault_items.listAll`), starting
+again when the vault changes in between. The picker loads one page, shows
+"Showing N of M" with **Load more**, and filters locally only while it holds
+the whole listing; otherwise each search goes to the server
+(`searchSecurePicker`), and only the latest answer applies.
 
 #### Persistent channels
 

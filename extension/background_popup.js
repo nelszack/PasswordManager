@@ -70,10 +70,13 @@ module.exports.create = function create({
             listing = null;
             return { success: true, site: null, reason: site.reason, host: site.host || null, items: [] };
         }
-        const response = await nativeRequest("getLoginItems", { domain: site.origin });
+        // Every login for the site, however many pages; the popup shows no addresses.
+        const { items, sessionId } = await vaultItems.listAll(nativeRequest, "getLoginItems", {
+            domain: site.origin,
+            fields: ["username"],
+        });
         if (epoch !== generation) throw new Error("The vault locked; try again");
-        const items = vaultItems.list(response);
-        listing = { tabId: tab.id, origin: site.origin, items, sessionId: protocol.sessionId(response) };
+        listing = { tabId: tab.id, origin: site.origin, items, sessionId };
         return {
             success: true,
             site: site.origin,

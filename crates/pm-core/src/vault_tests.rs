@@ -880,6 +880,132 @@ fn json_and_csv_exports_refuse_clobber_and_round_trip_exact_credentials() {
     }
 }
 #[test]
+fn browser_listings_page_by_bytes_search_every_match_and_refuse_stale_cursors() {
+    use crate::types::{BrowserItemQuery, SummaryField};
+    use crate::vault::browser::{BROWSER_PAGE_BYTES, LISTING_CHANGED};
+    // Long names make the byte bound, not the item cap, end each page.
+    let long = "n".repeat(2000);
+    let entries = (1..=300)
+        .map(|id| entry(id, &format!("{long}{id:04}"), "secret"))
+        .collect();
+    let mut vault = Vault::from_entries(entries, None);
+    let site = BrowserItemQuery {
+        origin: Some("https://example.com".into()),
+        ..Default::default()
+    };
+    let (mut seen, mut cursor, mut pages) = (Vec::new(), None, Vec::new());
+    loop {
+        let page = vault
+            .browser_items(&BrowserItemQuery {
+                cursor: cursor.clone(),
+                ..site.clone()
+            })
+            .unwrap();
+        assert_eq!(page.total, 300);
+        let bytes: usize = page
+            .items
+            .iter()
+            .map(|item| serde_json::to_vec(item).unwrap().len() + 1)
+            .sum();
+        assert!(bytes <= BROWSER_PAGE_BYTES, "{bytes}");
+        seen.extend(page.items.iter().map(|item| item.id));
+        pages.push(page.cursor.clone());
+        match page.cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert!(pages.len() > 1, "300 long summaries need several pages");
+    seen.sort_unstable();
+    assert_eq!(
+        seen,
+        (1..=300).collect::<Vec<_>>(),
+        "every match exactly once"
+    );
+
+    // Search covers the whole matching set, not the loaded page.
+    let found = vault
+        .browser_items(&BrowserItemQuery {
+            search: "N0299".into(),
+            ..site.clone()
+        })
+        .unwrap();
+    assert_eq!(
+        (found.total, found.items[0].id, found.cursor),
+        (1, 299, None)
+    );
+    // A projection leaves out what the caller does not show.
+    let slim = vault
+        .browser_items(&BrowserItemQuery {
+            search: "0001".into(),
+            fields: vec![SummaryField::Username],
+            ..site.clone()
+        })
+        .unwrap();
+    assert_eq!(slim.items[0].username.as_deref(), Some("alice"));
+    assert!(slim.items[0].urls.is_empty());
+
+    let cursor = pages[0].clone().unwrap();
+    let continued = |vault: &mut Vault, query: &BrowserItemQuery, cursor: &str| {
+        vault.browser_items(&BrowserItemQuery {
+            cursor: Some(cursor.into()),
+            ..query.clone()
+        })
+    };
+    assert!(continued(&mut vault, &site, &cursor).is_ok());
+    let stale = |result: Result<ItemPage, VaultError>| matches!(result, Err(VaultError::Conflict(message)) if message == LISTING_CHANGED);
+    // A cursor belongs to its query and offset.
+    let (offset, mac) = cursor.split_once('.').unwrap();
+    let moved = format!("{:x}.{mac}", usize::from_str_radix(offset, 16).unwrap() + 1);
+    assert!(stale(continued(&mut vault, &site, &moved)));
+    let other = BrowserItemQuery {
+        search: "alice".into(),
+        ..site.clone()
+    };
+    assert!(stale(continued(&mut vault, &other, &cursor)));
+    assert!(stale(continued(&mut vault, &site, "zz.00")));
+    // A new unlock session loads the vault with a fresh key.
+    let issued = vault.metadata.listing_key.take();
+    assert!(stale(continued(&mut vault, &site, &cursor)));
+    vault.metadata.listing_key = issued;
+    assert!(continued(&mut vault, &site, &cursor).is_ok());
+    // Any change to the vault ends every listing.
+    let mut key = VaultCredentials::default();
+    assert!(
+        vault
+            .add_typed_entry(typed("Added", None), &mut key)
+            .unwrap()
+    );
+    assert!(stale(continued(&mut vault, &site, &cursor)));
+
+    // Without a site, the browser sees only payment cards and identities.
+    vault.set_test_metadata(2, ItemKind::PaymentCard, vec![], vec![]);
+    let cards = vault
+        .browser_items(&BrowserItemQuery {
+            kind: Some(ItemKind::PaymentCard),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        cards.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [2]
+    );
+    assert!(matches!(
+        vault.browser_items(&BrowserItemQuery {
+            kind: Some(ItemKind::Login),
+            ..Default::default()
+        }),
+        Err(VaultError::Validation(_))
+    ));
+    assert_eq!(
+        vault
+            .browser_items(&BrowserItemQuery::default())
+            .unwrap()
+            .total,
+        1
+    );
+}
+#[test]
 fn browser_login_selection_and_typed_autofill_are_separate_and_secret_scoped() {
     let mut vault = memory();
     vault.set_test_metadata(2, ItemKind::PaymentCard, vec![], vec![]);

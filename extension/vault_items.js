@@ -27,6 +27,51 @@ function list(response) {
     return protocol.parseItems(response).filter(valid).map(summary);
 }
 
+// ResponseCode::Conflict. For a listing it means the cursor no longer applies:
+// the vault changed, or was unlocked again, since the listing's first page.
+const LISTING_CHANGED = 4;
+
+// One listing page (getLoginItems/getAutofillItems): its summaries, how many
+// items match in all, and the cursor of the next page (null on the last one).
+function page(response) {
+    const items = list(response);
+    const data = Array.isArray(response.data) ? {} : response.data;
+    return {
+        items,
+        total: Number.isSafeInteger(data.total) ? data.total : items.length,
+        cursor: typeof data.cursor === "string" ? data.cursor : null,
+        sessionId: protocol.sessionId(response),
+    };
+}
+
+// Whether a failed page request should start its listing again.
+function listingChanged(response) {
+    return response?.success === false && response.code === LISTING_CHANGED;
+}
+
+// Every matching summary, following cursors to the last page. A listing the
+// vault changed under starts again, so the items are one revision's. Each page
+// holds at least one item, so a listing ends; a vault that keeps changing fails.
+async function listAll(nativeRequest, action, fields) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const items = [];
+        let cursor = null;
+        let first = null;
+        for (;;) {
+            const response = await nativeRequest(action, cursor ? { ...fields, cursor } : fields);
+            if (cursor && listingChanged(response)) break;
+            const current = page(response);
+            first ??= current;
+            // A cursor is bound to its unlock session; another session starts again.
+            if (current.sessionId !== first.sessionId) break;
+            items.push(...current.items);
+            cursor = current.cursor;
+            if (!cursor) return { items, total: first.total, sessionId: first.sessionId };
+        }
+    }
+    throw new Error("The vault kept changing while it was listed; try again");
+}
+
 // What a page may see: revisions bind later requests and stay in the worker.
 function forPage({ revision, ...item }) {
     return item;
@@ -52,4 +97,4 @@ async function search(nativeRequest, query, { logins = false, limit } = {}) {
     };
 }
 
-module.exports = { summary, list, forPage, search };
+module.exports = { summary, list, page, listAll, listingChanged, forPage, search };

@@ -161,7 +161,8 @@ async function observeAutomaticPrompts(context) {
 // Each domain owns a worker fixture, including its native log and browser profile.
 // Tests within a domain remain serial; independent domains can use other workers.
 test.describe.configure({ mode: "parallel" });
-function extendedTests() {
+// `env` adds native host settings; `moreAccounts(origin)` adds saved logins.
+function extendedTests({ env = {}, moreAccounts = () => [] } = {}) {
     return test.extend({
         extendedFlow: [async ({}, use) => {
             const server = await startServer();
@@ -179,13 +180,15 @@ function extendedTests() {
                             email: "alice@example.com",
                             "address-line1": "123 Example Street"
                         } }
-                    ])
+                    ]),
+                    ...env
                 }, accounts: [
                     { id: 7, name: "Alice", username: "alice@example.com", password: "saved-password", has_totp: true, domain: origin },
                     { id: 8, name: "Bob", username: "bob@example.com", password: "bob-password", has_totp: false, domain: origin },
                     // Saved under an older address, so lookups for this site never return it.
                     { id: 11, name: "Dana", username: "dana@example.com", password: "dana-old-password", has_totp: false,
-                      domain: "https://old.example.org" }
+                      domain: "https://old.example.org" },
+                    ...moreAccounts(origin)
                 ] });
                 const page = browser.context.pages()[0] || await browser.context.newPage();
                 await observeAutomaticPrompts(browser.context);
@@ -789,6 +792,56 @@ test.describe("identity and card filling", () => {
         await expect(frame.locator("#card")).toHaveValue("4111111111111111");
     });
 
+});
+
+test.describe("paged picker listings", () => {
+    // Two items a page, so a site's six logins take three pages.
+    const domainTest = extendedTests({
+        env: { PM_E2E_NATIVE_PAGE_ITEMS: "2" },
+        moreAccounts: origin => [
+            ...["Carol", "Erin", "Frank"].map((name, index) => ({
+                id: 20 + index, name, username: `${name.toLowerCase()}@example.com`, password: `${name}-password`, domain: origin
+            })),
+            // Found only by its saved address.
+            { id: 30, name: "Team", username: "team@example.com", password: "team-password", domain: origin,
+              urls: [`${origin}/quokka`] }
+        ]
+    });
+    domainTest.describe.configure({ mode: "serial", timeout: 90_000 });
+    domainTest.skip(process.platform !== "linux");
+    domainTest.afterEach(recordExtendedCoverage);
+    domainTest("a long listing loads more on request and searches every match on the server", async ({ extendedFlow }) => {
+        const { origin, browser, page } = extendedFlow;
+        await page.goto(`${origin}/simple`);
+        const picker = await openPicker(browser.context,
+            page.getByRole("button", { name: "Choose saved credentials" }).first());
+        await browser.coverPage(picker);
+        const options = picker.getByRole("option");
+        await expect(options).toHaveCount(2);
+        await expect(picker.locator("#status")).toHaveText(/^Showing 2 of 6\./);
+        await picker.getByRole("button", { name: "Load more" }).click();
+        await expect(options).toHaveCount(4);
+        await expect(picker.locator("#status")).toHaveText(/^Showing 4 of 6\./);
+
+        // Not loaded yet, and matching only by address: the server finds it.
+        await picker.locator("#search").fill("quokka");
+        await expect(options).toHaveCount(1);
+        await expect(options.first()).toContainText("Team");
+        await expect(picker.getByRole("button", { name: "Load more" })).toBeHidden();
+        await picker.locator("#search").fill("");
+        await expect(options).toHaveCount(2);
+
+        await picker.locator("#search").fill("frank");
+        await expect(options).toHaveCount(1);
+        await picker.locator("#search").press("Enter");
+        await expect(page.locator("#username")).toHaveValue("frank@example.com");
+        await expect(page.locator("#password")).toHaveValue("Frank-password");
+        const listings = readNativeRequests(browser.nativeLog).filter(request => request.action === "getLoginItems");
+        // The picker asks for names and usernames only, follows the cursor, and searches on the server.
+        expect(listings.every(request => request.fields?.join() === "username")).toBe(true);
+        expect(listings.some(request => request.cursor)).toBe(true);
+        expect(listings.some(request => request.query === "quokka")).toBe(true);
+    });
 });
 
 test.describe("decision pages", () => {

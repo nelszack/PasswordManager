@@ -102,7 +102,9 @@ function environment(ids, responses, search = "") {
                 onMessage: { addListener(listener) { runtimeListener = listener; } },
                 sendMessage(message, callback) {
                     messages.push(message);
-                    callback(responses[message.action]);
+                    // A response may depend on the message.
+                    const response = responses[message.action];
+                    callback(typeof response === "function" ? response(message) : response);
                 }
             },
             storage: {
@@ -180,11 +182,12 @@ test("popup runtime renders cached/live status and performs an explicit lock", a
 async function pickerEnvironment(items, data = {}, search = "?token=picker-token") {
     const env = environment([
         "items", "status", "title", "cancel", "destination", "crossOriginWarning", "confirmCrossOrigin",
-        "crossOriginText", "search", "recovery", "retry", "openDesktop"
+        "crossOriginText", "search", "recovery", "retry", "openDesktop", "more"
     ], {
         getSecurePickerData: { success: true, kind: "login", origin: "https://example.com",
             topOrigin: "https://example.com", items, ...data },
-        completeSecurePicker: { success: true }
+        completeSecurePicker: { success: true },
+        ...(data.searchSecurePicker ? { searchSecurePicker: data.searchSecurePicker } : {})
     }, search);
     execute("picker.js", env.context);
     await settle();
@@ -522,6 +525,49 @@ test("picker supports search, arrow keys, Enter, and Escape", async () => {
     key("Escape");
     await settle();
     assert.equal(env.messages.at(-1).cancel, true);
+});
+
+test("a partial picker listing loads more and searches every match through the worker", async () => {
+    const account = (id, name, username = "") => ({ id, name, username });
+    const first = [account(1, "Alpha"), account(2, "Beta")];
+    const listing = { success: true, kind: "login", origin: "https://example.com", topOrigin: "https://example.com" };
+    const env = await pickerEnvironment(first, {
+        total: 5, complete: false, query: "",
+        searchSecurePicker: message => message.more
+            ? { ...listing, items: [...first, account(3, "Gamma"), account(4, "Delta")], total: 5, complete: false, query: "" }
+            // The worker matched "Team" by its saved address.
+            : { ...listing, items: [account(5, "Team", "t")], total: 1, complete: true, query: message.query },
+    });
+    const { items, search, status, more } = env.elements;
+    assert.equal(search.hidden, false, "five matches can be searched");
+    assert.equal(items.children.length, 2);
+    assert.match(status.textContent, /^Showing 2 of 5\./);
+    assert.equal(more.hidden, false);
+    more.dispatch("click");
+    await settle();
+    assert.equal(env.messages.length, 1, "an untrusted click loads nothing");
+    more.dispatch("click", { isTrusted: true });
+    await settle();
+    assert.deepEqual({ ...env.messages.at(-1) }, { action: "searchSecurePicker", query: "", more: true, token: "picker-token" });
+    assert.equal(items.children.length, 4);
+    assert.match(status.textContent, /^Showing 4 of 5\./);
+
+    // Not every match is here: typing narrows what is loaded, then asks the worker.
+    search.value = "quokka";
+    search.dispatch("input");
+    assert.equal(status.textContent, "Searching…");
+    assert.equal(more.hidden, true);
+    assert.equal(items.children.length, 0);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    await settle();
+    assert.deepEqual({ ...env.messages.at(-1) }, { action: "searchSecurePicker", query: "quokka", token: "picker-token" });
+    assert.equal(items.children.length, 1, "an address match the page cannot see is kept");
+    assert.match(status.textContent, /click an item/);
+    assert.equal(more.hidden, true);
+    // The complete answer for one search does not make the next one local.
+    search.value = "quok";
+    search.dispatch("input");
+    assert.equal(status.textContent, "Searching…");
 });
 
 test("a long picker renders a window of keyed rows and keeps keyboard and screen-reader state", async () => {

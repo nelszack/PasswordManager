@@ -91,6 +91,7 @@ module.exports.create = function create({
         openSecurePicker: { handle: (request, sender) => pickers.open(request, sender) },
         getSecurePickerData: { handle: (request, sender) => pickers.dataWhenLoaded(request, sender) },
         completeSecurePicker: { handle: (request, sender) => pickers.complete(request, sender) },
+        searchSecurePicker: { handle: (request, sender) => pickers.search(request, sender) },
         passkeyRequest: { handle: (request, sender) => passkeys.request(request, sender) },
         getPasskeyPromptData: { handle: (request, sender) => passkeys.data(request, sender) },
         completePasskeyPrompt: { handle: (request, sender) => passkeys.complete(request, sender) },

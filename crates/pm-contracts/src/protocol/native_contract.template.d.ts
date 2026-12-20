@@ -4,7 +4,7 @@ export type ItemKind = "login" | "secure-note" | "payment-card" | "identity" | "
 export type OperationState = __OPERATION_STATES__;
 export interface OperationReceipt { operationId: string; state: OperationState; revision: number | null; }
 export interface ItemSummary { id: number; revision: number; name: string; username: string | null; kind: ItemKind; urls: string[]; has_totp: boolean; has_duo: boolean; }
-export interface ItemPage { items: ItemSummary[]; total: number; }
+export interface ItemPage { items: ItemSummary[]; total: number; revision?: number; cursor?: string; }
 export interface LoginSaveReview { alreadySaved: ItemSummary | null; candidates: ItemSummary[]; usernameMatches: number[]; target: ItemSummary | null; preferUpdate: boolean; }
 export interface CustomField { name: string; value: string; secret: boolean; }
 export interface BrowserLogin { id: number; revision: number; name: string; username: string | null; password: string; has_totp: boolean; }

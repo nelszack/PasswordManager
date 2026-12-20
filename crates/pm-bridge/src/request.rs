@@ -62,6 +62,15 @@ pub(crate) struct NativeRequest {
     /// The request a `cancel` is about.
     #[serde(default)]
     pub(crate) target: Option<u64>,
+    #[serde(default)]
+    kind: Option<pm_contracts::types::ItemKind>,
+    #[serde(default)]
+    fields: Option<Vec<pm_contracts::types::SummaryField>>,
+    /// Continues a listing from the page that returned it.
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    authenticator: Option<bool>,
 }
 
 impl NativeRequest {
@@ -87,6 +96,10 @@ impl NativeRequest {
             ("addDomain", self.add_domain.is_some()),
             ("logins", self.logins.is_some()),
             ("target", self.target.is_some()),
+            ("kind", self.kind.is_some()),
+            ("fields", self.fields.is_some()),
+            ("cursor", self.cursor.is_some()),
+            ("authenticator", self.authenticator.is_some()),
         ];
         if self
             .expected_session
@@ -137,6 +150,17 @@ impl NativeRequest {
         {
             return Err("invalid native request identifier".into());
         }
+        if self.cursor.as_ref().is_some_and(|cursor| {
+            cursor.len() > 41
+                || !cursor
+                    .bytes()
+                    .all(|b| b == b'.' || b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        }) {
+            return Err("invalid listing cursor".into());
+        }
+        if self.fields.as_ref().is_some_and(|fields| fields.len() > 3) {
+            return Err("invalid listing fields".into());
+        }
         if self.verification_token.as_ref().is_some_and(|token| {
             token.len() != 64
                 || !token
@@ -167,6 +191,7 @@ impl Zeroize for NativeRequest {
         self.query.zeroize();
         self.add_domain.zeroize();
         self.target.zeroize();
+        self.cursor.zeroize();
         *self = Self::default();
     }
 }
@@ -419,12 +444,30 @@ pub(crate) fn command_for_request(request: &mut NativeRequest) -> Result<ServerC
                 code: code.expose().to_owned().into(),
             }))
         }
-        NativeAction::GetAutofillItems => Ok(ServerCommand::BrowserAutofill),
-        NativeAction::GetLoginItems => Ok(ServerCommand::BrowserLogins(required(
-            request.domain.take(),
-            "domain",
-            2048,
-        )?)),
+        NativeAction::GetAutofillItems => {
+            let kind = request.kind.ok_or("missing item kind")?;
+            if !matches!(
+                kind,
+                pm_contracts::types::ItemKind::PaymentCard
+                    | pm_contracts::types::ItemKind::Identity
+            ) {
+                return Err("the browser lists only payment cards and identities".into());
+            }
+            Ok(ServerCommand::BrowserItems(listing(
+                request,
+                None,
+                Some(kind),
+            )?))
+        }
+        NativeAction::GetLoginItems => {
+            let origin = required(request.domain.take(), "domain", 2048)?;
+            // Whatever is saved for the site, as the vault matches it.
+            Ok(ServerCommand::BrowserItems(listing(
+                request,
+                Some(origin),
+                None,
+            )?))
+        }
         NativeAction::GetDuoItems => Ok(ServerCommand::BrowserDuoItems(required(
             request.domain.take(),
             "domain",
@@ -571,6 +614,22 @@ pub(crate) fn command_for_request(request: &mut NativeRequest) -> Result<ServerC
             Err("unsupported native messaging action".to_string())
         }
     }
+}
+
+/// A browser listing page: the search, projection and cursor of `request`.
+fn listing(
+    request: &mut NativeRequest,
+    origin: Option<String>,
+    kind: Option<pm_contracts::types::ItemKind>,
+) -> Result<pm_contracts::types::BrowserItemQuery, String> {
+    Ok(pm_contracts::types::BrowserItemQuery {
+        origin,
+        kind,
+        authenticator: request.authenticator == Some(true),
+        search: optional_text(request.query.take(), "query", 256)?,
+        fields: request.fields.take().unwrap_or_default(),
+        cursor: request.cursor.take(),
+    })
 }
 
 /// The page origin a browser request applies to.

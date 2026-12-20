@@ -45,7 +45,9 @@ function prepare(items = []) {
 }
 // Filter by query, then rank: name prefix, name substring, username match.
 // Three buckets filled in listing order keep the ranking stable without sorting.
-function rankPrepared(entries = [], query = "") {
+// With `keepAll` (the server's results for this query, which also match by
+// address) the entries no bucket holds follow in listing order.
+function rankPrepared(entries = [], query = "", { keepAll = false } = {}) {
     const needle = query.trim().toLowerCase();
     if (!needle) return entries.slice();
     const prefix = [];
@@ -57,7 +59,14 @@ function rankPrepared(entries = [], query = "") {
         else if (at > 0) inName.push(entry);
         else if (entry.username.includes(needle)) inUsername.push(entry);
     }
-    return prefix.concat(inName, inUsername);
+    const ranked = prefix.concat(inName, inUsername);
+    if (!keepAll) return ranked;
+    const placed = new Set(ranked);
+    return ranked.concat(entries.filter(entry => !placed.has(entry)));
+}
+// A listing that holds only some of its matches says so.
+function progress(shown, total) {
+    return `Showing ${shown} of ${total}. Search to narrow the list, or load more.`;
 }
 function rank(items = [], query = "") {
     return rankPrepared(prepare(items), query).map(entry => entry.item);
@@ -95,4 +104,4 @@ function move(index, count, key) {
     return index;
 }
 module.exports = {
-    failure, title, itemLabel, initial, status, prepare, rankPrepared, rank, move, layout, windowRange };
+    failure, title, itemLabel, initial, status, progress, prepare, rankPrepared, rank, move, layout, windowRange };

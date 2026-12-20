@@ -104,7 +104,8 @@ impl Zeroize for ServerCommand {
             Self::Import(request) => request.zeroize(),
             Self::Totp(command) => command.zeroize(),
             Self::Duo(command) => command.zeroize(),
-            Self::BrowserLogins(origin) | Self::BrowserDuoItems(origin) => origin.zeroize(),
+            Self::BrowserDuoItems(origin) => origin.zeroize(),
+            Self::BrowserItems(query) => query.zeroize(),
             Self::BrowserLogin { domain, .. }
             | Self::BrowserAuthenticatorData { domain, .. }
             | Self::BrowserCopy { domain, .. } => domain.zeroize(),
@@ -147,7 +148,8 @@ pub enum ServerCommand {
     SetPasskeyPin(Option<SecretString>),
     Status,
     Cloud(crate::cloud::Action),
-    BrowserAutofill,
+    /// One page of the items a browser picker or the popup lists.
+    BrowserItems(BrowserItemQuery),
     BrowserAutofillItem(usize),
     Add {
         entry: TypedEntry,
@@ -192,7 +194,6 @@ pub enum ServerCommand {
         timeout: u64,
     },
     Rekey(PasswordType),
-    BrowserLogins(String),
     BrowserLogin {
         domain: String,
         id: usize,
@@ -326,9 +327,8 @@ impl ServerCommand {
                 | Self::History(_)
                 | Self::Trash
                 | Self::Audit(_)
-                | Self::BrowserAutofill
+                | Self::BrowserItems(_)
                 | Self::BrowserAutofillItem(_)
-                | Self::BrowserLogins(_)
                 | Self::BrowserLogin { .. }
                 | Self::BrowserLoginSaveReview { .. }
                 // Copies leave the vault unchanged and are safe to repeat.
@@ -372,8 +372,7 @@ impl ServerCommand {
                 | Self::Cloud(_)
                 | Self::OperationStatus(_)
                 | Self::BrowserDuoItems(_)
-                | Self::BrowserLogins(_)
-                | Self::BrowserAutofill
+                | Self::BrowserItems(_)
                 | Self::Duo(DuoCommand::Requests { .. })
                 | Self::Totp(TotpCommand::Watch { .. })
         )
@@ -599,6 +598,48 @@ impl DuoPushRequest {
     /// Whether the request can still be answered at `now` (Unix seconds).
     pub fn is_current(&self, now: u64) -> bool {
         self.expires_at > now
+    }
+}
+
+/// A summary field a browser listing may leave out; the ID, revision, name,
+/// kind and authenticator flags are always present.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SummaryField {
+    Username,
+    Urls,
+    Tags,
+}
+
+/// What a browser listing holds. With `origin`, the logins saved for that
+/// site; without it, only payment cards and identities (the browser never
+/// lists every login). Pages are byte-bounded; `cursor` continues the listing
+/// from the page that returned it ([`crate::vault::ItemPage::cursor`]) and is
+/// refused once the unlock session or vault revision changes.
+#[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
+pub struct BrowserItemQuery {
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub kind: Option<ItemKind>,
+    /// Only items with an authenticator (TOTP or HOTP).
+    #[serde(default)]
+    pub authenticator: bool,
+    /// Matches names, usernames and addresses, ignoring case; empty matches all.
+    #[serde(default)]
+    pub search: String,
+    /// Summary fields to fill in; empty fills every field.
+    #[serde(default)]
+    pub fields: Vec<SummaryField>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+impl Zeroize for BrowserItemQuery {
+    fn zeroize(&mut self) {
+        self.origin.zeroize();
+        self.search.zeroize();
+        self.cursor.zeroize();
     }
 }
 

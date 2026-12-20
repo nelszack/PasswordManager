@@ -135,8 +135,15 @@ impl NativeAction {
                 &["verificationCode"],
                 "message",
             ),
-            Self::GetAutofillItems => (&[], &[], "summaryArray"),
-            Self::GetLoginItems | Self::GetDuoItems => (&["domain"], &[], "summaryArray"),
+            // Paged listings (`BrowserItemQuery`): `cursor` continues from the
+            // page that returned it; `query` searches every matching item.
+            Self::GetAutofillItems => (&["kind"], &["query", "fields", "cursor"], "itemPage"),
+            Self::GetLoginItems => (
+                &["domain"],
+                &["query", "fields", "cursor", "authenticator"],
+                "itemPage",
+            ),
+            Self::GetDuoItems => (&["domain"], &[], "summaryArray"),
             Self::GetLoginItem => (
                 &["domain", "entryId", "expectedRevision", "expectedSession"],
                 &[],
@@ -383,7 +390,9 @@ pub fn browser_shared_rules() -> String {
 fn typescript_field(field: &str) -> &'static str {
     match field {
         "entryId" | "expectedRevision" | "target" => "number",
-        "approve" | "addDomain" | "logins" => "boolean",
+        "approve" | "addDomain" | "logins" | "authenticator" => "boolean",
+        "kind" => "\"payment-card\" | \"identity\"",
+        "fields" => "Array<\"username\" | \"urls\" | \"tags\">",
         _ => "string",
     }
 }

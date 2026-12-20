@@ -1736,6 +1736,11 @@ page; `Ctrl+Shift+Y` (`⌘⇧Y`) opens the popup. Change them at
 `chrome://extensions/shortcuts`. The picker still asks you to choose an account,
 so a shortcut never fills anything by itself.
 
+A picker with many accounts (more than about 500, or very long names) shows
+the first ones with "Showing N of M" and a **Load more** button. Searching it
+then searches every matching account in the vault, by name, username or
+website, not only the ones shown.
+
 The extension keeps one connection to `pm-bridge`, which runs lock and status
 ahead of site work and Duo polling, and answers every request within its time
 limit. Requests that expire while queued are never sent. If a sent save

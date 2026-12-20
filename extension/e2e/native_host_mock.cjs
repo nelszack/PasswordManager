@@ -14,6 +14,21 @@ let activeRequest, outcomes = {};
 // Plays pm-bridge's per-request deadline, shortened so failure tests stay quick.
 const DEADLINE_MS = 1000;
 let duoRequests = JSON.parse(process.env.PM_E2E_NATIVE_DUO_REQUESTS || "[]");
+// Listing pages, as the bridge's ItemPage: filtered by one-time code and search
+// text, then cut into pages. The real host bounds pages by bytes and signs its
+// cursors; here a cursor is the next offset with a dummy signature.
+const PAGE_ITEMS = Number(process.env.PM_E2E_NATIVE_PAGE_ITEMS || 500);
+function listingPage(request, items) {
+    const needle = String(request.query || "").trim().toLowerCase();
+    const matching = items.filter(item => (!request.authenticator || item.has_totp)
+        && (!needle || [item.name, item.username, ...(item.urls || [])]
+            .some(value => value && String(value).toLowerCase().includes(needle))));
+    const offset = request.cursor ? parseInt(request.cursor.split(".")[0], 16) : 0;
+    const page = matching.slice(offset, offset + PAGE_ITEMS);
+    const end = offset + page.length;
+    return { items: page, total: matching.length,
+        ...(end < matching.length ? { cursor: `${end.toString(16)}.${"0".repeat(32)}` } : {}) };
+}
 
 function write(response) {
     // "protocol-mismatch" plays a host from another release: reachable but incompatible.
@@ -84,14 +99,16 @@ function handle(request) {
             ? accounts.filter(account => account.has_duo === true && account.duo_origin === request.domain)
                 .map(({ password, ...summary }) => summary)
             : accounts.filter(account => !account.domain || account.domain === request.domain);
-        if (request.action === "getLoginItems") matches = matches.map(({ password, ...summary }) => summary);
+        if (request.action === "getLoginItems") matches = matches.map(({ password, domain, duo_origin, ...summary }) => ({
+            ...summary, urls: summary.urls?.length ? summary.urls : domain ? [domain] : [] }));
         if (request.action === "getLoginItem") {
             matches = matches.filter(account => account.id === request.entryId);
             write(matches.length ? { id: request.id, success: true, data: matches[0] }
                 : { id: request.id, success: false, error: "Not found." });
         } else {
             // As the real host: a site with nothing saved is an empty list, never an error.
-            write({ id: request.id, success: true, data: matches });
+            write({ id: request.id, success: true,
+                data: request.action === "getLoginItems" ? listingPage(request, matches) : matches });
         }
     } else if (request.action === "searchItems") {
         if (locked) {
@@ -141,9 +158,9 @@ function handle(request) {
         duoRequests = duoRequests.filter(r => r.id !== request.requestId || r.entryId !== request.entryId);
         write({ id: request.id, success: true, data: request.approve ? "Approved" : "Denied" });
     } else if (request.action === "getAutofillItems") {
-        write({ id: request.id, success: true, data:
-            autofillItems.map(({ id, name, kind, username }) => ({ id, revision: 1, name, kind, username: username || null, urls: [], has_totp: false, has_duo: false }))
-         });
+        const items = autofillItems.filter(item => item.kind === request.kind)
+            .map(({ id, name, kind, username }) => ({ id, revision: 1, name, kind, username: username || null, urls: [], has_totp: false, has_duo: false }));
+        write({ id: request.id, success: true, data: listingPage(request, items) });
     } else if (request.action === "getAutofillItem") {
         const item = autofillItems.find(item => item.id === request.entryId);
         write(item ? { id: request.id, success: true, data: { revision: 1, username: null, values: {}, ...item } }
