@@ -2431,9 +2431,11 @@ async fn persistent_clients_reconnect_to_a_restarted_server_with_its_new_token()
 }
 
 /// While the process-wide key-derivation budget is saturated, no credential
-/// is checked: rotation, passkey confirmation and unlock report a retryable
-/// conflict, and none of them counts as a failed attempt in the throttle
+/// is checked: rotation, a password-encrypted backup, passkey confirmation
+/// and unlock report the retryable `Busy` code (never a session or item
+/// conflict), and none of them counts as a failed attempt in the throttle
 /// that slows wrong passwords for every client.
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_saturated_derivation_budget_is_retryable_and_never_a_failed_attempt() {
     use crate::types::StorageCommand;
@@ -2460,7 +2462,7 @@ async fn a_saturated_derivation_budget_is_retryable_and_never_a_failed_attempt()
     let busy = |response: &RpcResponse| {
         assert_eq!(
             response.code,
-            ResponseCode::Conflict as i32,
+            ResponseCode::Busy as i32,
             "{}",
             response.error_message()
         );
@@ -2494,6 +2496,17 @@ async fn a_saturated_derivation_budget_is_retryable_and_never_a_failed_attempt()
         }))
         .await,
     );
+    let backups = tempfile::tempdir().unwrap();
+    let backup = backups.path().join("vault.pmbackup");
+    busy(
+        &send(ServerCommand::Backup(crate::types::BackupRequest {
+            path: backup.to_string_lossy().into_owned(),
+            key_pass: PasswordType::Password("Synthetic-Backup-Password-9274!".into()),
+            force: false,
+        }))
+        .await,
+    );
+    assert!(!backup.exists(), "nothing was written");
     busy(
         &send(ServerCommand::PasskeyDecision {
             id: request.id.clone(),
