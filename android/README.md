@@ -142,7 +142,9 @@ then does the gate open and do tests start; otherwise the process ends with the
 gate still closed. App threads that reach native code during startup (the app's
 own startup work, the autofill and credential services) wait at the gate, so
 native requests from tests and from app code (which names the real
-`files/vaults`) stay in synthetic storage. Test cleanup (`SyntheticStorage.remove`) deletes only inside
+`files/vaults`) stay in synthetic storage. The gate closes before
+`Application.onCreate` but after content providers are created, so a content
+provider must never reach native code from its `onCreate`. Test cleanup (`SyntheticStorage.remove`) deletes only inside
 the app's cache and never follows a symbolic link. `StorageIsolationTest` checks
 all of this, including service-style native calls fired during startup. One race remains, by design: code running as the app that swaps a
 cache directory for a link mid-delete could redirect that delete. Cleanup

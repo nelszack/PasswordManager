@@ -1,6 +1,8 @@
 package dev.nelszack.passwordmanager
 
 import android.os.SystemClock
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 
 /**
@@ -12,17 +14,32 @@ import org.json.JSONArray
  */
 object StartupProbes {
     class Probe(val name: String) {
+        private val done = CountDownLatch(1)
         @Volatile var thread: Thread? = null
-        @Volatile var result: Result<Any>? = null
+            private set
         /** Whether this probe was waiting at the gate when it opened. */
         @Volatile var blockedAtGate = false
-        @Volatile var finishedAt = 0L
+        // Written before [done] opens, so readers that saw [finished] see both.
+        var result: Result<Any>? = null
+            private set
+        var finishedAt = 0L
+            private set
+
+        val finished: Boolean
+            get() = done.count == 0L
 
         fun run(work: () -> Any) {
             thread = Thread.currentThread()
-            result = runCatching(work)
-            finishedAt = SystemClock.elapsedRealtimeNanos()
+            try {
+                result = runCatching(work)
+                finishedAt = SystemClock.elapsedRealtimeNanos()
+            } finally {
+                // Completion is published last.
+                done.countDown()
+            }
         }
+
+        fun await(timeoutMs: Long): Boolean = done.await(timeoutMs, TimeUnit.MILLISECONDS)
     }
 
     val credentials = Probe("credential service status")
@@ -47,15 +64,14 @@ object StartupProbes {
         val end = SystemClock.elapsedRealtime() + 60_000
         fun waiting(probe: Probe) = probe.thread?.let(NativeGate::isWaiting) == true
         while (!all.all(::waiting) && SystemClock.elapsedRealtime() < end) Thread.sleep(10)
-        all.forEach { it.blockedAtGate = waiting(it) && it.result == null }
+        all.forEach { it.blockedAtGate = waiting(it) && !it.finished }
         openedAt = SystemClock.elapsedRealtimeNanos()
         NativeGate.open()
     }
 
-    /** Waits (bounded) for every probe to finish. */
-    fun awaitFinished() {
+    /** Waits (bounded) for every probe to finish; true if all did. */
+    fun awaitFinished(): Boolean {
         val end = SystemClock.elapsedRealtime() + 60_000
-        while (all.any { it.result == null } && SystemClock.elapsedRealtime() < end)
-            Thread.sleep(10)
+        return all.all { it.await((end - SystemClock.elapsedRealtime()).coerceAtLeast(0)) }
     }
 }

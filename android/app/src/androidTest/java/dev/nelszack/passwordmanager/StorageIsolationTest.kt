@@ -22,7 +22,7 @@ class StorageIsolationTest {
 
     @Test
     fun servicesCallingNativeCodeDuringStartupWaitForTheSyntheticRoot() {
-        StartupProbes.awaitFinished()
+        assertTrue("Startup probes must finish", StartupProbes.awaitFinished())
         for (probe in StartupProbes.all) {
             assertTrue("${probe.name} must wait at the closed gate", probe.blockedAtGate)
             assertTrue("${probe.name} must run after the gate opened", probe.finishedAt > StartupProbes.openedAt)
