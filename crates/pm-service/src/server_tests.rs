@@ -2429,3 +2429,115 @@ async fn persistent_clients_reconnect_to_a_restarted_server_with_its_new_token()
         "the next request reconnects and authenticates the new server"
     );
 }
+
+/// While the process-wide key-derivation budget is saturated, no credential
+/// is checked: rotation, passkey confirmation and unlock report a retryable
+/// conflict, and none of them counts as a failed attempt in the throttle
+/// that slows wrong passwords for every client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saturated_derivation_budget_is_retryable_and_never_a_failed_attempt() {
+    use crate::types::StorageCommand;
+    let _file = crate::vault::passkey_pin::TEST_FILE.lock().await;
+    init_test_data_dir();
+    let state = test_connection_state();
+    // A password vault: its key block names the Argon2id profile, so every
+    // confirmation goes through the derivation budget.
+    let filename = format!("{}.enc", hex::encode(rand::random::<[u8; 16]>()));
+    let mut vault = Vault::from_entries(Vec::new(), None);
+    vault.install_test_fixture(&filename);
+    let worker = test_worker(session(vault), &state);
+    let send = |command: ServerCommand| in_session(state.clone(), worker.clone(), command);
+    // The free failures are used up: one more counted failure would slow
+    // every client.
+    {
+        let mut throttle = state.unlock_throttle.lock().unwrap();
+        for _ in 0..5 {
+            throttle.failed(std::time::Instant::now());
+        }
+    }
+    let throttle = || format!("{:?}", state.unlock_throttle.lock().unwrap());
+    let before = throttle();
+    let busy = |response: &RpcResponse| {
+        assert_eq!(
+            response.code,
+            ResponseCode::Conflict as i32,
+            "{}",
+            response.error_message()
+        );
+        assert!(
+            response.error_message().contains("try again shortly"),
+            "{}",
+            response.error_message()
+        );
+    };
+
+    let origin = "https://login.example.com".to_string();
+    let waiting = tokio::spawn(send(ServerCommand::PasskeyVerification {
+        origin: origin.clone(),
+    }));
+    let request = loop {
+        match send(ServerCommand::Status).await.payload {
+            ResponsePayload::Status(status) => {
+                if let Some(request) = status.passkey_requests.into_iter().next() {
+                    break request;
+                }
+            }
+            other => panic!("expected status, got {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    let saturated = pm_core::fixtures::saturate_for_tests();
+    busy(
+        &send(ServerCommand::Storage(StorageCommand::RotateKey {
+            key: PasswordType::Password("synthetic-rotation-password".into()),
+        }))
+        .await,
+    );
+    busy(
+        &send(ServerCommand::PasskeyDecision {
+            id: request.id.clone(),
+            secret: Some("synthetic-master-password".into()),
+        })
+        .await,
+    );
+    let refused = send(ServerCommand::PasskeyDecision {
+        id: request.id.clone(),
+        secret: None,
+    })
+    .await;
+    assert_eq!(
+        refused.code,
+        ResponseCode::Success as i32,
+        "the request was still waiting: {}",
+        refused.error_message()
+    );
+    assert_ne!(waiting.await.unwrap().code, ResponseCode::Success as i32);
+    worker.lock().await;
+    busy(
+        &request_over_tcp(
+            &state,
+            worker.clone(),
+            RequestEnvelope::new(ServerCommand::Unlock(crate::types::UnlockInfo {
+                key: PasswordType::Password("synthetic-unlock-password".into()),
+                timeout: 0,
+                vault_file: Some(filename.clone()),
+            })),
+        )
+        .await,
+    );
+    drop(saturated);
+    assert_eq!(throttle(), before, "no attempt was recorded");
+    assert_eq!(
+        state
+            .unlock_throttle
+            .lock()
+            .unwrap()
+            .wait(std::time::Instant::now()),
+        None
+    );
+    let data = crate::file::data_dir();
+    std::fs::remove_file(data.join(&filename)).unwrap();
+    std::fs::remove_dir_all(data.join(format!("{filename}.storage"))).unwrap();
+    let _ = std::fs::remove_file(data.join(filename.replace(".enc", ".snapshot")));
+}

@@ -168,21 +168,34 @@ impl VaultSession {
             .map(|(id, key)| *blake3::keyed_hash(&key, &id).as_bytes())
     }
     /// Whether `secret` confirms the person for a passkey request: this
-    /// device's passkey PIN, or the vault's master password.
-    pub fn confirms_person(&self, dir: &std::path::Path, secret: &str) -> bool {
+    /// device's passkey PIN, or the vault's master password. An error
+    /// ([`VaultError::Busy`] while the key-derivation budget is saturated)
+    /// checked nothing and must not count as a failed attempt.
+    pub fn confirms_person(&self, dir: &std::path::Path, secret: &str) -> Result<bool, VaultError> {
         let Self::Unlocked(live) = self else {
-            return false;
+            return Ok(false);
         };
-        self.pin_key()
+        if self
+            .pin_key()
             .is_some_and(|(id, key)| super::passkey_pin::matches(dir, &id, &key, secret))
-            || crate::encryption::password_matches(&live.credentials, secret)
+        {
+            return Ok(true);
+        }
+        Ok(crate::encryption::password_matches(
+            &live.credentials,
+            secret,
+        )?)
     }
     /// Whether `key` re-verifies the person for an irreversible change to the
-    /// unlocked vault: its own master password or key file.
-    pub fn confirms_credentials(&self, key: &PasswordType) -> bool {
+    /// unlocked vault: its own master password or key file. Errors as for
+    /// [`Self::confirms_person`].
+    pub fn confirms_credentials(&self, key: &PasswordType) -> Result<bool, VaultError> {
         match self {
-            Self::Unlocked(live) => crate::encryption::credentials_match(&live.credentials, key),
-            Self::Locked => false,
+            Self::Unlocked(live) => Ok(crate::encryption::credentials_match(
+                &live.credentials,
+                key,
+            )?),
+            Self::Locked => Ok(false),
         }
     }
     /// Set or remove this device's passkey PIN for the unlocked vault.

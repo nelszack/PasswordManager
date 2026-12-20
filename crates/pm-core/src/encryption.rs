@@ -221,7 +221,7 @@ impl From<DecryptError> for VaultError {
     fn from(error: DecryptError) -> Self {
         match error {
             DecryptError::WrongKey => Self::WrongKey,
-            DecryptError::Busy => Self::Conflict(crate::kdf::BUSY.into()),
+            DecryptError::Busy => Self::Busy,
             DecryptError::Invalid(message) => Self::Validation(message.into()),
         }
     }
@@ -568,7 +568,7 @@ fn session_for(
 fn new_key_block(
     credentials: &VaultCredentials,
     data_key: &[u8; KEY_LEN],
-) -> Result<KeyBlock, String> {
+) -> Result<KeyBlock, VaultError> {
     let profile = match credentials {
         VaultCredentials::Unlock(PasswordType::Password(_)) => password_profile(),
         VaultCredentials::Unlock(PasswordType::Key(_)) | VaultCredentials::KeyFile(_) => {
@@ -578,15 +578,15 @@ fn new_key_block(
     };
     let salt = <[u8; SALT_LEN]>::generate();
     let kek = kek_for(credentials, profile, &salt).map_err(|error| match error {
-        DecryptError::WrongKey => "could not read the key file".to_string(),
-        other => other.to_string(),
+        DecryptError::WrongKey => "could not read the key file".into(),
+        other => VaultError::from(other),
     })?;
-    KeyBlock::wrap(profile, salt, &kek, data_key)
+    Ok(KeyBlock::wrap(profile, salt, &kek, data_key)?)
 }
 
 /// Turn supplied credentials into a session with a **new random data key**
 /// (a new vault or backup). Cached sessions are unchanged.
-pub(crate) fn ensure_session(credentials: &mut VaultCredentials) -> Result<(), String> {
+pub(crate) fn ensure_session(credentials: &mut VaultCredentials) -> Result<(), VaultError> {
     if credentials.cached() {
         return Ok(());
     }
@@ -605,7 +605,7 @@ pub(crate) fn ensure_session(credentials: &mut VaultCredentials) -> Result<(), S
 pub(crate) fn rewrap(
     current: &VaultCredentials,
     replacement: &VaultCredentials,
-) -> Result<VaultCredentials, String> {
+) -> Result<VaultCredentials, VaultError> {
     let VaultCredentials::Session { data_key, .. } = current else {
         return Err("an unlocked session is required".into());
     };
@@ -622,8 +622,8 @@ pub(crate) fn rewrap(
 pub(crate) fn rotate(
     current: &VaultCredentials,
     credential: &PasswordType,
-) -> Result<VaultCredentials, String> {
-    if !credentials_match(current, credential) {
+) -> Result<VaultCredentials, VaultError> {
+    if !credentials_match(current, credential)? {
         return Err("the password or key file does not open this vault".into());
     }
     let mut rotated = VaultCredentials::from(credential.clone());
@@ -651,29 +651,42 @@ pub(crate) fn password_session(credentials: &VaultCredentials) -> bool {
 }
 
 /// Whether `password` unwraps this unlocked session's data key: re-verifies
-/// the person without reading or decrypting the vault.
-pub(crate) fn password_matches(credentials: &VaultCredentials, password: &str) -> bool {
+/// the person without reading or decrypting the vault. See
+/// [`credentials_match`] for the errors.
+pub(crate) fn password_matches(
+    credentials: &VaultCredentials,
+    password: &str,
+) -> Result<bool, DecryptError> {
     credentials_match(credentials, &PasswordType::Password(password.into()))
 }
 
 /// Whether `key` (the master password, or the key file at a path) unwraps
 /// this unlocked session's data key. A password never matches a key-file
-/// session, and a key file never matches a password session.
-pub(crate) fn credentials_match(credentials: &VaultCredentials, key: &PasswordType) -> bool {
+/// session, and a key file never matches a password session; a key file that
+/// cannot be read does not match either. An error means no credential was
+/// checked: the KDF budget was saturated ([`DecryptError::Busy`], retryable)
+/// or the key block is unusable. Callers must not count it as a failed
+/// attempt.
+pub(crate) fn credentials_match(
+    credentials: &VaultCredentials,
+    key: &PasswordType,
+) -> Result<bool, DecryptError> {
     let VaultCredentials::Session {
         data_key,
         key_block,
     } = credentials
     else {
-        return false;
+        return Ok(false);
     };
     let supplied = VaultCredentials::Unlock(key.clone());
-    let Ok(kek) = kek_for(&supplied, key_block.profile(), key_block.salt()) else {
-        return false;
+    let kek = match kek_for(&supplied, key_block.profile(), key_block.salt()) {
+        Ok(kek) => kek,
+        Err(DecryptError::WrongKey) => return Ok(false),
+        Err(error) => return Err(error),
     };
-    key_block.unwrap_key(&kek).is_some_and(|unwrapped| {
+    Ok(key_block.unwrap_key(&kek).is_some_and(|unwrapped| {
         subtle::ConstantTimeEq::ct_eq(&unwrapped[..], &data_key[..]).into()
-    })
+    }))
 }
 
 /// Whether two credentials are the same data key and the same wrapping.
@@ -790,7 +803,7 @@ fn encrypt_framed(
     if framed.len() < HEADER_LEN {
         return Err("encryption failure".to_string());
     }
-    ensure_session(key_pass)?;
+    ensure_session(key_pass).map_err(|error| error.to_string())?;
     let VaultCredentials::Session {
         data_key,
         key_block,

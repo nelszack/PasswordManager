@@ -40,6 +40,7 @@ pub mod fixtures {
     pub mod duo {
         pub use crate::duo::{PreparedRequest, crypto};
     }
+    pub use crate::kdf::{Saturated, saturate_for_tests};
 }
 
 #[cfg(test)]

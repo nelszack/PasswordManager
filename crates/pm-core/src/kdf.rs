@@ -119,6 +119,31 @@ pub(crate) fn run<T>(memory_kib: u32, operation: impl FnOnce() -> T) -> Result<T
     GLOBAL.run(memory_kib, operation)
 }
 
+/// Holds the whole process-wide budget and wait queue until dropped, so every
+/// derivation is refused at once with [`BUSY`], as when other unlock attempts
+/// saturate it. For tests of callers that must report that as retryable.
+#[cfg(feature = "fixtures")]
+pub struct Saturated(());
+
+#[cfg(feature = "fixtures")]
+pub fn saturate_for_tests() -> Saturated {
+    let mut budget = GLOBAL.budget.lock().unwrap_or_else(|e| e.into_inner());
+    budget.in_use_kib += GLOBAL.budget_kib;
+    budget.waiting += GLOBAL.max_waiting;
+    Saturated(())
+}
+
+#[cfg(feature = "fixtures")]
+impl Drop for Saturated {
+    fn drop(&mut self) {
+        let mut budget = GLOBAL.budget.lock().unwrap_or_else(|e| e.into_inner());
+        budget.in_use_kib -= GLOBAL.budget_kib;
+        budget.waiting -= GLOBAL.max_waiting;
+        drop(budget);
+        GLOBAL.released.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

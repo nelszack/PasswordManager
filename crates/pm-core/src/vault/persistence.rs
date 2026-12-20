@@ -534,7 +534,6 @@ impl Vault {
             }
         }
         let result = crate::encryption::rewrap(credentials, &VaultCredentials::from(new_key))
-            .map_err(VaultError::from)
             .and_then(|replacement| self.rekey_credentials(credentials, replacement));
         if result.as_ref().is_err_and(|e| !e.committed())
             && let Some(path) = generated
@@ -556,8 +555,7 @@ impl Vault {
         if credentials.is_locked() {
             return Err(VaultError::Locked);
         }
-        let rotated =
-            crate::encryption::rotate(credentials, credential).map_err(VaultError::Validation)?;
+        let rotated = crate::encryption::rotate(credentials, credential)?;
         self.rekey_credentials(credentials, rotated)
     }
     /// Commit session `replacement` (a rewrapped or rotated data key) as one

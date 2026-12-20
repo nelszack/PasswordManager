@@ -132,7 +132,7 @@ fn domain_code(error: &crate::vault::VaultError) -> ResponseCode {
         VaultError::InvalidInput(_) | VaultError::Validation(_) | VaultError::WrongKey => {
             ResponseCode::InvalidInput
         }
-        VaultError::Conflict(_) => ResponseCode::Conflict,
+        VaultError::Conflict(_) | VaultError::Busy => ResponseCode::Conflict,
         VaultError::Locked | VaultError::Persistence(_) => ResponseCode::Failure,
         VaultError::Durability(_) => ResponseCode::Durability,
     }
