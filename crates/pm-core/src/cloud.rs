@@ -454,12 +454,9 @@ impl CloudClient {
         let vaults: Vec<RemoteVault> =
             serde_json::from_slice(&Self::read(response, 1024 * 1024).await?)
                 .map_err(|e| e.to_string())?;
-        if vaults
-            .iter()
-            .any(|v| {
-                !valid_id(&v.id) || !valid_version(&v.version) || v.size == 0 || v.size > MAX_BYTES
-            })
-        {
+        if vaults.iter().any(|v| {
+            !valid_id(&v.id) || !valid_version(&v.version) || v.size == 0 || v.size > MAX_BYTES
+        }) {
             return Err("Invalid cloud vault metadata".into());
         }
         Ok(vaults)
@@ -609,7 +606,9 @@ impl CloudClient {
         bytes: Vec<u8>,
         write: &WriteAuth<'_>,
     ) -> Result<Uploaded, String> {
-        if !valid_id(id) || bytes.len() as u64 > MAX_BYTES || version.is_some_and(|v| !valid_version(v))
+        if !valid_id(id)
+            || bytes.len() as u64 > MAX_BYTES
+            || version.is_some_and(|v| !valid_version(v))
         {
             return Err("Invalid sync upload".into());
         }
@@ -796,7 +795,11 @@ mod tests {
                 && Duration::from_secs(max_wait) < TRANSFER_IDLE_TIMEOUT,
             "the server's longest wait must end before the client's request deadlines"
         );
-        assert_eq!(WAIT, Duration::from_secs(max_wait), "clients ask for the whole wait");
+        assert_eq!(
+            WAIT,
+            Duration::from_secs(max_wait),
+            "clients ask for the whole wait"
+        );
         let blobs = include_str!("../../../sync-server/blobs.go");
         assert!(
             blobs.contains("maxBlob = 5<<20 + 48") && MAX_BLOB == (5 << 20) + 48,

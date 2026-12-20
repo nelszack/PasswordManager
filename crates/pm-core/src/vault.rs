@@ -67,10 +67,10 @@ pub use persistence::unlock_selected_vault;
 pub use persistence::with_write_fault;
 #[cfg(test)]
 use persistence::write_vault;
+pub(crate) use persistence::{BLOB_OVERHEAD, BlobId};
 pub use persistence::{LogStore, VaultStore};
 pub use persistence::{create_vault, delete_vault};
 pub use persistence::{list_vaults, validate_vault_filename};
-pub(crate) use persistence::{BLOB_OVERHEAD, BlobId};
 pub(crate) use sync_delta::{
     BaseState, ChainError, Outgoing, OutgoingDelta, declared_blobs, is_delta,
 };

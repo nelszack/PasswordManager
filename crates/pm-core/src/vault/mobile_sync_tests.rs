@@ -114,9 +114,7 @@ impl Peer {
                             }
                             (
                                 200,
-                                json!({ "version": remote.tag() })
-                                    .to_string()
-                                    .into_bytes(),
+                                json!({ "version": remote.tag() }).to_string().into_bytes(),
                             )
                         }
                     }

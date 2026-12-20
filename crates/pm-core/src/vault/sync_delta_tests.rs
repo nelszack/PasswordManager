@@ -106,7 +106,11 @@ async fn one_item_changes_travel_as_small_deltas_in_both_directions() {
     );
     let (up, _) = transferred(&remote);
     // One renamed item is one padded delta: the smallest 1 KiB bucket.
-    assert_eq!(up, crate::encryption::DELTA_PAD_FLOOR, "snapshot {snapshot}");
+    assert_eq!(
+        up,
+        crate::encryption::DELTA_PAD_FLOOR,
+        "snapshot {snapshot}"
+    );
 
     // B has no sync base yet: its untouched file is the chain's anchor.
     engine::sync(&b, None, Bind::Existing).await.unwrap();
@@ -268,7 +272,10 @@ async fn tampered_reordered_dropped_replayed_and_spliced_deltas_are_rejected() {
                             .encode_delta(
                                 credentials,
                                 BaseState {
-                                    position: Position { seq: 1, ..anchor.clone() },
+                                    position: Position {
+                                        seq: 1,
+                                        ..anchor.clone()
+                                    },
                                     ..BaseState::of(vault, anchor)
                                 },
                             )
@@ -505,7 +512,14 @@ fn deltas_reproduce_the_sender_state() {
     let mut tampered = record.clone();
     tampered[FIXED + 30] ^= 1;
     assert_eq!(
-        fold(&base_data, &credentials, &blobs, position.clone(), &[tampered]).err(),
+        fold(
+            &base_data,
+            &credentials,
+            &blobs,
+            position.clone(),
+            &[tampered]
+        )
+        .err(),
         Some(ChainError::Gap)
     );
     let other = crate::vault::test::key(7);
@@ -587,7 +601,12 @@ fn varints_round_trip() {
 
 #[test]
 fn delta_records_are_never_vault_files() {
-    let record = [DELTA_MAGIC.as_slice(), &[FORMAT, 0, 0, 0], &[0; FIXED - 8 + SEAL + PREFIX]].concat();
+    let record = [
+        DELTA_MAGIC.as_slice(),
+        &[FORMAT, 0, 0, 0],
+        &[0; FIXED - 8 + SEAL + PREFIX],
+    ]
+    .concat();
     assert!(is_delta(&record));
     assert!(crate::encryption::validate_vault_header(&record).is_err());
 }
@@ -696,7 +715,10 @@ async fn credential_changes_travel_as_one_snapshot_and_rotations_need_credential
         .await
         .unwrap_err();
     assert!(error.stuck.is_some(), "{}", error.message);
-    assert_eq!(data(&a).items[&ItemId(7)].entry.name, "Deltas resume after rotation");
+    assert_eq!(
+        data(&a).items[&ItemId(7)].entry.name,
+        "Deltas resume after rotation"
+    );
 }
 
 /// Deltas reference attachments as blobs instead of carrying them: the
@@ -740,7 +762,10 @@ async fn attachments_travel_once_as_blobs_and_deltas_only_reference_them() {
     engine::sync(&b, None, Bind::Existing).await.unwrap();
     assert_eq!(
         requests(&remote),
-        [format!("GET if-none-match {}", tag(1)), "GET blob".to_owned()]
+        [
+            format!("GET if-none-match {}", tag(1)),
+            "GET blob".to_owned()
+        ]
     );
     assert_eq!(data(&b), data(&a));
     assert_eq!(blobs(b_dir.path(), "device.enc"), 1);

@@ -74,7 +74,11 @@ pub(crate) fn padded_len(len: usize, floor: usize, cap: usize) -> usize {
 pub(crate) fn pad(buffer: &mut SecretBuffer, outside: usize, floor: usize) {
     const ZEROS: [u8; 4096] = [0; 4096];
     let unpadded = buffer.len() + 1 + outside;
-    let target = padded_len(unpadded, floor, pm_contracts::vault::MAX_VAULT_BYTES as usize);
+    let target = padded_len(
+        unpadded,
+        floor,
+        pm_contracts::vault::MAX_VAULT_BYTES as usize,
+    );
     buffer.reserve(target - unpadded + 1 + TAG_LEN);
     buffer.extend_from_slice(&[PAD_MARKER]);
     let mut remaining = target - unpadded;
@@ -825,8 +829,9 @@ pub fn try_encrypt_file_in_place(
 /// `payload_capacity` bytes plus the tag, so encryption neither moves nor
 /// reallocates the serialized document.
 pub(crate) fn framed_plaintext(payload_capacity: usize) -> SecretBuffer {
-    let mut framed =
-        SecretBuffer::with_capacity(payload_capacity.saturating_add(snapshot_overhead(payload_capacity)));
+    let mut framed = SecretBuffer::with_capacity(
+        payload_capacity.saturating_add(snapshot_overhead(payload_capacity)),
+    );
     framed.extend_from_slice(&[0; HEADER_LEN]);
     framed
 }

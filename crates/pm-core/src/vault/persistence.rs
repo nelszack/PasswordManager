@@ -1,11 +1,11 @@
 use super::*;
 
 mod log;
+pub(crate) use log::CommitPoint;
 pub use log::LogStore;
 pub(crate) use log::blobs::BLOB_OVERHEAD;
 #[cfg(feature = "fuzzing")]
 pub(super) use log::blobs::fuzz as fuzz_attachment_blobs;
-pub(crate) use log::CommitPoint;
 pub(crate) use log::blobs::{BlobDir, BlobId, BlobRef, Staging};
 /// Storage fault injection for hosts' tests (mobile).
 #[cfg(test)]
@@ -701,7 +701,9 @@ impl VaultStore {
     ) -> Result<std::sync::Arc<BlobDir>, VaultError> {
         match self {
             Self::Log(store) => store.blob_dir(credentials),
-            _ => Err(VaultError::Persistence("Only saved vaults can synchronize".into())),
+            _ => Err(VaultError::Persistence(
+                "Only saved vaults can synchronize".into(),
+            )),
         }
     }
     /// Where the committed state sits in the transaction log.

@@ -755,9 +755,13 @@ impl Vault {
         local: (&str, usize),
     ) -> Outgoing {
         let full = self.sync_base_at_anchor(local.0, local.1);
-        let base = base_file.and_then(|file| SyncBase::open(credentials, &self.data.vault_id, file));
+        let base =
+            base_file.and_then(|file| SyncBase::open(credentials, &self.data.vault_id, file));
         let current = write_key(credentials, &self.data.vault_id).ok();
-        let write = match (base.as_ref().and_then(|base| base.write_key.clone()), current) {
+        let write = match (
+            base.as_ref().and_then(|base| base.write_key.clone()),
+            current,
+        ) {
             (Some(previous), Some(current)) => Some(WriteKeys {
                 authorize: previous,
                 replace: Some(current),
@@ -871,7 +875,11 @@ impl Vault {
         ids: &BTreeSet<BlobId>,
     ) -> Result<Vec<BlobId>, VaultError> {
         let blobs = self.store.blob_dir(credentials)?;
-        Ok(ids.iter().filter(|id| !blobs.contains(id)).copied().collect())
+        Ok(ids
+            .iter()
+            .filter(|id| !blobs.contains(id))
+            .copied()
+            .collect())
     }
 
     /// Stores sealed blobs received from the server. Each is verified

@@ -645,9 +645,7 @@ fn load(
         }
         let mut seen = HashSet::new();
         for id in &removed {
-            if !seen.insert(*id)
-                || delta.items.contains_key(id)
-                || data.items.remove(id).is_none()
+            if !seen.insert(*id) || delta.items.contains_key(id) || data.items.remove(id).is_none()
             {
                 return Err(invalid("transaction frame has an invalid deletion"));
             }

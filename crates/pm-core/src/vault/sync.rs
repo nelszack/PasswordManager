@@ -394,10 +394,12 @@ pub(super) mod engine_tests {
                     (None, true) => " delta",
                     _ => "",
                 };
-                let wait = if header("prefer").is_some() { " wait" } else { "" };
-                remote
-                    .log
-                    .push(format!("{method}{kind}{wait}{condition}"));
+                let wait = if header("prefer").is_some() {
+                    " wait"
+                } else {
+                    ""
+                };
+                remote.log.push(format!("{method}{kind}{wait}{condition}"));
                 let key = header("pm-write-key");
                 let key_refused =
                     key.is_none() || (remote.write_key.is_some() && remote.write_key != key);
@@ -488,9 +490,9 @@ pub(super) mod engine_tests {
                 if method != "HEAD" {
                     remote.down += response.len();
                 }
-                let etag = remote.head().map_or_else(String::new, |version| {
-                    format!("ETag: \"{version}\"\r\n")
-                });
+                let etag = remote
+                    .head()
+                    .map_or_else(String::new, |version| format!("ETag: \"{version}\"\r\n"));
                 let reply = format!(
                     "HTTP/1.1 {code} Reply\r\nConnection: close\r\nContent-Length: {}\r\n{etag}\r\n",
                     response.len(),
@@ -733,8 +735,7 @@ pub(super) mod engine_tests {
             .materialize_cloud(&guard.1, &anchor, &deltas, &[])
             .unwrap();
         let mut key = credentials.clone();
-        let data =
-            persistence::decode_document(&decrypt_file(&mut key, &cloud).unwrap()).unwrap();
+        let data = persistence::decode_document(&decrypt_file(&mut key, &cloud).unwrap()).unwrap();
         assert_eq!(data, guard.0.data);
     }
 }

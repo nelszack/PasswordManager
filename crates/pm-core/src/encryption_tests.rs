@@ -172,14 +172,29 @@ fn in_place_encryption_reuses_a_sufficiently_sized_buffer() {
         decrypt_file(&mut pass, &encrypted).unwrap().as_slice(),
         expected
     );
-    assert_eq!(encrypted.len(), SNAPSHOT_PAD_FLOOR, "padded to the smallest bucket");
+    assert_eq!(
+        encrypted.len(),
+        SNAPSHOT_PAD_FLOOR,
+        "padded to the smallest bucket"
+    );
 }
 
 #[test]
 fn padding_buckets_bound_the_overhead_and_round_trip() {
     let cap = 1 << 30;
     let mut previous = 0;
-    for len in [0, 1, 1000, 65_535, 65_536, 65_537, 100_000, 1 << 20, (1 << 20) + 1, 5 << 20] {
+    for len in [
+        0,
+        1,
+        1000,
+        65_535,
+        65_536,
+        65_537,
+        100_000,
+        1 << 20,
+        (1 << 20) + 1,
+        5 << 20,
+    ] {
         let padded = padded_len(len, SNAPSHOT_PAD_FLOOR, cap);
         assert!(padded >= len && padded >= SNAPSHOT_PAD_FLOOR, "{len}");
         // At most a quarter above the floor: four buckets per doubling.

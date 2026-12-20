@@ -429,13 +429,25 @@ async fn sync_inner<H: SyncHost>(
             Some(prefetched) if state.version.as_ref() == Some(&prefetched.known) => {
                 prefetched.fetched
             }
-            _ => client.fetch(&snap.id, state.version.as_deref(), None).await?,
+            _ => {
+                client
+                    .fetch(&snap.id, state.version.as_deref(), None)
+                    .await?
+            }
         }
     };
     let mut remote = match fetched {
         Fetched::NotModified => {
-            seal_missing_base(host, &client, &snap, checkpoint, &state, &local_digest, &local_version)
-                .await;
+            seal_missing_base(
+                host,
+                &client,
+                &snap,
+                checkpoint,
+                &state,
+                &local_digest,
+                &local_version,
+            )
+            .await;
             return Ok(in_place(UP_TO_DATE, &state));
         }
         Fetched::Missing if state.version.is_none() && !local_changed => {
