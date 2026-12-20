@@ -94,6 +94,8 @@ impl Listener {
     /// Create the pipe with a DACL for the current user only, refusing
     /// remote clients. The first instance must be new, so the service never
     /// shares its name with a pipe some other process created first.
+    /// The service itself uses [`Self::open`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn bind(name: &Path) -> Result<Self, String> {
         Self::try_bind(name).map_err(|e| format!("could not listen on {}: {e}", name.display()))
     }
