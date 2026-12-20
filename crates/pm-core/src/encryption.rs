@@ -733,6 +733,14 @@ fn subkey_of(data_key: &[u8; KEY_LEN], purpose: Purpose, context: &[u8]) -> Zero
     key
 }
 
+/// The digest of the key block an encrypted file carries, without running a
+/// KDF; `None` for anything that is not a current-format vault file.
+pub(crate) fn file_key_block(encrypted: &[u8]) -> Option<[u8; 32]> {
+    Header::parse(encrypted)
+        .ok()
+        .map(|header| header.key_block.digest())
+}
+
 /// The key block of an unlocked session.
 pub(crate) fn key_block(credentials: &VaultCredentials) -> Option<KeyBlock> {
     match credentials {
