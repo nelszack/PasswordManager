@@ -297,7 +297,9 @@ pub async fn sync_checked<H: SyncHost>(
     expected: Option<&str>,
     bind: Bind,
 ) -> Result<Synced, SyncError> {
-    sync_inner(host, expected, bind, None).await
+    // Boxed: the sync state machine is large, and debug builds move futures
+    // by value (a spawned host task would otherwise copy it on the stack).
+    Box::pin(sync_inner(host, expected, bind, None)).await
 }
 
 /// [`sync_checked`] after a waiting download: `prefetched` stands in for the
@@ -307,7 +309,7 @@ pub async fn sync_prefetched<H: SyncHost>(
     host: &H,
     prefetched: Prefetched,
 ) -> Result<Synced, SyncError> {
-    sync_inner(host, None, Bind::Existing, Some(prefetched)).await
+    Box::pin(sync_inner(host, None, Bind::Existing, Some(prefetched))).await
 }
 
 async fn sync_inner<H: SyncHost>(
@@ -370,7 +372,7 @@ async fn sync_inner<H: SyncHost>(
         let mut refused = false;
         if let (Some(delta), Some(base)) = (outgoing.delta, state.version.clone()) {
             let after = delta.after.clone();
-            match upload_delta(host, &client, &snap, &base, delta, &auth).await? {
+            match Box::pin(upload_delta(host, &client, &snap, &base, delta, &auth)).await? {
                 DeltaUploaded::Committed(version) => {
                     state.version = Some(version);
                     state.digest = Some(local_digest.clone());
@@ -462,8 +464,8 @@ async fn sync_inner<H: SyncHost>(
         if local_changed {
             return Err("Unexpected cloud response".into());
         }
-        let blobs = fetch_blobs(host, &client, &snap, &remote.deltas).await?;
-        match apply_deltas(
+        let blobs = Box::pin(fetch_blobs(host, &client, &snap, &remote.deltas)).await?;
+        match Box::pin(apply_deltas(
             host,
             &snap,
             checkpoint.clone(),
@@ -471,7 +473,7 @@ async fn sync_inner<H: SyncHost>(
             (&local_digest, &local_version),
             remote,
             blobs,
-        )
+        ))
         .await?
         {
             Ok(synced) => return Ok(synced),

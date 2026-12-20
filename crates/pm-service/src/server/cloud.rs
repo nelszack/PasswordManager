@@ -254,11 +254,14 @@ async fn check(host: &DesktopHost<'_>) -> Result<String, String> {
 ///
 /// `wait(binding, known)` resolves to `None` when the cloud stayed at
 /// `known` for the server's wait, or to the new cloud version (`None` when
-/// the vault is gone) and what was downloaded.
+/// the vault is gone) and what was downloaded. An answer sooner than
+/// `min_wait` that reports no progress (a server that does not hold
+/// requests) is paced like a failure, so it never becomes a request loop.
 async fn remote_watch<T, F, Fut>(
     mut armed: tokio::sync::watch::Receiver<Option<Binding>>,
     found: Arc<std::sync::Mutex<Option<T>>>,
     wake: Arc<tokio::sync::Notify>,
+    min_wait: Duration,
     wait: F,
 ) where
     F: Fn(Binding, String) -> Fut,
@@ -283,17 +286,29 @@ async fn remote_watch<T, F, Fut>(
             }
             continue;
         };
+        let started = tokio::time::Instant::now();
         let result = tokio::select! {
             changed = armed.changed() => {
                 if changed.is_err() { return; }
                 continue;
             }
-            result = wait(binding, version) => result,
+            result = wait(binding, version.clone()) => result,
         };
+        let backoff = |failures: &mut u32| {
+            *failures = failures.saturating_add(1);
+            WATCH_RETRY
+                .saturating_mul(1 << (*failures).min(8))
+                .min(MAX_BACKOFF)
+        };
+        let quick = started.elapsed() < min_wait;
         let pause = match result {
+            Ok(None) if quick => backoff(&mut failures),
             Ok(None) => {
                 failures = 0;
                 continue;
+            }
+            Ok(Some((next, _))) if quick && next.as_deref() == Some(version.as_str()) => {
+                backoff(&mut failures)
             }
             Ok(Some((next, payload))) => {
                 failures = 0;
@@ -313,12 +328,7 @@ async fn remote_watch<T, F, Fut>(
                 }
                 MAX_BACKOFF
             }
-            Err(_) => {
-                failures = failures.saturating_add(1);
-                WATCH_RETRY
-                    .saturating_mul(1 << failures.min(8))
-                    .min(MAX_BACKOFF)
-            }
+            Err(_) => backoff(&mut failures),
         };
         tokio::select! {
             changed = armed.changed() => { if changed.is_err() { return; } }
@@ -474,6 +484,9 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
             armed_receiver,
             found.clone(),
             wake.clone(),
+            // A server holds a waiting download for the whole wait unless
+            // the vault changes.
+            crate::cloud::WAIT / 2,
             |state: Binding, known| async move {
                 let client = client().await?;
                 if client.url != state.server_url {
@@ -546,8 +559,8 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
                 stopping: stopping.clone(),
             };
             let result = match prefetched {
-                Some(prefetched) => engine::sync_prefetched(&host, prefetched).await,
-                None => engine::sync_checked(&host, None, Bind::Existing).await,
+                Some(prefetched) => Box::pin(engine::sync_prefetched(&host, prefetched)).await,
+                None => Box::pin(engine::sync_checked(&host, None, Bind::Existing)).await,
             };
             worker
                 .set_cloud_warning(
@@ -830,12 +843,15 @@ mod event_tests {
             let (calls, mut started) = tokio::sync::mpsc::unbounded_channel();
             let wake = Arc::new(tokio::sync::Notify::new());
             let found = Arc::new(std::sync::Mutex::new(None));
+            let timeouts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let task = tokio::spawn(remote_watch(
                 receiver,
                 found.clone(),
                 wake.clone(),
+                Duration::ZERO,
                 move |state: Binding, known: String| {
                     let calls = calls.clone();
+                    let timeouts = timeouts.clone();
                     async move {
                         struct Cancel(Option<tokio::sync::oneshot::Sender<()>>);
                         impl Drop for Cancel {
@@ -853,8 +869,8 @@ mod event_tests {
                         match known.as_str() {
                             // The cloud moved on, once.
                             "v1" => Ok(Some((Some("v2".to_owned()), "chain to v2"))),
-                            // A timed-out wait.
-                            "s1" => Ok(None),
+                            // One timed-out wait, then none returns.
+                            "s1" if timeouts.fetch_add(1, Ordering::SeqCst) == 0 => Ok(None),
                             _ => std::future::pending().await,
                         }
                     }
@@ -895,5 +911,29 @@ mod event_tests {
         })
         .await
         .expect("the watcher must respond to binding changes");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_hold_waits_is_paced_not_looped() {
+        let (armed, receiver) = tokio::sync::watch::channel(Some(bound("s", Some("s1"))));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let task = tokio::spawn(remote_watch(
+            receiver,
+            Arc::new(std::sync::Mutex::new(None::<()>)),
+            Arc::new(tokio::sync::Notify::new()),
+            Duration::from_secs(3600),
+            move |_: Binding, _: String| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async { Ok(None) }
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "an instant 304 backs off");
+        drop(armed);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("dropping the binding stops the watcher")
+            .unwrap();
     }
 }
