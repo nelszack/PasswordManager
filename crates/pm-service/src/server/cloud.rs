@@ -212,6 +212,9 @@ pub(super) async fn command(
                 _ => error,
             })?,
     };
+    // The binding or local state may have changed: let automatic sync
+    // re-arm its waiting download now rather than at its next check.
+    KICK.notify_one();
     Ok(ResponsePayload::Message(message))
 }
 
@@ -243,60 +246,99 @@ async fn check(host: &DesktopHost<'_>) -> Result<String, String> {
         status.remote.is_some()
     ))
 }
-/// A disabled receiver owns no pending network request. Changes cancel the old
-/// request before credentials for the next connection are loaded.
-async fn event_loop<F, Fut>(
-    mut enabled: tokio::sync::watch::Receiver<Option<String>>,
+/// Waits for the cloud copy of the armed vault to change, one waiting
+/// download (`Prefer: wait`) at a time, and hands each change to the sync
+/// loop through `found`. A disarmed receiver owns no pending request: a new
+/// binding (or none) cancels the request in flight before credentials for
+/// the next one are loaded.
+///
+/// `wait(binding, known)` resolves to `None` when the cloud stayed at
+/// `known` for the server's wait, or to the new cloud version (`None` when
+/// the vault is gone) and what was downloaded.
+async fn remote_watch<T, F, Fut>(
+    mut armed: tokio::sync::watch::Receiver<Option<Binding>>,
+    found: Arc<std::sync::Mutex<Option<T>>>,
     wake: Arc<tokio::sync::Notify>,
-    fetch: F,
+    wait: F,
 ) where
-    F: Fn(String, String) -> Fut,
-    Fut: std::future::Future<Output = Result<String, String>>,
+    F: Fn(Binding, String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<(Option<String>, T)>, String>>,
 {
-    let mut endpoint = None;
-    let mut generation = String::new();
+    let mut watched: Option<Binding> = None;
+    // The newest version seen, so a change the sync loop could not apply
+    // (a conflict) is reported once, not on every request.
+    let mut known = None;
+    let mut failures = 0u32;
     loop {
-        let current = enabled.borrow_and_update().clone();
-        if current != endpoint {
-            endpoint = current;
-            generation.clear();
+        let current = armed.borrow_and_update().clone();
+        if current != watched {
+            known = current.as_ref().and_then(|binding| binding.version.clone());
+            watched = current;
+            failures = 0;
         }
-        let Some(server) = endpoint.clone() else {
-            if enabled.changed().await.is_err() {
+        let (Some(binding), Some(version)) = (watched.clone(), known.clone()) else {
+            // Nothing uploaded yet (or gone): the next sync publishes a version.
+            if armed.changed().await.is_err() {
                 return;
             }
             continue;
         };
         let result = tokio::select! {
-            changed = enabled.changed() => {
+            changed = armed.changed() => {
                 if changed.is_err() { return; }
                 continue;
             }
-            result = fetch(server, generation.clone()) => result,
+            result = wait(binding, version) => result,
         };
-        match result {
-            Ok(next) => {
-                if next != generation {
-                    generation = next;
+        let pause = match result {
+            Ok(None) => {
+                failures = 0;
+                continue;
+            }
+            Ok(Some((next, payload))) => {
+                failures = 0;
+                let gone = next.is_none();
+                // Not a change for the sync loop when it already synchronized it.
+                let synced = armed
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|binding| binding.version.is_some() && binding.version == next);
+                known = next;
+                if !synced {
+                    *found.lock().unwrap_or_else(|e| e.into_inner()) = Some(payload);
                     wake.notify_one();
                 }
+                if !gone {
+                    continue;
+                }
+                MAX_BACKOFF
             }
             Err(_) => {
-                tokio::select! {
-                    changed = enabled.changed() => { if changed.is_err() { return; } }
-                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
-                }
+                failures = failures.saturating_add(1);
+                WATCH_RETRY
+                    .saturating_mul(1 << failures.min(8))
+                    .min(MAX_BACKOFF)
             }
+        };
+        tokio::select! {
+            changed = armed.changed() => { if changed.is_err() { return; } }
+            _ = tokio::time::sleep(pause) => {}
         }
     }
 }
 
-/// How often an idle, healthy loop rechecks the cloud.
-const REMOTE_RECHECK: Duration = Duration::from_secs(30);
+/// First pause after a failed waiting download; doubles per failure.
+const WATCH_RETRY: Duration = Duration::from_secs(5);
+/// How often the loop looks for local changes made by other processes. A
+/// local check only stats the vault file: no network request.
+const LOCAL_RECHECK: Duration = crate::cloud::WAIT;
+/// First retry after a failed sync; doubles per failure. A healthy loop
+/// makes no request of its own: the waiting download reports cloud changes.
+const RETRY: Duration = Duration::from_secs(30);
 /// Upper bound for the backoff after repeated transient failures.
 const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
-/// A stuck sync is retried in full at least this often, even when the cheap
-/// check sees no change, in case a failure was misclassified.
+/// A stuck sync is retried in full at least this often, even when neither
+/// copy reported a change, in case a failure was misclassified.
 const STUCK_FULL_RETRY: Duration = Duration::from_secs(30 * 60);
 
 /// Failure memory for automatic sync. A stuck failure (conflict, undecryptable
@@ -309,10 +351,18 @@ struct Retry {
 }
 
 impl Retry {
-    /// Minimum time between unprompted cloud checks.
+    /// Minimum time between retries of a failed sync.
     fn delay(&self) -> Duration {
         let factor = 1u32 << self.failures.min(10);
-        REMOTE_RECHECK.saturating_mul(factor).min(MAX_BACKOFF)
+        RETRY.saturating_mul(factor).min(MAX_BACKOFF)
+    }
+    /// Whether a sync with no new local or cloud change is due.
+    fn due(&self, since_last: Duration, now: std::time::Instant) -> bool {
+        match &self.stuck {
+            // Only a change can unstick it, but retry in full occasionally.
+            Some(_) => self.stuck(now).is_none(),
+            None => self.failures > 0 && since_last >= self.delay(),
+        }
     }
     fn record<T>(&mut self, result: &Result<T, engine::SyncError>, now: std::time::Instant) {
         match result {
@@ -412,71 +462,82 @@ async fn armed(
         .then_some(current)
 }
 
+/// Wakes the automatic loop after a command changed what it keeps in sync.
+static KICK: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let wake = Arc::new(tokio::sync::Notify::new());
-        let (events_enabled, enabled) = tokio::sync::watch::channel(None);
-        let events = AbortTask(tokio::spawn(event_loop(
-            enabled,
+        let found = Arc::new(std::sync::Mutex::new(None::<engine::Prefetched>));
+        let (watch_armed, armed_receiver) = tokio::sync::watch::channel(None);
+        let watcher = AbortTask(tokio::spawn(remote_watch(
+            armed_receiver,
+            found.clone(),
             wake.clone(),
-            |url, generation| async move {
+            |state: Binding, known| async move {
                 let client = client().await?;
-                if client.url != url {
+                if client.url != state.server_url {
                     return Err("Sync connection changed".into());
                 }
-                client.events(&generation).await
+                Ok(engine::wait_remote(&client, &state.vault_id, &known)
+                    .await?
+                    .map(|prefetched| (prefetched.version().map(str::to_owned), prefetched)))
             },
         )));
         let mut last_probe = None;
-        let mut last_remote = std::time::Instant::now();
+        let mut last_sync = std::time::Instant::now();
         let mut retry = Retry::default();
         let mut config_cache = ConfigCache::default();
         let mut paths = SessionPath::default();
         // Edits, unlocks, and switches made through this server start a check
-        // at once; the timer still catches changes made by other processes.
+        // at once; the local recheck catches changes made by other processes.
         let (mut sessions, mut revisions) = worker.changes();
         let mut seen_session = sessions.borrow_and_update().clone();
         let mut seen_revision = *revisions.borrow_and_update();
+        let mut next_check = tokio::time::Instant::now();
         while !stopping.load(Ordering::Acquire) {
-            let notified = if worker.session_id().is_none() {
+            if worker.session_id().is_none() {
                 // Nothing can sync while locked: wait for an unlock instead of ticking.
                 changed_from(&mut sessions, &mut seen_session).await;
-                false
             } else {
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => false,
-                    _ = wake.notified() => true,
+                    _ = tokio::time::sleep_until(next_check) => {}
+                    _ = wake.notified() => {}
+                    _ = KICK.notified() => {}
                     _ = changed_from(&mut revisions, &mut seen_revision) => {
                         // Coalesce a burst of edits into one upload.
                         tokio::time::sleep(LOCAL_CHANGE_SETTLE).await;
                         seen_revision = *revisions.borrow_and_update();
-                        false
                     }
-                    _ = changed_from(&mut sessions, &mut seen_session) => false,
+                    _ = changed_from(&mut sessions, &mut seen_session) => {}
                 }
-            };
+            }
+            next_check = tokio::time::Instant::now() + LOCAL_RECHECK;
+            let prefetched = found.lock().unwrap_or_else(|e| e.into_inner()).take();
             let Some(current) = armed(&worker, &mut config_cache, &mut paths).await else {
-                events_enabled.send_if_modified(|current| current.take().is_some());
+                watch_armed.send_if_modified(|value| value.take().is_some());
                 last_probe = None;
                 continue;
             };
-            events_enabled.send_if_modified(|value| {
-                let next = Some(current.configured_server.trim_end_matches('/').to_owned());
-                if *value == next {
+            watch_armed.send_if_modified(|value| {
+                if *value == current.binding {
                     false
                 } else {
-                    *value = next;
+                    value.clone_from(&current.binding);
                     true
                 }
             });
-            // A full snapshot is needed only for a change, notification, or
-            // bounded remote recheck. The recheck also covers external writes
-            // whose timestamps/size happen to match the previous file.
+            // A full snapshot is needed only for a local change, a cloud
+            // change the watcher reported, or a retry. The local check also
+            // covers external writes whose timestamps/size happen to match
+            // the previous file, because the revision then moves.
             let local_changed = last_probe.as_ref() != Some(&current);
             if local_changed {
                 // New local state deserves a prompt attempt and a fresh backoff.
                 retry.failures = 0;
-            } else if !notified && last_remote.elapsed() < retry.delay() {
+            } else if prefetched.is_none()
+                && !retry.due(last_sync.elapsed(), std::time::Instant::now())
+            {
                 continue;
             }
             let _guard = SYNC.lock().await;
@@ -484,21 +545,10 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
                 worker: &worker,
                 stopping: stopping.clone(),
             };
-            let now = std::time::Instant::now();
-            if !local_changed && let Some(stuck) = retry.stuck(now) {
-                // Repeating the same download would fail the same way.
-                let unchanged = engine::still_stuck(&host, stuck).await;
-                last_remote = now;
-                match unchanged {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(_) => {
-                        retry.failures = retry.failures.saturating_add(1);
-                        continue;
-                    }
-                }
-            }
-            let result = engine::sync_checked(&host, None, Bind::Existing).await;
+            let result = match prefetched {
+                Some(prefetched) => engine::sync_prefetched(&host, prefetched).await,
+                None => engine::sync_checked(&host, None, Bind::Existing).await,
+            };
             worker
                 .set_cloud_warning(
                     result
@@ -511,12 +561,19 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
             // What the sync itself wrote is not a new local change; anything
             // edited while it ran still differs from this baseline.
             last_probe = match &result {
-                Ok(synced) => current.after(synced),
+                Ok(synced) => {
+                    // Wait on the version just synchronized at once.
+                    watch_armed.send_if_modified(|value| {
+                        let next = Some(synced.binding.clone());
+                        (*value != next).then(|| *value = next).is_some()
+                    });
+                    current.after(synced)
+                }
                 Err(_) => Some(current),
             };
-            last_remote = std::time::Instant::now();
+            last_sync = std::time::Instant::now();
         }
-        drop(events);
+        drop(watcher);
     })
 }
 
@@ -658,7 +715,9 @@ mod event_tests {
     fn automatic_sync_backs_off_and_waits_for_a_change_when_stuck() {
         let start = std::time::Instant::now();
         let mut retry = Retry::default();
-        assert_eq!(retry.delay(), REMOTE_RECHECK);
+        assert_eq!(retry.delay(), RETRY);
+        // A healthy loop makes no request of its own.
+        assert!(!retry.due(MAX_BACKOFF, start));
         let transient = Err::<(), _>(engine::SyncError::from("Sync request timed out"));
         let mut previous = retry.delay();
         for _ in 0..12 {
@@ -667,6 +726,8 @@ mod event_tests {
             previous = retry.delay();
         }
         assert_eq!(retry.delay(), MAX_BACKOFF);
+        assert!(!retry.due(MAX_BACKOFF - Duration::from_secs(1), start));
+        assert!(retry.due(MAX_BACKOFF, start));
         assert!(retry.stuck(start).is_none());
         let stuck = engine::Stuck {
             remote: Some("a".repeat(32)),
@@ -679,14 +740,17 @@ mod event_tests {
             }),
             start,
         );
-        assert_eq!(retry.delay(), REMOTE_RECHECK);
+        assert_eq!(retry.delay(), RETRY);
         assert_eq!(retry.stuck(start), Some(&stuck));
-        // A full retry is still made occasionally in case of misclassification.
+        // Stuck: only a change retries, and a full retry is still made
+        // occasionally in case of misclassification.
+        assert!(!retry.due(MAX_BACKOFF, start));
         assert!(retry.stuck(start + STUCK_FULL_RETRY).is_none());
+        assert!(retry.due(Duration::ZERO, start + STUCK_FULL_RETRY));
         retry.record(&transient, start);
         assert!(retry.stuck(start).is_none());
         retry.record(&Ok::<_, engine::SyncError>(()), start);
-        assert_eq!(retry.delay(), REMOTE_RECHECK);
+        assert_eq!(retry.delay(), RETRY);
         assert!(retry.stuck.is_none());
     }
 
@@ -749,62 +813,87 @@ mod event_tests {
         );
     }
 
+    fn bound(server: &str, version: Option<&str>) -> Binding {
+        Binding {
+            server_url: server.into(),
+            vault_id: "b".repeat(32),
+            version: version.map(str::to_owned),
+            digest: None,
+            enabled: true,
+        }
+    }
+
     #[tokio::test]
-    async fn disabled_events_cancel_requests_and_connection_changes_reset_the_cursor() {
+    async fn disarming_cancels_the_waiting_download_and_changes_are_reported_once() {
         tokio::time::timeout(Duration::from_secs(2), async {
-            let (enabled, receiver) = tokio::sync::watch::channel(None);
+            let (armed, receiver) = tokio::sync::watch::channel(None);
             let (calls, mut started) = tokio::sync::mpsc::unbounded_channel();
             let wake = Arc::new(tokio::sync::Notify::new());
-            let task = tokio::spawn(event_loop(receiver, wake.clone(), move |url, cursor| {
-                let calls = calls.clone();
-                async move {
-                    struct Cancel(Option<tokio::sync::oneshot::Sender<()>>);
-                    impl Drop for Cancel {
-                        fn drop(&mut self) {
-                            if let Some(sender) = self.0.take() {
-                                let _ = sender.send(());
+            let found = Arc::new(std::sync::Mutex::new(None));
+            let task = tokio::spawn(remote_watch(
+                receiver,
+                found.clone(),
+                wake.clone(),
+                move |state: Binding, known: String| {
+                    let calls = calls.clone();
+                    async move {
+                        struct Cancel(Option<tokio::sync::oneshot::Sender<()>>);
+                        impl Drop for Cancel {
+                            fn drop(&mut self) {
+                                if let Some(sender) = self.0.take() {
+                                    let _ = sender.send(());
+                                }
                             }
                         }
+                        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+                        let _cancel = Cancel(Some(cancel));
+                        calls
+                            .send((state.server_url, known.clone(), cancelled))
+                            .unwrap();
+                        match known.as_str() {
+                            // The cloud moved on, once.
+                            "v1" => Ok(Some((Some("v2".to_owned()), "chain to v2"))),
+                            // A timed-out wait.
+                            "s1" => Ok(None),
+                            _ => std::future::pending().await,
+                        }
                     }
-                    let (cancel, cancelled) = tokio::sync::oneshot::channel();
-                    let _cancel = Cancel(Some(cancel));
-                    calls.send((url, cursor.clone(), cancelled)).unwrap();
-                    if cursor.is_empty() {
-                        Ok("generation".into())
-                    } else {
-                        std::future::pending().await
-                    }
-                }
-            }));
+                },
+            ));
             tokio::task::yield_now().await;
             assert!(
                 started.try_recv().is_err(),
-                "disabled events must not load credentials or request events"
+                "a disarmed watcher must not load credentials or wait"
             );
-            enabled.send(Some("first".into())).unwrap();
-            let (url, cursor, _) = started.recv().await.unwrap();
-            assert_eq!(url, "first");
-            assert!(cursor.is_empty());
-            let (_, cursor, cancelled) = started.recv().await.unwrap();
-            assert_eq!(cursor, "generation");
+            // Nothing uploaded yet: nothing to wait on.
+            armed.send(Some(bound("first", None))).unwrap();
+            tokio::task::yield_now().await;
+            assert!(started.try_recv().is_err());
+            armed.send(Some(bound("first", Some("v1")))).unwrap();
+            let (url, known, _) = started.recv().await.unwrap();
+            assert_eq!((url.as_str(), known.as_str()), ("first", "v1"));
             wake.notified().await;
-            enabled.send(None).unwrap();
+            assert_eq!(found.lock().unwrap().take(), Some("chain to v2"));
+            // The next wait starts from the version seen, so a change the
+            // loop could not apply is not reported again.
+            let (_, known, cancelled) = started.recv().await.unwrap();
+            assert_eq!(known, "v2");
+            armed.send(None).unwrap();
             cancelled.await.unwrap();
             tokio::task::yield_now().await;
             assert!(started.try_recv().is_err());
-            enabled.send(Some("second".into())).unwrap();
-            let (url, cursor, _) = started.recv().await.unwrap();
-            assert_eq!(url, "second");
-            assert!(
-                cursor.is_empty(),
-                "a new connection cannot reuse the old event cursor"
-            );
-            let (_, _, cancelled) = started.recv().await.unwrap();
-            drop(enabled);
+            // A new binding waits from its own version; a timeout waits again.
+            armed.send(Some(bound("second", Some("s1")))).unwrap();
+            let (url, known, _) = started.recv().await.unwrap();
+            assert_eq!((url.as_str(), known.as_str()), ("second", "s1"));
+            let (_, known, cancelled) = started.recv().await.unwrap();
+            assert_eq!(known, "s1");
+            assert!(found.lock().unwrap().is_none());
+            drop(armed);
             cancelled.await.unwrap();
             task.await.unwrap();
         })
         .await
-        .expect("event loop must respond to configuration changes");
+        .expect("the watcher must respond to binding changes");
     }
 }
