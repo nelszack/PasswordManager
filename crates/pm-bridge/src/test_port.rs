@@ -34,10 +34,28 @@ impl Read for Input {
 }
 
 #[derive(Clone, Default)]
-struct Output(Arc<(Mutex<Vec<u8>>, Condvar)>);
+struct Output(Arc<(Mutex<Vec<u8>>, Condvar)>, Gate);
+
+/// While closed, writes block: a browser that stopped reading.
+#[derive(Clone, Default)]
+struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+impl Gate {
+    fn set(&self, held: bool) {
+        *self.0.0.lock().unwrap() = held;
+        self.0.1.notify_all();
+    }
+    fn pass(&self) {
+        let mut held = self.0.0.lock().unwrap();
+        while *held {
+            held = self.0.1.wait(held).unwrap();
+        }
+    }
+}
 
 impl Write for Output {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.1.pass();
         self.0.0.lock().unwrap().extend_from_slice(buf);
         self.0.1.notify_all();
         Ok(buf.len())
@@ -142,6 +160,16 @@ impl Port {
             }
             self.unclaimed.push_back(value);
         }
+    }
+
+    /// Stop reading answers: the bridge's next write blocks until
+    /// [`Port::resume_reading`].
+    pub(crate) fn stop_reading(&self) {
+        self.output.1.set(true);
+    }
+
+    pub(crate) fn resume_reading(&self) {
+        self.output.1.set(false);
     }
 
     /// Everything written so far, as text.

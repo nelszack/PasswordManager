@@ -12,22 +12,26 @@
 //! - Cancel: withdraws a queued request or ends a status subscription.
 //! - Status: pushed records stream under the subscription's ID on the same
 //!   port, from a thread of their own.
+//! - Output: answers are queued for one writer thread, control answers
+//!   first, so a browser that stops reading blocks only that thread. One that
+//!   stays stuck (or falls too far behind) ends the bridge; the browser
+//!   reconnects.
 //!
 //! Workers across the lanes equal the service channel's in-flight limit, so
 //! the bridge never has more requests outstanding than one channel carries.
 use crate::{
-    frame::{read_message, write_message},
+    frame::{encode_message, read_message},
     request::{NativeRequest, NativeResponse},
 };
 use pm_contracts::protocol::{channel::MAX_CHANNEL_IN_FLIGHT, native_contract::NativeAction};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{Read, Write},
     sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
     thread,
     time::{Duration, Instant},
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// What the bridge runs requests against: the service, or a test double.
 pub(crate) trait Backend: Send + Sync + 'static {
@@ -88,12 +92,27 @@ const _: () = assert!(
 pub(crate) struct Limits {
     /// How long a request may take, from when the bridge reads it.
     pub(crate) deadline: fn(NativeAction) -> Duration,
+    /// How long one write to the browser may stay blocked.
+    pub(crate) stall: Duration,
+    /// Bytes of answers that may wait for the browser to read them.
+    pub(crate) backlog: usize,
+    /// Called once the browser stopped reading (see `stall` and `backlog`),
+    /// after every request was dropped. The bridge exits there, so the
+    /// browser sees the port close and reconnects.
+    pub(crate) stalled: fn(),
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
             deadline: |action| Duration::from_millis(action.policy().timeout_ms),
+            stall: Duration::from_secs(30),
+            // Every running request's largest answer, twice over.
+            backlog: 2 * MAX_CHANNEL_IN_FLIGHT * crate::frame::MAX_NATIVE_MESSAGE,
+            stalled: || {
+                eprintln!("pm-bridge: the browser stopped reading answers; exiting");
+                std::process::exit(1);
+            },
         }
     }
 }
@@ -109,6 +128,8 @@ struct Pending {
     phase: Phase,
     deadline: Option<Instant>,
     mutates: bool,
+    /// Its answers go ahead of bulk ones.
+    urgent: bool,
     operation_id: Option<String>,
 }
 
@@ -119,11 +140,30 @@ struct State {
     closed: bool,
 }
 
+/// Encoded answers waiting for the writer thread.
+#[derive(Default)]
+struct Outbox {
+    urgent: VecDeque<Zeroizing<Vec<u8>>>,
+    ordinary: VecDeque<Zeroizing<Vec<u8>>>,
+    bytes: usize,
+    /// When the write in progress began.
+    writing_since: Option<Instant>,
+    /// More waited than [`Limits::backlog`] allows.
+    overflowed: bool,
+    /// The port closed: write what is queued, then stop.
+    ending: bool,
+    /// The writer stopped; nothing more is written.
+    closed: bool,
+}
+
 struct Shared {
-    /// Lock order: `state`, then `writer`.
+    /// Lock order: `state`, then `outbox`. Neither is held during I/O.
     state: Mutex<State>,
     changed: Condvar,
-    writer: Mutex<Box<dyn Write + Send>>,
+    outbox: Mutex<Outbox>,
+    /// The outbox changed: an answer was queued, or a write began or ended.
+    output: Condvar,
+    backlog: usize,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -141,51 +181,152 @@ impl Drop for Job {
     }
 }
 
+fn encode(mut response: NativeResponse) -> Option<Zeroizing<Vec<u8>>> {
+    let message = encode_message(&response).ok();
+    response.zeroize();
+    message
+}
+
 impl Shared {
-    fn write(&self, writer: &mut Box<dyn Write + Send>, mut response: NativeResponse) -> bool {
-        let written = write_message(writer, &response).is_ok();
-        response.zeroize();
-        written
+    /// Queue an encoded answer for the writer thread. Never blocks: a
+    /// browser too far behind marks the port stalled instead.
+    fn push(&self, message: Zeroizing<Vec<u8>>, urgent: bool) -> bool {
+        let mut outbox = lock(&self.outbox);
+        if outbox.closed || outbox.overflowed {
+            return false;
+        }
+        if outbox.bytes + message.len() > self.backlog {
+            outbox.overflowed = true;
+            drop(outbox);
+            self.output.notify_all();
+            return false;
+        }
+        outbox.bytes += message.len();
+        if urgent {
+            outbox.urgent.push_back(message);
+        } else {
+            outbox.ordinary.push_back(message);
+        }
+        drop(outbox);
+        self.output.notify_all();
+        true
     }
 
     /// Answer a request no one else has registered: validation errors, busy
     /// refusals, cancel results.
     fn reply(&self, response: NativeResponse) -> bool {
-        let mut writer = lock(&self.writer);
-        self.write(&mut writer, response)
+        encode(response).is_some_and(|message| self.push(message, true))
     }
 
     /// Answer `id` if it is still pending; with `finish`, it then is not.
-    /// Holding the state lock until the writer is taken orders this answer
-    /// before any later cancel or deadline answer for the same ID.
-    fn answer(&self, id: u64, mut response: NativeResponse, finish: bool) -> bool {
+    /// Queuing under the state lock orders this answer before any later
+    /// cancel or deadline answer for the same ID.
+    fn answer(&self, id: u64, response: NativeResponse, finish: bool) -> bool {
+        // Encoded first, so the state lock is never held for long.
+        let message = encode(response).or_else(|| {
+            encode(NativeResponse::error(
+                id,
+                "could not encode native response",
+            ))
+        });
         let state = &mut *lock(&self.state);
-        let pending = if finish {
-            state.pending.remove(&id).is_some()
+        let urgent = if finish {
+            state.pending.remove(&id).map(|pending| pending.urgent)
         } else {
-            state.pending.contains_key(&id)
+            state.pending.get(&id).map(|pending| pending.urgent)
         };
-        if !pending {
-            // Cancelled, expired or the port closed: a stale reply.
-            response.zeroize();
-            return false;
+        // None: cancelled, expired or the port closed; a stale reply.
+        match (urgent, message) {
+            (Some(urgent), Some(message)) => self.push(message, urgent),
+            _ => false,
         }
-        let mut writer = lock(&self.writer);
-        self.write(&mut writer, response)
     }
 
-    /// Mark a queued request as running; false if it was withdrawn.
+    /// Mark a queued request as running; false if it was withdrawn or its
+    /// deadline passed. Checked together, under one lock, so a request that
+    /// expired while it waited is never sent.
     fn start(&self, id: u64) -> bool {
         let mut state = lock(&self.state);
         if state.closed {
             return false;
         }
-        match state.pending.get_mut(&id) {
-            Some(pending) => {
-                pending.phase = Phase::Running;
-                true
+        let Some(pending) = state.pending.get_mut(&id) else {
+            return false;
+        };
+        if pending.deadline.is_some_and(|at| at <= Instant::now()) {
+            let pending = state.pending.remove(&id).expect("pending request");
+            let urgent = pending.urgent;
+            if let Some(message) = encode(timed_out(id, pending)) {
+                self.push(message, urgent);
             }
-            None => false,
+            return false;
+        }
+        pending.phase = Phase::Running;
+        true
+    }
+
+    /// Write queued answers, control ones first, until the port ends.
+    fn write_out(&self, mut writer: impl Write) {
+        loop {
+            let message = {
+                let mut outbox = lock(&self.outbox);
+                loop {
+                    if outbox.closed {
+                        return;
+                    }
+                    let next = outbox.urgent.pop_front();
+                    if let Some(message) = next.or_else(|| outbox.ordinary.pop_front()) {
+                        outbox.writing_since = Some(Instant::now());
+                        break message;
+                    }
+                    if outbox.ending {
+                        outbox.closed = true;
+                        drop(outbox);
+                        self.output.notify_all();
+                        return;
+                    }
+                    outbox = self.output.wait(outbox).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            self.output.notify_all();
+            let written = writer.write_all(&message).and_then(|()| writer.flush());
+            let mut outbox = lock(&self.outbox);
+            outbox.writing_since = None;
+            outbox.bytes -= message.len();
+            drop(message);
+            if written.is_err() {
+                // The browser is gone; it will not read anything else.
+                outbox.closed = true;
+                outbox.urgent.clear();
+                outbox.ordinary.clear();
+                outbox.bytes = 0;
+            }
+            drop(outbox);
+            self.output.notify_all();
+        }
+    }
+
+    /// Wait while answers are written; true once the browser stopped reading
+    /// them: one write blocked for `stall`, or the backlog overflowed.
+    fn watch_output(&self, stall: Duration) -> bool {
+        let mut outbox = lock(&self.outbox);
+        loop {
+            if outbox.overflowed {
+                return true;
+            }
+            if outbox.closed {
+                return false;
+            }
+            outbox = match outbox.writing_since {
+                Some(since) if since.elapsed() >= stall => return true,
+                Some(since) => {
+                    self.output
+                        .wait_timeout(outbox, stall - since.elapsed())
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => self.output.wait(outbox).unwrap_or_else(|e| e.into_inner()),
+            };
         }
     }
 
@@ -223,10 +364,12 @@ impl Shared {
                 .map(|(id, _)| *id)
                 .collect();
             if !expired.is_empty() {
-                let mut writer = lock(&self.writer);
                 for id in expired {
                     let pending = state.pending.remove(&id).expect("expired request");
-                    self.write(&mut writer, timed_out(id, pending));
+                    let urgent = pending.urgent;
+                    if let Some(message) = encode(timed_out(id, pending)) {
+                        self.push(message, urgent);
+                    }
                 }
                 continue;
             }
@@ -249,17 +392,17 @@ impl Shared {
             None => "Nothing to cancel: that request was already answered.",
             Some(Phase::Running) => "That request is already running; its answer follows.",
             Some(Phase::Queued) => {
-                state.pending.remove(&target);
-                let mut writer = lock(&self.writer);
+                let withdrawn = state.pending.remove(&target).expect("queued request");
+                // Queued before the state lock is released, so a worker that
+                // finds the request gone cannot answer it first.
+                if let Some(message) = encode(NativeResponse::error(
+                    target,
+                    "Cancelled before it was sent.",
+                )) {
+                    self.push(message, withdrawn.urgent);
+                }
                 drop(state);
-                self.write(
-                    &mut writer,
-                    NativeResponse::error(target, "Cancelled before it was sent."),
-                );
-                self.write(
-                    &mut writer,
-                    NativeResponse::success(id, "Cancelled.".into()),
-                );
+                self.reply(NativeResponse::success(id, "Cancelled.".into()));
                 return;
             }
             Some(Phase::Streaming(_)) => {
@@ -297,6 +440,7 @@ impl Shared {
                     phase: Phase::Queued,
                     deadline: Some(Instant::now() + deadline),
                     mutates: policy.mutates,
+                    urgent: Lane::of(request.action) == Lane::Control,
                     operation_id: request.operation_id.clone(),
                 },
             );
@@ -330,6 +474,7 @@ impl Shared {
                     phase: Phase::Streaming(None),
                     deadline: None,
                     mutates: false,
+                    urgent: true,
                     operation_id: None,
                 },
             );
@@ -434,8 +579,29 @@ pub(crate) fn serve(
     let shared = Arc::new(Shared {
         state: Mutex::default(),
         changed: Condvar::new(),
-        writer: Mutex::new(Box::new(writer)),
+        outbox: Mutex::default(),
+        output: Condvar::new(),
+        backlog: limits.backlog,
     });
+    {
+        let shared = shared.clone();
+        thread::spawn(move || shared.write_out(writer));
+    }
+    {
+        let (shared, stall, stalled) = (shared.clone(), limits.stall, limits.stalled);
+        thread::spawn(move || {
+            if shared.watch_output(stall) {
+                shared.close();
+                let mut outbox = lock(&shared.outbox);
+                outbox.closed = true;
+                outbox.urgent.clear();
+                outbox.ordinary.clear();
+                drop(outbox);
+                shared.output.notify_all();
+                stalled();
+            }
+        });
+    }
     let lanes = Lane::ALL.map(|lane| start_lane(lane, &shared, &backend));
     let watchdog = {
         let shared = shared.clone();
@@ -501,6 +667,9 @@ pub(crate) fn serve(
         }
     };
     shared.close();
+    // The writer finishes what is queued; the browser has stopped listening.
+    lock(&shared.outbox).ending = true;
+    shared.output.notify_all();
     let _ = watchdog.join();
     // Idle workers exit with their queues; busy ones end with the process.
     drop(lanes);

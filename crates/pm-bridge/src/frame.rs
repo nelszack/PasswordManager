@@ -33,6 +33,15 @@ pub(crate) fn write_message(
     writer: &mut impl Write,
     response: &NativeResponse,
 ) -> Result<(), String> {
+    let message = encode_message(response)?;
+    writer
+        .write_all(&message)
+        .and_then(|_| writer.flush())
+        .map_err(|error| format!("could not write native response: {error}"))
+}
+
+/// One framed message, length first, ready to write. Wiped when dropped.
+pub(crate) fn encode_message(response: &NativeResponse) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut payload = pm_contracts::secret::SecretBuffer::default();
     serde_json::to_writer(&mut payload, response)
         .map_err(|error| format!("could not encode native response: {error}"))?;
@@ -58,9 +67,9 @@ pub(crate) fn write_message(
         serde_json::to_writer(&mut payload, &*fallback)
             .map_err(|error| format!("could not encode native response: {error}"))?;
     }
-    writer
-        .write_all(&(payload.len() as u32).to_ne_bytes())
-        .and_then(|_| writer.write_all(&payload))
-        .and_then(|_| writer.flush())
-        .map_err(|error| format!("could not write native response: {error}"))
+    let payload = payload.into_inner();
+    let mut message = Zeroizing::new(Vec::with_capacity(4 + payload.len()));
+    message.extend_from_slice(&(payload.len() as u32).to_ne_bytes());
+    message.extend_from_slice(&payload);
+    Ok(message)
 }

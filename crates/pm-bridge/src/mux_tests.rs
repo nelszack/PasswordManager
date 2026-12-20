@@ -172,6 +172,7 @@ fn deadlines_answer_once_and_late_replies_are_discarded() {
         fake.clone(),
         Limits {
             deadline: |_| Duration::from_millis(200),
+            ..Limits::default()
         },
     );
     let workers = Lane::Bulk.capacity().0 as u64;
@@ -371,4 +372,134 @@ fn a_truncated_frame_ends_the_bridge_with_an_error() {
     port.send_raw(short);
     let error = port.close().unwrap_err();
     assert!(error.contains("could not read native message"), "{error}");
+}
+
+#[test]
+fn a_worker_never_starts_a_request_whose_deadline_passed_while_it_waited() {
+    let fake = Arc::new(Fake::default());
+    // Every request has expired by the time a worker takes it; whether the
+    // worker or the deadline watchdog gets there first, it is not sent.
+    let mut port = Port::open(
+        fake.clone(),
+        Limits {
+            deadline: |_| Duration::ZERO,
+            ..Limits::default()
+        },
+    );
+    for id in 1..=200 {
+        port.send(request(id, NativeAction::Status));
+        let answer = port.answer(id);
+        assert_eq!(answer["success"], false);
+        assert!(
+            answer["error"].as_str().unwrap().contains("was not sent"),
+            "{answer}"
+        );
+    }
+    assert_eq!(fake.handled(), [] as [u64; 0]);
+    assert!(port.next(Duration::from_millis(50)).is_none());
+    port.close().unwrap();
+}
+
+#[test]
+fn a_browser_that_stops_reading_blocks_only_the_writer_and_control_answers_go_first() {
+    let fake = Arc::new(Fake::default());
+    let mut port = open(&fake);
+    port.stop_reading();
+    // The first answer blocks in its write; two more queue behind it.
+    for id in 1..=3 {
+        port.send(request(id, BULK));
+    }
+    let deadline = Instant::now() + WAIT;
+    while fake.handled().len() < 3 {
+        assert!(Instant::now() < deadline, "bulk requests ran");
+        thread::sleep(Duration::from_millis(2));
+    }
+    thread::sleep(Duration::from_millis(50));
+    // Requests still run, and a lock is not held up by unread bulk answers.
+    port.send(request(10, NativeAction::Lock));
+    let deadline = Instant::now() + WAIT;
+    while !fake.handled().contains(&10) {
+        assert!(Instant::now() < deadline, "the lock ran");
+        thread::sleep(Duration::from_millis(2));
+    }
+    // Wait until every answer is queued, then read them.
+    thread::sleep(Duration::from_millis(50));
+    port.resume_reading();
+    let order: Vec<u64> = (0..4)
+        .map(|_| port.next(WAIT).unwrap()["id"].as_u64().unwrap())
+        .collect();
+    // The bulk answer already being written, then the lock, then the rest.
+    assert_ne!(order[0], 10, "{order:?}");
+    assert_eq!(order[1], 10, "{order:?}");
+    let mut bulk = order.clone();
+    bulk.remove(1);
+    bulk.sort_unstable();
+    assert_eq!(bulk, [1, 2, 3]);
+    port.close().unwrap();
+}
+
+static STALLS: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+fn a_write_blocked_too_long_drops_every_request_and_ends_the_bridge() {
+    let fake = Fake::holding();
+    let mut port = Port::open(
+        fake.clone(),
+        Limits {
+            stall: Duration::from_millis(100),
+            stalled: || {
+                STALLS.fetch_add(1, Ordering::SeqCst);
+            },
+            ..Limits::default()
+        },
+    );
+    port.send(request(1, BULK));
+    fake.wait_entered(1);
+    port.stop_reading();
+    port.send(request(2, NativeAction::Status));
+    let deadline = Instant::now() + WAIT;
+    while STALLS.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the stall was noticed");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The bulk request was dropped: its late answer is never written.
+    fake.release();
+    port.resume_reading();
+    assert_eq!(port.next(WAIT).unwrap()["id"], 2);
+    assert!(port.next(Duration::from_millis(100)).is_none());
+    assert_eq!(STALLS.load(Ordering::SeqCst), 1);
+    port.close().unwrap();
+}
+
+#[test]
+fn a_backlog_past_its_limit_ends_the_bridge() {
+    static OVERFLOWS: AtomicUsize = AtomicUsize::new(0);
+    let fake = Arc::new(Fake::default());
+    let mut port = Port::open(
+        fake.clone(),
+        Limits {
+            backlog: 200,
+            stalled: || {
+                OVERFLOWS.fetch_add(1, Ordering::SeqCst);
+            },
+            ..Limits::default()
+        },
+    );
+    port.stop_reading();
+    for id in 1..=10 {
+        port.send(request(id, NativeAction::Status));
+    }
+    let deadline = Instant::now() + WAIT;
+    while OVERFLOWS.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the overflow was noticed");
+        thread::sleep(Duration::from_millis(5));
+    }
+    port.resume_reading();
+    // Only what fit was written.
+    let mut written = 0;
+    while port.next(Duration::from_millis(100)).is_some() {
+        written += 1;
+    }
+    assert!(written < 10, "{written}");
+    port.close().unwrap();
 }
