@@ -113,7 +113,7 @@ def main():
                 devices.append(Device(binary, profile))
             laptop, desktop = devices
             version = json.loads(subprocess.run([str(server_binary), "--version"], check=True, capture_output=True, text=True).stdout)
-            assert version["protocol"] == 1
+            assert version["protocol"] == 2 and version["features"] == "sync-v2", version
             subprocess.run([str(server_binary), "--data", str(storage), "--health-check", url], check=True, capture_output=True)
             laptop.run("sync", "connect", url, "--token-file", str(token))
             desktop.run("sync", "connect", url, "--token-file", str(token))
