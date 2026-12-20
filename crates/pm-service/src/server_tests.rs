@@ -2571,23 +2571,36 @@ async fn persistent_clients_reconnect_to_a_restarted_server() {
 
     // Opened as a starting server does: the name may still be held for a moment.
     let open = || listener::Listener::open(&endpoint);
+    // Stopping it closes the listener and waits until every connection has
+    // closed, as when the server process exits.
     let serve = |mut listener: listener::Listener, state: ConnectionState| {
         let worker = test_worker(VaultSession::Locked, &state);
-        tokio::spawn(async move {
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
-            while let Ok(stream) = listener.accept().await {
-                if let Some(stream) = stream {
-                    connections.spawn(handle_connection(
-                        stream,
-                        state.clone(),
-                        worker.clone(),
-                        false,
-                    ));
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => match accepted {
+                        Ok(Some(stream)) => {
+                            connections.spawn(handle_connection(
+                                stream,
+                                state.clone(),
+                                worker.clone(),
+                                false,
+                            ));
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    },
+                    _ = &mut stopped => break,
                 }
             }
-        })
+            drop(listener);
+            connections.shutdown().await;
+        });
+        (stop, task)
     };
-    let first = serve(open().await.unwrap(), state.clone());
+    let (stop_first, first) = serve(open().await.unwrap(), state.clone());
     let asking = client.clone();
     let ask = move || {
         asking
@@ -2598,8 +2611,8 @@ async fn persistent_clients_reconnect_to_a_restarted_server() {
     assert_eq!(tokio::task::spawn_blocking(ask).await.unwrap().unwrap(), 0);
 
     // The server process ends: its listener and every connection close.
-    first.abort();
-    let _ = first.await;
+    let _ = stop_first.send(());
+    first.await.unwrap();
     let _second = serve(open().await.unwrap(), test_connection_state());
     assert_eq!(
         tokio::task::spawn_blocking(ask_again)
