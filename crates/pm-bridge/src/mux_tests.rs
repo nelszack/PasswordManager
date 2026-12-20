@@ -503,3 +503,37 @@ fn a_backlog_past_its_limit_ends_the_bridge() {
     assert!(written < 10, "{written}");
     port.close().unwrap();
 }
+
+#[test]
+fn a_stream_of_urgent_answers_lets_a_waiting_bulk_answer_through() {
+    let fake = Arc::new(Fake::default());
+    let mut port = open(&fake);
+    port.stop_reading();
+    // The status answer blocks in its write; the bulk answer waits behind it.
+    let ran = |count: usize| {
+        let deadline = Instant::now() + WAIT;
+        while fake.handled().len() < count {
+            assert!(Instant::now() < deadline, "{count} requests ran");
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    port.send(request(1, NativeAction::Status));
+    ran(1);
+    port.send(request(2, BULK));
+    ran(2);
+    // Then far more urgent answers than one run allows.
+    for _ in 0..5 * URGENT_RUN {
+        port.send_bytes(b"not json");
+    }
+    thread::sleep(Duration::from_millis(100));
+    port.resume_reading();
+    let order: Vec<u64> = (0..2 + 5 * URGENT_RUN)
+        .map(|_| port.next(WAIT).unwrap()["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(order[0], 1);
+    // The status answer and URGENT_RUN - 1 errors, then the bulk answer.
+    let bulk = order.iter().position(|id| *id == 2).unwrap();
+    assert_eq!(bulk, URGENT_RUN, "{order:?}");
+    port.close().unwrap();
+}

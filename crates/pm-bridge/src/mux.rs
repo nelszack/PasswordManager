@@ -53,6 +53,12 @@ pub(crate) trait Subscription: Send {
 /// a replacement that opens before the old one's cancel lands.
 const MAX_SUBSCRIPTIONS: usize = 2;
 
+/// Urgent answers the writer sends in a row while an ordinary one waits; then
+/// the oldest ordinary answer goes, so a stream of control answers and status
+/// records cannot hold back a bulk answer whose request is no longer pending
+/// (and so no longer expires).
+pub(crate) const URGENT_RUN: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lane {
     /// Status, lock, operation status, open desktop: small and urgent.
@@ -265,8 +271,10 @@ impl Shared {
         true
     }
 
-    /// Write queued answers, control ones first, until the port ends.
+    /// Write queued answers, control ones first (at most [`URGENT_RUN`] in a
+    /// row while an ordinary one waits), until the port ends.
     fn write_out(&self, mut writer: impl Write) {
+        let mut urgent_run = 0;
         loop {
             let message = {
                 let mut outbox = lock(&self.outbox);
@@ -274,8 +282,16 @@ impl Shared {
                     if outbox.closed {
                         return;
                     }
-                    let next = outbox.urgent.pop_front();
-                    if let Some(message) = next.or_else(|| outbox.ordinary.pop_front()) {
+                    let ordinary_turn = urgent_run >= URGENT_RUN || outbox.urgent.is_empty();
+                    let next = if ordinary_turn {
+                        outbox.ordinary.pop_front().map(|message| (message, false))
+                    } else {
+                        None
+                    };
+                    let next =
+                        next.or_else(|| outbox.urgent.pop_front().map(|message| (message, true)));
+                    if let Some((message, urgent)) = next {
+                        urgent_run = if urgent { urgent_run + 1 } else { 0 };
                         outbox.writing_since = Some(Instant::now());
                         break message;
                     }
