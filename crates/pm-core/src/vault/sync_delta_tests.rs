@@ -646,3 +646,54 @@ async fn credential_changes_travel_as_one_snapshot_and_rotations_need_credential
     assert!(error.contains("rotated on another device"), "{error}");
     assert_eq!(data(&b), before, "local vault preserved");
 }
+
+/// Attachments still travel inline in deltas and snapshots; each device
+/// stores them as its own blobs, and an edit next to one rewrites none.
+#[tokio::test(flavor = "multi_thread")]
+async fn attachments_round_trip_between_devices_as_local_blobs() {
+    let (a_dir, a, _remote) = connected(20).await;
+    let (b_dir, b) = second_device(&a, &a.url);
+    let blobs = |directory: &std::path::Path, name: &str| {
+        std::fs::read_dir(directory.join(format!("{name}.storage")).join("blobs"))
+            .map_or(0, |entries| entries.count())
+    };
+    let content = Zeroizing::new((0..300_000u32).map(|i| (i % 253) as u8).collect::<Vec<_>>());
+    {
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        vault
+            .add_attachment(&Target::Id(4), "scan.pdf", content.clone(), credentials)
+            .unwrap();
+    }
+    // The new content outweighs a quarter of the snapshot: a full upload.
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&b), data(&a));
+    assert_eq!(blobs(b_dir.path(), "device.enc"), 1);
+    {
+        let (vault, _) = &*b.vault.lock().unwrap();
+        assert_eq!(
+            *vault.attachment_data(&Target::Id(4), "scan.pdf").unwrap(),
+            *content
+        );
+    }
+    // B edits the item; A applies the delta without a new blob.
+    rename(&b, 4, "Renamed on B");
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&a), data(&b));
+    assert_eq!(blobs(a_dir.path(), "a.enc"), 1);
+    // Removing it on A removes B's blob once B applies the change.
+    {
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        vault
+            .remove_attachment(&Target::Id(4), "scan.pdf", credentials)
+            .unwrap();
+    }
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&a), data(&b));
+    assert_eq!(blobs(a_dir.path(), "a.enc"), 0);
+    assert_eq!(blobs(b_dir.path(), "device.enc"), 0);
+}

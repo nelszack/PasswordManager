@@ -30,11 +30,11 @@ fn fixture(count: usize) -> Vault {
         password: "older-secret".into(),
         changed: Timestamp::now(),
     });
-    item.attachments.push(Attachment {
-        name: "synthetic.bin".into(),
-        added: Timestamp::now(),
-        data: vec![7; 300].into(),
-    });
+    item.attachments.push(Attachment::inline(
+        "synthetic.bin".into(),
+        Timestamp::now(),
+        vec![7; 300].into(),
+    ));
     if count > 1 {
         vault.set_test_trashed(2, "2026-01-01T00:00:00Z");
     }
@@ -178,6 +178,7 @@ fn every_mutation_appends_one_frame_and_replays_exactly() {
             assert!(v.update_many(vec![rename(5), rename(6)], c, 10).unwrap());
         }),
         Box::new(|v, c| assert!(v.purge_trash(None, c).unwrap())),
+        // A 70 kB attachment is a blob: its frame stays small.
         Box::new(|v, c| {
             v.add_attachment(
                 &Target::Id(7),
@@ -186,6 +187,23 @@ fn every_mutation_appends_one_frame_and_replays_exactly() {
                 c,
             )
             .unwrap()
+        }),
+        Box::new(|v, c| {
+            assert!(
+                v.update_typed_entry_with_limit(
+                    TypedUpdate::from(EntryUpdate {
+                        target: Target::Id(8),
+                        update: EntryChanges {
+                            notes: Some("n".repeat(70_000).into()),
+                            ..Default::default()
+                        },
+                        password: None,
+                    }),
+                    c,
+                    10,
+                )
+                .unwrap()
+            )
         }),
         Box::new(|v, c| {
             v.remove_attachment(&Target::Id(1), "synthetic.bin", c)
@@ -203,8 +221,8 @@ fn every_mutation_appends_one_frame_and_replays_exactly() {
         assert_eq!(generation_files(directory.path()), checkpoint, "no rewrite");
         assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
     }
-    // The 70 kB attachment frame spilled the tail to the log file; later
-    // frames ride in the manifest again, and replay spans both.
+    // The 70 kB notes frame spilled the tail to the log file; later frames
+    // ride in the manifest again, and replay spans both.
     let manifest = manifest(directory.path());
     assert!(manifest.position > 0 && !manifest.tail.is_empty());
 }
@@ -474,6 +492,26 @@ enum Scenario {
     /// Converting a portable snapshot on its first unlock.
     Convert,
     Cloud,
+    /// Adding an attachment: a new blob is published before the commit.
+    Attach,
+    /// Removing the only reference to a blob: it is swept after the commit.
+    Detach,
+}
+
+/// Every attachment of `vault` reads and verifies from its blob.
+fn every_attachment_reads(vault: &Vault, label: &str) {
+    for item in vault.data.items.values() {
+        for attachment in &item.attachments {
+            assert!(
+                attachment.content.reference().is_some(),
+                "{label}: inline content"
+            );
+            attachment
+                .content
+                .read()
+                .unwrap_or_else(|error| panic!("{label}: {}: {error}", attachment.name));
+        }
+    }
 }
 
 /// Inject a failure at every storage boundary of each operation. The disk
@@ -489,6 +527,8 @@ fn every_storage_fault_boundary_leaves_one_complete_old_or_new_state() {
         Scenario::Rotate,
         Scenario::Convert,
         Scenario::Cloud,
+        Scenario::Attach,
+        Scenario::Detach,
     ] {
         let mut boundaries = None;
         let mut at = 0;
@@ -528,6 +568,15 @@ fn every_storage_fault_boundary_leaves_one_complete_old_or_new_state() {
                 Scenario::Embed | Scenario::Append => vault
                     .delete_entry(Target::Id(3), &mut credentials)
                     .map(drop),
+                Scenario::Attach => vault.add_attachment(
+                    &Target::Id(3),
+                    "added.bin",
+                    Zeroizing::new(vec![3; 4096]),
+                    &mut credentials,
+                ),
+                Scenario::Detach => {
+                    vault.remove_attachment(&Target::Id(1), "synthetic.bin", &mut credentials)
+                }
                 Scenario::Compact => vault.compact_storage(&mut credentials),
                 Scenario::Rekey => vault.rekey(
                     &mut credentials,
@@ -567,6 +616,7 @@ fn every_storage_fault_boundary_leaves_one_complete_old_or_new_state() {
             let disk =
                 open_disk().unwrap_or_else(|error| panic!("{label}: reopen failed: {error}"));
             assert_eq!(disk.data, vault.data, "{label}");
+            every_attachment_reads(&disk, &label);
             if !committed {
                 assert_eq!(vault.data, old, "{label}");
             }
@@ -578,9 +628,11 @@ fn every_storage_fault_boundary_leaves_one_complete_old_or_new_state() {
             rename(&mut vault, &mut credentials, 4, "Recovered");
             let disk = open_disk().unwrap();
             assert_eq!(disk.data, vault.data, "{label}: after recovery");
+            every_attachment_reads(&disk, &label);
+            every_attachment_reads(&vault, &label);
         }
         let minimum = match scenario {
-            Scenario::Embed | Scenario::Rekey => 4,
+            Scenario::Embed | Scenario::Rekey | Scenario::Detach => 4,
             _ => 8,
         };
         assert!(

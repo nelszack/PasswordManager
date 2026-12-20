@@ -1,0 +1,554 @@
+//! Attachments as encrypted blobs in transaction storage: on-demand
+//! loading, reference integrity, garbage collection, the cost of an edit,
+//! rotation, and the portable formats that still carry content inline.
+use super::*;
+use crate::vault::persistence::{BLOB_OVERHEAD, bytes_written, with_storage_fault};
+use crate::vault::test::{key, persist_fixture};
+
+const MIB: usize = 1024 * 1024;
+
+fn holder(names: &[&str]) -> Vault {
+    Vault::from_entries(
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| VaultEntry {
+                id: index + 1,
+                name: (*name).into(),
+                password: format!("synthetic-secret-{index}").into(),
+                ..Default::default()
+            })
+            .collect(),
+        None,
+    )
+}
+fn stored(names: &[&str]) -> (tempfile::TempDir, Vault, VaultCredentials) {
+    persist_fixture(holder(names), "vault.enc")
+}
+fn content(seed: u8, len: usize) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31) ^ seed)
+            .collect(),
+    )
+}
+fn attach(
+    vault: &mut Vault,
+    credentials: &mut VaultCredentials,
+    id: usize,
+    name: &str,
+    data: &[u8],
+) {
+    vault
+        .add_attachment(
+            &Target::Id(id),
+            name,
+            Zeroizing::new(data.to_vec()),
+            credentials,
+        )
+        .unwrap();
+}
+fn blob_dir(directory: &Path) -> std::path::PathBuf {
+    directory.join("vault.enc.storage").join("blobs")
+}
+/// Blob file names and sizes, ignoring nothing: temporary files count.
+fn blob_files(directory: &Path) -> Vec<(String, u64)> {
+    let mut files: Vec<_> = fs::read_dir(blob_dir(directory))
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap())
+                .map(|e| {
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        e.metadata().unwrap().len(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files
+}
+fn reopen(directory: &Path) -> Result<Vault, VaultError> {
+    let mut credentials = key(42);
+    persistence::lookup_vault_in(directory, &mut credentials, Some("vault.enc"))
+        .map(|found| found.expect("selected vault").1)
+}
+fn change_password(
+    vault: &mut Vault,
+    credentials: &mut VaultCredentials,
+    id: usize,
+    password: &str,
+) {
+    assert!(
+        vault
+            .update_entry_with_limit(
+                crate::types::EntryUpdate {
+                    target: Target::Id(id),
+                    update: crate::types::EntryChanges::default(),
+                    password: Some(password.into()),
+                },
+                credentials,
+                10,
+            )
+            .unwrap()
+    );
+}
+/// Attachment plaintext the unlocked vault holds in memory.
+fn resident(vault: &Vault) -> u64 {
+    vault
+        .data
+        .items
+        .values()
+        .flat_map(|item| &item.attachments)
+        .map(|attachment| match &attachment.content {
+            attachments::Content::Inline(bytes) => bytes.len() as u64,
+            attachments::Content::Stored(_, blobs) => blobs.pending_bytes() as u64,
+        })
+        .sum()
+}
+
+#[test]
+fn attachments_are_sealed_blobs_read_on_demand_and_never_resident() {
+    let (directory, mut vault, mut credentials) = stored(&["Holder"]);
+    let data = content(1, MIB + 3);
+    attach(&mut vault, &mut credentials, 1, "scan.pdf", &data);
+    let files = blob_files(directory.path());
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].1, BLOB_OVERHEAD + data.len() as u64);
+    let raw = fs::read(blob_dir(directory.path()).join(&files[0].0)).unwrap();
+    assert!(
+        !raw.windows(64).any(|w| w == &data[4096..4160]),
+        "blob files hold no plaintext"
+    );
+    // The committed session and a fresh unlock hold references only.
+    assert_eq!(resident(&vault), 0);
+    let reopened = reopen(directory.path()).unwrap();
+    assert_eq!(resident(&reopened), 0);
+    assert_eq!(reopened.data, vault.data);
+    assert_eq!(
+        *reopened
+            .attachment_data(&Target::Id(1), "SCAN.pdf")
+            .unwrap(),
+        *data
+    );
+    // Reading leaves nothing behind either: no cache keeps the plaintext.
+    assert_eq!(resident(&reopened), 0);
+    let detail = reopened.management_item(1, false).unwrap();
+    assert_eq!(detail.attachments[0].size, data.len() as u64);
+    // Locking wipes the blob keys every stored attachment holds.
+    let mut locked = reopened;
+    let content = locked.item(1).unwrap().attachments[0].content.clone();
+    locked.zeroize();
+    assert_eq!(content.read().unwrap_err(), VaultError::Locked);
+}
+
+#[test]
+fn a_password_edit_next_to_a_five_mib_attachment_writes_only_small_frames() {
+    let (directory, mut vault, mut credentials) = stored(&["Holder", "Other"]);
+    attach(
+        &mut vault,
+        &mut credentials,
+        1,
+        "large.bin",
+        &content(2, attachments::MAX_ATTACHMENT_BYTES),
+    );
+    let blobs = blob_files(directory.path());
+    let mut most = 0;
+    for round in 0..40 {
+        let before = bytes_written();
+        change_password(&mut vault, &mut credentials, 1, &format!("edited-{round}"));
+        most = most.max(bytes_written() - before);
+    }
+    // Compaction rewrites the checkpoint, which holds references only.
+    let before = bytes_written();
+    vault.compact_storage(&mut credentials).unwrap();
+    let compaction = bytes_written() - before;
+    // A commit rewrites the manifest, whose frame tail holds up to 16 KiB
+    // before it spills to the log in one append: never the 5 MiB blob.
+    assert!(most < 40 * 1024, "an edit wrote {most} bytes");
+    assert!(
+        compaction < 16 * 1024,
+        "compaction wrote {compaction} bytes"
+    );
+    assert_eq!(blob_files(directory.path()), blobs, "the blob is untouched");
+    eprintln!("bytes written per password edit: at most {most}; compaction: {compaction}");
+    let reopened = reopen(directory.path()).unwrap();
+    assert_eq!(reopened.data, vault.data);
+    assert_eq!(
+        reopened
+            .attachment_data(&Target::Id(1), "large.bin")
+            .unwrap()
+            .len(),
+        attachments::MAX_ATTACHMENT_BYTES
+    );
+}
+
+#[test]
+fn tampered_missing_swapped_truncated_and_foreign_blobs_fail_clearly() {
+    let (directory, mut vault, mut credentials) = stored(&["Holder", "Other"]);
+    attach(&mut vault, &mut credentials, 1, "a.bin", &content(3, 4096));
+    attach(&mut vault, &mut credentials, 2, "b.bin", &content(4, 4096));
+    let (other, mut other_vault, mut other_credentials) = stored(&["Foreign"]);
+    attach(
+        &mut other_vault,
+        &mut other_credentials,
+        1,
+        "a.bin",
+        &content(3, 4096),
+    );
+    let blobs = blob_dir(directory.path());
+    let id = |vault: &Vault, item: usize| {
+        hex::encode(
+            vault.item(item).unwrap().attachments[0]
+                .content
+                .reference()
+                .unwrap()
+                .id,
+        )
+    };
+    let (a, b) = (blobs.join(id(&vault, 1)), blobs.join(id(&vault, 2)));
+    let foreign = blob_dir(other.path()).join(id(&other_vault, 1));
+    assert_ne!(
+        id(&vault, 1),
+        id(&other_vault, 1),
+        "equal content gets unrelated IDs in another vault"
+    );
+    let original = fs::read(&a).unwrap();
+    let flip = |at: usize| {
+        let mut bytes = original.clone();
+        bytes[at] ^= 1;
+        bytes
+    };
+    let cases: Vec<(&str, Option<Vec<u8>>, &str)> = vec![
+        ("magic", Some(flip(0)), "damaged"),
+        ("nonce", Some(flip(10)), "failed authentication"),
+        ("ciphertext", Some(flip(100)), "failed authentication"),
+        (
+            "tag",
+            Some(flip(original.len() - 1)),
+            "failed authentication",
+        ),
+        (
+            "swapped",
+            Some(fs::read(&b).unwrap()),
+            "failed authentication",
+        ),
+        (
+            "foreign",
+            Some(fs::read(&foreign).unwrap()),
+            "failed authentication",
+        ),
+        (
+            "truncated",
+            Some(original[..original.len() - 1].to_vec()),
+            "damaged",
+        ),
+        ("missing", None, "missing"),
+    ];
+    for (case, bytes, expected) in cases {
+        match bytes {
+            Some(bytes) => fs::write(&a, bytes).unwrap(),
+            None => fs::remove_file(&a).unwrap(),
+        }
+        // Unlocking does not read blobs: the vault still opens.
+        let reopened = reopen(directory.path()).unwrap();
+        for opened in [&vault, &reopened] {
+            let error = opened
+                .attachment_data(&Target::Id(1), "a.bin")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{case}: {error}");
+            assert!(
+                opened.sync_path().is_err(),
+                "{case}: no snapshot omits content"
+            );
+            assert!(opened.attachment_data(&Target::Id(2), "b.bin").is_ok());
+        }
+        fs::write(&a, &original).unwrap();
+        assert!(vault.attachment_data(&Target::Id(1), "a.bin").is_ok());
+    }
+    // A missing blob blocks neither edits nor removing the broken attachment,
+    // and re-adding the same content repairs it.
+    fs::remove_file(&a).unwrap();
+    change_password(&mut vault, &mut credentials, 1, "still-editable");
+    vault
+        .remove_attachment(&Target::Id(1), "a.bin", &mut credentials)
+        .unwrap();
+    attach(&mut vault, &mut credentials, 1, "a.bin", &content(3, 4096));
+    assert_eq!(fs::read(&a).unwrap().len(), original.len());
+    assert!(
+        reopen(directory.path())
+            .unwrap()
+            .attachment_data(&Target::Id(1), "a.bin")
+            .is_ok()
+    );
+    // A damaged copy of re-added content is replaced, not trusted.
+    fs::write(&a, flip(100)).unwrap();
+    vault
+        .remove_attachment(&Target::Id(1), "a.bin", &mut credentials)
+        .unwrap();
+    fs::write(&a, flip(100)).unwrap(); // left behind as if a sweep was interrupted
+    attach(&mut vault, &mut credentials, 1, "a.bin", &content(3, 4096));
+    assert!(vault.attachment_data(&Target::Id(1), "a.bin").is_ok());
+}
+
+#[test]
+fn blobs_are_shared_by_equal_content_and_collected_once_unreferenced() {
+    let (directory, mut vault, mut credentials) = stored(&["One", "Two", "Three"]);
+    let shared = content(5, 2048);
+    attach(&mut vault, &mut credentials, 1, "same.bin", &shared);
+    attach(&mut vault, &mut credentials, 2, "copy.bin", &shared);
+    attach(
+        &mut vault,
+        &mut credentials,
+        3,
+        "own.bin",
+        &content(6, 2048),
+    );
+    assert_eq!(
+        blob_files(directory.path()).len(),
+        2,
+        "equal content dedups"
+    );
+    vault
+        .remove_attachment(&Target::Id(1), "same.bin", &mut credentials)
+        .unwrap();
+    assert_eq!(
+        blob_files(directory.path()).len(),
+        2,
+        "still referenced by item 2"
+    );
+    // Trash keeps an item restorable, with its attachments.
+    assert!(vault.delete_entry(Target::Id(2), &mut credentials).unwrap());
+    assert_eq!(blob_files(directory.path()).len(), 2);
+    vault.restore_trashed(2, &mut credentials).unwrap();
+    assert_eq!(
+        *vault.attachment_data(&Target::Id(2), "copy.bin").unwrap(),
+        *shared
+    );
+    assert!(vault.delete_entry(Target::Id(2), &mut credentials).unwrap());
+    vault.purge_trash(Some(2), &mut credentials).unwrap();
+    assert_eq!(
+        blob_files(directory.path()).len(),
+        1,
+        "purged content is removed"
+    );
+    // Leftovers of an interrupted publish are collected by the next sweep.
+    fs::write(blob_dir(directory.path()).join(".tmpLEFT"), b"partial").unwrap();
+    fs::write(blob_dir(directory.path()).join("ab".repeat(32)), b"orphan").unwrap();
+    fs::write(blob_dir(directory.path()).join("unrelated.txt"), b"kept").unwrap();
+    vault.compact_storage(&mut credentials).unwrap();
+    let names: Vec<_> = blob_files(directory.path())
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names.contains(&"unrelated.txt".to_owned()));
+    assert!(
+        reopen(directory.path())
+            .unwrap()
+            .attachment_data(&Target::Id(3), "own.bin")
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_failed_commit_never_leaves_a_referenced_blob_missing() {
+    for operation in ["add", "remove"] {
+        let mut at = 0;
+        loop {
+            let (directory, mut vault, mut credentials) = stored(&["One", "Two"]);
+            attach(
+                &mut vault,
+                &mut credentials,
+                1,
+                "kept.bin",
+                &content(7, 1000),
+            );
+            let (result, reached) = with_storage_fault(Some(at), || match operation {
+                "add" => vault.add_attachment(
+                    &Target::Id(2),
+                    "new.bin",
+                    content(8, 1000),
+                    &mut credentials,
+                ),
+                _ => vault.remove_attachment(&Target::Id(1), "kept.bin", &mut credentials),
+            });
+            let disk = reopen(directory.path()).unwrap();
+            assert_eq!(disk.data, vault.data, "{operation} fault {at}: {result:?}");
+            for item in disk.data.items.values() {
+                for attachment in &item.attachments {
+                    attachment.content.read().unwrap();
+                }
+            }
+            // The session keeps working and the next commit cleans up.
+            vault
+                .remove_attachment(&Target::Id(1), "kept.bin", &mut credentials)
+                .ok();
+            vault.compact_storage(&mut credentials).unwrap();
+            assert_eq!(
+                blob_files(directory.path()).len(),
+                vault.referenced_blobs().len(),
+                "{operation} fault {at}: orphans remain"
+            );
+            if result.is_ok() && at >= reached {
+                break;
+            }
+            at += 1;
+        }
+    }
+}
+
+#[test]
+fn rotation_reencrypts_every_blob_under_new_ids_and_removes_the_old_ones() {
+    let (directory, mut vault, mut credentials) = stored(&["Holder"]);
+    let password = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
+    vault.rekey(&mut credentials, password.clone()).unwrap();
+    let data = content(9, 3000);
+    attach(&mut vault, &mut credentials, 1, "doc.bin", &data);
+    let before = blob_files(directory.path());
+    let revision = vault.item(1).unwrap().revision;
+    vault.rotate_data_key(&mut credentials, &password).unwrap();
+    let after = blob_files(directory.path());
+    assert_eq!(after.len(), 1);
+    assert_ne!(after[0].0, before[0].0, "the ID is keyed by the data key");
+    assert_eq!(vault.item(1).unwrap().revision, revision);
+    assert_eq!(
+        *vault.attachment_data(&Target::Id(1), "doc.bin").unwrap(),
+        *data
+    );
+    let mut unlock: VaultCredentials = password.into();
+    let (_, reopened) =
+        persistence::lookup_vault_in(directory.path(), &mut unlock, Some("vault.enc"))
+            .unwrap()
+            .unwrap();
+    assert_eq!(reopened.data, vault.data);
+    assert_eq!(
+        *reopened.attachment_data(&Target::Id(1), "doc.bin").unwrap(),
+        *data
+    );
+}
+
+#[test]
+fn backups_exports_and_snapshots_carry_content_and_restore_as_blobs() {
+    crate::file::init_test_data_dir();
+    let (directory, mut vault, mut credentials) = stored(&["Holder"]);
+    let data = content(10, 70_000);
+    attach(&mut vault, &mut credentials, 1, "keep.pdf", &data);
+    // Encrypted backup: self-contained, restored as a new layout of blobs.
+    let backup = vault
+        .backup_bytes(&mut credentials.clone(), MAX_BACKUP_BYTES)
+        .unwrap();
+    let restored_dir = tempfile::tempdir().unwrap();
+    let mut restore_key = credentials.clone();
+    let filename = backup::decode_backup(&backup, &mut restore_key, restored_dir.path()).unwrap();
+    let (_, restored) =
+        persistence::lookup_vault_in(restored_dir.path(), &mut restore_key, Some(&filename))
+            .unwrap()
+            .unwrap();
+    assert_eq!(resident(&restored), 0);
+    assert_eq!(
+        *restored
+            .attachment_data(&Target::Id(1), "keep.pdf")
+            .unwrap(),
+        *data
+    );
+    // Portable JSON: imported into an existing stored vault.
+    let json = directory.path().join("export.json").display().to_string();
+    vault.export(json.clone(), false).unwrap();
+    let (target_dir, mut target, mut target_key) = stored(&["Existing"]);
+    target
+        .import_with_options(json, ConflictPolicy::Skip, false, None, 10, &mut target_key)
+        .unwrap();
+    let id = target
+        .entry_id(&Target::Name("Holder".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        *target.attachment_data(&Target::Id(id), "keep.pdf").unwrap(),
+        *data
+    );
+    assert_eq!(resident(&target), 0);
+    assert_eq!(blob_files(target_dir.path()).len(), 1);
+    // The sync snapshot is a portable file with the content inline; a
+    // portable snapshot at a vault name converts to blobs.
+    let snapshot = fs::read(vault.sync_path().unwrap()).unwrap();
+    let plain = decrypt_file(&mut credentials.clone(), &snapshot).unwrap();
+    let decoded = persistence::decode_document(&plain).unwrap();
+    assert_eq!(decoded, vault.data, "inline content equals its blob");
+    let converted_dir = tempfile::tempdir().unwrap();
+    fs::write(converted_dir.path().join("vault.enc"), &snapshot).unwrap();
+    let converted = reopen(converted_dir.path()).unwrap();
+    assert_eq!(converted.data, vault.data);
+    assert_eq!(resident(&converted), 0);
+    assert_eq!(blob_files(converted_dir.path()).len(), 1);
+}
+
+#[test]
+fn applying_an_unchanged_cloud_copy_rewrites_no_blob() {
+    let (directory, mut vault, mut credentials) = stored(&["Holder", "Other"]);
+    attach(
+        &mut vault,
+        &mut credentials,
+        1,
+        "big.bin",
+        &content(11, 2 * MIB),
+    );
+    let blobs = blob_files(directory.path());
+    let mut remote = vault.data.clone();
+    remote.revision += 1;
+    remote.items.get_mut(&ItemId(2)).unwrap().entry.name = "Cloud".into();
+    let bytes = try_encrypt_file_in_place(
+        &mut key(42),
+        persistence::encode_document(&remote, None)
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let before = bytes_written();
+    vault.apply_cloud(&mut credentials, &bytes).unwrap();
+    let written = bytes_written() - before;
+    assert_eq!(blob_files(directory.path()), blobs);
+    // The applied snapshot is cached (it is the portable file) but no blob is rewritten.
+    assert!(written < bytes.len() as u64 + 64 * 1024, "{written} bytes");
+    assert_eq!(resident(&vault), 0);
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+}
+
+#[test]
+fn sealed_blobs_move_between_devices_of_a_vault_unchanged() {
+    let (directory, mut vault, mut credentials) = stored(&["Holder"]);
+    attach(
+        &mut vault,
+        &mut credentials,
+        1,
+        "moved.bin",
+        &content(12, 5000),
+    );
+    let reference = *vault.referenced_blobs().iter().next().unwrap();
+    let sealed = vault.export_blob(&reference).unwrap();
+    // Another device: the same vault (data key and ID) in its own directory.
+    let device = tempfile::tempdir().unwrap();
+    fs::write(
+        device.path().join("vault.enc"),
+        fs::read(vault.sync_path().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let other = reopen(device.path()).unwrap();
+    fs::remove_dir_all(blob_dir(device.path())).unwrap();
+    let mut tampered = sealed.clone();
+    tampered[60] ^= 1;
+    assert!(other.import_blob(&reference, &tampered).is_err());
+    assert!(other.attachment_data(&Target::Id(1), "moved.bin").is_err());
+    other.import_blob(&reference, &sealed).unwrap();
+    assert_eq!(
+        fs::read(blob_dir(device.path()).join(hex::encode(reference.id))).unwrap(),
+        sealed
+    );
+    assert_eq!(
+        *other.attachment_data(&Target::Id(1), "moved.bin").unwrap(),
+        *content(12, 5000)
+    );
+    drop(directory);
+}

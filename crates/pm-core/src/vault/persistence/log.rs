@@ -18,12 +18,16 @@ use std::{
     fs::OpenOptions,
     io::{Seek, SeekFrom},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
+#[path = "blobs.rs"]
+pub(crate) mod blobs;
+use blobs::BlobDir;
 
 /// Layout format; bumped for any incompatible change to files or framing.
 /// Format 2: every key is a subkey of the wrapped data key (encryption format 3).
-const FORMAT: u16 = 2;
+/// Format 3: records reference attachment blobs instead of carrying content.
+const FORMAT: u16 = 3;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// Frames ride inside the manifest until they exceed this, so a typical
 /// commit costs one fsync; larger tails spill to the log file in one append.
@@ -191,8 +195,8 @@ struct RecordRef<'a> {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
-    document: VaultDocument,
+struct Record<A> {
+    document: VaultDocument<A>,
     removed: Vec<ItemId>,
 }
 
@@ -214,18 +218,36 @@ pub(super) fn encode_record(
         removed,
     };
     let mut bytes = SecretBuffer::default();
-    rmp_serde::encode::write_named(&mut bytes, &record)
-        .map_err(|e| VaultError::Persistence(format!("could not encode storage record: {e}")))?;
+    encoding(|| {
+        rmp_serde::encode::write_named(&mut bytes, &record)
+            .map_err(|e| VaultError::Persistence(format!("could not encode storage record: {e}")))
+    })?;
     Ok(bytes)
 }
 
+/// A portable record (cloud deltas): attachments inline.
 pub(super) fn decode_record(
     plain: &[u8],
     vault_id: [u8; 16],
 ) -> Result<(VaultData, Vec<ItemId>), VaultError> {
-    let record: Record = rmp_serde::from_slice(plain)
+    decode::<PortableAttachment>(plain, vault_id, None)
+}
+/// A storage record: attachments reference blobs of `blobs`.
+fn decode_stored_record(
+    plain: &[u8],
+    vault_id: [u8; 16],
+    blobs: &Arc<BlobDir>,
+) -> Result<(VaultData, Vec<ItemId>), VaultError> {
+    decode::<StoredAttachment>(plain, vault_id, Some(blobs))
+}
+fn decode<A: AttachmentDocument + serde::de::DeserializeOwned>(
+    plain: &[u8],
+    vault_id: [u8; 16],
+    blobs: Option<&Arc<BlobDir>>,
+) -> Result<(VaultData, Vec<ItemId>), VaultError> {
+    let record: Record<A> = rmp_serde::from_slice(plain)
         .map_err(|e| invalid(format!("authenticated storage record is invalid: {e}")))?;
-    let data = document_data(record.document)?;
+    let data = document_data(record.document, blobs)?;
     if data.vault_id != vault_id {
         return Err(invalid("storage record belongs to another vault"));
     }
@@ -243,12 +265,17 @@ impl Write for Count {
         Ok(())
     }
 }
-/// Serialized length of one item in the portable document.
+/// Serialized length of one item in the portable document, without reading
+/// any attachment blob.
 fn item_len(id: ItemId, item: &Item) -> Result<u64, VaultError> {
     let mut count = Count(0);
-    rmp_serde::encode::write_named(&mut count, &ItemDocumentRef::from((id, item)))
+    rmp_serde::encode::write_named(&mut count, &item_ref(id, item, Encoding::Sizing))
         .map_err(|e| VaultError::Persistence(format!("could not size vault item: {e}")))?;
-    Ok(count.0)
+    Ok(item
+        .attachments
+        .iter()
+        .map(|a| portable_attachment_extra(a.content.size()))
+        .fold(count.0, u64::saturating_add))
 }
 fn array_header(len: u64) -> u64 {
     match len {
@@ -331,6 +358,17 @@ thread_local! {
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LOCK_WAIT: std::cell::Cell<u32> = const { std::cell::Cell::new(200) };
     static TAIL_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_TAIL_BYTES) };
+    static WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// Bytes this thread wrote to vault files (manifests, checkpoints, frames,
+/// blobs, snapshot caches), for tests that measure what an edit costs.
+#[cfg(test)]
+pub(in crate::vault) fn bytes_written() -> u64 {
+    WRITTEN.get()
+}
+fn count_written(_bytes: usize) {
+    #[cfg(test)]
+    WRITTEN.set(WRITTEN.get() + _bytes as u64);
 }
 /// Tests that exercise the log file itself send every frame there.
 #[cfg(test)]
@@ -459,6 +497,7 @@ fn install(path: &Path, bytes: &[u8], replace: bool) -> Result<(), VaultError> {
     set_private_perms(file.path()).map_err(io("protect temporary file"))?;
     step()?;
     file.write_all(bytes).map_err(io("write"))?;
+    count_written(bytes.len());
     step()?;
     file.as_file().sync_all().map_err(io("sync"))?;
     step()?;
@@ -495,6 +534,7 @@ fn commit_manifest(
     set_private_perms(file.path()).map_err(io("protect manifest"))?;
     step()?;
     file.write_all(&bytes).map_err(io("write manifest"))?;
+    count_written(bytes.len());
     step()?;
     file.as_file().sync_all().map_err(io("sync manifest"))?;
     step()?;
@@ -543,6 +583,7 @@ fn load(
     paths: &Paths,
     manifest: &Manifest,
     credentials: &VaultCredentials,
+    blobs: &Arc<BlobDir>,
 ) -> Result<VaultData, VaultError> {
     let mut checkpoint =
         crate::file::read_bounded_file(&paths.checkpoint(manifest), MAX_VAULT_BYTES)
@@ -559,7 +600,7 @@ fn load(
     // Decrypted in place: `checkpoint` is wiped when dropped.
     let plain = open_storage_in_place(&key, &aad_bytes, &mut checkpoint)
         .ok_or_else(|| invalid("transaction storage checkpoint failed authentication"))?;
-    let (mut data, removed) = decode_record(plain, manifest.vault_id)?;
+    let (mut data, removed) = decode_stored_record(plain, manifest.vault_id, blobs)?;
     drop(checkpoint);
     if !removed.is_empty() || data.revision != manifest.base_revision {
         return Err(invalid(
@@ -613,7 +654,7 @@ fn load(
                     "transaction frame failed authentication (modified, reordered, or replayed)",
                 )
             })?;
-            let (mut delta, removed) = decode_record(&plain, manifest.vault_id)?;
+            let (mut delta, removed) = decode_stored_record(&plain, manifest.vault_id, blobs)?;
             drop(plain);
             if Some(delta.revision) != next_revision(data.revision)
                 || delta.next_item_id < data.next_item_id
@@ -669,6 +710,12 @@ fn load(
 struct State {
     credentials: VaultCredentials,
     commit: Commit,
+    /// The blob directory under the session's data key, which every stored
+    /// attachment of the live state holds.
+    blobs: Arc<BlobDir>,
+    /// The handle for a new data key whose commit is being prepared
+    /// (rotation, or a cloud copy rotated elsewhere); adopted on commit.
+    next_blobs: Option<Arc<BlobDir>>,
 }
 
 /// A vault saved in transaction storage. Owned by its `Vault`, so cached
@@ -687,6 +734,8 @@ impl Clone for LogStore {
             state: Mutex::new(State {
                 credentials: state.credentials.clone(),
                 commit: state.commit,
+                blobs: state.blobs.clone(),
+                next_blobs: state.next_blobs.clone(),
             }),
         }
     }
@@ -722,6 +771,7 @@ impl LogStore {
         filename: &str,
         credentials: VaultCredentials,
         commit: Commit,
+        blobs: Arc<BlobDir>,
     ) -> Self {
         Self {
             directory: directory.to_owned(),
@@ -729,6 +779,8 @@ impl LogStore {
             state: Mutex::new(State {
                 credentials,
                 commit,
+                blobs,
+                next_blobs: None,
             }),
         }
     }
@@ -744,7 +796,47 @@ impl LogStore {
     pub(super) fn wipe(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.credentials = VaultCredentials::Locked;
+            state.blobs.wipe();
+            if let Some(next) = state.next_blobs.take() {
+                next.wipe();
+            }
         }
+    }
+    /// The blob directory for content committed under `credentials`: the
+    /// session's, or (for a new data key) one the next commit adopts.
+    pub(super) fn blob_dir(
+        &self,
+        credentials: &VaultCredentials,
+    ) -> Result<Arc<BlobDir>, VaultError> {
+        let mut state = self.state()?;
+        if same_data_key(credentials, &state.credentials) {
+            return Ok(state.blobs.clone());
+        }
+        let dir = BlobDir::new(&self.paths().root, state.blobs.vault_id(), credentials)?;
+        if let Some(next) = &state.next_blobs
+            && next.same_keys(&dir)
+        {
+            return Ok(next.clone());
+        }
+        state.next_blobs = Some(dir.clone());
+        Ok(dir)
+    }
+    /// Store a sealed blob received from another device of this vault (the
+    /// seam for transferring only missing blobs): verified, then kept only
+    /// if the next commit references it.
+    #[allow(dead_code)]
+    pub(super) fn import_blob(
+        &self,
+        reference: &blobs::BlobRef,
+        sealed: &[u8],
+    ) -> Result<(), VaultError> {
+        run_blocking_io(|| {
+            let paths = self.paths();
+            paths.check_root()?;
+            let _lock = lock(&paths)?;
+            let blobs = self.state()?.blobs.clone();
+            blobs.import_sealed(reference, sealed)
+        })
     }
 
     /// Authenticate the manifest under the lock and require that it is still
@@ -781,7 +873,17 @@ impl LogStore {
         credentials: &mut VaultCredentials,
         max_bytes: u64,
     ) -> Result<(), VaultError> {
-        run_blocking_io(|| self.commit_locked(live, change, credentials, max_bytes))
+        run_blocking_io(|| {
+            let result = self.commit_locked(live, change, credentials, max_bytes);
+            // Pending content belongs to this attempt only: published or dropped.
+            if let Ok(state) = self.state() {
+                state.blobs.clear_pending();
+                if let Some(next) = &state.next_blobs {
+                    next.clear_pending();
+                }
+            }
+            result
+        })
     }
     fn commit_locked(
         &self,
@@ -800,6 +902,14 @@ impl LogStore {
             return Err(VaultError::Locked);
         }
         let same_key = same_data_key(&candidate, &state.credentials);
+        let blobs = if same_key {
+            state.blobs.clone()
+        } else {
+            match &state.next_blobs {
+                Some(next) => next.clone(),
+                None => BlobDir::new(&paths.root, old.vault_id, &candidate)?,
+            }
+        };
 
         let mut next = old.clone();
         let mut removed = Vec::new();
@@ -865,6 +975,19 @@ impl LogStore {
         // A sync that read the previous snapshot must see a change before
         // this commit becomes visible (cloud `unchanged_since`).
         invalidate_snapshot(&paths)?;
+        // Blobs first referenced by this change become durable before any
+        // record names them.
+        let changed: Box<dyn Iterator<Item = &Item>> = match change {
+            Change::Overlay(staged, _) => Box::new(staged.items.values()),
+            Change::Replace(data, _) => Box::new(data.items.values()),
+            Change::Compact => Box::new(live.items.values()),
+        };
+        let referenced: Vec<_> = changed
+            .flat_map(|item| &item.attachments)
+            .filter_map(|attachment| attachment.content.reference())
+            .collect();
+        blobs.publish(&referenced)?;
+        let encoding = Encoding::Stored(&blobs);
         if compact {
             next.generation = rand::random();
             if !same_key {
@@ -878,14 +1001,17 @@ impl LogStore {
                 Change::Overlay(staged, selected) => DocumentItems {
                     live,
                     overlay: Some((staged, selected)),
+                    encoding,
                 },
                 Change::Replace(data, _) => DocumentItems {
                     live: data,
                     overlay: None,
+                    encoding,
                 },
                 Change::Compact => DocumentItems {
                     live,
                     overlay: None,
+                    encoding,
                 },
             };
             write_checkpoint(&paths, &mut next, items, &candidate)?;
@@ -900,6 +1026,7 @@ impl LogStore {
                 DocumentItems {
                     live: staged,
                     overlay: None,
+                    encoding,
                 },
                 &removed,
             )?;
@@ -935,11 +1062,37 @@ impl LogStore {
         if result.as_ref().map_or_else(VaultError::committed, |_| true) {
             state.credentials = candidate.clone();
             state.commit = next.commit();
+            if !same_key {
+                state.blobs = blobs.clone();
+                state.next_blobs = None;
+            }
             *credentials = candidate;
         }
         // After a rotation this also removes every object under the old data key.
         if result.is_ok() && next.generation != old.generation {
             collect(&paths, &next);
+        }
+        // Only a durable commit releases blobs: until the directory sync
+        // succeeds, the previous manifest may still be the one on disk.
+        if result.is_ok() {
+            let reachable = match change {
+                Change::Overlay(staged, selected) => blobs::references(
+                    live.items
+                        .iter()
+                        .filter(|(id, _)| !selected.contains(id) && !staged.items.contains_key(id))
+                        .map(|(_, item)| item)
+                        .chain(staged.items.values()),
+                ),
+                Change::Replace(data, _) => blobs::references(data.items.values()),
+                Change::Compact => blobs::references(live.items.values()),
+            };
+            let released = next.generation != old.generation
+                || blobs::references(live.items.values())
+                    .iter()
+                    .any(|id| !reachable.contains(id));
+            if released {
+                blobs.sweep(&reachable);
+            }
         }
         result
     }
@@ -1000,9 +1153,10 @@ impl LogStore {
                 .filter_map(|path| fs::metadata(path).ok())
                 .map(|metadata| metadata.len())
                 .sum();
+            let blobs = self.state()?.blobs.footprint();
             Ok((
                 manifest.sequence - manifest.base_sequence,
-                beside + self.footprint(),
+                beside + self.footprint() + blobs,
             ))
         })
     }
@@ -1059,6 +1213,7 @@ fn append(path: &Path, position: u64, frame: &[u8]) -> Result<(), VaultError> {
         .map_err(io("seek log"))?;
     step()?;
     file.write_all(frame).map_err(io("append log"))?;
+    count_written(frame.len());
     step()?;
     file.sync_all().map_err(io("sync log"))
 }
@@ -1162,17 +1317,24 @@ pub(super) fn open(
         paths.check_root()?;
         let mut candidate = credentials.clone();
         let manifest = parse_manifest(manifest_bytes, &mut candidate)?;
-        let (manifest, data) = match load(&paths, &manifest, &candidate) {
+        let blobs = BlobDir::new(&paths.root, manifest.vault_id, &candidate)?;
+        let (manifest, data) = match load(&paths, &manifest, &candidate, &blobs) {
             Ok(data) => (manifest, data),
             Err(_) => {
                 let _lock = lock(&paths)?;
                 let manifest = read_manifest(&paths, &mut candidate)?;
-                let data = load(&paths, &manifest, &candidate)?;
+                let data = load(&paths, &manifest, &candidate, &blobs)?;
                 (manifest, data)
             }
         };
         *credentials = candidate;
-        let store = LogStore::new(directory, filename, credentials.clone(), manifest.commit());
+        let store = LogStore::new(
+            directory,
+            filename,
+            credentials.clone(),
+            manifest.commit(),
+            blobs,
+        );
         Ok((data, store))
     })
 }
@@ -1189,11 +1351,12 @@ pub(super) enum Origin<'a> {
 
 /// Store `data` as a new transaction-storage layout under session
 /// `credentials`. Returns the store whenever the manifest became visible,
-/// including with a durability error.
+/// including with a durability error; `data`'s attachments then reference
+/// the new layout's blobs (and are untouched otherwise).
 pub(super) fn create(
     directory: &Path,
     filename: &str,
-    data: &VaultData,
+    data: &mut VaultData,
     credentials: &VaultCredentials,
     origin: Origin<'_>,
 ) -> (Option<LogStore>, Result<(), VaultError>) {
@@ -1206,7 +1369,7 @@ pub(super) fn create(
 fn create_locked(
     directory: &Path,
     filename: &str,
-    live: &VaultData,
+    live: &mut VaultData,
     credentials: &VaultCredentials,
     origin: &Origin<'_>,
     store: &mut Option<LogStore>,
@@ -1240,7 +1403,7 @@ fn create_locked(
 }
 fn create_layout(
     paths: &Paths,
-    live: &VaultData,
+    data: &mut VaultData,
     credentials: &VaultCredentials,
     origin: &Origin<'_>,
     store: &mut Option<LogStore>,
@@ -1256,6 +1419,21 @@ fn create_layout(
             ));
         }
     }
+    // Store attachments in this layout's blobs, on copies of the items so a
+    // failed creation leaves `data` as it was.
+    let blobs = BlobDir::new(&paths.root, data.vault_id, credentials)?;
+    let mut adopted = VaultData::default();
+    adopted.vault_id = data.vault_id;
+    adopted.next_item_id = data.next_item_id;
+    adopted.revision = data.revision;
+    for (id, item) in &data.items {
+        let mut item = item.clone();
+        for attachment in &mut item.attachments {
+            attachment.content.adopt(&blobs)?;
+        }
+        adopted.items.insert(*id, item);
+    }
+    let live = &adopted;
     let (item_count, item_bytes) = sizes(live.items.iter().map(|(id, i)| (*id, i)))?;
     let mut manifest = Manifest {
         format: FORMAT,
@@ -1282,12 +1460,22 @@ fn create_layout(
         active_vault_limit(),
         "vault",
     )?;
+    let referenced: Vec<_> = live
+        .items
+        .values()
+        .flat_map(|item| &item.attachments)
+        .filter_map(|attachment| attachment.content.reference())
+        .collect();
+    let published = blobs.publish(&referenced);
+    blobs.clear_pending();
+    published?;
     write_checkpoint(
         paths,
         &mut manifest,
         DocumentItems {
             live,
             overlay: None,
+            encoding: Encoding::Stored(&blobs),
         },
         credentials,
     )?;
@@ -1307,10 +1495,13 @@ fn create_layout(
             &filename,
             credentials.clone(),
             manifest.commit(),
+            blobs.clone(),
         ));
+        data.items = std::mem::take(&mut adopted.items);
     }
     if result.is_ok() {
         collect(paths, &manifest);
+        blobs.sweep(&blobs::references(data.items.values()));
     }
     result
 }

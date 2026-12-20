@@ -80,9 +80,12 @@ pub(crate) enum Purpose {
     SyncBase,
     /// This device's passkey PIN record (context: vault ID).
     PasskeyPin,
-    /// Reserved for attachments stored as separate encrypted blobs.
-    #[allow(dead_code)]
+    /// Attachment blobs (context: vault ID): the AEAD key of every blob.
     AttachmentBlob,
+    /// Attachment blob IDs (context: vault ID): the BLAKE3 key that names a
+    /// blob after its content, so equal content dedups and the name reveals
+    /// nothing without the data key.
+    AttachmentBlobId,
     /// Reserved for the sync write key (`sync-write v1`) that a later sync
     /// protocol revision lets the server check without reading data.
     #[allow(dead_code)]
@@ -102,11 +105,12 @@ impl Purpose {
             Self::SyncBase => "password-manager 2026-12 vault v3 sync base v1",
             Self::PasskeyPin => "password-manager 2026-12 vault v3 passkey pin v1",
             Self::AttachmentBlob => "password-manager 2026-12 vault v3 attachment blob v1",
+            Self::AttachmentBlobId => "password-manager 2026-12 vault v3 attachment blob id v1",
             Self::SyncWrite => "password-manager 2026-12 vault v3 sync-write v1",
         }
     }
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Snapshot,
         Self::Manifest,
         Self::StorageCheckpoint,
@@ -116,6 +120,7 @@ impl Purpose {
         Self::SyncBase,
         Self::PasskeyPin,
         Self::AttachmentBlob,
+        Self::AttachmentBlobId,
         Self::SyncWrite,
     ];
 }

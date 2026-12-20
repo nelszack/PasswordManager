@@ -46,6 +46,8 @@ impl Vault {
         if !changed {
             return Ok(result);
         }
+        // New attachment content becomes a pending blob of this vault.
+        self.store.adopt(staged.data.items.values_mut(), key)?;
         staged.data.revision = next_revision(self.data.revision)
             .ok_or_else(|| VaultError::Conflict("vault revision exhausted".into()))?;
         for (id, item) in &mut staged.data.items {

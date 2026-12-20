@@ -208,11 +208,11 @@ fn portable_item(
                 .decode(attachment.data.expose())
                 .map_err(|_| format!("invalid attachment data for {:?}", item.name));
             attachment.data.zeroize();
-            Ok(Attachment {
-                name: std::mem::take(&mut attachment.name),
-                added: attachment.added.clone(),
-                data: data?.into(),
-            })
+            Ok(Attachment::inline(
+                std::mem::take(&mut attachment.name),
+                attachment.added.clone(),
+                data?.into(),
+            ))
         })
         .collect::<Result<Vec<_>, String>>()?;
     attachments::check_stored(&attachments)
@@ -276,8 +276,8 @@ impl Vault {
         let incoming: usize = operations
             .iter()
             .flat_map(|(_, item)| &item.attachments)
-            .map(|a| a.data.len())
-            .sum();
+            .map(|a| usize::try_from(a.content.size()).unwrap_or(usize::MAX))
+            .fold(0, usize::saturating_add);
         if incoming == 0 {
             return Ok(());
         }
