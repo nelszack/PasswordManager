@@ -45,8 +45,8 @@ success. If shutdown takes more than ten seconds after acknowledgement, it
 reports that the server is still stopping. Pending cloud network requests are
 cancelled during shutdown; vault writes already in progress finish safely.
 Close any open PM windows before replacing `pm.exe`, and allow clipboard
-helpers to finish their configured cleanup timeout. The browser's separate
-native-host copy must be updated with Chrome fully closed.
+helpers to finish their configured cleanup timeout. The browser's copy of
+`pm-bridge.exe` must be updated with Chrome fully closed.
 
 On Linux, put the binary at a stable path and run:
 
@@ -319,7 +319,7 @@ operation or acknowledging a different pending operation in this window.
 Completion export generates the same definitions as `pm completions`; choose a
 new destination file, then configure your shell to load it.
 
-Internal native-host/clipboard commands, generated developer artifacts, and
+Internal clipboard commands, generated developer artifacts, and
 terminal output flags remain CLI-specific. See the [CLI, desktop and Android feature map](gui-cli-parity.md). Settings controls
 persistent defaults; generation and authenticator controls provide one-time
 overrides.
@@ -333,49 +333,57 @@ C/C++ build toolchain (MSVC on Windows):
 cargo build --release --locked
 ```
 
-The binary will be at `target/release/pm` (`target/release/pm.exe` on Windows).
-Add that directory to your `PATH`, or use the full executable path in the
-commands below. Release archives include a prebuilt binary and the extension;
-keep the binary at a stable path before registering the browser native host.
+The binaries will be at `target/release/pm` and `target/release/pm-bridge`
+(`pm.exe` and `pm-bridge.exe` on Windows). `pm-bridge` is the browser
+extension's native-messaging host; keep it beside `pm`. Add that directory to
+your `PATH`, or use the full executable path in the commands below. Release
+archives include both prebuilt binaries and the extension; keep them at a
+stable path before registering the browser bridge.
 
 Published releases are built with `cargo build --profile dist --locked`, which
 adds whole-program optimization: the binary is about 8% smaller, but a clean
 build takes noticeably longer. It behaves the same. That build lands in
-`target/dist/pm` instead, so use that path in the commands below if you
+`target/dist/` instead, so use that path in the commands below if you
 choose it.
 
-Building does not change shell setup or browser native-host registrations.
+Building does not change shell setup or browser registrations.
 Enable dynamic completions as described in [Shell Completions](#shell-completions),
-and register the native host once with
+and register the bridge once with
 `pm native-host install` as described in [Browser Extension](#browser-extension).
 
-After upgrading, run the intended executable explicitly to update an existing
-native host while preserving browser manifests and approved extension IDs:
+**Upgrading from a release before `pm-bridge`:** run `pm native-host install`
+(with `--browser` as before) once. The old registration started `pm` itself;
+it now only answers the extension that the browser must be registered again,
+and installing removes the old `pm-native-host` link or copy.
+
+After later upgrades, run the intended executable explicitly to update the
+registered bridge while preserving browser manifests and approved extension IDs:
 
 ```bash
 ./target/release/pm native-host update
 ```
 
-Unix hosts link to that executable. Windows copies it to the registered host.
-On Windows, recompile or replace `pm.exe` **before** running `native-host update`
-with that new executable. Rebuilding afterward does not refresh the copied host.
-Fully close the browser, including background processes, before updating the host.
+On Unix the registration links to the `pm-bridge` beside that executable.
+Windows copies `pm-bridge.exe` into the data directory instead.
+On Windows, recompile or replace `pm.exe` and `pm-bridge.exe` **before** running
+`native-host update` with that new executable. Rebuilding afterward does not
+refresh the copied bridge. Fully close the browser, including background
+processes, before updating it.
 Restart the server and reload the extension after upgrading. Open a new shell to
 refresh dynamic completion registration. If using static completion files,
 regenerate them with `pm completions` to pick up new commands.
 
 If a Windows build fails with `failed to remove file ...\\target\\release\\pm.exe`,
-a running process is holding the build executable open. Older native-host
-launchers ran that executable directly. Fully exit the browser, including its
-background processes, and stop the server with `.\target\release\pm.exe kill`.
-Then build and replace the old launcher with the current copied host:
+a running process is holding the build executable open. Fully exit the
+browser, including its background processes, and stop the server with
+`.\target\release\pm.exe kill`. Then build and register the copied bridge:
 
 ```powershell
 cargo build --release --locked
-.\target\release\pm.exe native-host update
+.\target\release\pm.exe native-host install
 ```
 
-Reopen the browser after updating. The copied Windows native host allows future
+Reopen the browser after updating. The copied Windows bridge allows future
 builds while the browser is open. A server started from `target\release\pm.exe`
 still needs to be stopped with `pm kill` before rebuilding that executable.
 
@@ -653,7 +661,7 @@ configure.
 
 Committed mutations with uncertain durability return response code `5`; the
 native bridge marks these outcomes as uncertain so browser controls require
-review before retrying. Upgrade the CLI, native host and server together: a
+review before retrying. Upgrade the CLI, bridge and server together: a
 client and server of different protocol versions refuse each other with an
 error naming both versions. After upgrading from a release that used a network
 port, stop the old server (`pm kill` from the old release, or end the process)
@@ -1199,7 +1207,7 @@ click **Approve** or **Deny** once. Verified Push requires typing the code from
 the login page into the window; the extension never extracts or supplies that code.
 **Dismiss** closes the window without answering and suppresses that same request
 on the current page. Closing the login page, navigating away, locking the vault
-or disconnecting the native host invalidates the window.
+or disconnecting the bridge invalidates the window.
 
 Attach Duo enrollment to the saved login whose URL matches the sign-in site.
 Embedded Duo frames use the parent site's matching logins. A login selected in
@@ -1212,7 +1220,7 @@ Automatic detection polls about every five seconds while the challenge is visibl
 for up to five minutes. Detection uses visible challenge text; unusual or localized
 pages may need the manual **desktop account → Duo Push** panel instead. Requests and
 decisions stay inside the extension; the website receives no request details.
-Rebuild and restart the server, update the native host, and reload the extension
+Rebuild and restart the server, update the bridge registration, and reload the extension
 after updating, so login summaries include Duo enrollment availability.
 
 In the desktop app, select the enrolled item and use its **Duo Push** panel for
@@ -1571,16 +1579,16 @@ flag. Both are gone: a `port` line left in `config.toml` is ignored, and
 ### Configuration and Data Locations
 
 `config.toml` lives in the platform configuration directory; encrypted `.enc`
-vaults and the native-host installation live in the application data directory.
+vaults and the bridge's registered link or copy live in the application data directory.
 The server's socket lives in `$XDG_RUNTIME_DIR/pm/` (or a private `pm-<uid>`
 folder in the temporary directory when there is no runtime directory). On Linux these default to `~/.config/password_manager` and
 `~/.local/share/password_manager`, respecting `XDG_CONFIG_HOME` and
 `XDG_DATA_HOME`. macOS and Windows use platform paths from the `directories` crate.
 
 Set `PM_CONFIG_DIR` and `PM_DATA_DIR` to override the directories. Use absolute
-paths and the same values for the server, CLI, and browser-launched native host.
+paths and the same values for the server, CLI, and browser-launched bridge.
 A browser launched outside your shell may not inherit those overrides. Use the
-same `PM_DATA_DIR` when installing or updating the native host.
+same `PM_DATA_DIR` when installing or updating the bridge.
 
 Built-in defaults are a 20-character generated password, no generation statistics,
 clipboard copying enabled for generated values and newly added login passwords,
@@ -1728,8 +1736,9 @@ page; `Ctrl+Shift+Y` (`⌘⇧Y`) opens the popup. Change them at
 `chrome://extensions/shortcuts`. The picker still asks you to choose an account,
 so a shortcut never fills anything by itself.
 
-Lock and status requests use a separate native-host connection from site work
-and Duo polling. Requests that expire while queued are never sent. If a sent save
+The extension keeps one connection to `pm-bridge`, which runs lock and status
+ahead of site work and Duo polling, and answers every request within its time
+limit. Requests that expire while queued are never sent. If a sent save
 loses its response, it may still complete. Inspect the affected item in the desktop
 app, then use **Check outcome** in the extension popup. A pending operation stays
 blocked; an unknown operation additionally requires the inspection checkbox and
@@ -1807,7 +1816,7 @@ use a distribution or Mozilla package instead. Firefox 128 is required because
 the extension binds every picker and save prompt to the exact page document and
 origin the browser reports, and older versions do not report them.
 
-1. Build or install `pm` at a stable path, then load the `extension` folder as
+1. Build or install `pm` and `pm-bridge` side by side at a stable path, then load the `extension` folder as
    an unpacked extension in Chrome, Chromium, or Helium on Linux, macOS, or
    Windows. For Firefox, see [Firefox](#firefox).
 2. In the desktop app, open **Settings → Browser & service → Set up browser
@@ -1821,7 +1830,7 @@ origin the browser reports, and older versions do not report them.
    The manifest's public key fixes the extension ID, so no ID needs copying;
    pass `--extension-id` only for a repackaged extension. Use `--browser
    chromium` for Chromium or `--browser helium` for Helium. Reload the extension
-   after installing the host. If the popup says "Not connected", it shows the
+   after installing the bridge. If the popup says "Not connected", it shows the
    command for your browser and a **Check again** button.
 
    On Windows, `--browser helium` automatically uses Helium's
@@ -1834,19 +1843,21 @@ origin the browser reports, and older versions do not report them.
    when a login is submitted.
 
 The service worker talks to `com.myproject.password_manager` through Chrome's
-native-messaging API. The browser launches the registered native-host executable,
-which forwards a small, validated command set to the local server over its
-private endpoint. The extension needs no localhost access and holds no
+native-messaging API. The browser launches the registered bridge, `pm-bridge`
+(one process per extension, carrying every request and status update), which
+forwards a small, validated command set to the local server over its private
+endpoint. The extension needs no localhost access and holds no
 credential for the server. Page origins are derived from trusted browser sender metadata;
 content scripts cannot select a different vault origin or request a TOTP code
 for an unrelated entry. Pending save prompts are held briefly in service-worker
 session storage and are isolated by tab and origin. On Linux and macOS the
 installer creates a host link and writes
 the browser manifest in the browser's per-user application-support directory.
-On Windows it installs `pm-native-host.exe` and registers the manifest under
-the current user's browser registry key, so administrator rights are not
-required. Unix registrations link to the executable; Windows registration
-copies it. If you move the executable or install a new release binary, run
+On Windows it copies `pm-bridge.exe` into the data directory and registers the
+manifest under the current user's browser registry key, so administrator
+rights are not required. Unix registrations link to the `pm-bridge` installed
+beside `pm`; Windows registration copies it. If you move the executables or
+install a new release, run
 `pm native-host update` using the new executable. This preserves browser
 manifests and approved extension IDs. On Windows, fully close the browser first.
 
@@ -1871,7 +1882,7 @@ Payment-card and identity fields also receive contextual picker buttons. The
 actual selection happens in a separate extension-owned window that the webpage
 cannot inspect or restyle. Only secret-free labels enter that window; after the
 user selects one, the extension retrieves that single item from the unlocked
-vault and fills controls in the same form. Locking or losing the native-host
+vault and fills controls in the same form. Locking or losing the bridge
 connection invalidates open pickers, including requests still opening a window.
 Closing, canceling, or expiring a picker releases the original page's pending
 selection immediately. The picker displays the receiving site;
@@ -1925,7 +1936,7 @@ user activation do not request account information.
 Terminal displays escape control characters in entry metadata. Explicit raw
 secret output to a pipe and plaintext exports preserve the stored values.
 
-The badge and any open popup show native-host, server, and vault lock state.
+The badge and any open popup show bridge, server, and vault lock state.
 The extension checks it when you open the popup, a login chooser or another
 extension window, and when a page needs it (a passkey or Duo request, saving a
 login). While one of its windows is open the service pushes each change as it
@@ -1934,7 +1945,7 @@ live connection is refused, it checks every two seconds instead. When none is
 open the extension stops following status, so an idle browser starts no
 native host: the badge keeps the last known state in grey ("last known" in its
 tooltip) until you open the popup again. It is empty after the browser starts.
-They also show a warning when the extension release, installed native host,
+They also show a warning when the extension release, installed bridge,
 and running password-manager server are not the same version. Restart the
 server and reinstall/reload the extension after an upgrade to clear it.
 The popup can lock the vault and review uncertain operations. Recovery controls

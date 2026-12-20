@@ -20,7 +20,8 @@
 - `crates/pm-service/src/server.rs` and `crates/pm-service/src/server/` - Authenticated connections, a bounded vault worker, command handling, and external effects
 - `crates/pm-client/src/client.rs` and `crates/pm-client/src/client/transport.rs` - Authenticated Result-returning client with explicit connection settings
 - `crates/pm-client/src/client/presentation.rs` - Human-readable rendering of typed response records
-- `crates/pm-service/src/native_messaging.rs` - Chrome native host protocol and registration
+- `crates/pm-bridge/` - `pm-bridge`, the browser's native-messaging host: one process per extension multiplexing every request and pushed status (see "Native bridge")
+- `crates/pm-service/src/native_messaging.rs` - Browser registration of the bridge (manifests, Windows registry, the host link or copy)
 - `crates/pm-core/src/vault.rs` and `crates/pm-core/src/vault/` - Complete item aggregates, staged mutations, import/export, and versioned document storage
 - `crates/pm-core/src/vault/mobile.rs` and `mobile_tools.rs` - In-process mobile operations, settings, sync, recovery, and byte-based document workflows
 - `crates/pm-core/src/passkey.rs` - ES256 WebAuthn construction and encrypted passkey-field validation
@@ -55,8 +56,8 @@ listing with the status request unless the vault is already known to be
 unavailable, and each listing stays bound to the session that answered it. A view
 that starts the `statusEvents` subscription takes its first record as the status
 instead of sending a separate request. After the last extension view closes, the
-native lanes and subscription stay open for 10 seconds (each idle `pm-native-host`
-is about 3 MB proportional set size); idle lanes send nothing, so they never extend
+native port and subscription stay open for 10 seconds (one idle `pm-bridge`
+process per extension instance); an idle port sends nothing, so it never extends
 the vault's inactivity timeout. The picker ranks with keys prepared once per
 listing and renders only the rows near its visible part (`picker_state.js`
 geometry); long popup site lists show 50 logins at a time.
@@ -111,7 +112,7 @@ The Rust workspace separates reusable contracts and client infrastructure:
   the service's tests build vaults directly and inject write faults; `cargo
   build` never enables it, so shipped binaries do not contain them.
 - `pm-service` is the desktop service: the authenticated local server and vault
-  owner, the browser native host, Clap command definitions, the command
+  owner, browser bridge registration, Clap command definitions, the command
   reference, and desktop integration shared by the CLI and the app (launcher
   installation, Duo alerts). It re-exports the `pm-core` modules, so
   `pm_service::vault` is `pm_core::vault`, and `pm-client` as `client`.
@@ -239,8 +240,9 @@ node --test extension/background_native.test.js
 ```
 
 The application's crates are `pm-core` (vault, crypto, sync, configuration),
-`pm-service` (local server, native host, CLI definitions), `pm-cli` (CLI
-dispatch), `pm-desktop` (Iced app), and the root package (the `pm` executable).
+`pm-service` (local server, bridge registration, CLI definitions), `pm-cli` (CLI
+dispatch), `pm-desktop` (Iced app), `pm-bridge` (the browser's native host), and
+the root package (the `pm` and `pm-bridge` executables).
 The CLI and the GUI do not depend on each other, so a GUI edit rebuilds only
 `pm-desktop` and relinks `pm`. The root package is the only default workspace
 member, so `cargo test` alone runs just
@@ -304,9 +306,9 @@ including deletions and both sides of renames:
 `npm run validate -- extension` once on Linux. The Linux leg sets
 `PM_RUST_COVERAGE_LCOV` so its all-features test run is instrumented and
 enforces the Rust coverage gate in the same build; the macOS leg also checks the
-Intel target. One job builds the CLI/native host with `--no-default-features`
-(without the desktop renderer) and hands `target/debug/pm` to the cloud-sync
-and browser integration jobs.
+Intel target. One job builds the CLI and bridge with `--no-default-features`
+(without the desktop renderer) and hands `target/debug/pm` and
+`target/debug/pm-bridge` to the cloud-sync and browser integration jobs.
 
 The planner checks out only the commit and its parents: for a PR it diffs
 GitHub's test merge against the base parent, and for a push it fetches the
@@ -439,7 +441,7 @@ is one vault, `pm unlock` selects it. With multiple vaults, use `--vault-file ID
 or set `pm config --default-vault ID`. Independent vaults can share a credential.
 The internal protocol and vault document formats changed during development;
 older binaries and vault files need a verified portable export/import using the
-original binary. Upgrade the CLI, native host and extension together. Future
+original binary. Upgrade the CLI, bridge and extension together. Future
 runtime compatibility uses protocol versions rather than matching package versions.
 
 ## Testing
@@ -477,8 +479,8 @@ services, including native request and pending-credential lifecycles.
 
 Browser tests run headlessly by default, so they do not open desktop windows or
 take focus and do not require a graphical session. The
-real native-host/server integration test runs on Linux and requires the binary
-at `target/debug/pm`; it is skipped if the binary is missing. Set up and run on
+real bridge/server integration test runs on Linux and requires the binaries
+at `target/debug/pm` and `target/debug/pm-bridge`; it is skipped if either is missing. Set up and run on
 Linux with:
 
 ```bash
@@ -884,9 +886,65 @@ decoded:
   ordinary ones likewise accept only control requests. Lock, stop and status
   therefore stay admissible however much bulk work is queued.
 
+#### Native bridge
+
+Browsers start the native-messaging host named in the manifest that
+`pm native-host install` writes: `pm-bridge`, a separate executable installed
+beside `pm` (linked from the data directory on Unix; copied there on Windows,
+with `desktop-executable.json` naming the `pm` it opens for `openDesktop`, so
+updating `pm` never fights a running bridge). It is built from
+`crates/pm-bridge`, which depends only on `pm-contracts`, `pm-client` and
+`pm-platform` (`scripts/check_dependency_boundaries.py`), so it carries no
+vault, service, async runtime or renderer.
+
+The extension keeps one port, so each extension instance runs one bridge
+process. On that port:
+
+```text
+ extension                 pm-bridge (one process per extension)            pm run
+ one native port      ┌─────────────────────────────────────────┐
+ requests by ID  ───▶ │ reader ─┬▶ control lane  2 workers ─┐  │
+                      │         ├▶ long lane     2 workers ─┼──┼─▶ persistent channel
+                      │         └▶ bulk lane     4 workers ─┘  │   (8 in flight)
+ replies by ID   ◀─── │ status thread (≤ 2) ───────────────────┼─▶ status connection
+ status records       │ watchdog: answers each request by its  │
+                      │ deadline; cancel handled by the reader │
+                      └─────────────────────────────────────────┘
+```
+
+- **IDs.** Requests carry IDs (positive, at most 2^53 - 1); the bridge answers
+  each exactly once, in any order. An ID already pending, or a frame that is
+  not a valid request, is answered with ID 0 and never runs.
+- **Lanes.** Each action's contract `lane` picks a lane with its own workers
+  and bounded queue: control (status, lock, operation status, open desktop:
+  2 workers, 16 waiting), long (Duo and passkey user verification: 2/8) and
+  bulk (everything else: 4/32). The eight workers equal the persistent
+  channel's in-flight limit. Lock and status therefore never wait behind bulk
+  reads or a Duo wait, and a full lane answers "busy" at once without sending.
+- **Deadlines.** Each request is answered by its policy `timeoutMs`, counted
+  from when the bridge reads it. A request still queued then was never sent;
+  one already running is answered as timed out (uncertain, with its operation
+  ID, when it mutates) and its late reply is discarded. The extension expects
+  every answer by the deadline plus five seconds; only a port silent past that
+  is closed, settling everything sent on it.
+- **Cancel.** `cancel` with a `target` ID withdraws a queued request (answered
+  as cancelled before it was sent) or ends a status subscription. A running
+  request completes and is answered.
+- **Status.** `statusEvents` streams the server's pushed records under its
+  request ID from a thread of its own (at most two per port), on its own
+  service connection; the server's limit refusal ends it with an error under
+  that ID, and the extension falls back to polling.
+- **Receipts.** Mutation receipts, durability uncertainty and the 1 MiB reply
+  fallback are unchanged (`request.rs`, `frame.rs`). The extension still runs
+  mutations other than lock one at a time and persists their identities first.
+
+A browser registered before the bridge still starts `pm` as `pm-native-host`;
+`pm` then answers its first request with an error asking for
+`pm native-host install` and exits.
+
 #### Persistent channels
 
-The desktop app and the native host keep one connection open and send many
+The desktop app and the browser bridge keep one connection open and send many
 requests over it (`ServerCommand::OpenChannel`); one-shot CLI commands still
 use a connection per request. A channel is an ordinary connection whose first
 request is `OpenChannel`. The server answers with an `opened` frame and from
@@ -941,7 +999,7 @@ commands use a single-threaded Tokio runtime; only `pm run` uses worker threads.
 
 The protocol uses versioned envelopes, explicit operation tags and named fields.
 Domain reads return records; `crates/pm-client/src/client/presentation.rs` formats human output,
-and the native host only adapts browser framing and validated operations. CLI
+and the bridge only adapts browser framing and validated operations. CLI
 output settings are explicit values in the executable; reusable clients return
 results instead of terminating the process.
 
@@ -967,8 +1025,8 @@ Status is checked when an extension view opens (popup, picker, prompts), which
 subscribes to pushed status until ten seconds after the last view closes (with
 two-second polling if the subscription is refused), and when a page flow needs
 it (passkeys, Duo, saves). While nothing follows it, the badge keeps the last
-known state in grey. Native lanes close when idle and reconnect after a bounded
-silent-port deadline.
+known state in grey. The native port closes when idle and reconnects after a
+bounded silent-port deadline.
 
 Each extension rule has one home. `background_windows.js` registers every
 extension page with its command-contract sender role (the router enforces the
@@ -1021,9 +1079,9 @@ an unknown operation plus explicit inspection; it never replays the original wri
 retired editor operations remain reviewable after an extension upgrade.
 
 CLI `list` and `search` and desktop search translate into one `List(SearchFilter)`
-RPC. The current local protocol version is **11**, defined by
+RPC. The current local protocol version is **12**, defined by
 `crates/pm-contracts/src/protocol.rs`; older contracts are rejected. Stop the
-daemon with the previous build before replacing it, then update the native host (`pm native-host update`),
+daemon with the previous build before replacing it, then register the bridge again (`pm native-host install`),
 reload the extension, and start the new daemon. An older daemon cannot accept a
 current-protocol stop command. Local protocol versions, encrypted document schema,
 cloud HTTP API, and Android APK versions are independent.
@@ -1157,12 +1215,12 @@ client's response limit. Tests cover split, oversized and trailing-data frames.
 
 `pm` resolves a few exact argument shapes without building the full Clap command
 tree (`crates/pm-service/src/cli/fast.rs`): `status`, `run`, `list`,
-`get --id <digits>` and `native-host run`, plus `--version`/`-V`. Anything else, including help, other
+`get --id <digits>`, plus `--version`/`-V`. Anything else, including help, other
 flags, option terminators and invalid input, goes through the full parser.
 Unit tests compare each accepted shape with Clap's result and each rejected one
 with Clap's errors, so the fast path cannot change behavior. Shell-completion
-setup runs only when the `COMPLETE` variable is set, and `native-host run`
-starts no async runtime.
+setup runs only when the `COMPLETE` variable is set. The browser bridge is its
+own executable with no async runtime or command parser.
 
 The desktop scans system fonts on a worker thread while the window, renderer
 and service connection start (`prepare_fonts`). On Linux and other Unix
@@ -1399,13 +1457,14 @@ node scripts/benchmark_ipc.cjs --samples 15 --output test-results/benchmarks/ipc
 
 It reports `pm start` until ready, `pm new` until the vault is open and `pm unlock`
 (both with production Argon2id parameters), whole `pm status`/`list`/`get`
-processes, warm native-host `status` and `getAutofillItems` messages (one host
-process each), and raw authenticated request round trips from one and four
+processes, warm `status` and `getAutofillItems` messages through one `pm-bridge`
+process, `status` while four `getAutofillItems` keep the bridge's bulk lane busy
+(`native_status_during_bulk`), and raw authenticated request round trips from one and four
 client threads (`examples/ipc_latency.rs`), both one-shot (`rpc_mixed_N_lanes`)
 and over one persistent channel per thread (`rpc_mixed_N_lanes_persistent`).
 CLI timings include process creation and output collection. Rows hold
 individual sample latencies (median, p95, p99), unlike the batch means above.
-`--bin-dir DIR` measures prebuilt `pm` and `examples/ipc_latency` binaries
+`--bin-dir DIR` measures prebuilt `pm`, `pm-bridge` and `examples/ipc_latency` binaries
 without building, so two builds can be run in alternating rounds; on a shared or
 throttling machine, compare only interleaved runs. Starting the server runs with
 ignored output: on Windows the detached server inherits `pm start`'s
