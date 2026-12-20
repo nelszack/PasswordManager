@@ -354,6 +354,7 @@ func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequ
 	state := s.state(v.id)
 	h := state.head()
 	w.Header().Set("ETag", `"`+h.Version+`"`)
+	nameWriteKey(w, state)
 	if since == h.Version {
 		w.WriteHeader(http.StatusNotModified)
 		return

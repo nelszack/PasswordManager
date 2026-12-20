@@ -119,7 +119,10 @@ type server struct {
 	devices         map[string]*deviceUse
 	deviceTransfers int
 	deviceWaits     int
-	mux             *http.ServeMux
+	// mayCreate reports whether a device may create a vault (permits.go);
+	// a field so tests that create many vaults can allow them all.
+	mayCreate func(device, id string) bool
+	mux       *http.ServeMux
 }
 
 // newServer serves the storage under root, reading its vault index.
@@ -140,6 +143,7 @@ func newServer(root string, l limits) (*server, error) {
 		deviceTransfers: deviceTransfers,
 		deviceWaits:     deviceWaits,
 	}
+	s.mayCreate = s.permitted
 	s.routes()
 	return s, nil
 }
@@ -471,6 +475,7 @@ func (s *server) getVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 	if r.Method == http.MethodHead {
 		// Metadata only: the version and its anchor snapshot's size.
 		w.Header().Set("ETag", `"`+v.state.head().Version+`"`)
+		nameWriteKey(w, v.state)
 		w.Header().Set("Content-Length", strconv.FormatInt(v.state.anchor().Size, 10))
 		w.WriteHeader(200)
 		return
@@ -509,6 +514,7 @@ func (s *server) getVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		}
 		if since == v.state.head().Version {
 			w.Header().Set("ETag", `"`+since+`"`)
+			nameWriteKey(w, v.state)
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
@@ -531,10 +537,30 @@ func (s *server) putDelta(w http.ResponseWriter, r *http.Request, v *vaultReques
 // alone therefore reads but cannot replace or extend a vault. A full
 // snapshot may carry PM-New-Write-Key (a data-key rotation): its hash
 // replaces the old one in the same head rename that publishes the snapshot.
+//
+// Replies name the installed key by PM-Write-Key-Id (writeKeyID): after a
+// rotation whose reply was lost, or several rotations on one device, the
+// client picks the matching key from its history instead of guessing.
 const (
 	writeKeyHeader    = "PM-Write-Key"
 	newWriteKeyHeader = "PM-New-Write-Key"
+	writeKeyIDHeader  = "PM-Write-Key-Id"
 )
+
+// writeKeyID names a stored write-key hash: the first 8 bytes of its
+// SHA-256, in hex. It identifies the key among a client's own keys and
+// reveals nothing usable about a 256-bit key.
+func writeKeyID(hash [32]byte) string {
+	id := sha256.Sum256(hash[:])
+	return hex.EncodeToString(id[:8])
+}
+
+// nameWriteKey adds the installed key's ID to a reply about state.
+func nameWriteKey(w http.ResponseWriter, state *vaultState) {
+	if state != nil && state.err == nil {
+		w.Header().Set(writeKeyIDHeader, writeKeyID(state.writeKey))
+	}
+}
 
 // writeKeyHash parses a write-key header (64 lowercase hex) into its SHA-256.
 func writeKeyHash(r *http.Request, name string) ([32]byte, bool) {
@@ -547,12 +573,14 @@ func writeKeyHash(r *http.Request, name string) ([32]byte, bool) {
 }
 
 // keyAllows reports whether hash is the write key of state (nil: no vault
-// yet, which any key may create).
+// yet; creating one also needs a creation permit, permits.go).
 func keyAllows(state *vaultState, hash [32]byte) bool {
 	return state == nil || subtle.ConstantTimeCompare(state.writeKey[:], hash[:]) == 1
 }
 
-func keyRefused(w http.ResponseWriter) {
+// keyRefused refuses a write key, naming the one state holds.
+func keyRefused(w http.ResponseWriter, state *vaultState) {
+	nameWriteKey(w, state)
 	http.Error(w, "vault write key refused", http.StatusForbidden)
 }
 
@@ -631,7 +659,11 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	}
 	key, ok := writeKeyHash(r, writeKeyHeader)
 	if !ok || !keyAllows(state, key) {
-		keyRefused(w)
+		keyRefused(w, state)
+		return
+	}
+	if state == nil && !s.mayCreate(v.device, id) {
+		createRefused(w)
 		return
 	}
 	committedKey := key
@@ -715,7 +747,11 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		return
 	}
 	if !keyAllows(current, key) {
-		keyRefused(w)
+		keyRefused(w, current)
+		return
+	}
+	if current == nil && !s.mayCreate(v.device, id) {
+		createRefused(w)
 		return
 	}
 	if delta {
@@ -789,9 +825,13 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		pruneDeltas(dir)
 		collectBlobs(dir, time.Now())
 	}
+	if current == nil {
+		s.usePermit(v.device)
+	}
 	s.publish(id, committed)
 	logCommit(id, committed.head(), v.device, "")
 	w.Header().Set("ETag", `"`+version+`"`)
+	nameWriteKey(w, committed)
 	// Release free space, the transfer slot and this vault before a slow
 	// client reads its reply.
 	release()
@@ -885,6 +925,9 @@ func main() {
 	add := flag.String("add-device", "", "Create a device credential with this label, then exit")
 	credential := flag.String("credential-file", "", "New private file receiving the device token")
 	revoke := flag.String("revoke-device", "", "Revoke device by its credential ID, then exit")
+	allowCreate := flag.String("allow-create", "", "Let the device with this credential ID create one new vault, then exit")
+	permitVault := flag.String("vault", "", "With --allow-create: the only vault ID the permit may create")
+	permitTTL := flag.Duration("permit-ttl", time.Hour, "With --allow-create: how long the permit stays valid")
 	flag.Parse()
 	if *showVersion {
 		b, _ := json.Marshal(versionInfo())
@@ -900,7 +943,7 @@ func main() {
 	if *minFree < 0 || *maxVaults < 1 || *keep < 1 {
 		log.Fatal("min-free must not be negative, and max-vaults and keep must be at least 1")
 	}
-	for _, dir := range []string{*root, filepath.Join(*root, "devices"), filepath.Join(*root, "vaults")} {
+	for _, dir := range []string{*root, filepath.Join(*root, "devices"), filepath.Join(*root, "vaults"), filepath.Join(*root, "permits")} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			log.Fatal(err)
 		}
@@ -940,6 +983,14 @@ func main() {
 		if err := os.Remove(filepath.Join(*root, "devices", *revoke+".json")); err != nil {
 			log.Fatal(err)
 		}
+		_ = os.Remove(permitPath(*root, *revoke))
+		return
+	}
+	if *allowCreate != "" {
+		if err := grantPermit(*root, *allowCreate, *permitVault, *permitTTL, time.Now()); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("Device %s may create one new vault until %s.\n", *allowCreate, time.Now().Add(*permitTTL).UTC().Format(time.RFC3339))
 		return
 	}
 	instance := randomID()

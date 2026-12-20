@@ -6,6 +6,7 @@ Only temporary test profiles, generated test credentials, and loopback ports are
 """
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -134,6 +135,12 @@ def main():
             # Every local vault is transaction storage; the cloud carries
             # portable snapshots.
             assert laptop.data("storage", "status")["frames"] >= 1
+            # Creating a vault on the server needs an administrator's permit.
+            refused = laptop.run("sync", "enable", ok=False)
+            assert "permit" in refused.stderr, refused.stderr
+            device_id = hashlib.sha256(token.read_text().strip().encode()).hexdigest()
+            subprocess.run([str(server_binary), "--data", str(storage), "--allow-create", device_id],
+                           check=True, capture_output=True)
             laptop.run("sync", "enable")
             remote_id = laptop.data("sync", "vaults")[0]["id"]
             desktop.run("sync", "pull")

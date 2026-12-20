@@ -80,9 +80,13 @@ func (s *server) putBlob(w http.ResponseWriter, r *http.Request, v *vaultRequest
 	if !ok {
 		return
 	}
+	if v.state == nil {
+		http.NotFound(w, r)
+		return
+	}
 	key, ok := writeKeyHash(r, writeKeyHeader)
 	if !ok || !keyAllows(v.state, key) {
-		keyRefused(w)
+		keyRefused(w, v.state)
 		return
 	}
 	size, ok := declaredSize(w, r, maxBlob)
@@ -136,7 +140,7 @@ func (s *server) putBlob(w http.ResponseWriter, r *http.Request, v *vaultRequest
 		return
 	}
 	if !keyAllows(current, key) {
-		keyRefused(w)
+		keyRefused(w, current)
 		return
 	}
 	dir := filepath.Join(s.root, "vaults", v.id, "blobs")
