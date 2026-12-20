@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"net/http/httptest"
 	"os"
@@ -50,10 +51,12 @@ func TestFreeDiskFloorPrunesOldestHistoryFirstButNeverCurrent(t *testing.T) {
 	s, _, token := fixture(t)
 	a, b := strings.Repeat("a", 32), strings.Repeat("b", 32)
 	body := strings.Repeat("x", 1000)
+	n := 0
 	put := func(id, base string) string {
 		t.Helper()
 		time.Sleep(10 * time.Millisecond) // Distinct modification times order history.
-		w := localPut(s, token, id, base, body)
+		n++                               // Versions are content digests: every snapshot differs.
+		w := localPut(s, token, id, base, fmt.Sprintf("%04d", n)+body[4:])
 		if w.Code != 200 {
 			t.Fatal(w.Code)
 		}
@@ -66,8 +69,8 @@ func TestFreeDiskFloorPrunesOldestHistoryFirstButNeverCurrent(t *testing.T) {
 	a3 := put(a, a2)
 	b1 := put(b, "*")
 	b3 := put(b, put(b, b1))
-	// Freeing a1 and its delta (1089 bytes) is enough for the next upload
-	// of b, but no less.
+	// Freeing a1 and its delta (1139 bytes) is enough for the next upload
+	// of b.
 	simulateDisk(t, s, 1<<20)
 	free, err := diskFree(s.root)
 	if err != nil {
@@ -86,7 +89,7 @@ func TestFreeDiskFloorPrunesOldestHistoryFirstButNeverCurrent(t *testing.T) {
 			}
 		}
 	}
-	if got := vaultFiles(t, s, a, "*"); len(got) != 3 { // a2, a3 and head.json
+	if got := vaultFiles(t, s, a, "*"); len(got) != 3 { // a2, a3 and head
 		t.Fatalf("vault a holds %v after reclaiming a1 and its delta", got)
 	}
 	checkStorage(t, s)
@@ -100,7 +103,7 @@ func TestFreeDiskFloorPrunesOldestHistoryFirstButNeverCurrent(t *testing.T) {
 		if got := vaultFiles(t, s, id, "*.vault"); len(got) != 1 || got[0] != unquote(head)+".vault" {
 			t.Fatalf("%s kept %v, want only its current snapshot", id, got)
 		}
-		if parts := parseChain(t, chainGet(s, token, id, "")); len(parts) != 1 || parts[0].body != body {
+		if parts := parseChain(t, chainGet(s, token, id, "")); len(parts) != 1 || parts[0].body[4:] != body[4:] {
 			t.Fatalf("current copy damaged: %+v", parts)
 		}
 	}
@@ -126,10 +129,10 @@ func TestAdmittedUploadsHoldFreeSpaceUntilTheyFinish(t *testing.T) {
 	done := make(chan struct{})
 	go func() { s.ServeHTTP(w, r); close(done) }()
 	await(t, body.entered)
-	// The staged header uses 20 of the 1500 bytes above the floor. 1480 more
-	// would fit on their own, but not beside the 69 held for the first upload.
+	// 1050 bytes and a head file fit in the 1500 above the floor on their
+	// own, but not beside the 5+maxHeadBytes held for the first upload.
 	other := strings.Repeat("b", 32)
-	if denied := localPut(s, token, other, "*", strings.Repeat("x", 1480-maxHeadBytes)); denied.Code != 507 {
+	if denied := localPut(s, token, other, "*", strings.Repeat("x", 1050)); denied.Code != 507 {
 		t.Fatalf("free space admitted twice: %d", denied.Code)
 	}
 	body.release <- struct{}{}
@@ -137,8 +140,8 @@ func TestAdmittedUploadsHoldFreeSpaceUntilTheyFinish(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("upload: %d", w.Code)
 	}
-	// The first upload's record now uses 25 bytes, and nothing is held.
-	if w := localPut(s, token, other, "*", strings.Repeat("x", 1475-maxHeadBytes)); w.Code != 200 {
+	// The first upload's record and head now use 157 bytes, and nothing is held.
+	if w := localPut(s, token, other, "*", strings.Repeat("x", 1050)); w.Code != 200 {
 		t.Fatalf("released space refused: %d", w.Code)
 	}
 	checkStorage(t, s)
@@ -187,7 +190,7 @@ func TestReclaimBehindABusyVaultAsksToRetry(t *testing.T) {
 	body := strings.Repeat("x", 1000)
 	head := etag(localPut(s, token, busy, "*", body))
 	time.Sleep(10 * time.Millisecond)
-	head = etag(localPut(s, token, busy, head, body)) // Leaves one reclaimable snapshot.
+	head = etag(localPut(s, token, busy, head, body+"2")) // Leaves one reclaimable snapshot.
 	simulateDisk(t, s, 1<<20)
 	free, err := diskFree(s.root)
 	if err != nil {

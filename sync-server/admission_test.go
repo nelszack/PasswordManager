@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -150,48 +151,88 @@ func TestDeviceTransferLimit(t *testing.T) {
 	}
 }
 
-// One credential holds at most deviceWaits event long-polls.
-func TestDeviceEventWaitLimit(t *testing.T) {
+// One credential holds at most deviceWaits waiting downloads; a cancelled
+// wait gives its place back at once.
+func TestDeviceWaitLimit(t *testing.T) {
 	s, h, token := fixture(t)
 	other := addDevice(t, s)
-	s.mu.Lock()
-	generation := s.generation
-	s.mu.Unlock()
-	poll := func(token string) *http.Response {
-		req, _ := http.NewRequest("GET", h.URL+"/v1/events?since="+generation, nil)
+	path := "/v1/vaults/" + strings.Repeat("6", 32)
+	first := request(t, h, token, "PUT", path, "*", "first")
+	if first.StatusCode != 200 {
+		t.Fatal(first.Status)
+	}
+	version := first.Header.Get("ETag")
+	poll := func(ctx context.Context, token string) *http.Response {
+		req, _ := http.NewRequestWithContext(ctx, "GET", h.URL+path, nil)
 		requestHeaders(req, token, "")
+		req.Header.Set("If-None-Match", version)
+		req.Header.Set("Prefer", "wait=20")
 		res, err := h.Client().Do(req)
 		if err != nil {
-			t.Error(err)
 			return nil
 		}
 		res.Body.Close()
 		return res
 	}
 	results := make(chan *http.Response, 3)
-	for _, t := range []string{token, token, other} {
-		go func() { results <- poll(t) }()
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { results <- poll(ctx, token) }()
+	for _, t := range []string{token, other} {
+		go func() { results <- poll(context.Background(), t) }()
 	}
 	eventually(t, s, func() bool {
 		return s.devices[deviceID(token)] != nil && s.devices[deviceID(token)].waits == 2 &&
 			s.devices[deviceID(other)] != nil
 	})
-	if res := poll(token); res == nil || res.StatusCode != 429 {
+	if res := poll(context.Background(), token); res == nil || res.StatusCode != 429 {
 		t.Fatalf("third wait of one device: %v", res)
 	}
-	// Without a matching cursor nothing waits, so nothing is limited.
-	if res := request(t, h, token, "GET", "/v1/events", "", ""); res.StatusCode != 200 {
-		t.Fatalf("event cursor request: %s", res.Status)
+	// Cancelling a wait frees its place.
+	cancel()
+	if res := <-results; res != nil {
+		t.Fatalf("cancelled wait answered: %v", res.Status)
 	}
-	if res := request(t, h, token, "PUT", "/v1/vaults/"+strings.Repeat("6", 32), "*", "wake"); res.StatusCode != 200 {
+	eventually(t, s, func() bool { return s.devices[deviceID(token)].waits == 1 })
+	// Without a matching version nothing waits, so nothing is limited.
+	if res := request(t, h, token, "GET", path, "", ""); res.StatusCode != 200 {
+		t.Fatalf("download: %s", res.Status)
+	}
+	if res := request(t, h, token, "PUT", path, version, "wake"); res.StatusCode != 200 {
 		t.Fatal(res.Status)
 	}
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 2; i++ {
 		if res := <-results; res == nil || res.StatusCode != 200 {
 			t.Fatalf("woken wait: %v", res)
 		}
 	}
 	eventually(t, s, func() bool { return len(s.devices) == 0 })
+}
+
+// A wait that sees no commit ends with 304 after the requested time, which
+// the server caps at maxWait.
+func TestWaitTimesOutWithNotModified(t *testing.T) {
+	if got := requestedWait(&http.Request{Header: http.Header{"Prefer": {"respond-async, wait=600"}}}); got != maxWait {
+		t.Fatalf("uncapped wait: %v", got)
+	}
+	if got := requestedWait(&http.Request{Header: http.Header{"Prefer": {"wait=abc"}}}); got != 0 {
+		t.Fatalf("invalid wait: %v", got)
+	}
+	_, h, token := fixture(t)
+	path := "/v1/vaults/" + strings.Repeat("5", 32)
+	first := request(t, h, token, "PUT", path, "*", "first")
+	req, _ := http.NewRequest("GET", h.URL+path, nil)
+	requestHeaders(req, token, "")
+	req.Header.Set("If-None-Match", first.Header.Get("ETag"))
+	req.Header.Set("Prefer", "wait=1")
+	started := time.Now()
+	res, err := h.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 304 || time.Since(started) < time.Second || res.Header.Get("Preference-Applied") != "wait=1" {
+		t.Fatalf("%s after %v", res.Status, time.Since(started))
+	}
 }
 
 // While a slow commit holds a vault, requests for it never queue without
@@ -205,7 +246,8 @@ func TestSlowCommitQueuesOnlyAdmittedTransfers(t *testing.T) {
 	// The commit below stalls in its fsync while holding the vault lock.
 	entered, release := make(chan struct{}), make(chan struct{})
 	flush := syncFile
-	syncFile = func(f *os.File) error { close(entered); <-release; return flush(f) }
+	var once sync.Once
+	syncFile = func(f *os.File) error { once.Do(func() { close(entered); <-release }); return flush(f) }
 	t.Cleanup(func() { syncFile = flush })
 	committed := make(chan *httptest.ResponseRecorder, 1)
 	go func() { committed <- localPut(s, token, id, base, "slow commit") }()

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 )
@@ -62,16 +63,18 @@ func TestRecordCommitBarriersAndWireRepresentation(t *testing.T) {
 	syncDirectory = func(dir string) error { dirs = append(dirs, dir); return flushDir(dir) }
 	t.Cleanup(func() { syncFile, syncDirectory = flushFile, flushDir })
 	first := localPut(s, token, id, "*", "opaque")
-	if first.Code != 200 || files != 1 || len(dirs) != 2 {
+	// The record and the head file, then the parent and the vault directory.
+	if first.Code != 200 || files != 2 || len(dirs) != 2 {
 		t.Fatalf("first commit: %d files %d dirs %v", first.Code, files, dirs)
 	}
 	files, dirs = 0, nil
 	next := localPut(s, token, id, first.Header().Get("ETag"), "next-ciphertext")
-	if next.Code != 200 || files != 1 || len(dirs) != 1 || dirs[0] != filepath.Join(s.root, "vaults", id) {
+	if next.Code != 200 || files != 2 || len(dirs) != 1 || dirs[0] != filepath.Join(s.root, "vaults", id) {
 		t.Fatalf("repeat commit: %d files %d dirs %v", next.Code, files, dirs)
 	}
 	var wire map[string]any
-	if err := json.Unmarshal(next.Body.Bytes(), &wire); err != nil || len(wire) != 2 || wire["size"] != float64(len("next-ciphertext")) {
+	if err := json.Unmarshal(next.Body.Bytes(), &wire); err != nil || len(wire) != 2 || wire["size"] != float64(len("next-ciphertext")) ||
+		wire["version"] != versionOf([]byte("next-ciphertext")) || next.Header().Get("ETag") != `"`+versionOf([]byte("next-ciphertext"))+`"` {
 		t.Fatalf("HTTP shape: %s %v", next.Body, err)
 	}
 	checkStorage(t, s)
@@ -87,7 +90,8 @@ func TestCommitAcknowledgementWaitsForEachBarrier(t *testing.T) {
 			defer close(release)
 			flushFile, flushDir := syncFile, syncDirectory
 			if barrier == "data" {
-				syncFile = func(f *os.File) error { close(entered); <-release; return flushFile(f) }
+				var once sync.Once
+				syncFile = func(f *os.File) error { once.Do(func() { close(entered); <-release }); return flushFile(f) }
 			} else {
 				syncDirectory = func(dir string) error { close(entered); <-release; return flushDir(dir) }
 			}
@@ -130,7 +134,7 @@ func injectCommitFault(t *testing.T, phase string) func() {
 		syncDirectory = func(string) error { return syscall.EIO }
 	case "snapshot-rename", "delta-rename", "head-rename":
 		renameSnapshot = func(from, to string) error {
-			if (phase == "head-rename") == strings.HasSuffix(to, "head.json") {
+			if (phase == "head-rename") == (filepath.Base(to) == "head") {
 				return syscall.ENOSPC
 			}
 			return rename(from, to)
@@ -172,24 +176,22 @@ func TestRecordCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 }
 
 func TestRecordHeadRejectsTearsTamperingAndMissingTargets(t *testing.T) {
-	for _, fault := range []string{"truncated-header", "truncated-body", "metadata-bit", "version", "missing", "traversal"} {
+	for _, fault := range []string{"truncated", "bit", "version", "missing", "traversal", "head-garbage", "head-key"} {
 		t.Run(fault, func(t *testing.T) {
 			s, _, token := fixture(t)
 			id := strings.Repeat("4", 32)
 			localPut(s, token, id, "*", "authenticated-encrypted-client-payload")
 			dir := filepath.Join(s.root, "vaults", id)
-			headPath := filepath.Join(dir, "head.json")
-			target, err := os.Readlink(headPath)
+			headPath := filepath.Join(dir, "head")
+			h, err := readHead(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
-			path := filepath.Join(dir, target)
+			path := filepath.Join(dir, h.record)
 			switch fault {
-			case "truncated-header":
+			case "truncated":
 				err = os.Truncate(path, 7)
-			case "truncated-body":
-				err = os.Truncate(path, recordHeaderSize+1)
-			case "metadata-bit":
+			case "bit":
 				f, e := os.OpenFile(path, os.O_WRONLY, 0)
 				if e != nil {
 					t.Fatal(e)
@@ -197,26 +199,25 @@ func TestRecordHeadRejectsTearsTamperingAndMissingTargets(t *testing.T) {
 				_, err = f.WriteAt([]byte{0}, 0)
 				f.Close()
 			case "version":
-				target = strings.Repeat("0", 32) + ".vault"
+				// A valid record under a name that is not its digest.
+				target := strings.Repeat("0", 64) + ".vault"
 				err = os.Rename(path, filepath.Join(dir, target))
 				if err == nil {
-					err = os.Remove(headPath)
-				}
-				if err == nil {
-					err = os.Symlink(target, headPath)
+					err = os.WriteFile(headPath, headBytes(target, h.writeKey), 0600)
 				}
 			case "missing":
 				err = os.Remove(path)
 			case "traversal":
-				err = os.Remove(headPath)
-				if err == nil {
-					err = os.Symlink("../"+target, headPath)
-				}
+				err = os.WriteFile(headPath, headBytes("../"+h.record, h.writeKey), 0600)
+			case "head-garbage":
+				err = os.WriteFile(headPath, []byte("not a head"), 0600)
+			case "head-key":
+				err = os.WriteFile(headPath, []byte(headMagic+"\n"+h.record+"\nshort\n"), 0600)
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if state := loadVault(dir); state == nil || state.err == nil {
+			if state := loadVault(dir, id); state == nil || state.err == nil {
 				t.Fatalf("corrupt head treated as valid/absent: %+v", state)
 			}
 			// Startup cleanup must retain evidence of corruption and all other records.

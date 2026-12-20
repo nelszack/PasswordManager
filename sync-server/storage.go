@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // Storage limits. Instead of a byte quota reconstructed by scanning the data
@@ -21,8 +22,8 @@ type limits struct {
 	maxVaults int   // Vaults that may exist.
 }
 
-// Upload overhead bound: the larger record header plus its head symlink.
-const maxHeadBytes = 64
+// Upload overhead bound: a new head file.
+const maxHeadBytes = maxHeadFile
 
 // diskFree reports the bytes available to this process on path's
 // filesystem. A variable so tests can simulate a small disk.
@@ -154,6 +155,7 @@ func (s *server) reclaim(ctx context.Context, need int64) (removed bool, err err
 			removed = true
 			_ = syncDirectory(dir)
 			pruneDeltas(dir)
+			collectBlobs(dir, time.Now())
 		}
 		release()
 	}

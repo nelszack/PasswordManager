@@ -5,21 +5,22 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 // The vault index keeps every vault's committed chain in memory. The data
 // directory's flock makes this process its only writer, so the index is read
-// from disk (and every record header verified) once at startup and then
-// updated by each commit. Requests never read head links or record headers.
+// from disk (and every record of each current chain rehashed) once at startup
+// and then updated by each commit. Requests never read head files.
 //
 // A vaultState is immutable once published: a commit builds a new state and
-// replaces the pointer. Per-vault data that later needs to live as long as
-// the vault (for example change notifications) belongs here.
+// replaces the pointer.
 type vaultState struct {
 	// records is the committed chain, anchor snapshot first; the last record
 	// is the head. Empty only when err is set.
 	records []snapshot
+	// writeKey is the SHA-256 of the vault's write key: every write must
+	// present the key (constant-time comparison of the hashes).
+	writeKey [32]byte
 	// err is why startup verification rejected this vault. Such a vault is
 	// never served or overwritten until an administrator repairs it and
 	// restarts the server.
@@ -29,38 +30,32 @@ type vaultState struct {
 func (v *vaultState) head() snapshot   { return v.records[len(v.records)-1] }
 func (v *vaultState) anchor() snapshot { return v.records[0] }
 
-// advance is the state after committing next on top of v (nil for a new vault).
-func (v *vaultState) advance(next snapshot) *vaultState {
+// advance is the state after committing next on top of v (nil for a new
+// vault) under write-key hash key.
+func (v *vaultState) advance(next snapshot, key [32]byte) *vaultState {
 	if !next.delta {
-		return &vaultState{records: []snapshot{next}}
+		return &vaultState{records: []snapshot{next}, writeKey: key}
 	}
+	h := v.head()
+	next.total = h.total + uint64(next.Size)
 	// Full-slice expression: never append into a slice a reader may hold.
-	return &vaultState{records: append(v.records[:len(v.records):len(v.records)], next)}
-}
-
-// readHead reads and verifies the record head.json links to.
-func readHead(dir string) (snapshot, error) {
-	target, err := os.Readlink(filepath.Join(dir, "head.json"))
-	if err != nil {
-		return snapshot{}, err // Missing (os.ErrNotExist), or not a v2 head link.
-	}
-	if strings.HasSuffix(target, ".delta") {
-		return deltaHead(dir, target)
-	}
-	return recordHead(dir, target)
+	return &vaultState{records: append(v.records[:len(v.records):len(v.records)], next), writeKey: key}
 }
 
 // loadVault verifies a vault's head and whole chain. It returns nil for a
 // directory without a head (an abandoned first commit).
-func loadVault(dir string) *vaultState {
+func loadVault(dir, id string) *vaultState {
 	h, err := readHead(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err == nil {
-		var records []snapshot
-		if records, err = chain(dir, h); err == nil {
-			return &vaultState{records: records}
+		var top snapshot
+		if top, err = readRecord(dir, h.record); err == nil {
+			var records []snapshot
+			if records, err = chain(dir, id, top); err == nil {
+				return &vaultState{records: records, writeKey: h.writeKey}
+			}
 		}
 	}
 	return &vaultState{err: err}
@@ -77,7 +72,7 @@ func loadIndex(root string) (map[string]*vaultState, error) {
 		if !e.IsDir() || !validID(e.Name(), 16) {
 			continue
 		}
-		state := loadVault(filepath.Join(root, "vaults", e.Name()))
+		state := loadVault(filepath.Join(root, "vaults", e.Name()), e.Name())
 		if state == nil {
 			continue
 		}
@@ -96,10 +91,27 @@ func (s *server) state(id string) *vaultState {
 	return s.vaults[id]
 }
 
-// publish records a commit whose head link is visible on disk. The caller
-// holds the vault lock.
+// publish records a commit whose head is visible on disk and wakes the
+// requests waiting for this vault to change. The caller holds the vault lock.
 func (s *server) publish(id string, state *vaultState) {
 	s.mu.Lock()
 	s.vaults[id] = state
+	if changed := s.watchers[id]; changed != nil {
+		close(changed)
+		delete(s.watchers, id)
+	}
 	s.mu.Unlock()
+}
+
+// watch returns the vault's current state and a channel closed by its next
+// commit.
+func (s *server) watch(id string) (*vaultState, <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := s.watchers[id]
+	if changed == nil {
+		changed = make(chan struct{})
+		s.watchers[id] = changed
+	}
+	return s.vaults[id], changed
 }
