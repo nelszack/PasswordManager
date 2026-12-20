@@ -82,6 +82,20 @@ impl Write for LocalStream {
     }
 }
 
+/// The result of an operation that timed out and was cancelled. Windows may
+/// finish a cancelled operation anyway, wholly or in part, and the bytes it
+/// moved count: dropping them would report a request the server received as
+/// never written, or lose bytes from the reply stream. Only an operation that
+/// moved nothing fails.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cancelled_outcome(transferred: u32, error: io::Error) -> io::Result<u32> {
+    if transferred > 0 {
+        Ok(transferred)
+    } else {
+        Err(error)
+    }
+}
+
 /// Create (if needed) and secure the directory that holds a Unix endpoint:
 /// it must be a real directory owned by this user, and is made 0700.
 #[cfg(unix)]
@@ -496,26 +510,20 @@ mod platform {
             // SAFETY: the event is live for the wait.
             let waited = unsafe { WaitForSingleObject(event.0, milliseconds) };
             let mut transferred = 0u32;
-            if waited == WAIT_TIMEOUT {
+            if waited != WAIT_OBJECT_0 {
+                let error = if waited == WAIT_TIMEOUT {
+                    io::Error::new(io::ErrorKind::TimedOut, "pipe operation timed out")
+                } else {
+                    io::Error::last_os_error()
+                };
                 // SAFETY: cancel this operation, then wait for it to finish so
                 // the kernel no longer writes to `overlapped` or the buffer.
+                // It may have completed anyway, wholly or in part.
                 unsafe {
                     CancelIoEx(handle, &overlapped);
                     GetOverlappedResult(handle, &overlapped, &mut transferred, 1);
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "pipe operation timed out",
-                ));
-            }
-            if waited != WAIT_OBJECT_0 {
-                let error = io::Error::last_os_error();
-                // SAFETY: as above, the operation must end before returning.
-                unsafe {
-                    CancelIoEx(handle, &overlapped);
-                    GetOverlappedResult(handle, &overlapped, &mut transferred, 1);
-                }
-                return Err(error);
+                return cancelled_outcome(transferred, error);
             }
             // SAFETY: the operation completed; this only reads its result.
             if unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 0) } == 0 {
@@ -596,6 +604,27 @@ mod platform {
         pub(super) fn flush(&mut self) -> io::Result<()> {
             match self.0 {}
         }
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::cancelled_outcome;
+    use std::io;
+
+    fn timed_out() -> io::Error {
+        io::Error::new(io::ErrorKind::TimedOut, "pipe operation timed out")
+    }
+
+    #[test]
+    fn a_cancelled_operation_that_completed_anyway_counts_its_bytes() {
+        // A whole frame written before the cancel took effect is sent.
+        assert_eq!(cancelled_outcome(4096, timed_out()).unwrap(), 4096);
+        // So is part of one; the caller learns how much went out.
+        assert_eq!(cancelled_outcome(17, timed_out()).unwrap(), 17);
+        // Only an operation that moved nothing failed.
+        let error = cancelled_outcome(0, timed_out()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 }
 

@@ -126,6 +126,44 @@ fn read_frame(stream: &mut LocalStream, maximum: usize) -> Result<ChannelFrame, 
     decode_channel_frame(&body)
 }
 
+/// How writing one request frame ended.
+#[derive(Debug)]
+enum Sending {
+    Sent,
+    /// Nothing of the frame reached the connection.
+    NotSent(std::io::Error),
+    /// The write failed after some of the frame (perhaps all of it) went out.
+    Uncertain(std::io::Error),
+}
+
+/// Write `frame`, counting what went out: only a frame of which no byte was
+/// written is provably unsent. A timed-out write can still have delivered
+/// bytes (on Windows a cancelled write may complete anyway), so any failure
+/// after the first byte leaves the outcome unknown.
+fn send_frame(stream: &mut impl Write, frame: &[u8]) -> Sending {
+    let mut written = 0;
+    while written < frame.len() {
+        match stream.write(&frame[written..]) {
+            Ok(0) => {
+                let error = std::io::ErrorKind::WriteZero.into();
+                return if written == 0 {
+                    Sending::NotSent(error)
+                } else {
+                    Sending::Uncertain(error)
+                };
+            }
+            Ok(count) => written += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if written == 0 => return Sending::NotSent(error),
+            Err(error) => return Sending::Uncertain(error),
+        }
+    }
+    match stream.flush() {
+        Ok(()) => Sending::Sent,
+        Err(error) => Sending::Uncertain(error),
+    }
+}
+
 fn read_loop(
     mut stream: LocalStream,
     shared: Arc<Shared>,
@@ -258,30 +296,42 @@ impl Channel {
                 );
             }
             writer.sequence += 1;
-            let written = match writer.stream.as_mut() {
-                Some(stream) => stream.write_all(&frame).and_then(|_| stream.flush()),
-                None => Err(std::io::ErrorKind::NotConnected.into()),
+            let sending = match writer.stream.as_mut() {
+                Some(stream) => send_frame(stream, &frame),
+                None => Sending::NotSent(std::io::ErrorKind::NotConnected.into()),
             };
             drop(frame);
-            if written.is_err()
+            if !matches!(sending, Sending::Sent)
                 && let Some(stream) = writer.stream.take()
             {
                 stream.shutdown();
             }
-            written
+            sending
         };
-        if let Err(error) = written {
+        let outcome = match written {
+            Sending::Sent => None,
+            // Not one byte of it left: the server cannot have run it. This
+            // is how a server that has just gone away usually shows itself
+            // (a local socket refuses the write before the reader sees the
+            // end), so the request is sent again on a new connection.
+            Sending::NotSent(error) => Some((error, Exchange::NotSent)),
+            // Part of it, or all of it, may have arrived: whether the server
+            // ran it is unknown, so it must not be sent again.
+            Sending::Uncertain(error) => Some((
+                error,
+                Exchange::Failed(
+                    "The connection to the password manager server failed while sending the request"
+                        .into(),
+                ),
+            )),
+        };
+        if let Some((error, exchange)) = outcome {
             self.shared
                 .close(None, &format!("could not send the request: {error}"));
-            // The server ran nothing: a frame it read completely was written
-            // completely, and a cut-off frame is never run. This is how a
-            // server that has just gone away usually shows itself (a local
-            // socket refuses the write before the reader sees the end), so
-            // the request is sent again on a new connection.
             let mut state = lock(&self.shared.state);
             state.waiting.remove(&id);
             state.in_flight -= 1;
-            return Some(Exchange::NotSent);
+            return Some(exchange);
         }
         let deadline = Instant::now() + wait;
         let mut state = lock(&self.shared.state);
@@ -343,6 +393,74 @@ impl Slot {
         }
         self.channel.clone_from(&opened);
         Ok(opened)
+    }
+}
+
+#[cfg(test)]
+mod sending_tests {
+    use super::{Sending, send_frame};
+    use std::io::{self, Write};
+
+    /// A connection that accepts `limit` bytes in pieces of at most `chunk`,
+    /// then fails the way a timed-out or broken write does. A cancelled write
+    /// that moved bytes reports them (`pm_platform::endpoint`, tested there).
+    struct Endpoint {
+        received: Vec<u8>,
+        chunk: usize,
+        limit: usize,
+    }
+
+    impl Write for Endpoint {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            let room = self.limit - self.received.len();
+            if room == 0 {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+            }
+            let count = buffer.len().min(self.chunk).min(room);
+            self.received.extend_from_slice(&buffer[..count]);
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn endpoint(chunk: usize, limit: usize) -> Endpoint {
+        Endpoint {
+            received: Vec::new(),
+            chunk,
+            limit,
+        }
+    }
+
+    #[test]
+    fn only_a_frame_with_no_byte_written_is_sent_again() {
+        let frame = vec![7u8; 100];
+
+        let mut whole = endpoint(30, 1000);
+        assert!(matches!(send_frame(&mut whole, &frame), Sending::Sent));
+        assert_eq!(whole.received, frame);
+
+        // Nothing went out: provably unsent, safe to send again.
+        let mut refused = endpoint(30, 0);
+        assert!(matches!(
+            send_frame(&mut refused, &frame),
+            Sending::NotSent(_)
+        ));
+
+        // Part of the frame went out before a write timed out: the server
+        // may hold it all (the last piece may have completed after its
+        // cancel), so it is never resent.
+        let mut partial = endpoint(30, 45);
+        assert!(matches!(
+            send_frame(&mut partial, &frame),
+            Sending::Uncertain(_)
+        ));
+        assert_eq!(partial.received.len(), 45);
+
+        // A write that completed after its cancel reports its bytes: sent.
+        let mut completed = endpoint(100, 100);
+        assert!(matches!(send_frame(&mut completed, &frame), Sending::Sent));
     }
 }
 
