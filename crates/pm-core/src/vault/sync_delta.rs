@@ -100,19 +100,6 @@ pub(crate) struct SyncBase {
     state: BaseState,
 }
 
-/// What this device knows about the credentials it last synchronized, for a
-/// conflict merge (which cannot merge credentials).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Provenance {
-    /// This device synchronized its current key block at this authenticated
-    /// revision.
-    Synced(u64),
-    /// This device changed credentials since it last synchronized.
-    ChangedHere,
-    /// No usable base for the current checkpoint.
-    Unknown,
-}
-
 /// An empty state with this identity, revision and next item ID.
 fn empty(vault_id: [u8; 16], revision: u64, next_item_id: u64) -> VaultData {
     VaultData {
@@ -143,11 +130,13 @@ fn sync_key(
     subkey(credentials, purpose, vault_id)
 }
 
-/// The local base binds the key block it was synchronized under: the sealing
-/// key is derived from it. Only a base for the session's own key block is
-/// used for deltas, so after a credential change the next upload is a full
-/// snapshot that carries the new key block to the cloud anchor (and to
-/// devices that download it).
+/// The local base binds the key block the cloud held at its checkpoint: the
+/// sealing key is derived from it. Only a base for the session's own key
+/// block is used for deltas (which carry no key block), so after a
+/// credential change the next upload is a full snapshot that carries the new
+/// key block to the cloud anchor (and to devices that download it). The base
+/// never decides which credentials a merge keeps: the key block's credential
+/// generation does ([`crate::encryption::KeyChoice`]).
 fn base_key(
     credentials: &VaultCredentials,
     vault_id: &[u8; 16],
@@ -543,47 +532,6 @@ impl Vault {
             .filter(|base| checkpoint == (Some(base.version.as_str()), Some(base.digest.as_str())))
     }
 
-    /// What this device last synchronized, from the sealed sync base
-    /// `base_file` of checkpoint `(version, digest)`. The base opens with the
-    /// data key and authenticates the key block synchronized with it, so a
-    /// local credential change is told apart from a missing base.
-    pub(crate) fn sync_provenance(
-        &self,
-        credentials: &VaultCredentials,
-        base_file: Option<&[u8]>,
-        checkpoint: (Option<&str>, Option<&str>),
-    ) -> Provenance {
-        match self.checkpoint_base(credentials, base_file, checkpoint) {
-            None => Provenance::Unknown,
-            Some(base) if Some(base.key_block) == current_key_block(credentials) => {
-                Provenance::Synced(base.state.revision)
-            }
-            Some(_) => Provenance::ChangedHere,
-        }
-    }
-
-    /// The sync base for this unchanged local state, if the cloud chain
-    /// (`snapshot` and `records`) opens to exactly it under this session's own
-    /// key block: the same data key and wrapping, revision and contents. A
-    /// position is never guessed, because other devices verify every
-    /// record's chain position.
-    pub(crate) fn verified_cloud_base(
-        &self,
-        credentials: &VaultCredentials,
-        snapshot: &[u8],
-        records: &[Vec<u8>],
-    ) -> Option<BaseState> {
-        let (data, position, key) = self.open_chain(credentials, snapshot, records).ok()?;
-        let same_key = matches!(
-            (key_block(&key), key_block(credentials)),
-            (Some(cloud), Some(local)) if cloud.digest() == local.digest()
-        );
-        (same_key
-            && data.revision == self.data.revision
-            && super::conflicts::equivalent(&self.data, &data))
-        .then(|| BaseState::of(&self.data, position))
-    }
-
     /// Prepares the upload of this (committed, changed) state. `base_file`
     /// is the sealed sync base, `checkpoint` the binding's version and
     /// digest, and `local` the digest and size of the local snapshot that
@@ -826,6 +774,7 @@ impl Vault {
         }
         let (data, position, mut key) = self.open_chain(credentials, snapshot, records)?;
         sync::check_fresh(&self.data, &data)?;
+        sync::check_cloud_key(credentials, &key)?;
         let mut plaintext = persistence::encode_document(&data, None).map_err(|e| e.to_string())?;
         persistence::validate_encrypted_size(
             plaintext.len(),

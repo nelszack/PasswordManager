@@ -141,11 +141,6 @@ pub struct Binding {
     pub version: Option<String>,
     pub digest: Option<String>,
     pub enabled: bool,
-    /// Set by a download: the file is the cloud anchor snapshot of `version`
-    /// and has not been opened yet. Its first unlock seals the sync base of
-    /// that anchor and clears the mark.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub downloaded: bool,
 }
 pub fn valid_id(id: &str) -> bool {
     id.len() == 32
@@ -639,7 +634,6 @@ pub(crate) fn install_download(
             // A local recovery snapshot has no shared remote baseline. It
             // must compare on re-enabling sync rather than claim to be current.
             digest: version.as_ref().map(|_| digest(&bytes)),
-            downloaded: !independent_copy && version.is_some(),
             version,
             enabled: !independent_copy,
         },
@@ -743,7 +737,6 @@ mod tests {
             version: None,
             digest: None,
             enabled: true,
-            downloaded: false,
         };
         save_binding(&path, &state).unwrap();
         assert!(verify_identity(&path, [1; 16]).is_ok());

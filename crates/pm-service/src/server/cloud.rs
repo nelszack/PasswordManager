@@ -572,7 +572,6 @@ mod tests {
                 version: None,
                 digest: None,
                 enabled: false,
-                downloaded: false,
             },
         )
         .unwrap();
@@ -615,10 +614,10 @@ mod tests {
             version: Some("c".repeat(32)),
             digest: Some("d".repeat(64)),
             enabled: true,
-            downloaded: false,
         };
         let synced = |local| engine::Synced {
             message: String::new(),
+            notice: None,
             binding: binding.clone(),
             local,
         };

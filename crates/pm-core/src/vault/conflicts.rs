@@ -378,31 +378,20 @@ impl Vault {
         ))
     }
     /// Merges the cloud copy into this vault by `choices`. Items merge field
-    /// by field, but the credential cannot, so `provenance` (what this device
-    /// last synchronized, from its sealed sync base) decides the key block:
-    ///
-    /// - [`Provenance::Synced`]: this device still holds the key block it
-    ///   synchronized at that authenticated revision. The cloud key block is
-    ///   taken only from a newer cloud copy, so a restored or rolled-back
-    ///   copy never brings back a previous credential.
-    /// - [`Provenance::ChangedHere`]: this device changed credentials since
-    ///   (its base opens but names another key block), so its own key block
-    ///   is kept.
-    /// - [`Provenance::Unknown`]: nothing shows a local change, so the cloud
-    ///   key block is taken. A missing base never counts as a local change.
+    /// by field, but the credential cannot: the key block with the higher
+    /// credential generation is kept, and concurrent changes at the same
+    /// generation are settled the same way on every device
+    /// ([`KeyChoice::between`]). The caller keeps both copies as recovery
+    /// copies, so the losing credentials still open one of them.
     pub(crate) fn merge_cloud(
         &self,
         credentials: &VaultCredentials,
         bytes: &[u8],
         choices: &[Choice],
-        provenance: Provenance,
     ) -> Result<sync::PreparedCloud, String> {
         let (cloud, cloud_key) = self.conflict_data(credentials, bytes)?;
-        let take_cloud_key = match provenance {
-            Provenance::Synced(synced) => cloud.revision > synced,
-            Provenance::ChangedHere => false,
-            Provenance::Unknown => true,
-        };
+        let key_choice = sync::key_choice(credentials, &cloud_key)?;
+        let take_cloud_key = key_choice.takes_cloud();
         let data = merge(&self.data, &cloud, choices)?;
         drop(cloud);
         let mut plaintext = persistence::encode_document(&data, None).map_err(|e| e.to_string())?;
@@ -425,6 +414,7 @@ impl Vault {
             data,
             bytes: encrypted,
             credentials: key,
+            key_choice,
         })
     }
 }
@@ -692,9 +682,7 @@ mod tests {
         };
         let bytes = encrypt(&remote.data);
         let selected = choices(&local.data, &remote.data, Side::Remote);
-        let merged = local
-            .merge_cloud(&credentials, &bytes, &selected, Provenance::Unknown)
-            .unwrap();
+        let merged = local.merge_cloud(&credentials, &bytes, &selected).unwrap();
         let data = local.conflict_data(&credentials, &merged.bytes).unwrap().0;
         assert_eq!(
             data.items[&ItemId(1)].entry.password.expose(),
@@ -712,7 +700,7 @@ mod tests {
         *corrupt.last_mut().unwrap() ^= 1;
         assert!(
             local
-                .merge_cloud(&credentials, &corrupt, &selected, Provenance::Unknown)
+                .merge_cloud(&credentials, &corrupt, &selected)
                 .is_err()
         );
     }
