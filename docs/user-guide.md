@@ -859,8 +859,10 @@ not start if another process already holds that name. If the agent cannot start,
 ### Attachments
 
 Attach small files such as recovery-code PDFs, scanned documents, or key files
-to any item except a passkey. Attachments are encrypted inside the vault, so
-encrypted backups, sync, and portable JSON exports carry them automatically.
+to any item except a passkey. Each attachment is stored as its own encrypted
+file in the vault's storage and decrypted only when you open, save, export or
+back it up, so editing an item never rewrites its attachments. Encrypted
+backups, sync, and portable JSON exports carry them automatically.
 Each attachment can be up to 5 MiB, and a vault holds at most 25 MiB of
 attachments (including items in the trash). An item can have up to 32
 attachments with unique names; names cannot contain `/`, `\`, or control

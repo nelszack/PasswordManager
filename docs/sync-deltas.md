@@ -57,9 +57,14 @@ plaintext = base_revision: u64 BE ‖ summary[32] ‖ record
   `.sync.json` checkpoint records). `prev` is the anchor for `seq = 1`, then
   BLAKE3 of the previous complete delta record.
 - `record` is the transaction-storage record encoding (#85,
-  `{document, removed}`): complete changed items with the new revision and
-  next item ID, plus explicit deletions. Decoding reuses the vault document
-  validation.
+  `{document, removed}`) in its portable form: complete changed items with
+  the new revision and next item ID, plus explicit deletions. Attachments are
+  inline (`{name, added, data}`), read from the sender's local blobs, so an
+  edited item with a 5 MiB attachment still sends 5 MiB; the receiver stores
+  the content as its own blobs and rewrites none it already has
+  ([storage-log.md](storage-log.md), *Attachment blobs*). Sending only
+  missing blobs is the next protocol revision. Decoding reuses the vault
+  document validation.
 - `summary` is BLAKE3 over the resulting state's vault ID, revision, next item
   ID and sorted `(item ID, item revision)` list. A receiver recomputes it after
   applying the record, so a delta that does not reproduce the sender's state

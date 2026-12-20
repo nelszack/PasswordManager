@@ -568,7 +568,8 @@ Repository secret-scanning and push-protection settings are managed separately
 from the checked-in workflows.
 
 Coverage-guided fuzz targets and scheduled CI sessions exercise encrypted headers,
-native messages, and import parsers. See [fuzz/README.md](../fuzz/README.md) for local
+native messages, import parsers, and attachment blobs with the storage records
+that reference them. See [fuzz/README.md](../fuzz/README.md) for local
 setup, synthetic seeds, and reproducing findings. The CLI and fuzzers share the
 production implementation through `pm-service` (re-exported by `src/lib.rs`).
 

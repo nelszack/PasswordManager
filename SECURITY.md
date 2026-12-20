@@ -170,6 +170,15 @@ before directory sync completes, which one survives depends on the filesystem.
 Keep both credentials until the rekey succeeds durably, or verify which
 credential opens the vault after an interrupted operation.
 
+Attachments are separate immutable encrypted blobs that items reference by a
+keyed content digest ([attachment blobs](docs/storage-log.md#attachment-blobs)).
+An unlocked vault holds no attachment plaintext; content is decrypted from its
+blob only to view, save, export, back up or synchronize it, and that copy is
+wiped after use. A blob is written before the manifest that first references
+it and removed only after a durable commit no longer references it. Removing
+an attachment unlinks its blob, which, as for other storage files, is not
+secure erasure on SSDs or copy-on-write filesystems.
+
 Mutation IDs provide bounded duplicate suppression within the current daemon,
 and expected item revisions prevent stale edits. The daemon retains at
 most 256 operation results and does not persist these receipts across restarts.
