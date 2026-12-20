@@ -328,8 +328,9 @@ data key (its ID changes with the key), commits all items in the new epoch and
 then collects the old blobs. The commit derives the blob handle the session
 keeps from exactly the new credentials (also when there is no attachment to
 re-encrypt), and a new key's handle that an attempt did not commit is wiped
-with that attempt, so a failed rotation cannot leave keys behind for a later
-one to adopt. A credential change keeps the data key, so blobs
+with that attempt, whether it failed while adopting (reading an attachment to
+re-encrypt) or while committing, so a failed rotation leaves neither
+plaintext nor keys behind for a later one to adopt. A credential change keeps the data key, so blobs
 stay as they are.
 
 **Portable formats are self-contained and unchanged.** Snapshots (sync,
