@@ -1,169 +1,318 @@
-# Encrypted delta sync (chain format 1)
+# Encrypted sync, protocol 2 (`sync-v2`)
 
-Before this format every sync uploaded and downloaded the whole encrypted
-portable snapshot: a one-item edit on a 10,000-item vault moved the entire
-vault (megabytes) each way and made the server fsync it. Delta sync uploads
-only the changed items as a small end-to-end encrypted record that the server
-stores opaquely and chains after the last full snapshot. Implementation:
-`crates/pm-core/src/vault/sync_delta.rs` (records, chain verification, local sync base),
-`crates/pm-core/src/cloud.rs` and `crates/pm-core/src/cloud/engine.rs` (transport and state machine),
-`sync-server/delta_store.go` (storage).
+The cloud copy of a vault is a short **chain**: one full encrypted snapshot
+(the *anchor*) and at most 64 encrypted **delta records**, each holding only
+the items that changed. Protocol 2 makes every record content-addressed,
+proves knowledge of the vault key on every write, waits on the vault instead
+of polling, pads every record to a size bucket, builds deltas from the local
+transaction log and moves attachments as blobs that travel at most once.
 
-## Model
+Implementation: `crates/pm-core/src/vault/sync_delta.rs` (records, chain
+verification, local sync base), `crates/pm-core/src/cloud.rs` and
+`crates/pm-core/src/cloud/engine.rs` (transport and state machine),
+`crates/pm-service/src/server/cloud.rs` (automatic sync loop),
+`sync-server/records.go` and `sync-server/blobs.go` (storage).
 
-The cloud copy of a vault is a **chain**: one full encrypted snapshot (the
-*anchor*, unchanged portable format) followed by at most 64 **delta records**.
-The cloud version (ETag) names the newest record. Applying every delta, in
-order, to the anchor yields the current state.
+Protocol 2 is not compatible with protocol 1 clients, servers or server
+storage; see [cloud-sync-admin.md](cloud-sync-admin.md#upgrading-to-sync-protocol-2).
 
-A client never derives a delta from ciphertext. Each device keeps a small
-encrypted **sync base** next to the vault (`<stem>.sync-base`) describing the
-state it last synchronized: its chain position (anchor digest, last record
-digest, sequence, accumulated delta bytes), revision, next item ID, and the
-`(item ID, item revision)` list of that state. A local change is the
-difference between the current state and that list: items whose revision
-differs or that are new are sent whole, missing IDs are sent as deletions.
-Every transaction that changes an item advances that item's revision
-(`Vault::transaction`), merges advance it past both sides, and a credential
-change or data-key rotation makes the old base unreadable (its key binds the
-key block). Any state that was not produced
-by those paths since the base (a resolved conflict, a restored file, an
-external replacement) no longer matches the binding the base names, and the
-client uploads a full snapshot instead.
+## Versions
 
-Every local vault is transaction storage ([storage-log.md](storage-log.md));
-the anchor is its materialized portable snapshot.
+A record's **version** is the lowercase hex SHA-256 of its exact bytes. The
+server stores the client's bytes unchanged as `<version>.vault` or
+`<version>.delta`; nothing is wrapped or renumbered. So:
+
+- `ETag`, `If-Match` and `If-None-Match` carry versions (64 hex digits).
+- A client checks that an upload's acknowledgement names the digest of what
+  it sent, and that every record of a downloaded chain hashes to the version
+  the chain body gives it.
+- Delta headers name their anchor and predecessor by version, so client and
+  server check the same links.
+- The server rehashes a vault's records when it loads them, so a file that
+  changed on disk is detected.
+
+## Write key
+
+Every write (snapshot, delta or blob) carries `PM-Write-Key: <hex>`, the
+vault's **write key**: the data key's reserved `sync-write v1` subkey,
+`BLAKE3-derive_key("password-manager 2026-12 vault v3 sync-write v1",
+data_key ‖ vault_id)` ([storage-log.md](storage-log.md), *Keys*). The server
+stores only its SHA-256, in the vault's `head` file, set by the first upload.
+It compares every later write with a constant-time comparison and answers
+`403` on a mismatch. Device tokens still authenticate the device. The write
+key additionally proves that the writer holds this vault's data key, so a
+device token on its own can no longer overwrite or append to a vault: a
+stolen token, or another vault re-created under the same ID.
+
+A password or external-key change keeps the data key, so it keeps the write
+key. A **data-key rotation** (`pm storage rotate-key`) changes it. The
+rotating device seals the previous write key into its sync base under the
+new credentials (an *interim* base, never used as a delta base). Its next
+upload is a full snapshot under the new key that sends `PM-Write-Key: <old>`
+and `PM-New-Write-Key: <new>`. The server checks the old key and swaps the
+hash in the same atomic rename of `head` that commits the snapshot.
+`PM-New-Write-Key` is accepted only on a full snapshot of an existing vault.
+
+A device that still holds the previous data key can no longer write, and
+reports that the vault was rotated elsewhere. A `403` on the version a
+device last synchronized is reported as a stuck error (`WRITE_REFUSED`). It
+is retried only after a change. If the cloud moved on, the client compares
+the copies as for any concurrent change.
+
+### No read key
+
+Reads are not gated by a vault key, only by the device token. A read key
+would have to come from the data key. A new device downloads the vault
+precisely to obtain the data key: it opens the key block of the downloaded
+snapshot with the password or external key. So it could not present a read
+key on its first download, and the server would need a second, credential-
+derived secret. That secret could be brute-forced offline from its stored
+hash, which weakens the password. Everything a device token can read is
+end-to-end encrypted and authenticated, so a read key would hide only
+ciphertext sizes and timing that the server already sees.
+
+## Padding
+
+Snapshots and deltas are padded **inside** the AEAD:
+`plaintext ‖ 0x80 ‖ 0x00…`, so the whole record (header, nonce, ciphertext
+and tag) lands on a size bucket. Readers strip the padding after
+authentication and reject a plaintext whose last non-zero byte is not
+`0x80`.
+
+Buckets: a floor of 64 KiB for snapshots and 1 KiB for deltas. Above the
+floor there are four equal steps per power of two (`step = 2^(⌊log2 n⌋-2)`,
+size rounded up to a multiple of `step`). Snapshots are capped at the vault
+size limit, which padding never counts against.
+
+Overhead: below the floor a record costs the floor (a 1-item delta is 1024
+bytes, any vault under 64 KiB is 64 KiB). Above it the overhead is under 25%
+(less than one step), about 9.5% on average for uniformly distributed sizes.
+Examples: a 200,000-byte snapshot becomes 229,376 bytes, 1.5 MB becomes
+1,572,864 bytes, and 8 MB becomes 8,388,608 bytes. Sizes inside one bucket
+are indistinguishable to the server, so it learns the number of edits but
+far less about how much each one changed.
+
+Transaction storage, blobs and the local sync base are not padded: they
+never leave the device, and blob sizes are bucketed by the attachment limit
+instead.
 
 ## Delta record
 
 ```
-"PMSD" ‖ format = 2 ‖ 0 0 0 ‖ vault_id[16] ‖ seq: u32 BE ‖ anchor[32] ‖ prev[32]
-‖ nonce[24] ‖ XChaCha20-Poly1305(plaintext) ‖ tag[16]
+"PMSD" ‖ format = 3 ‖ 0 0 0 ‖ vault_id[16] ‖ seq: u32 BE ‖ anchor[32] ‖ prev[32]
+‖ blob count: u16 BE ‖ blob IDs[32 each]
+‖ nonce[24] ‖ XChaCha20-Poly1305(padded plaintext) ‖ tag[16]
 plaintext = base_revision: u64 BE ‖ summary[32] ‖ record
 ```
 
-- The cleartext header (92 bytes) is the AEAD associated data.
-- Key: the vault data key's `sync delta` subkey,
-  `BLAKE3-derive_key("password-manager 2026-12 vault v3 sync delta v1",
-  data_key ‖ vault_id)` ([storage-log.md](storage-log.md), *Keys*). The server
-  never has the data key. A credential change keeps it, so existing records
-  stay readable; the device that changed the credential uploads one full
-  snapshot (its sync base, keyed by `data_key ‖ vault_id ‖ BLAKE3(key block)`,
-  no longer opens), which carries the new key block to the other devices, and
-  deltas resume from there. A data-key rotation starts a new chain that only
-  the vault's credentials open. Format 1 records (a key derived from the
-  password) are refused.
-- `anchor` is BLAKE3 of the anchor snapshot's ciphertext (the same digest the
-  `.sync.json` checkpoint records). `prev` is the anchor for `seq = 1`, then
-  BLAKE3 of the previous complete delta record.
-- `record` is the transaction-storage record encoding (#85,
-  `{document, removed}`) in its portable form: complete changed items with
-  the new revision and next item ID, plus explicit deletions. Attachments are
-  inline (`{name, added, data}`), read from the sender's local blobs, so an
-  edited item with a 5 MiB attachment still sends 5 MiB; the receiver stores
-  the content as its own blobs and rewrites none it already has
-  ([storage-log.md](storage-log.md), *Attachment blobs*). Sending only
-  missing blobs is the next protocol revision. Decoding reuses the vault
-  document validation.
-- `summary` is BLAKE3 over the resulting state's vault ID, revision, next item
-  ID and sorted `(item ID, item revision)` list. A receiver recomputes it after
-  applying the record, so a delta that does not reproduce the sender's state
-  (a derivation bug, a base mismatch) is rejected rather than silently
-  diverging.
+- The cleartext header (94 bytes plus 32 per blob) is the AEAD's associated
+  data. `anchor` is the anchor snapshot's version. `prev` is the anchor for
+  `seq = 1`, then the previous delta's version. The blob list names every
+  attachment blob the changed items reference (at most 1024). The server
+  checks the list but cannot read it as anything other than opaque IDs.
+- Key: the data key's `sync delta` subkey ([storage-log.md](storage-log.md),
+  *Keys*). The server never holds the data key.
+- `record` is the transaction-storage record (`{document, removed}`) with
+  attachments as **stored references** (blob ID and size), not content.
+  Decoding reuses the vault document validation. A receiver checks that the
+  references match the header's blob list.
+- `summary` is BLAKE3 over the resulting state's vault ID, revision, next
+  item ID and sorted `(item ID, item revision)` list. A receiver recomputes
+  it after applying the record.
 
-A receiver accepts a record only if the AEAD verifies, `vault_id`, `anchor`,
-`prev` and `seq` continue its own position exactly, `base_revision` equals its
-current revision, the new revision is larger, deletions name existing items,
-no item revision moves backward, and the summary matches.
+A receiver accepts a record only if:
 
-## Protocol (capability `chain-v1`)
+- the AEAD verifies and `vault_id`, `anchor`, `prev` and `seq` continue its
+  own position exactly;
+- `base_revision` equals its revision and the new revision is larger;
+- deletions name existing items and no item revision moves backward;
+- the summary matches.
+
+## Incremental sync from the transaction log
+
+Each device keeps an encrypted **sync base** next to the vault
+(`<stem>.sync-base`) for the checkpoint `(version, digest)` it last
+synchronized. It records the chain position (anchor, last version, sequence,
+accumulated delta bytes and anchor size), the revision, the next item ID and
+the **commit point** of that state in the local transaction log (storage
+epoch, generation, sequence). It holds no item list, so its size (under 400
+bytes) does not grow with the vault.
+
+To upload, the client reads the log frames committed after the base's commit
+point (`LogStore::changed_since`). Every item those transactions touched
+goes into the delta whole. A touched item that no longer exists is a
+deletion, unless it was created after the base. No two vault states are
+compared. If the log no longer holds those frames (compacted into a new
+generation, another epoch, or changed outside this session), the client
+uploads a full snapshot instead. It also uploads a full snapshot when:
+
+- it has no usable base;
+- the padded delta would exceed a quarter of the anchor;
+- the chain already holds 32 records, or its deltas would exceed half of the
+  anchor;
+- the server answers `409`.
+
+The server refuses a delta (`409`) past 64 records, or when the chain's
+deltas would exceed the anchor's size.
+
+The base is sealed under the data key's `sync base` subkey, bound to the key
+block, and written atomically before the checkpoint it names:
+
+- It is sealed only under the key block of the snapshot that was actually
+  uploaded or applied. An upload that finishes after the session changed
+  credentials keeps its checkpoint but drops the base, so the next upload is
+  a full snapshot with the new key block. A rotation's interim base, which
+  escrows the old write key, is kept.
+- A freshly downloaded device whose local file *is* the cloud snapshot (its
+  version equals the checkpoint) seals the anchor as its base on the "not
+  modified" path, without a download.
+- Any other device without a usable base verifies the full cloud chain once
+  and seals a base only if the chain opens to exactly its local state under
+  its own key block.
+
+## Attachment blobs
+
+Snapshots **embed** attachment content; deltas **reference** blobs.
+
+- Snapshots stay self-contained. A new device installs one, and so do
+  recovery copies, conflict review, offline conversion and backups, without
+  extra requests or a server that still holds the right blobs. Snapshots are
+  rare (the first upload, credential changes, conflict resolutions, chain
+  compaction), so embedding costs little.
+- Deltas are per edit: an edit next to a 5 MiB attachment sends about 1 KiB,
+  not 5 MiB.
+
+Blobs are the sealed local blob files ([storage-log.md](storage-log.md),
+*Attachment blobs*): `PMBLOB\0\x01 ‖ nonce ‖ ciphertext ‖ tag`, 48 bytes of
+overhead. Each is named by its keyed content ID. The server stores them per
+vault as opaque files and serves them to that vault only.
+
+- **Upload.** The client sends the delta. If the server lacks blobs that the
+  header declares, it answers `424` with `{"missing": [ids]}` and stores
+  nothing. The client uploads exactly those blobs (`PUT
+  /v1/vaults/{id}/blobs/{blob}`, write key required) and sends the delta
+  again, once.
+- **Download.** Before applying records, the client asks its own blob store
+  which declared IDs it lacks, downloads only those (`GET …/blobs/{blob}`)
+  and imports them. Each one is verified against its ID under the data key,
+  and the commit that applies the records then references them.
+
+## Protocol
 
 | Request | Response |
 |---|---|
-| `GET /v1/vaults/{id}` + `PM-Sync-Accept: chain-v1` + `If-None-Match: "v"` | `304` if `v` is current; otherwise a chain body (`PM-Sync-Format: chain-v1`): only the records after `v` when `v` is in the current chain, else the anchor and every delta. Without `PM-Sync-Accept`, `400` |
+| `GET /v1/vaults/{id}` + `PM-Sync-Accept: sync-v2` [+ `If-None-Match: "v"`] [+ `Prefer: wait=N`] | `304` if `v` is current (after waiting up to `N` ≤ 25 s for a change, with `Preference-Applied`); otherwise a chain body (`PM-Sync-Format: sync-v2`): only the records after `v` when `v` is in the current chain, else the anchor and every delta. Without `PM-Sync-Accept`, `400` |
 | `HEAD /v1/vaults/{id}` | The current version (`ETag`) and its anchor snapshot's size |
-| `PUT /v1/vaults/{id}/delta` + `If-Match: "v"` | Appends one record after `v` (compare-and-swap) or `412`; `409` when a full snapshot is required |
-| `PUT /v1/vaults/{id}` (full snapshot) | Starts a new chain |
-| `GET /v1/health` | `"features": "chain-v1"` |
+| `PUT /v1/vaults/{id}/delta` + `If-Match: "v"` + `PM-Write-Key` | Appends one record after `v`. `412` if `v` is not current, `403` for a wrong key, `409` when a snapshot is required, `424` for missing blobs |
+| `PUT /v1/vaults/{id}` + `If-Match: "v"` or `If-None-Match: *` + `PM-Write-Key` [+ `PM-New-Write-Key`] | A full snapshot, which starts a new chain |
+| `PUT /v1/vaults/{id}/blobs/{blob}` + `PM-Write-Key` | Stores one blob (`204`) |
+| `GET /v1/vaults/{id}/blobs/{blob}` | One blob of this vault |
+| `GET /v1/health`, `pm-sync-server --version` | `"protocol": 2`, `"features": "sync-v2"` |
 
-Chain body: `"PMC1"`, then per record `kind (1 snapshot, 2 delta) ‖ version[16] ‖
-length: u64 BE ‖ bytes`, anchor first. A snapshot record must pass the
-vault-file header check and a delta record the delta check, so neither can be
-read as the other.
+Chain body: `"PMC2"`, then per record `kind (1 snapshot, 2 delta) ‖
+version[32] ‖ length: u64 BE ‖ bytes`, anchor first; the last version is the
+`ETag`.
 
-Clients choose a full snapshot instead of a delta when they have no valid sync
-base, when the delta would exceed a quarter of the snapshot, when the chain
-already has 32 records or its deltas exceed half of the anchor, or when the
-server answers `409`. The server refuses a delta (`409`) past 64 records or
-when the chain's deltas would exceed the anchor's size. Every full snapshot
-starts a new chain, so chains stay short and a new device downloads at most
-twice the snapshot size.
+### Waiting downloads
+
+`/v1/events` is gone. Automatic sync holds one waiting download per armed
+vault: `GET` with `If-None-Match: "<synchronized version>"` and `Prefer:
+wait=25`. The server answers `304` when the wait ends without a change.
+Otherwise it answers `200` with the records after that version as soon as
+the vault changes. The desktop applies those records directly instead of
+downloading them again.
+
+- The wait (25 s, `maxWait`) stays below the client's request and transfer
+  deadlines. A pm-core test checks this against the Go source.
+- #98's per-device caps still apply: two waiting requests per device, and
+  admission is cancelled when the client disconnects or the server stops.
+- After a change it could not apply (a conflict), the watcher waits from the
+  newest version it has seen, so it does not report the same change again.
+- A new binding, disabling sync or locking the vault cancels the request in
+  flight.
+
+The sync loop makes no request of its own while healthy. It retries a failed
+sync with exponential backoff (30 s up to 15 min) and a stuck one in full
+every 30 minutes. A network-free local check every 25 s catches edits by
+other processes. Edits made through the service and commands start a sync
+at once.
+
+Idle cost per vault: about 2.4 requests per minute (one wait per 25 s),
+compared with about 4.4 before (an events request per 25 s plus the 30 s
+`GET` recheck), and no 2 s timer.
 
 ## Downloads, gaps and conflicts
 
-- A device whose base is missing, unreadable, or not at the position the
-  server's records continue from treats the chain as a gap and downloads the
-  full chain (anchor plus deltas), verifies it from the anchor and applies it
-  with today's revision checks.
-- A new device installs the anchor snapshot (with the anchor's version) and
-  applies the remaining deltas on its first sync.
-- Conflict review and resolution reconstruct the cloud state from the full
-  chain on the unlocked device, re-encrypt it as a portable snapshot and reuse
-  the existing comparison, merge and recovery-copy code. The review token binds
-  the exact downloaded records.
-- After a merge the next upload is a full snapshot (the merged state is not a
-  revision difference of the cloud base).
+- A device whose base is missing, unreadable or not where the server's
+  records continue treats the chain as a gap. It downloads the full chain,
+  verifies it from the anchor and applies it with the usual revision checks.
+- Applying a chain adopts the anchor's key block, so a credential change made
+  elsewhere reaches every device, whether it arrives as a bare snapshot or as
+  the anchor of a chain whose deltas came later.
+- Conflict review and resolution rebuild the cloud state from the full chain
+  (with any blobs it needs) on the unlocked device and reuse the comparison,
+  merge and recovery-copy code.
+- A merge keeps the cloud key block only when the cloud copy is newer than
+  the authenticated revision this device last synchronized. That revision
+  comes from a base that still opens under this session's key block, so a
+  rolled-back server cannot bring back an older credential.
 
-## Server storage (layout v3)
+## Server storage (layout v4)
 
-`vaults/<id>/<version>.delta` holds `PMD1 ‖ SHA-256(domain ‖ version ‖ prev ‖
-anchor ‖ seq ‖ total ‖ length)[:16] ‖ prev[16] ‖ anchor version[16] ‖ seq: u32
-BE ‖ total: u64 BE` (64 bytes; `total` is the chain's delta bytes so far) and
-the opaque client record. `head.json` remains a symbolic link,
-now to a `.vault` or `.delta` record; the chain is found by following `prev`
-links (at most 64) to the anchor. A delta commit stages and fsyncs the record,
-renames it into the vault directory, replaces the head link and fsyncs the
-directory before acknowledging, exactly as #73 commits snapshots. Retention
-keeps `--keep` snapshots; deltas whose anchor was pruned are removed with it.
+```
+vaults/<id>/<version>.vault   a full snapshot (the client's bytes)
+vaults/<id>/<version>.delta   a delta record (the client's bytes)
+vaults/<id>/head              "pm-sync head v2\n<record file>\n<write-key SHA-256>\n"
+vaults/<id>/blobs/<blob id>   attachment blobs
+```
+
+The chain is the head record and the records its delta headers name, at most
+64. The server checks every link, sequence number and running total when it
+loads a vault. To commit, it:
+
+1. stages and fsyncs the record;
+2. renames it into the vault directory;
+3. writes and fsyncs a new `head` and renames it over the old one;
+4. fsyncs the directory before acknowledging.
+
+A write-key change rides on the same rename. Retention keeps `--keep`
+snapshots; deltas whose anchor was pruned go with it.
+
+Blobs are bounded per blob (5 MiB attachment plus 48 bytes) and per vault
+(128 MiB), and are subject to the free-disk floor and admission. A blob is
+collected once no retained delta declares it and it is older than one hour
+(the window between uploading a delta's blobs and the delta itself).
+Collection runs under the vault lock after each snapshot commit and at
+startup. A delta commit checks under the same lock that its blobs exist, so
+a committed record never names a collected blob.
 
 ## Security analysis
 
 Threat model: a malicious or compromised sync server, a network attacker
-(TLS is required off-loopback), and stale devices.
+(TLS is required off-loopback), stale devices, and a stolen device token.
 
-- **Confidentiality.** Records are encrypted end to end under a subkey of the
-  vault data key, which never leaves the clients. The server sees vault ID,
-  record sizes, sequence numbers and the two chain digests, which reveal
-  nothing beyond what the ciphertext sizes and version history already
-  showed. Revisions and the state summary are inside the ciphertext.
+- **Confidentiality.** Records and blobs are encrypted end to end under
+  subkeys of the data key. The server sees the vault ID, padded record
+  sizes, blob IDs and sizes, sequence numbers and chain versions.
+  Revisions, the state summary and every item field are inside the
+  ciphertext. Blob IDs are keyed MACs, so equal attachments in different
+  vaults have unrelated IDs.
 - **Integrity, reordering, dropping, splicing, replay.** Every byte is
-  authenticated; `vault_id`, `seq`, `anchor` and `prev` are associated data,
-  so a record from another vault, another chain, another position or with a
-  different predecessor fails verification. A dropped record breaks the
-  `prev` link, a reordered or replayed one breaks `seq`/`prev`, a spliced one
-  breaks `anchor`. Detection makes the client fall back to the full chain; a
-  full chain that still does not verify is reported as a sync error and
-  nothing is applied.
-- **Rollback/freshness.** As before, the server can always claim that nothing
-  changed, but anything it does serve must advance the authenticated vault
-  revision: delta records must strictly increase it from the receiver's own
-  revision, and a full chain is applied only if its final revision is newer
-  than the local one (or equal and equivalent), with the same error and
-  conflict-review flow as a rolled-back snapshot.
-- **Stale devices.** A device that was offline either continues its chain
-  exactly or downloads the full chain; its own local edits are uploaded only
-  with compare-and-swap on the version it synchronized, and otherwise go
-  through the unchanged conflict review.
-- **Divergence.** The summary check means a receiver never accepts a state that
-  differs (in items or item revisions) from the sender's.
-- **Local files.** The sync base is sealed under the data key's `sync base`
-  subkey (it
-  holds item IDs and revisions only) and names the checkpoint it belongs to.
-  It is written atomically before that checkpoint, so it never names a
-  checkpoint that was not saved; a lost or stale base only costs a full
-  upload or download. Applying downloaded deltas requires the local file to
-  be unchanged since the sync read it: the same file identity, size and times
-  (every vault write replaces the file), or else the same content digest.
-- **Limitations.** Record sizes reveal roughly how much changed (as
-  transaction storage does locally). A server can withhold deltas (equivalent
-  to withholding a newer snapshot today).
+  authenticated, and the header is associated data. A record from another
+  vault, chain or position, or with a different predecessor, fails
+  verification. The client then falls back to the full chain; a full chain
+  that still does not verify is reported as a sync error and nothing is
+  applied. A tampered blob fails its own authentication.
+- **Rollback and freshness.** The server can always claim that nothing
+  changed. Anything it does serve must advance the authenticated revision,
+  and an older chain is refused like a rolled-back snapshot. Conflict review
+  never restores an older credential (see above).
+- **Writes.** The write key proves knowledge of the data key, and the server
+  holds only its hash, so a server-side leak does not enable writes
+  elsewhere. A stolen device token alone can read ciphertext but cannot
+  overwrite, append to or fill a vault with blobs.
+- **Divergence.** The summary check means a receiver never accepts a state
+  that differs, in items or item revisions, from the sender's.
+- **Limitations.** Padding hides sizes only to within a bucket, and the
+  number and timing of records stay visible. A server can withhold records,
+  which is equivalent to claiming nothing changed.

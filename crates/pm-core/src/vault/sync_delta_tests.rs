@@ -105,16 +105,15 @@ async fn one_item_changes_travel_as_small_deltas_in_both_directions() {
         [format!("PUT delta if-match {}", tag(1))]
     );
     let (up, _) = transferred(&remote);
-    assert!(
-        up * 20 < snapshot,
-        "delta {up} bytes vs snapshot {snapshot}"
-    );
+    // One renamed item is one padded delta: the smallest 1 KiB bucket.
+    assert_eq!(up, crate::encryption::DELTA_PAD_FLOOR, "snapshot {snapshot}");
 
     // B has no sync base yet: its untouched file is the chain's anchor.
     engine::sync(&b, None, Bind::Existing).await.unwrap();
     assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(1))]);
     let (_, down) = transferred(&remote);
-    assert!(down * 20 < snapshot, "download {down} bytes");
+    // The chain body: magic, one record prefix (kind, version, length), the record.
+    assert_eq!(down, 4 + 41 + crate::encryption::DELTA_PAD_FLOOR);
     assert_eq!(data(&b), data(&a));
     assert_eq!(
         engine::sync(&b, None, Bind::Existing).await.unwrap(),

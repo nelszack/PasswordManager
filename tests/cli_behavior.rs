@@ -710,7 +710,7 @@ fn kill_exits_during_stalled_cloud_headers_and_body() {
                                 }
                                 let _ = received.send(());
                             }
-                            // Hold both foreground requests and event polling
+                            // Hold both foreground requests and waiting downloads
                             // open until the server has actually exited.
                             while !stop.load(Ordering::Acquire) {
                                 thread::sleep(Duration::from_millis(10));

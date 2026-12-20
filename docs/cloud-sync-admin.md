@@ -239,7 +239,7 @@ requests have a 35-second limit, transfers a 35-second idle limit.
 
 The server runs at most 16 vault transfers (uploads and downloads with a
 body) at once and refuses more with `503`. One device credential may hold at
-most two of them and two waiting change notifications (`/v1/events`); beyond
+most two of them and two waiting downloads (`Prefer: wait`); beyond
 that it gets `429` with `Retry-After`, so a misbehaving or stolen credential
 cannot starve other devices. Version checks (`HEAD`, `304` answers) and vault
 listings take no transfer slot and never wait for a vault's lock. Only
@@ -267,41 +267,74 @@ version available if saving fails. Disk and limit errors leave existing
 committed vaults intact. The `--max-storage` byte quota of earlier servers no
 longer exists; remove it from service units before updating.
 
-Files live under `vaults/VAULT_ID/VERSION.vault`; `head.json` is the authoritative
-current version. Device records live under `devices/`. Only one server process
-can own a storage directory. At startup the server reads every vault's head and
-chain, verifies each record header, and then answers requests from that
-in-memory index, updating it on each commit; change files under `vaults/` only
-while the server is stopped. A vault that fails verification is logged at
-startup and is neither served nor overwritten (listing vaults fails) until it
-is repaired. Administrators can recover retained snapshots from the
-filesystem; there is no network history/restore API yet.
+Files live under `vaults/VAULT_ID/` (storage layout v4,
+[docs/sync-deltas.md](sync-deltas.md#server-storage-layout-v4)):
 
-Current servers store each snapshot as a v2 record: a 20-byte header (`PMS2`
-and a SHA-256 digest of the version and length, which detects torn or
-truncated records) followed by the unchanged client ciphertext, and
-`head.json` is a symbolic link to the current record. A commit is acknowledged
-only after the record and the directory holding the link are flushed to disk.
-To recover a retained v2 snapshot by hand, drop the header:
-`tail -c +21 VERSION.vault > recovered.vault`. The server, CLI, desktop app,
-extension and Android app are released together; run the same version of each.
+- `VERSION.vault` holds a full snapshot and `VERSION.delta` a delta record,
+  each stored exactly as the client sent it, where `VERSION` is the SHA-256
+  of the file's bytes;
+- `head` names the current record and holds the SHA-256 of the vault's
+  write key;
+- `blobs/` holds attachment blobs.
 
-Servers and clients also exchange **delta records**
-([docs/sync-deltas.md](sync-deltas.md)): after a full snapshot, a client uploads
-only the items that changed, end-to-end encrypted and chained to that snapshot,
-as `VERSION.delta` files (a 64-byte header, `PMD1`, then the opaque record);
-`head.json` then links to the newest delta. At most 64 deltas follow one
-snapshot, and their total never exceeds the snapshot's size, so clients upload a
-new full snapshot regularly; deltas are pruned with their snapshot. `GET
-/v1/health` reports `"features": "chain-v1"`, and vault downloads must request
-that format.
+Device records live under `devices/`. Only one server process can own a
+storage directory. At startup the server reads every vault's head, rehashes
+the records of its chain and checks every link. It then answers requests
+from that in-memory index, updating it on each commit, so change files
+under `vaults/` only while the server is stopped. A vault that fails
+verification is logged at startup and is neither served nor overwritten
+(listing vaults fails) until it is repaired. Administrators can recover
+retained snapshots from the filesystem; there is no network history or
+restore API yet. A retained `VERSION.vault` is a complete encrypted vault:
+copy it out and open it with its password or external key. A commit is
+acknowledged only after the record, the new `head` and the directory are
+flushed to disk. The server, CLI, desktop app, extension and Android app are
+released together; run the same version of each.
+
+After a full snapshot, clients upload only the items that changed, as
+end-to-end encrypted delta records chained to that snapshot. At most 64
+deltas follow one snapshot and their total never exceeds the snapshot's
+size, so clients upload a new full snapshot regularly; deltas are pruned
+with their snapshot. Deltas reference attachments as blobs that are
+uploaded once per vault. The server keeps a blob while a retained delta
+declares it, or for an hour after its upload, and limits a vault's blobs
+to 128 MiB. Every write must carry the vault's write key, a key derived
+from the vault's data key whose hash the first upload stores; a device
+token alone cannot change a vault. `GET /v1/health` reports
+`"features": "sync-v2"` and `pm-sync-server --version` reports
+`"protocol": 2`.
 
 Clients store nonsecret checkpoints next to each local vault as `.sync.json`,
-containing its server origin, expected identity, remote version, ciphertext hash,
-and enable state, and an encrypted `.sync-base` (the chain position, item IDs and
-item revisions of the synchronized state, from which the next delta is derived). An interrupted upload acknowledgement is reconciled by checking
-whether the cloud bytes already equal the local bytes. In ambiguous cases the
-client preserves both copies and reports a conflict.
+containing its server origin, expected identity, remote version, ciphertext
+hash and enable state, and an encrypted `.sync-base`. The base holds the
+chain position and transaction-log commit point of the synchronized state,
+from which the next delta is built. An interrupted upload acknowledgement is
+reconciled by checking whether the cloud bytes already equal the local
+bytes. In ambiguous cases the client preserves both copies and reports a
+conflict.
+
+### Upgrading to sync protocol 2
+
+Protocol 2 changes the wire format, the version format and the storage
+layout, and protocol 1 clients cannot talk to it. Upgrade the server and
+every client together:
+
+1. Make sure every device has synchronized and has no conflict, then stop
+   automatic sync, or quit the desktop apps and the extension's native host.
+2. Stop the server and move the old storage aside, for example
+   `mv /var/lib/pm-sync/vaults /var/lib/pm-sync/vaults.v3`. Keep
+   `devices/`: device tokens stay valid. A protocol 2 server does not read
+   layout v3 vaults.
+3. Install and start the new server, then update the CLI, desktop app,
+   extension host and Android app on every device.
+4. On each device, delete the stale checkpoint and base next to the vault
+   (`<vault>.sync.json` and `<vault>.sync-base`). Then, on one device, run
+   `pm sync enable` (or turn on sync in Settings), which uploads its vault as
+   the first protocol 2 snapshot and registers its write key. On the other
+   devices, download that copy with `pm sync pull VAULT_ID`, or run
+   `pm sync enable` with their checkpoints deleted, which reports a conflict
+   to review instead of overwriting.
+5. Once every device syncs, delete `vaults.v3`.
 
 Back up the server directory and keep separate encrypted client backups. Sync
 replicates changes and does not replace backups.
