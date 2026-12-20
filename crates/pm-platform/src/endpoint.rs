@@ -82,14 +82,50 @@ impl Write for LocalStream {
     }
 }
 
-/// The result of an operation that timed out and was cancelled. Windows may
-/// finish a cancelled operation anyway, wholly or in part, and the bytes it
-/// moved count: dropping them would report a request the server received as
-/// never written, or lose bytes from the reply stream. Only an operation that
-/// moved nothing fails.
+/// A write that failed after the OS accepted it: some or all of it may have
+/// reached the peer. See [`possibly_delivered`].
+#[derive(Debug)]
+struct PossiblyDelivered(io::Error);
+
+impl std::fmt::Display for PossiblyDelivered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for PossiblyDelivered {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Whether a failed [`LocalStream`] write may still have delivered bytes, so
+/// what it carried must not be sent again. False only when the write provably
+/// never started: the OS refused it before accepting it (a Unix socket write
+/// that fails moves nothing; on Windows, `WriteFile` failed at once).
+pub fn possibly_delivered(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<PossiblyDelivered>())
+}
+
+/// `error`, marked as [`possibly_delivered`]: for a transport whose failed
+/// write may have reached the peer.
+pub fn possibly_delivered_error(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), PossiblyDelivered(error))
+}
+
+/// How an operation the OS accepted ends when it did not complete normally
+/// (it timed out and was cancelled, or failed). A read returns the bytes it
+/// moved, so none are lost from the stream. A write is possibly delivered
+/// whatever count the OS gives: a cancelled pipe write can report zero bytes
+/// after the reader consumed part of it, and resuming from a partial count
+/// could repeat or skip bytes. The connection must end there.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn cancelled_outcome(transferred: u32, error: io::Error) -> io::Result<u32> {
-    if transferred > 0 {
+fn unfinished(write: bool, transferred: u32, error: io::Error) -> io::Result<u32> {
+    if write {
+        Err(possibly_delivered_error(error))
+    } else if transferred > 0 {
         Ok(transferred)
     } else {
         Err(error)
@@ -469,10 +505,12 @@ mod platform {
             Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
         }
 
-        /// Run one overlapped operation and wait for it, up to `timeout`.
+        /// Run one overlapped operation and wait for it, up to `timeout`. Once
+        /// the OS has accepted it, a failure goes through [`unfinished`].
         fn overlapped(
             &self,
             timeout: Option<Duration>,
+            write: bool,
             start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32,
         ) -> io::Result<u32> {
             let closed =
@@ -494,6 +532,7 @@ mod platform {
             if start(handle, &mut overlapped) == 0 {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                    // Refused before it started: nothing moved.
                     return Err(error);
                 }
             }
@@ -518,20 +557,25 @@ mod platform {
                 };
                 // SAFETY: cancel this operation, then wait for it to finish so
                 // the kernel no longer writes to `overlapped` or the buffer.
-                // It may have completed anyway, wholly or in part.
-                unsafe {
+                let completed = unsafe {
                     CancelIoEx(handle, &overlapped);
-                    GetOverlappedResult(handle, &overlapped, &mut transferred, 1);
+                    GetOverlappedResult(handle, &overlapped, &mut transferred, 1)
+                } != 0;
+                // The cancel can lose: an operation that completed normally
+                // moved exactly what it reports.
+                if completed {
+                    return Ok(transferred);
                 }
-                return cancelled_outcome(transferred, error);
+                return unfinished(write, transferred, error);
             }
             // SAFETY: the operation completed; this only reads its result.
             if unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 0) } == 0 {
-                let error = io::Error::last_os_error();
-                if self.inner.closed.load(Ordering::SeqCst) {
-                    return Err(closed());
-                }
-                return Err(error);
+                let error = if self.inner.closed.load(Ordering::SeqCst) {
+                    closed()
+                } else {
+                    io::Error::last_os_error()
+                };
+                return unfinished(write, transferred, error);
             }
             Ok(transferred)
         }
@@ -539,7 +583,7 @@ mod platform {
         pub(super) fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
             let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
             let pointer = buffer.as_mut_ptr();
-            match self.overlapped(self.read_timeout, |handle, overlapped| {
+            match self.overlapped(self.read_timeout, false, |handle, overlapped| {
                 // SAFETY: `pointer` is writable for `length` bytes, and
                 // `overlapped` waits for completion before the buffer is freed.
                 unsafe { ReadFile(handle, pointer, length, ptr::null_mut(), overlapped) }
@@ -554,7 +598,7 @@ mod platform {
         pub(super) fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
             let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
             let pointer = buffer.as_ptr();
-            self.overlapped(self.write_timeout, |handle, overlapped| {
+            self.overlapped(self.write_timeout, true, |handle, overlapped| {
                 // SAFETY: `pointer` is readable for `length` bytes until the
                 // operation completes, which `overlapped` waits for.
                 unsafe { WriteFile(handle, pointer, length, ptr::null_mut(), overlapped) }
@@ -608,8 +652,8 @@ mod platform {
 }
 
 #[cfg(test)]
-mod cancel_tests {
-    use super::cancelled_outcome;
+mod unfinished_tests {
+    use super::{possibly_delivered, unfinished};
     use std::io;
 
     fn timed_out() -> io::Error {
@@ -617,14 +661,163 @@ mod cancel_tests {
     }
 
     #[test]
-    fn a_cancelled_operation_that_completed_anyway_counts_its_bytes() {
-        // A whole frame written before the cancel took effect is sent.
-        assert_eq!(cancelled_outcome(4096, timed_out()).unwrap(), 4096);
-        // So is part of one; the caller learns how much went out.
-        assert_eq!(cancelled_outcome(17, timed_out()).unwrap(), 17);
-        // Only an operation that moved nothing failed.
-        let error = cancelled_outcome(0, timed_out()).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    fn an_accepted_write_that_did_not_finish_is_possibly_delivered_whatever_it_reports() {
+        // Zero bytes reported after a cancel proves nothing: the reader may
+        // have consumed a prefix. A partial count is no better.
+        for transferred in [0, 17, 4096] {
+            let error = unfinished(true, transferred, timed_out()).unwrap_err();
+            assert!(possibly_delivered(&error), "{transferred}");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(error.to_string(), "pipe operation timed out");
+        }
+        // A read keeps what it moved, and fails only when it moved nothing.
+        assert_eq!(unfinished(false, 17, timed_out()).unwrap(), 17);
+        let error = unfinished(false, 0, timed_out()).unwrap_err();
+        assert!(!possibly_delivered(&error));
+        // An error the OS raised before accepting a write is not marked.
+        assert!(!possibly_delivered(&io::Error::from(
+            io::ErrorKind::BrokenPipe
+        )));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod pipe_tests {
+    //! Real named pipes: a write the peer partly read before it was cancelled
+    //! or the peer went away is possibly delivered; one refused at once is not.
+    use super::*;
+    use std::{
+        io::Write,
+        os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{PIPE_ACCESS_DUPLEX, ReadFile},
+        System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        },
+    };
+
+    /// A blocking server end with small buffers, so a large write must wait
+    /// for the reader.
+    fn server() -> (PathBuf, OwnedHandle) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = PathBuf::from(format!(
+            r"\\.\pipe\pm-endpoint-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `name` is NUL-terminated; null security attributes use the
+        // default DACL; the handle is checked and then owned.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(
+            handle,
+            INVALID_HANDLE_VALUE,
+            "{}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: a fresh handle owned here.
+        (path, unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    fn accept(server: &OwnedHandle) {
+        // SAFETY: a live pipe handle; null OVERLAPPED waits synchronously.
+        if unsafe { ConnectNamedPipe(server.as_raw_handle(), std::ptr::null_mut()) } == 0 {
+            let error = io::Error::last_os_error();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(ERROR_PIPE_CONNECTED as i32),
+                "{error}"
+            );
+        }
+    }
+
+    /// Read exactly `count` bytes from the server end.
+    fn read_prefix(server: &OwnedHandle, count: usize) {
+        let mut buffer = vec![0u8; count];
+        let mut done = 0;
+        while done < count {
+            let mut read = 0u32;
+            // SAFETY: `buffer[done..]` is writable for its length.
+            let ok = unsafe {
+                ReadFile(
+                    server.as_raw_handle(),
+                    buffer[done..].as_mut_ptr(),
+                    (count - done) as u32,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+            done += read as usize;
+        }
+    }
+
+    const LARGE: usize = 1024 * 1024;
+
+    #[test]
+    fn a_write_cancelled_after_the_reader_took_a_prefix_is_possibly_delivered() {
+        let (path, server) = server();
+        let server = std::sync::Arc::new(server);
+        let reader = {
+            let server = server.clone();
+            thread::spawn(move || {
+                accept(&server);
+                // Take a prefix, then stop reading until the write gave up.
+                read_prefix(&server, 1000);
+            })
+        };
+        let mut client = connect(&path, Duration::from_secs(5)).unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let error = client.write(&vec![7u8; LARGE]).unwrap_err();
+        assert!(possibly_delivered(&error), "{error:?}");
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn a_write_cut_off_by_the_reader_going_away_is_possibly_delivered() {
+        let (path, server) = server();
+        let reader = thread::spawn(move || {
+            accept(&server);
+            read_prefix(&server, 1000);
+            drop(server);
+        });
+        let mut client = connect(&path, Duration::from_secs(5)).unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let error = client.write(&vec![7u8; LARGE]).unwrap_err();
+        assert!(possibly_delivered(&error), "{error:?}");
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn a_write_to_a_peer_already_gone_was_never_sent() {
+        let (path, server) = server();
+        let mut client = connect(&path, Duration::from_secs(5)).unwrap();
+        accept(&server);
+        drop(server);
+        let error = client.write(b"request").unwrap_err();
+        assert!(!possibly_delivered(&error), "{error:?}");
     }
 }
 

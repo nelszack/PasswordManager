@@ -136,10 +136,11 @@ enum Sending {
     Uncertain(std::io::Error),
 }
 
-/// Write `frame`, counting what went out: only a frame of which no byte was
-/// written is provably unsent. A timed-out write can still have delivered
-/// bytes (on Windows a cancelled write may complete anyway), so any failure
-/// after the first byte leaves the outcome unknown.
+/// Write `frame`: it is provably unsent only when no byte of it was written
+/// and the failed write never started ([`crate::endpoint::possibly_delivered`]).
+/// A write the OS accepted can deliver bytes it does not report (on Windows a
+/// cancelled pipe write may report none after the reader took a prefix), so
+/// any other failure leaves the outcome unknown.
 fn send_frame(stream: &mut impl Write, frame: &[u8]) -> Sending {
     let mut written = 0;
     while written < frame.len() {
@@ -154,7 +155,9 @@ fn send_frame(stream: &mut impl Write, frame: &[u8]) -> Sending {
             }
             Ok(count) => written += count,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) if written == 0 => return Sending::NotSent(error),
+            Err(error) if written == 0 && !crate::endpoint::possibly_delivered(&error) => {
+                return Sending::NotSent(error);
+            }
             Err(error) => return Sending::Uncertain(error),
         }
     }
@@ -402,19 +405,24 @@ mod sending_tests {
     use std::io::{self, Write};
 
     /// A connection that accepts `limit` bytes in pieces of at most `chunk`,
-    /// then fails the way a timed-out or broken write does. A cancelled write
-    /// that moved bytes reports them (`pm_platform::endpoint`, tested there).
+    /// then fails the way a timed-out or broken write does: with `accepted`,
+    /// after the OS took the write (as a cancelled Windows pipe write does,
+    /// tested against real pipes in `pm_platform::endpoint`).
     struct Endpoint {
         received: Vec<u8>,
         chunk: usize,
         limit: usize,
+        accepted: Option<io::Error>,
     }
 
     impl Write for Endpoint {
         fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
             let room = self.limit - self.received.len();
             if room == 0 {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+                return Err(self
+                    .accepted
+                    .take()
+                    .unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "timed out")));
             }
             let count = buffer.len().min(self.chunk).min(room);
             self.received.extend_from_slice(&buffer[..count]);
@@ -430,6 +438,7 @@ mod sending_tests {
             received: Vec::new(),
             chunk,
             limit,
+            accepted: None,
         }
     }
 
@@ -446,6 +455,18 @@ mod sending_tests {
         assert!(matches!(
             send_frame(&mut refused, &frame),
             Sending::NotSent(_)
+        ));
+
+        // The first write failed after the OS accepted it: the peer may have
+        // read part of it although no byte is reported.
+        let mut accepted = endpoint(30, 0);
+        accepted.accepted = Some(crate::endpoint::possibly_delivered_error(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "pipe operation timed out",
+        )));
+        assert!(matches!(
+            send_frame(&mut accepted, &frame),
+            Sending::Uncertain(_)
         ));
 
         // Part of the frame went out before a write timed out: the server
