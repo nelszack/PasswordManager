@@ -98,21 +98,24 @@ impl Shared {
 }
 
 struct Writer {
-    stream: LocalStream,
+    /// `None` once the connection ended: the reader releases it then.
+    stream: Option<LocalStream>,
     /// Request frames written so far; the next one's position.
     sequence: u64,
 }
 
 pub(super) struct Channel {
     endpoint: PathBuf,
-    writer: Mutex<Writer>,
+    writer: Arc<Mutex<Writer>>,
     shared: Arc<Shared>,
 }
 
 impl Drop for Channel {
     fn drop(&mut self) {
         // Wakes the reader thread, which then ends.
-        lock(&self.writer).stream.shutdown();
+        if let Some(stream) = lock(&self.writer).stream.take() {
+            stream.shutdown();
+        }
     }
 }
 
@@ -123,7 +126,12 @@ fn read_frame(stream: &mut LocalStream, maximum: usize) -> Result<ChannelFrame, 
     decode_channel_frame(&body)
 }
 
-fn read_loop(mut stream: LocalStream, shared: Arc<Shared>, maximum: usize) {
+fn read_loop(
+    mut stream: LocalStream,
+    shared: Arc<Shared>,
+    writer: std::sync::Weak<Mutex<Writer>>,
+    maximum: usize,
+) {
     let ended = loop {
         match read_frame(&mut stream, maximum) {
             Ok(ChannelFrame::Response(response)) => {
@@ -147,6 +155,15 @@ fn read_loop(mut stream: LocalStream, shared: Arc<Shared>, maximum: usize) {
     };
     shared.close(ended.0, &ended.1);
     stream.shutdown();
+    drop(stream);
+    // Release the connection now rather than when the channel is next used:
+    // on Windows a pipe name stays taken while any client holds an end of it,
+    // so a restarted service could not create its pipe again.
+    if let Some(writer) = writer.upgrade()
+        && let Some(stream) = lock(&writer).stream.take()
+    {
+        stream.shutdown();
+    }
 }
 
 impl Channel {
@@ -189,16 +206,18 @@ impl Channel {
         });
         let maximum = client.max_response;
         let thread_shared = Arc::clone(&shared);
+        let writer = Arc::new(Mutex::new(Writer {
+            stream: Some(stream),
+            sequence: 0,
+        }));
+        let thread_writer = Arc::downgrade(&writer);
         std::thread::Builder::new()
             .name("pm-channel".into())
-            .spawn(move || read_loop(reader, thread_shared, maximum))
+            .spawn(move || read_loop(reader, thread_shared, thread_writer, maximum))
             .map_err(|e| format!("could not start the channel reader: {e}"))?;
         Ok(Some(Arc::new(Self {
             endpoint: client.endpoint.clone(),
-            writer: Mutex::new(Writer {
-                stream,
-                sequence: 0,
-            }),
+            writer,
             shared,
         })))
     }
@@ -239,19 +258,30 @@ impl Channel {
                 );
             }
             writer.sequence += 1;
-            let written = writer
-                .stream
-                .write_all(&frame)
-                .and_then(|_| writer.stream.flush());
+            let written = match writer.stream.as_mut() {
+                Some(stream) => stream.write_all(&frame).and_then(|_| stream.flush()),
+                None => Err(std::io::ErrorKind::NotConnected.into()),
+            };
             drop(frame);
-            if written.is_err() {
-                writer.stream.shutdown();
+            if written.is_err()
+                && let Some(stream) = writer.stream.take()
+            {
+                stream.shutdown();
             }
             written
         };
         if let Err(error) = written {
             self.shared
                 .close(None, &format!("could not send the request: {error}"));
+            // The server ran nothing: a frame it read completely was written
+            // completely, and a cut-off frame is never run. This is how a
+            // server that has just gone away usually shows itself (a local
+            // socket refuses the write before the reader sees the end), so
+            // the request is sent again on a new connection.
+            let mut state = lock(&self.shared.state);
+            state.waiting.remove(&id);
+            state.in_flight -= 1;
+            return Some(Exchange::NotSent);
         }
         let deadline = Instant::now() + wait;
         let mut state = lock(&self.shared.state);
@@ -320,12 +350,14 @@ impl Slot {
 mod tests {
     use super::super::transport::tests::{accept, fake_endpoint, read_request};
     use super::super::*;
+    use super::lock;
     use crate::protocol::{
         RequestEnvelope, ResponseCode, RpcResponse,
         channel::{ChannelClosed, ChannelFrame, ChannelOpened, encode_channel_frame},
         response_frame,
     };
     use crate::types::*;
+    use std::time::{Duration, Instant};
     use std::{
         io::{Read, Write},
         os::unix::net::{UnixListener, UnixStream},
@@ -402,6 +434,54 @@ mod tests {
             client.request_envelope_tracked(envelope).ok().unwrap().code,
             0
         );
+        drop(server.join().unwrap());
+    }
+
+    #[test]
+    fn a_server_that_went_away_is_let_go_and_the_next_request_uses_a_new_channel() {
+        let (client, listener, _root) = persistent_client();
+        let reply = |channel: &mut FakeChannel, request: RequestEnvelope| {
+            let mut response = RpcResponse::message(ResponseCode::Success, "done");
+            response.request_id = Some(request.request_id);
+            channel.send(&ChannelFrame::Response(Box::new(response)));
+        };
+        let (gone, gone_signal) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut first, _) = FakeChannel::accept(&listener);
+            first.open();
+            let request = first.request();
+            reply(&mut first, request);
+            // The server process ends without a word.
+            drop(first);
+            gone.send(()).unwrap();
+            let (mut second, _) = FakeChannel::accept(&listener);
+            second.open();
+            let request = second.request();
+            reply(&mut second, request);
+            second
+        });
+        let ask = || {
+            client
+                .request_response_tracked(ServerCommand::Trash)
+                .ok()
+                .unwrap()
+                .code
+        };
+        assert_eq!(ask(), 0);
+        gone_signal.recv().unwrap();
+        // The reader sees the end and releases the connection by itself.
+        let slot = client.persistent.slot().unwrap();
+        let channel = lock(slot).channel.clone().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&channel.writer).stream.is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the dead connection was released"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(channel);
+        assert_eq!(ask(), 0, "the next request goes to a new channel");
         drop(server.join().unwrap());
     }
 

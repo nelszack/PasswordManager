@@ -246,7 +246,7 @@ pub async fn server(
 ) -> Result<(), String> {
     let directory = data_dir();
     let instance_lock = Arc::new(acquire_server_lock(&directory)?);
-    let mut listener = listener::Listener::bind(&endpoint)?;
+    let mut listener = listener::Listener::open(&endpoint).await?;
     // Protocol 11 and older authenticated with a bearer token kept here.
     let _ = fs::remove_file(directory.join(crate::file::LEGACY_TOKEN_FILE));
 

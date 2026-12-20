@@ -2518,8 +2518,9 @@ async fn persistent_clients_reconnect_to_a_restarted_server() {
     let endpoint = test_endpoint(root.path());
     let client = crate::client::AuthenticatedClient::at(endpoint.clone()).persistent();
 
-    let serve = |endpoint: &std::path::Path, state: ConnectionState| {
-        let mut listener = listener::Listener::bind(endpoint).unwrap();
+    // Opened as a starting server does: the name may still be held for a moment.
+    let open = || listener::Listener::open(&endpoint);
+    let serve = |mut listener: listener::Listener, state: ConnectionState| {
         let worker = test_worker(VaultSession::Locked, &state);
         tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
@@ -2535,7 +2536,7 @@ async fn persistent_clients_reconnect_to_a_restarted_server() {
             }
         })
     };
-    let first = serve(&endpoint, state.clone());
+    let first = serve(open().await.unwrap(), state.clone());
     let asking = client.clone();
     let ask = move || {
         asking
@@ -2548,7 +2549,7 @@ async fn persistent_clients_reconnect_to_a_restarted_server() {
     // The server process ends: its listener and every connection close.
     first.abort();
     let _ = first.await;
-    let _second = serve(&endpoint, test_connection_state());
+    let _second = serve(open().await.unwrap(), test_connection_state());
     assert_eq!(
         tokio::task::spawn_blocking(ask_again)
             .await

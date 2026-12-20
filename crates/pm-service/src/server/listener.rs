@@ -76,17 +76,55 @@ pub(crate) struct Listener {
     next: Stream,
 }
 
+#[cfg(unix)]
+impl Listener {
+    /// The service's listener. On Unix, [`Self::bind`]: a stale socket never
+    /// blocks it.
+    pub(crate) async fn open(path: &Path) -> Result<Self, String> {
+        Self::bind(path)
+    }
+}
+
+/// How long a starting service waits for its pipe name to be released.
+#[cfg(windows)]
+const NAME_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[cfg(windows)]
 impl Listener {
     /// Create the pipe with a DACL for the current user only, refusing
     /// remote clients. The first instance must be new, so the service never
     /// shares its name with a pipe some other process created first.
     pub(crate) fn bind(name: &Path) -> Result<Self, String> {
-        let shown = name.display();
-        let security = crate::file::PrivateSecurityAttributes::new()
-            .map_err(|e| format!("could not secure {shown}: {e}"))?;
-        let next = create(name, &security, true)
-            .map_err(|e| format!("could not listen on {shown}: {e}"))?;
+        Self::try_bind(name).map_err(|e| format!("could not listen on {}: {e}", name.display()))
+    }
+
+    /// The service's listener: [`Self::bind`], waiting a few seconds while the
+    /// name is taken. A pipe name exists while any end of any instance is
+    /// open, so right after a service exits its clients still hold the name
+    /// until they see their connections end and let go (at once, see
+    /// `pm_client::client::channel`). A pipe someone else keeps open is
+    /// still refused once the wait is over.
+    pub(crate) async fn open(name: &Path) -> Result<Self, String> {
+        let started = std::time::Instant::now();
+        loop {
+            match Self::try_bind(name) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::PermissionDenied
+                        && started.elapsed() < NAME_RELEASE_WAIT =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                bound => {
+                    return bound
+                        .map_err(|e| format!("could not listen on {}: {e}", name.display()));
+                }
+            }
+        }
+    }
+
+    fn try_bind(name: &Path) -> std::io::Result<Self> {
+        let security = crate::file::PrivateSecurityAttributes::new()?;
+        let next = create(name, &security, true)?;
         Ok(Self {
             name: name.to_owned(),
             security,
