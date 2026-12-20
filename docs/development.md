@@ -834,6 +834,9 @@ The service listens on a private OS-local endpoint, never on a network port
   created first). The server compares each client process's user SID with its
   own; the client opens the pipe at identification impersonation level and
   checks the server process's SID the same way.
+  A pipe name stays taken while any end of any instance is open, so clients
+  close a channel's handles as soon as it ends, and a starting service waits
+  up to 3 seconds for the name of the one it replaces.
 - **One endpoint per data directory.** `<tag>` is the first 16 hex digits of
   BLAKE3 over the data-directory path, so test and portable profiles (different
   `PM_DATA_DIR`) never meet and there is no port to configure or collide on.
