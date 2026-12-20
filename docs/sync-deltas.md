@@ -24,9 +24,9 @@ digest, sequence, accumulated delta bytes), revision, next item ID, and the
 difference between the current state and that list: items whose revision
 differs or that are new are sent whole, missing IDs are sent as deletions.
 Every transaction that changes an item advances that item's revision
-(`Vault::transaction`), merges advance it past both sides, and a credential
-change or data-key rotation makes the old base unreadable (its key binds the
-key block). Any state that was not produced
+(`Vault::transaction`), merges advance it past both sides, and after a
+credential change or data-key rotation the base names another key block than
+the session's (and a rotation's base no longer opens), so it yields no delta. Any state that was not produced
 by those paths since the base (a resolved conflict, a restored file, an
 external replacement) no longer matches the binding the base names, and the
 client uploads a full snapshot instead.
@@ -154,9 +154,10 @@ Threat model: a malicious or compromised sync server, a network attacker
   differs (in items or item revisions) from the sender's.
 - **Local files.** The sync base is sealed under the data key's `sync base`
   subkey (it holds item IDs and revisions only), names the checkpoint it
-  belongs to, and records the key block the cloud held at that checkpoint;
-  a conflict merge uses it to tell a credential change made here from one
-  made elsewhere ([storage-log.md](storage-log.md)).
+  belongs to, and records the key block the cloud held at that checkpoint,
+  so it is used for deltas only under that key block. It has no say in which
+  credentials a merge keeps: the key block's authenticated credential
+  generation decides that ([storage-log.md](storage-log.md)).
   It is written atomically before that checkpoint, so it never names a
   checkpoint that was not saved; a lost or stale base only costs a full
   upload or download. Applying downloaded deltas requires the local file to
