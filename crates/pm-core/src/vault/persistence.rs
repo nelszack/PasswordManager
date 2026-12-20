@@ -1119,10 +1119,16 @@ pub(super) fn remove_transaction_storage(
     log::remove(directory, filename)
 }
 
-/// Removes a vault's manifest (or portable file) durably: its directory is
-/// synced before this returns.
+/// Removes a vault's manifest (or portable file). Not durable until
+/// [`sync_vault_directory`] returns.
 pub(super) fn remove_vault_manifest(directory: &Path, filename: &str) -> Result<(), VaultError> {
     log::remove_manifest(directory, filename)
+}
+
+/// Syncs a vault directory, so removals in it are durable (a no-op where the
+/// platform cannot sync a directory).
+pub(super) fn sync_vault_directory(directory: &Path) -> Result<(), VaultError> {
+    log::sync_directory_of(directory)
 }
 
 /// The vault at `path` is gone: clean up its sync checkpoint and key file even
