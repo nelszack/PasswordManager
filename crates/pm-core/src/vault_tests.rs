@@ -991,6 +991,11 @@ fn browser_listings_page_by_bytes_search_every_match_and_refuse_stale_cursors() 
         cards.items.iter().map(|item| item.id).collect::<Vec<_>>(),
         [2]
     );
+    assert!(cards.truncated, "the card's long name is a preview");
+    let short = Vault::from_entries(vec![entry(1, "Short", "secret")], None)
+        .browser_items(&site)
+        .unwrap();
+    assert!(!short.truncated, "nothing was cut");
     assert!(matches!(
         vault.browser_items(&BrowserItemQuery {
             kind: Some(ItemKind::Login),
@@ -1040,10 +1045,13 @@ fn browser_listings_show_bounded_previews_of_oversized_imported_values() {
             assert!(!page.items.is_empty(), "every page makes progress");
             let bytes = serde_json::to_vec(&page.items).unwrap().len();
             assert!(bytes <= BROWSER_PAGE_BYTES, "{bytes}");
+            // The page says its summaries are previews, so a client knows a
+            // search over them would miss what was cut.
+            assert!(page.truncated);
             for item in &page.items {
-                assert_eq!(item.name.chars().count(), BROWSER_TEXT_CHARS);
+                assert_eq!(item.name.chars().count(), BROWSER_TEXT_CHARS + 1);
                 let username = item.username.as_deref().unwrap();
-                assert_eq!(username, "u".repeat(BROWSER_TEXT_CHARS));
+                assert_eq!(username, format!("{}…", "u".repeat(BROWSER_TEXT_CHARS)));
                 assert!(item.urls.len() <= BROWSER_LIST_VALUES);
                 // IDs and revisions stay exact.
                 assert_eq!(item.revision, vault.item(item.id).unwrap().revision);

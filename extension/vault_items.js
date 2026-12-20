@@ -32,7 +32,9 @@ function list(response) {
 const LISTING_CHANGED = 4;
 
 // One listing page (getLoginItems/getAutofillItems): its summaries, how many
-// items match in all, and the cursor of the next page (null on the last one).
+// items match in all, the cursor of the next page (null on the last one), and
+// whether a summary shows only a preview (then searching them can miss, so
+// searches go to the server).
 function page(response) {
     const items = list(response);
     const data = Array.isArray(response.data) ? {} : response.data;
@@ -40,6 +42,7 @@ function page(response) {
         items,
         total: Number.isSafeInteger(data.total) ? data.total : items.length,
         cursor: typeof data.cursor === "string" ? data.cursor : null,
+        truncated: data.truncated === true,
         sessionId: protocol.sessionId(response),
     };
 }
@@ -57,6 +60,7 @@ async function listAll(nativeRequest, action, fields) {
         const items = [];
         let cursor = null;
         let first = null;
+        let truncated = false;
         for (;;) {
             const response = await nativeRequest(action, cursor ? { ...fields, cursor } : fields);
             if (cursor && listingChanged(response)) break;
@@ -65,8 +69,9 @@ async function listAll(nativeRequest, action, fields) {
             // A cursor is bound to its unlock session; another session starts again.
             if (current.sessionId !== first.sessionId) break;
             items.push(...current.items);
+            truncated ||= current.truncated;
             cursor = current.cursor;
-            if (!cursor) return { items, total: first.total, sessionId: first.sessionId };
+            if (!cursor) return { items, total: first.total, truncated, sessionId: first.sessionId };
         }
     }
     throw new Error("The vault kept changing while it was listed; try again");

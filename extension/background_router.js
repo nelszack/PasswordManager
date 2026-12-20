@@ -98,6 +98,7 @@ module.exports.create = function create({
         cancelPasskeyRequest: { handle: (request, sender) => passkeys.cancel(request, sender) },
         popupOpen: { handle: (request, sender) => popup.open(request, sender) },
         popupLogins: { handle: (request, sender) => popup.logins(request, sender) },
+        popupSiteSearch: { handle: (request, sender) => popup.siteSearch(request, sender) },
         popupCopy: { handle: (request, sender) => popup.copy(request, sender) },
         popupSearch: { handle: (request, sender) => popup.search(request, sender) },
         popupCopyItem: { handle: (request, sender) => popup.copyItem(request, sender) },

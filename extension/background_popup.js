@@ -71,7 +71,7 @@ module.exports.create = function create({
             return { success: true, site: null, reason: site.reason, host: site.host || null, items: [] };
         }
         // Every login for the site, however many pages; the popup shows no addresses.
-        const { items, sessionId } = await vaultItems.listAll(nativeRequest, "getLoginItems", {
+        const { items, sessionId, truncated } = await vaultItems.listAll(nativeRequest, "getLoginItems", {
             domain: site.origin,
             fields: ["username"],
         });
@@ -80,8 +80,33 @@ module.exports.create = function create({
         return {
             success: true,
             site: site.origin,
-            items: items.map(({ id, name, username, hasTotp, hasDuo }) => ({ id, name, username, hasTotp, hasDuo })),
+            items: items.map(siteLogin),
+            // A name or username is only a preview: the popup searches with siteSearch.
+            searchable: !truncated,
         };
+    }
+
+    function siteLogin({ id, name, username, hasTotp, hasDuo }) {
+        return { id, name, username, hasTotp, hasDuo };
+    }
+
+    // Search this site's listed logins on the server, over whole names and
+    // usernames, for a listing whose summaries are previews.
+    async function siteSearch(request) {
+        const epoch = generation;
+        const current = listing;
+        if (!current) throw new Error("Open the popup on a site first");
+        const query = typeof request?.query === "string" ? request.query.trim() : "";
+        if (!query) return { success: true, query, items: [] };
+        if (new TextEncoder().encode(query).length > 256) throw new Error("Search is too long");
+        const { items, sessionId } = await vaultItems.listAll(nativeRequest, "getLoginItems", {
+            domain: current.origin,
+            fields: ["username"],
+            query,
+        });
+        if (epoch !== generation || listing !== current || sessionId !== current.sessionId)
+            throw new Error("The vault changed; reopen the popup");
+        return { success: true, query, items: items.map(siteLogin) };
     }
 
     // Everything the popup shows first, in one message: status and, while
@@ -294,6 +319,7 @@ module.exports.create = function create({
     return {
         open: fromPopup(open),
         logins: fromPopup(logins),
+        siteSearch: fromPopup(siteSearch),
         search: fromPopup(search),
         copyItem: fromPopup(copyItem),
         copy: fromPopup(copy),

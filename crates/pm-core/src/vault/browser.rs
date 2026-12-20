@@ -16,11 +16,15 @@ pub const BROWSER_TEXT_CHARS: usize = 256;
 /// URLs and tags a browser listing shows for one item.
 pub const BROWSER_LIST_VALUES: usize = 16;
 
-/// The start of `value`, at most [`BROWSER_TEXT_CHARS`] characters, copied
-/// without copying the rest.
-fn preview(value: &str) -> String {
+/// The start of `value`: at most [`BROWSER_TEXT_CHARS`] characters, then
+/// "…" if anything was left out (noted in `cut`). Copied without copying the
+/// rest.
+fn preview(value: &str, cut: &std::cell::Cell<bool>) -> String {
     match value.char_indices().nth(BROWSER_TEXT_CHARS) {
-        Some((end, _)) => value[..end].to_owned(),
+        Some((end, _)) => {
+            cut.set(true);
+            format!("{}…", &value[..end])
+        }
         None => value.to_owned(),
     }
 }
@@ -308,8 +312,9 @@ impl Vault {
         }
         let mut items = Vec::new();
         let mut bytes = 0;
+        let mut truncated = false;
         for item in &listed[offset..] {
-            let summary = browser_summary(item, &query.fields);
+            let (summary, cut) = browser_summary(item, &query.fields);
             // Every summary is bounded, so a page always holds at least one
             // and makes progress.
             let size = json_len(&summary) + 1;
@@ -319,6 +324,7 @@ impl Vault {
                 break;
             }
             bytes += size;
+            truncated |= cut;
             items.push(summary);
         }
         let end = offset + items.len();
@@ -329,6 +335,7 @@ impl Vault {
             facets: None,
             items,
             total,
+            truncated,
         })
     }
     /// The MAC binding a cursor to this vault, its revision, the query and
@@ -645,10 +652,29 @@ fn site_matches(saved: &Site, requested: &Site) -> bool {
 /// An item as a browser listing shows it: the requested display fields (all
 /// when none are named), each cut to a bounded preview, so one summary stays
 /// far below [`BROWSER_PAGE_BYTES`] whatever was imported. The ID and
-/// revision are exact.
-fn browser_summary(item: &Item, fields: &[SummaryField]) -> ItemSummary {
+/// revision are exact. True when something shown was cut, so a search over
+/// the summary is not authoritative.
+fn browser_summary(item: &Item, fields: &[SummaryField]) -> (ItemSummary, bool) {
     let shown = |field: SummaryField| fields.is_empty() || fields.contains(&field);
-    ItemSummary {
+    let cut = std::cell::Cell::new(false);
+    let preview = |value: &str| preview(value, &cut);
+    let urls = if shown(SummaryField::Urls) {
+        cut.set(cut.get() || item.urls().nth(BROWSER_LIST_VALUES).is_some());
+        item.urls().take(BROWSER_LIST_VALUES).map(preview).collect()
+    } else {
+        Vec::new()
+    };
+    let tags = if shown(SummaryField::Tags) {
+        let tags = &item.metadata.tags;
+        cut.set(cut.get() || tags.len() > BROWSER_LIST_VALUES);
+        tags.iter()
+            .take(BROWSER_LIST_VALUES)
+            .map(|tag| preview(tag))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let summary = ItemSummary {
         id: item.entry.id,
         revision: item.revision,
         name: preview(&item.entry.name),
@@ -659,26 +685,13 @@ fn browser_summary(item: &Item, fields: &[SummaryField]) -> ItemSummary {
             .filter(|_| shown(SummaryField::Username))
             .map(preview),
         kind: item.metadata.kind,
-        urls: if shown(SummaryField::Urls) {
-            item.urls().take(BROWSER_LIST_VALUES).map(preview).collect()
-        } else {
-            Vec::new()
-        },
+        urls,
         has_totp: item.authenticator.is_some(),
         has_duo: item.duo.is_some(),
-        tags: if shown(SummaryField::Tags) {
-            item.metadata
-                .tags
-                .iter()
-                .take(BROWSER_LIST_VALUES)
-                .map(String::as_str)
-                .map(preview)
-                .collect()
-        } else {
-            Vec::new()
-        },
+        tags,
         favorite: item.metadata.favorite,
-    }
+    };
+    (summary, cut.get())
 }
 
 #[cfg(test)]

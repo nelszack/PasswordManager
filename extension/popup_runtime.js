@@ -17,6 +17,9 @@ let reviewedOperationId = null;
 let lastStatus = null;
 let site = { items: [] };
 let siteRequest = 0;
+// Worker results for a site search, when the listing holds only previews.
+let siteMatches = null;
+let siteSearchTimer = null;
 let searchRequest = 0;
 let localCopyArmed = 0;
 // The opening popupOpen request is in flight; it brings the site's logins.
@@ -249,7 +252,11 @@ function renderSite() {
     element("addLoginBtn").hidden = !site.site;
     // Search helps once a site has several accounts.
     search.hidden = (site.items || []).length < 4;
-    const shown = State.filterLogins(site.items || [], search.hidden ? "" : search.value || "");
+    const query = search.hidden ? "" : (search.value || "").trim();
+    // Previews cannot be searched here; the worker searches whole values.
+    const remote = Boolean(query) && site.searchable === false;
+    const matches = remote && siteMatches?.site === siteRequest && siteMatches.query === query ? siteMatches : null;
+    const shown = remote ? matches?.items || [] : State.filterLogins(site.items || [], query);
     list.replaceChildren(...shown.slice(0, siteLimit).map(loginRow));
     const more = element("siteMore");
     if (more) {
@@ -258,8 +265,9 @@ function renderSite() {
         more.textContent = `Show ${Math.min(remaining, SITE_PAGE)} more (${remaining} not shown)`;
     }
     const empty = element("siteEmpty");
-    empty.textContent =
-        site.items?.length && !shown.length ? "No logins match your search." : State.siteMessage(site);
+    empty.textContent = remote && !matches
+        ? "Searching…"
+        : matches?.error || (site.items?.length && !shown.length ? "No logins match your search." : State.siteMessage(site));
     empty.hidden = !empty.textContent;
     // Duo detection runs by itself on Duo's pages and after a Duo-enrolled
     // sign-in; this asks for it on a site whose own page shows the Duo step.
@@ -274,7 +282,23 @@ element("duoCheck")?.addEventListener("click", async () => {
 element("siteSearch")?.addEventListener("input", () => {
     siteLimit = SITE_PAGE;
     renderSite();
+    clearTimeout(siteSearchTimer);
+    if (site.searchable === false && element("siteSearch").value.trim())
+        siteSearchTimer = setTimeout(searchSite, 200);
 });
+
+// Ask the worker to search this site's logins. Only the answer for the
+// current listing and text applies, a failure included.
+async function searchSite() {
+    const query = element("siteSearch").value.trim();
+    const listed = siteRequest;
+    const response = await sendMessage({ action: "popupSiteSearch", query }).catch(error => ({ error: error.message }));
+    if (listed !== siteRequest || query !== element("siteSearch").value.trim()) return;
+    siteMatches = response?.success
+        ? { site: listed, query, items: response.items || [] }
+        : { site: listed, query, items: [], error: response?.error || "Search failed" };
+    renderSite();
+}
 element("siteMore")?.addEventListener("click", () => {
     const first = Math.min(siteLimit, element("siteList").children.length);
     siteLimit += SITE_PAGE;
@@ -1622,7 +1646,8 @@ module.exports = (function () {
             case "passkeyArray": valid = Array.isArray(data) && data.every(choice => object(choice) && positive(choice.id) && integer(choice.revision) && text(choice.rp_id) && typeof choice.user_name === "string" && typeof choice.display_name === "string"); break;
             case "loginSaveReview": valid = object(data) && (data.alreadySaved === null || summary(data.alreadySaved)) && Array.isArray(data.candidates) && data.candidates.every(summary) && Array.isArray(data.usernameMatches) && data.usernameMatches.every(positive) && (data.target === null || summary(data.target)) && typeof data.preferUpdate === "boolean"; break;
             case "itemPage": valid = object(data) && Array.isArray(data.items) && data.items.every(summary) && integer(data.total)
-                && (data.cursor === undefined || data.cursor === null || text(data.cursor)); break;
+                && (data.cursor === undefined || data.cursor === null || text(data.cursor))
+                && (data.truncated === undefined || typeof data.truncated === "boolean"); break;
             case "passkeyCredential": valid = object(data) && text(data.id) && data.rawId === data.id && data.type === "public-key" && object(data.response) && text(data.response.clientDataJSON) && object(data.clientExtensionResults); break;
         }
         if (!valid) fail("Invalid native operation result");

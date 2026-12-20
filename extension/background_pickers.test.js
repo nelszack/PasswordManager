@@ -307,6 +307,20 @@ test("a picker pages and searches its listing on the server, restarting one the 
     assert.deepEqual(await env.service.complete({ token, id: 3 }, env.popup), { success: true });
 });
 
+test("a picker listing of previews is marked unsearchable, so the page searches on the server", async () => {
+    const env = environment();
+    env.setListing(async fields => ({ success: true, sessionId: "a".repeat(64), data: {
+        items: [{ id: 1, revision: 1, name: "Alpha", kind: "login" }, { id: 2, revision: 1, name: "B…", kind: "login" }],
+        total: 2,
+        ...(fields.query ? {} : { truncated: true }),
+    } }));
+    const { token } = await env.open(); await flush();
+    let data = env.service.data({ token }, env.popup);
+    assert.deepEqual([data.complete, data.searchable], [true, false], "complete, but previews");
+    data = await env.service.search({ token, query: "suffix" }, env.popup);
+    assert.deepEqual([data.searchable, data.query], [true, "suffix"]);
+});
+
 test("picker listings filter by kind and one-time code on the server, and searches wait for the first page", async () => {
     for (const [kind, expected] of [
         ["totp", { action: "getLoginItems", domain: "https://example.com", authenticator: true, fields: ["username"] }],

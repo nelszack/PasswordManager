@@ -724,7 +724,8 @@ module.exports = (function () {
             case "passkeyArray": valid = Array.isArray(data) && data.every(choice => object(choice) && positive(choice.id) && integer(choice.revision) && text(choice.rp_id) && typeof choice.user_name === "string" && typeof choice.display_name === "string"); break;
             case "loginSaveReview": valid = object(data) && (data.alreadySaved === null || summary(data.alreadySaved)) && Array.isArray(data.candidates) && data.candidates.every(summary) && Array.isArray(data.usernameMatches) && data.usernameMatches.every(positive) && (data.target === null || summary(data.target)) && typeof data.preferUpdate === "boolean"; break;
             case "itemPage": valid = object(data) && Array.isArray(data.items) && data.items.every(summary) && integer(data.total)
-                && (data.cursor === undefined || data.cursor === null || text(data.cursor)); break;
+                && (data.cursor === undefined || data.cursor === null || text(data.cursor))
+                && (data.truncated === undefined || typeof data.truncated === "boolean"); break;
             case "passkeyCredential": valid = object(data) && text(data.id) && data.rawId === data.id && data.type === "public-key" && object(data.response) && text(data.response.clientDataJSON) && object(data.clientExtensionResults); break;
         }
         if (!valid) fail("Invalid native operation result");
@@ -1004,7 +1005,9 @@ function list(response) {
 const LISTING_CHANGED = 4;
 
 // One listing page (getLoginItems/getAutofillItems): its summaries, how many
-// items match in all, and the cursor of the next page (null on the last one).
+// items match in all, the cursor of the next page (null on the last one), and
+// whether a summary shows only a preview (then searching them can miss, so
+// searches go to the server).
 function page(response) {
     const items = list(response);
     const data = Array.isArray(response.data) ? {} : response.data;
@@ -1012,6 +1015,7 @@ function page(response) {
         items,
         total: Number.isSafeInteger(data.total) ? data.total : items.length,
         cursor: typeof data.cursor === "string" ? data.cursor : null,
+        truncated: data.truncated === true,
         sessionId: protocol.sessionId(response),
     };
 }
@@ -1029,6 +1033,7 @@ async function listAll(nativeRequest, action, fields) {
         const items = [];
         let cursor = null;
         let first = null;
+        let truncated = false;
         for (;;) {
             const response = await nativeRequest(action, cursor ? { ...fields, cursor } : fields);
             if (cursor && listingChanged(response)) break;
@@ -1037,8 +1042,9 @@ async function listAll(nativeRequest, action, fields) {
             // A cursor is bound to its unlock session; another session starts again.
             if (current.sessionId !== first.sessionId) break;
             items.push(...current.items);
+            truncated ||= current.truncated;
             cursor = current.cursor;
-            if (!cursor) return { items, total: first.total, sessionId: first.sessionId };
+            if (!cursor) return { items, total: first.total, truncated, sessionId: first.sessionId };
         }
     }
     throw new Error("The vault kept changing while it was listed; try again");
@@ -2333,6 +2339,7 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
             items: append ? pending.items.concat(page.items) : page.items,
             total: page.total,
             cursor: page.cursor,
+            truncated: (append && pending.truncated) || page.truncated,
             query,
             sessionId: page.sessionId,
         };
@@ -2343,7 +2350,15 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
     // discarded or replaced in the meantime is ignored.
     function startLoading(token, pending, before = Promise.resolve()) {
         const listing = (pending.listing = (pending.listing || 0) + 1);
-        Object.assign(pending, { loading: true, error: null, items: [], sessionId: null, cursor: null, query: "" });
+        Object.assign(pending, {
+            loading: true,
+            error: null,
+            items: [],
+            sessionId: null,
+            cursor: null,
+            truncated: false,
+            query: "",
+        });
         const current = () => pickers.current(token) === pending && pending.listing === listing;
         pending.load = before
             .then(() => loadSecurePickerItems(pending))
@@ -2575,6 +2590,8 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
                   // The items are all of `total` matches once nothing is left to load.
                   total: pending.total ?? pending.items.length,
                   complete: !pending.cursor,
+                  // Previews cannot be searched here: the page asks the worker.
+                  searchable: !pending.truncated,
                   query: pending.query || "",
                   loading: pending.loading,
                   error: pending.error,
@@ -3235,6 +3252,7 @@ module.exports.create = function create({
         cancelPasskeyRequest: { handle: (request, sender) => passkeys.cancel(request, sender) },
         popupOpen: { handle: (request, sender) => popup.open(request, sender) },
         popupLogins: { handle: (request, sender) => popup.logins(request, sender) },
+        popupSiteSearch: { handle: (request, sender) => popup.siteSearch(request, sender) },
         popupCopy: { handle: (request, sender) => popup.copy(request, sender) },
         popupSearch: { handle: (request, sender) => popup.search(request, sender) },
         popupCopyItem: { handle: (request, sender) => popup.copyItem(request, sender) },
@@ -4286,7 +4304,7 @@ module.exports.create = function create({
             return { success: true, site: null, reason: site.reason, host: site.host || null, items: [] };
         }
         // Every login for the site, however many pages; the popup shows no addresses.
-        const { items, sessionId } = await vaultItems.listAll(nativeRequest, "getLoginItems", {
+        const { items, sessionId, truncated } = await vaultItems.listAll(nativeRequest, "getLoginItems", {
             domain: site.origin,
             fields: ["username"],
         });
@@ -4295,8 +4313,33 @@ module.exports.create = function create({
         return {
             success: true,
             site: site.origin,
-            items: items.map(({ id, name, username, hasTotp, hasDuo }) => ({ id, name, username, hasTotp, hasDuo })),
+            items: items.map(siteLogin),
+            // A name or username is only a preview: the popup searches with siteSearch.
+            searchable: !truncated,
         };
+    }
+
+    function siteLogin({ id, name, username, hasTotp, hasDuo }) {
+        return { id, name, username, hasTotp, hasDuo };
+    }
+
+    // Search this site's listed logins on the server, over whole names and
+    // usernames, for a listing whose summaries are previews.
+    async function siteSearch(request) {
+        const epoch = generation;
+        const current = listing;
+        if (!current) throw new Error("Open the popup on a site first");
+        const query = typeof request?.query === "string" ? request.query.trim() : "";
+        if (!query) return { success: true, query, items: [] };
+        if (new TextEncoder().encode(query).length > 256) throw new Error("Search is too long");
+        const { items, sessionId } = await vaultItems.listAll(nativeRequest, "getLoginItems", {
+            domain: current.origin,
+            fields: ["username"],
+            query,
+        });
+        if (epoch !== generation || listing !== current || sessionId !== current.sessionId)
+            throw new Error("The vault changed; reopen the popup");
+        return { success: true, query, items: items.map(siteLogin) };
     }
 
     // Everything the popup shows first, in one message: status and, while
@@ -4509,6 +4552,7 @@ module.exports.create = function create({
     return {
         open: fromPopup(open),
         logins: fromPopup(logins),
+        siteSearch: fromPopup(siteSearch),
         search: fromPopup(search),
         copyItem: fromPopup(copyItem),
         copy: fromPopup(copy),

@@ -680,6 +680,7 @@ fn finish_editor_refresh(app: &mut App, mut updated: ItemDetail) {
         Job::RefreshItem(updated.id, ItemIntent::Edit),
         Ok(reply(
             ResponsePayload::ItemPage(pm_service::vault::ItemPage {
+                truncated: false,
                 cursor: None,
                 revision: 0,
                 facets: None,
@@ -1047,6 +1048,7 @@ fn account_hotp_keeps_its_code_and_details_while_refreshing_for_repeated_actions
             Job::RefreshItem(1, ItemIntent::View),
             Ok(reply(
                 ResponsePayload::ItemPage(pm_service::vault::ItemPage {
+                    truncated: false,
                     cursor: None,
                     revision: 0,
                     facets: None,
@@ -1662,6 +1664,7 @@ fn saved_edits_reopen_the_current_revision_without_clearing_filters() {
         Job::RefreshItem(updated.id, ItemIntent::View),
         reply(
             ResponsePayload::ItemPage(pm_service::vault::ItemPage {
+                truncated: false,
                 cursor: None,
                 revision: 0,
                 facets: None,
@@ -1720,6 +1723,7 @@ fn new_save_selects_only_a_unique_new_matching_item() {
             Reply::Saved {
                 reply: Box::new(reply(
                     ResponsePayload::ItemPage(pm_service::vault::ItemPage {
+                        truncated: false,
                         cursor: None,
                         revision: 0,
                         facets: None,
@@ -3104,6 +3108,7 @@ fn list_page(
 ) -> Reply {
     reply(
         ResponsePayload::ItemPage(pm_service::vault::ItemPage {
+            truncated: false,
             cursor: cursor.map(str::to_owned),
             revision,
             facets: Some(pm_contracts::vault::ListFacets {

@@ -78,6 +78,7 @@ impl Vault {
             cursor: None,
             items,
             total,
+            truncated: false,
             revision: self.data.revision,
             facets: None,
         })

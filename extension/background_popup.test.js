@@ -7,7 +7,7 @@ const protocol = require("./native_protocol.js");
 const EXTENSION = "abcdefghijklmnopabcdefghijklmnop";
 const SESSION = "a".repeat(64);
 
-function environment({ url = "https://example.com/login", answer = { success: true }, failing = [], status = {} } = {}) {
+function environment({ url = "https://example.com/login", answer = { success: true }, failing = [], status = {}, logins } = {}) {
     const requests = [];
     const remembered = [];
     const timers = [];
@@ -45,6 +45,7 @@ function environment({ url = "https://example.com/login", answer = { success: tr
         async nativeRequest(action, fields) {
             requests.push({ action, ...fields });
             if (failing.includes(action)) return { success: false };
+            if (action === "getLoginItems" && logins) return logins(fields);
             if (action === "getLoginItems")
                 return {
                     success: true,
@@ -90,7 +91,7 @@ function environment({ url = "https://example.com/login", answer = { success: tr
 test("popup requests need the popup page as sender", async () => {
     const env = environment();
     const outsider = { id: EXTENSION, url: `chrome-extension://${EXTENSION}/picker.html` };
-    for (const method of ["open", "logins", "search", "copyItem", "copy", "copyGenerated", "save", "fill", "duoCheck"]) {
+    for (const method of ["open", "logins", "siteSearch", "search", "copyItem", "copy", "copyGenerated", "save", "fill", "duoCheck"]) {
         await assert.rejects(env.service[method]({ id: 4, field: "password" }, outsider), /Invalid popup request/);
     }
     assert.deepEqual(env.requests, []);
@@ -111,6 +112,36 @@ test("logins are listed for the active https origin only", async () => {
     const other = environment({ url: "chrome://settings" });
     assert.equal((await other.service.logins({}, other.popup)).reason, "unsupported");
     assert.deepEqual(insecure.requests, []);
+});
+
+test("a site listing of previews is searched on the server, over whole values", async () => {
+    const summary = (id, name) => ({ id, revision: 1, name, username: null, kind: "login", urls: [], has_totp: false, has_duo: false });
+    let session = SESSION;
+    const env = environment({
+        logins: fields => ({
+            success: true,
+            sessionId: session,
+            data: fields.query
+                ? { items: [summary(5, "Long…")], total: 1, truncated: true }
+                : { items: [summary(4, "Work"), summary(5, "Long…")], total: 2, truncated: true },
+        }),
+    });
+    await assert.rejects(env.service.siteSearch({ query: "x" }, env.popup), /Open the popup/);
+    const listed = await env.service.logins({}, env.popup);
+    assert.equal(listed.searchable, false, "previews cannot be searched in the popup");
+    const found = await env.service.siteSearch({ query: " unique-suffix " }, env.popup);
+    assert.deepEqual([found.query, found.items.map(item => item.id)], ["unique-suffix", [5]]);
+    assert.deepEqual(env.requests.at(-1), {
+        action: "getLoginItems", domain: "https://example.com", fields: ["username"], query: "unique-suffix",
+    });
+    assert.deepEqual((await env.service.siteSearch({ query: "  " }, env.popup)).items, []);
+    await assert.rejects(env.service.siteSearch({ query: "x".repeat(257) }, env.popup), /too long/);
+    // Results from another unlock session do not belong to this listing.
+    session = "b".repeat(64);
+    await assert.rejects(env.service.siteSearch({ query: "unique" }, env.popup), /vault changed/);
+    // A listing of whole values stays searchable in the popup.
+    const whole = environment();
+    assert.equal((await whole.service.logins({}, whole.popup)).searchable, true);
 });
 
 test("copies go through the desktop service, bound to the listed revision and session", async () => {

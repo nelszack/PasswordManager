@@ -234,6 +234,7 @@ impl Vault {
         ItemPage {
             cursor: None,
             total: matches.len(),
+            truncated: false,
             items: matches
                 .into_iter()
                 .skip(filter.list.offset)

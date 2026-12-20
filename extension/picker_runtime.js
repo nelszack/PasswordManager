@@ -92,15 +92,17 @@ function apply(response) {
     listing = {
         total: Number.isSafeInteger(response.total) ? response.total : savedItems.length,
         complete: response.complete !== false,
+        // Some name or username is only a preview: a search here can miss.
+        searchable: response.searchable !== false,
         query: response.query || "",
     };
     prepared = PasswordManagerPickerState.prepare(savedItems);
     clearRows();
 }
 
-// Whether this page can search: every item is here.
+// Whether this page can search: every item is here, whole.
 function searchesHere() {
-    return listing.complete && !listing.query;
+    return listing.complete && listing.searchable && !listing.query;
 }
 
 // Ask the worker for this search's first page, or with `next` the next page

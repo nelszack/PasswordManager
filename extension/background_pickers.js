@@ -96,6 +96,7 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
             items: append ? pending.items.concat(page.items) : page.items,
             total: page.total,
             cursor: page.cursor,
+            truncated: (append && pending.truncated) || page.truncated,
             query,
             sessionId: page.sessionId,
         };
@@ -106,7 +107,15 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
     // discarded or replaced in the meantime is ignored.
     function startLoading(token, pending, before = Promise.resolve()) {
         const listing = (pending.listing = (pending.listing || 0) + 1);
-        Object.assign(pending, { loading: true, error: null, items: [], sessionId: null, cursor: null, query: "" });
+        Object.assign(pending, {
+            loading: true,
+            error: null,
+            items: [],
+            sessionId: null,
+            cursor: null,
+            truncated: false,
+            query: "",
+        });
         const current = () => pickers.current(token) === pending && pending.listing === listing;
         pending.load = before
             .then(() => loadSecurePickerItems(pending))
@@ -338,6 +347,8 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
                   // The items are all of `total` matches once nothing is left to load.
                   total: pending.total ?? pending.items.length,
                   complete: !pending.cursor,
+                  // Previews cannot be searched here: the page asks the worker.
+                  searchable: !pending.truncated,
                   query: pending.query || "",
                   loading: pending.loading,
                   error: pending.error,

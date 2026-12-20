@@ -50,8 +50,9 @@ test("a listing page reports its total and cursor, and a whole listing follows e
     const cursor = `2.${"0".repeat(32)}`;
     const first = { success: true, sessionId: session, data: { items: [native(), native({ id: 4 })], total: 3, cursor } };
     assert.deepEqual(items.page(first), {
-        items: [items.summary(native()), items.summary(native({ id: 4 }))], total: 3, cursor, sessionId: session,
+        items: [items.summary(native()), items.summary(native({ id: 4 }))], total: 3, cursor, truncated: false, sessionId: session,
     });
+    assert.equal(items.page({ ...first, data: { ...first.data, truncated: true } }).truncated, true);
     assert.deepEqual(items.page({ success: true, sessionId: session, data: [native()] }).cursor, null, "a whole list has no cursor");
     assert.equal(items.page({ success: true, sessionId: session, data: { items: [], total: "x" } }).total, 0);
     assert.throws(() => items.page({ success: true, data: { items: [], total: 0 } }), /Unlock session/);
@@ -75,7 +76,14 @@ test("a listing page reports its total and cursor, and a whole listing follows e
     const whole = pages(5);
     const listed = await items.listAll(whole.request, "getLoginItems", { domain: "https://bank.example" });
     assert.deepEqual(listed.items.map(item => item.id), [1, 2, 3, 4, 5]);
-    assert.deepEqual([listed.total, listed.sessionId], [5, session]);
+    assert.deepEqual([listed.total, listed.truncated, listed.sessionId], [5, false, session]);
+    // One page of previews makes the whole listing unsearchable locally.
+    const second = async (action, fields) => {
+        const response = await pages(5).request(action, fields);
+        if (fields.cursor === `2.${"0".repeat(32)}`) response.data.truncated = true;
+        return response;
+    };
+    assert.equal((await items.listAll(second, "getLoginItems", {})).truncated, true);
     assert.deepEqual(whole.calls.map(call => call.cursor ?? null), [null, `2.${"0".repeat(32)}`, `4.${"0".repeat(32)}`]);
     assert.ok(whole.calls.every(call => call.domain === "https://bank.example"));
 

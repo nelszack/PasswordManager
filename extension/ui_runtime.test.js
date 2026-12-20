@@ -659,6 +659,58 @@ test("a long picker renders a window of keyed rows and keeps keyboard and screen
     assert.equal(env.messages.at(-1).id, 991);
 });
 
+test("popup searches a site listing of previews through the worker", async () => {
+    const items = Array.from({ length: 5 }, (_, i) => ({ id: i + 1, name: `Login ${i}`, username: i === 4 ? `${"u".repeat(256)}…` : `user${i}` }));
+    const unlocked = { native: true, running: true, locked: false };
+    const env = await popupEnvironment({
+        popupOpen: { success: true, status: unlocked, site: { success: true, site: "https://example.com", items, searchable: false } },
+        // The worker matches the whole username, past the preview.
+        popupSiteSearch: message => message.query === "unique-suffix"
+            ? { success: true, query: message.query, items: [items[4]] }
+            : { success: false, error: "The vault changed; reopen the popup" },
+    });
+    await env.page.bootstrap;
+    const { siteSearch, siteList, siteEmpty } = env.elements;
+    assert.equal(siteSearch.hidden, false);
+    siteSearch.value = "unique-suffix";
+    siteSearch.dispatch("input");
+    assert.equal(siteList.children.length, 0, "previews are not searched here");
+    assert.equal(siteEmpty.textContent, "Searching…");
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await settle();
+    assert.deepEqual({ ...env.messages.at(-1) }, { action: "popupSiteSearch", query: "unique-suffix" });
+    assert.equal(siteList.children.length, 1);
+    assert.equal(siteEmpty.hidden, true);
+    siteSearch.value = "other";
+    siteSearch.dispatch("input");
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await settle();
+    assert.equal(siteEmpty.textContent, "The vault changed; reopen the popup");
+    // Clearing the search shows the listing again, without asking.
+    const asked = env.messages.length;
+    siteSearch.value = "";
+    siteSearch.dispatch("input");
+    assert.equal(siteList.children.length, 5);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(env.messages.length, asked);
+});
+
+test("a picker listing of previews searches through the worker even when complete", async () => {
+    const listing = { success: true, kind: "login", origin: "https://example.com", topOrigin: "https://example.com" };
+    const env = await pickerEnvironment([{ id: 1, name: "Alpha" }, { id: 2, name: "Beta", username: `${"u".repeat(256)}…` }], {
+        total: 2, complete: true, searchable: false, query: "",
+        searchSecurePicker: message => ({ ...listing, items: [{ id: 2, name: "Beta" }], total: 1, complete: true, searchable: true, query: message.query }),
+    });
+    const { items, search, status } = env.elements;
+    search.value = "unique-suffix";
+    search.dispatch("input");
+    assert.equal(status.textContent, "Searching…", "a preview cannot be searched here");
+    await new Promise(resolve => setTimeout(resolve, 200));
+    await settle();
+    assert.deepEqual({ ...env.messages.at(-1) }, { action: "searchSecurePicker", query: "unique-suffix", token: "picker-token" });
+    assert.equal(items.children.length, 1);
+});
+
 test("popup opens with one request for status and logins, and pages long site lists", async () => {
     const items = Array.from({ length: 120 }, (_, i) => ({ id: i + 1, name: `Login ${i}`, username: `user${i}` }));
     const unlocked = { native: true, running: true, locked: false, pendingOperations: [{ operationId: "op-123456", action: "saveCredentials" }] };
