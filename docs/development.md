@@ -894,7 +894,11 @@ decoded:
   trade it for general memory or get a busy reply naming its request ID (it
   never ran, so it may be sent again). A reply knows its request, so only a
   control request's reply (and a channel's `opened` and `closed` records) may
-  take reply reserve: stalled bulk replies, however small, cannot use it up. Eight connection slots beyond the 128
+  take reply reserve: stalled bulk replies, however small, cannot use it up.
+  The request reserve has no per-connection share: requests are admitted
+  before their command is known, so many connections announcing small frames
+  can hold it while general memory is full. Only processes of the same user
+  can connect, and they can already stop the service, so this is accepted. Eight connection slots beyond the 128
   ordinary ones likewise accept only control requests. Lock, stop and status
   therefore stay admissible however much bulk work is queued.
 
@@ -951,7 +955,9 @@ process. On that port:
   that ID, and the extension falls back to polling.
 - **Output.** Answers are encoded where they are produced and queued for one
   writer thread, which writes control answers (and status records) ahead of
-  bulk ones; nothing writes to the browser under a lock. A browser that stops
+  bulk ones, but at most eight in a row while a bulk answer waits, so a stream
+  of status records cannot hold one back; nothing writes to the browser under
+  a lock. A browser that stops
   reading therefore blocks only that thread: requests are still read, run,
   cancelled and expired. If one write stays blocked for 30 seconds, or more
   than 16 MiB of answers wait, the bridge drops every request and exits, and
@@ -977,9 +983,11 @@ identities, by `kind`) both become `ServerCommand::BrowserItems` and answer an
 - **Pages.** A page holds at most 500 summaries and 256 KiB of them, and always
   at least one; `total` counts every match and `cursor` names the next page
   (absent on the last). A summary shows at most 256 characters of each name,
-  username, address and tag, and at most 16 addresses and tags, so one item
-  never outgrows a page whatever was imported; IDs and revisions are exact, and
-  searches still read the whole values.
+  username, address and tag (then "…"), and at most 16 addresses and tags, so
+  one item never outgrows a page whatever was imported; IDs and revisions are
+  exact, and searches still read the whole values. A page with such a preview
+  says `truncated`: a search over its summaries can miss, so clients search on
+  the server even when they hold the whole listing.
 - **Cursors.** A cursor is the next offset with a keyed BLAKE3 tag over the vault
   ID, revision, offset and query. Its key is random per unlocked vault, so a
   cursor from another unlock session, another query, or before any vault
@@ -989,8 +997,10 @@ identities, by `kind`) both become `ServerCommand::BrowserItems` and answer an
 The popup and Duo follow cursors to the end (`vault_items.listAll`), starting
 again when the vault changes in between. The picker loads one page, shows
 "Showing N of M" with **Load more**, and filters locally only while it holds
-the whole listing; otherwise each search goes to the server
-(`searchSecurePicker`), and only the latest answer applies.
+the whole listing and none of it is truncated; otherwise each search goes to
+the server (`searchSecurePicker`), and only the latest answer applies. The
+popup's site search likewise asks the worker (`popupSiteSearch`) for a
+truncated listing.
 
 #### Persistent channels
 
@@ -1024,9 +1034,13 @@ then on:
   like a lost one-shot reply: a mutation is never resent and stays reviewable
   through its operation ID. A connection that ends without a `closed` record
   makes every request in flight uncertain. A request whose write fails is
-  sent again only when not one byte of it was written; once any byte went out
-  (on Windows a timed-out write that was cancelled may still complete, wholly
-  or in part, and the bytes it moved are counted) it is uncertain too.
+  sent again only when the write provably never started: no byte of it was
+  written and the OS refused the write before accepting it (a failed Unix
+  socket write moves nothing; on Windows, `WriteFile` failed at once). A
+  Windows pipe write the OS accepted and that then failed or was cancelled
+  is possibly delivered whatever byte count it reports (a cancelled write can
+  report none after the reader took a prefix), so that request is uncertain
+  too (`pm_platform::endpoint::possibly_delivered`).
 - **Limits.** At most 16 channels per server (more are refused; the client then
   uses one-shot connections for 30 seconds), 8 requests in flight per channel
   (more get a busy reply; the client never sends them), and a 60-second idle
