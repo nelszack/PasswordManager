@@ -7,6 +7,7 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.util.Base64
+import android.util.Log
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
@@ -309,14 +310,31 @@ object DeviceKeys {
         context.getSystemService(KeyguardManager::class.java)?.isDeviceSecure == true
 
     /**
+     * Guards the saved sync credential: settings save it while background sync reads it, and a
+     * read may move it to the stricter key. One lock keeps a migration from writing back an
+     * older credential over one saved meanwhile, and two migrations from racing key generation.
+     */
+    private val tokenLock = Any()
+
+    /** Runs just before a migration saves; tests use it to interleave a save or inject a fault. */
+    @androidx.annotation.VisibleForTesting @Volatile internal var beforeMigration: (() -> Unit)? = null
+
+    private const val TAG = "PMDeviceKeys"
+
+    /**
      * Saves the sync credential, replacing any saved before. With a secure lock screen its key
      * needs the device unlocked; without one it uses [OPEN_TOKEN_ALIAS], since there is no locked
      * state to wait for and such a device may be unable to create the stricter key.
      */
-    fun saveToken(context: Context, token: String) {
+    fun saveToken(context: Context, token: String) = synchronized(tokenLock) { save(context, token) }
+
+    private fun save(context: Context, token: String) {
         val secure = deviceSecure(context)
         val alias = if (secure) TOKEN_ALIAS else OPEN_TOKEN_ALIAS
         val other = if (secure) OPEN_TOKEN_ALIAS else TOKEN_ALIAS
+        // Always a new key: one left from before may no longer decrypt (for example after the
+        // screen lock was removed and set again), and the credential it wrapped is replaced.
+        store().run { if (containsAlias(alias)) deleteEntry(alias) }
         val cipher =
             Cipher.getInstance("AES/GCM/NoPadding").apply {
                 init(Cipher.ENCRYPT_MODE, key(alias, false, unlockedDeviceRequired = secure))
@@ -334,53 +352,92 @@ object DeviceKeys {
                 .putString(alias, encode(cipher.iv) + "." + encode(encrypted))
                 .remove(other)
                 .commit()
-        )
+        ) { "Could not save the sync credential" }
         // Only once the new copy is saved: one credential, under one key.
         store().run { if (containsAlias(other)) deleteEntry(other) }
     }
 
     /**
-     * The saved sync credential. Throws [DeviceLocked] while the device is locked. One saved
-     * without a screen lock moves to the stricter key once the device has one.
+     * Whether the saved sync credential still uses the key without the unlocked-device rule
+     * although the device now has a screen lock. Each read retries the move; until it succeeds
+     * the credential keeps working, and the sync settings say it is pending.
      */
-    fun token(context: Context): String {
+    fun tokenMigrationPending(context: Context) =
+        prefs(context).contains(OPEN_TOKEN_ALIAS) && deviceSecure(context)
+
+    /**
+     * The saved sync credential. Throws [DeviceLocked] while the device is locked. One saved
+     * without a screen lock moves to the stricter key once the device has one: a failed move is
+     * logged and tried again on the next read, and the credential is still returned.
+     */
+    fun token(context: Context): String =
+        synchronized(tokenLock) {
+            val token = read(context)
+            if (tokenMigrationPending(context)) {
+                try {
+                    beforeMigration?.invoke()
+                    save(context, token)
+                } catch (error: Exception) {
+                    Log.w(TAG, "Sync credential still on the no-lock key; retrying on the next read", error)
+                }
+            }
+            token
+        }
+
+    private fun read(context: Context): String {
         val prefs = prefs(context)
         val alias =
             listOf(TOKEN_ALIAS, OPEN_TOKEN_ALIAS).firstOrNull(prefs::contains)
                 ?: error("Save a sync credential first")
         val parts = requireNotNull(prefs.getString(alias, null)).split('.')
-        // Removing the screen lock makes unlocked-device keys unusable: depending on the Android
-        // version the key is then gone (API 34) or fails to decrypt (API 35).
-        fun unreadable(cause: Throwable? = null) =
+        // The key is gone or refuses to decrypt: permanent, since nothing brings it back.
+        // Removing the screen lock does this to unlocked-device keys before Android 15, which
+        // deletes them; Android 15 keeps them usable.
+        fun lost(cause: Throwable? = null) =
             IllegalStateException(
-                if (alias == TOKEN_ALIAS && !deviceSecure(context))
-                    "The screen lock was removed, so the saved sync credential can no longer be read. Save it again."
-                else "The saved sync credential's key is missing. Save it again.",
+                if (alias == TOKEN_ALIAS && !deviceSecure(context)) LOCK_REMOVED
+                else KEY_LOST,
                 cause,
             )
-        val secret = store().getKey(alias, null) as? SecretKey ?: throw unreadable()
+        val secret = store().getKey(alias, null) as? SecretKey ?: throw lost()
         if (deviceLocked(context)) throw DeviceLocked()
+        val cipher =
+            try {
+                Cipher.getInstance("AES/GCM/NoPadding").apply {
+                    init(Cipher.DECRYPT_MODE, secret, GCMParameterSpec(128, decode(parts[0])))
+                }
+            } catch (error: java.security.InvalidKeyException) {
+                // Includes KeyPermanentlyInvalidatedException and UserNotAuthenticatedException.
+                if (deviceLocked(context)) throw DeviceLocked(error)
+                throw lost(error)
+            }
         val bytes =
             try {
-                Cipher.getInstance("AES/GCM/NoPadding")
-                    .apply {
-                        init(Cipher.DECRYPT_MODE, secret, GCMParameterSpec(128, decode(parts[0])))
-                    }
-                    .doFinal(decode(parts[1]))
+                cipher.doFinal(decode(parts[1]))
+            } catch (error: javax.crypto.AEADBadTagException) {
+                throw IllegalStateException(DAMAGED, error)
             } catch (error: java.security.GeneralSecurityException) {
-                // The device locked between the check and the decryption.
+                // The device locked during the decryption, or a Keystore failure that may pass.
                 if (deviceLocked(context)) throw DeviceLocked(error)
-                if (alias == TOKEN_ALIAS && !deviceSecure(context)) throw unreadable(error)
-                throw error
+                throw IllegalStateException(UNREADABLE, error)
             }
+        // A key the last save could not delete; best effort, the next save tries again.
+        val other = if (alias == TOKEN_ALIAS) OPEN_TOKEN_ALIAS else TOKEN_ALIAS
+        runCatching { store().run { if (containsAlias(other)) deleteEntry(other) } }
+            .onFailure { Log.w(TAG, "Could not delete the unused sync credential key", it) }
         return try {
-            bytes.toString(Charsets.UTF_8).also { token ->
-                if (alias == OPEN_TOKEN_ALIAS && deviceSecure(context))
-                    // Best effort: the credential stays readable under the open key if this fails.
-                    runCatching { saveToken(context, token) }
-            }
+            bytes.toString(Charsets.UTF_8)
         } finally {
             bytes.fill(0)
         }
     }
+
+    internal const val LOCK_REMOVED =
+        "The screen lock was removed, so the saved sync credential can no longer be read. Save it again."
+    internal const val KEY_LOST =
+        "The saved sync credential's key can no longer be used. Save it again."
+    internal const val DAMAGED =
+        "The saved sync credential is damaged or no longer matches its key. Save it again."
+    internal const val UNREADABLE =
+        "The saved sync credential could not be read right now. Try again; if this keeps happening, save it again."
 }

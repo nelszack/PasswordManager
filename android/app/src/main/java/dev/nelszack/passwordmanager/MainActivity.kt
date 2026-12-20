@@ -1758,6 +1758,10 @@ open class MainActivity : ManagementActivity() {
         label(
             "The credential field clears when you connect. If the connection fails, paste the credential again to retry. A blank field keeps a previously saved credential."
         )
+        if (DeviceKeys.tokenMigrationPending(this))
+            notice(
+                "The saved credential is not yet protected by your screen lock. The app retries with each sync; saving the connection again also moves it."
+            )
         primary("Save connection") {
             val endpoint = server.text.toString().trim()
             val supplied = token.text.toString().trim()

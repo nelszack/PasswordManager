@@ -480,9 +480,12 @@ Both original snapshots are saved before applying a merge. The server token is e
 key that works only while the phone is unlocked, so a sync queued while it is
 locked waits for the next sync after you unlock. Without a screen lock there is
 no locked state, so the token uses a key without that rule; once you set a
-screen lock, the app moves it to the stricter key the next time it reads it. If
-you remove the screen lock later, save the device credential again if the app
-asks. Android backup/device-transfer
+screen lock, the app moves it to the stricter key the next time it reads it.
+Until that succeeds the credential keeps working, the app tries again with each
+sync, and **Encrypted cloud sync** says the move is pending; saving the
+connection again also moves it. If you remove the screen lock later, Android 14
+and earlier delete the stricter key, so the app asks you to save the device
+credential again; Android 15 and later keep it working. Android backup/device-transfer
 of this app's files is disabled.
 
 Saving a connection clears the credential field before testing the server. New
