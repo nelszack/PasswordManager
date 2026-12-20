@@ -699,6 +699,7 @@ async fn status_and_error_classification_are_typed_and_correlated() {
         )),
         &mut server,
         &state.memory.replies,
+        false,
     )
     .await
     .unwrap();
@@ -1035,30 +1036,38 @@ async fn memory_budgets_keep_a_reserve_for_small_control_frames() {
     let short = Duration::from_millis(20);
     // 128 KiB general memory and a 128 KiB reserve.
     let budget = admission::Budget::new(256, 128).waiting(short);
-    assert!(budget.admit(usize::MAX).await.is_none());
+    assert!(budget.admit(usize::MAX, true).await.is_none());
     assert!(
-        budget.admit(129 * 1024).await.is_none(),
+        budget.admit(129 * 1024, true).await.is_none(),
         "beyond general memory"
     );
-    let bulk = budget.admit(128 * 1024).await.unwrap();
+    let bulk = budget.admit(128 * 1024, true).await.unwrap();
     assert_eq!(budget.available_kib(), (0, 128));
     // A large frame waits for general memory and never takes the reserve.
-    assert!(budget.admit(admission::SMALL_FRAME + 1).await.is_none());
+    assert!(
+        budget
+            .admit(admission::SMALL_FRAME + 1, true)
+            .await
+            .is_none()
+    );
+    assert_eq!(budget.available_kib(), (0, 128));
+    // Neither does a small one that may not reserve (a non-control reply).
+    assert!(budget.admit(1024, false).await.is_none());
     assert_eq!(budget.available_kib(), (0, 128));
     // A small one is admitted from the reserve at once; control work keeps it.
-    let control = budget.admit(1024).await.unwrap();
+    let control = budget.admit(1024, true).await.unwrap();
     let control = budget.settle(control, true).await.unwrap();
     assert_eq!(control.kib(), 1);
     assert_eq!(budget.available_kib(), (0, 127));
     // Anything else must trade it for general memory, or give it back.
-    let other = budget.admit(1024).await.unwrap();
+    let other = budget.admit(1024, true).await.unwrap();
     assert!(budget.settle(other, false).await.is_none());
     assert_eq!(budget.available_kib(), (0, 127));
     drop(control);
     // A waiter is admitted as soon as running work returns its memory.
     let budget = admission::Budget::new(256, 128).waiting(Duration::from_secs(5));
-    let bulk_again = budget.admit(128 * 1024).await.unwrap();
-    let (waited, ()) = tokio::join!(budget.admit(64 * 1024), async {
+    let bulk_again = budget.admit(128 * 1024, true).await.unwrap();
+    let (waited, ()) = tokio::join!(budget.admit(64 * 1024, true), async {
         tokio::time::sleep(short).await;
         drop(bulk_again);
     });
@@ -1131,7 +1140,7 @@ async fn control_requests_are_admitted_while_bulk_work_holds_memory_and_connecti
     let bulk = state
         .memory
         .requests
-        .admit(((REQUEST_KIB - RESERVED_KIB) * 1024) as usize)
+        .admit(((REQUEST_KIB - RESERVED_KIB) * 1024) as usize, true)
         .await
         .unwrap();
     let list = || RequestEnvelope::new(ServerCommand::List(SearchFilter::default()));
@@ -1172,20 +1181,26 @@ async fn control_requests_are_admitted_while_bulk_work_holds_memory_and_connecti
 }
 
 #[tokio::test]
-async fn replies_wait_for_reply_memory_and_small_ones_use_the_reserve() {
+async fn replies_wait_for_reply_memory_and_only_control_ones_use_the_reserve() {
     let budget = admission::Budget::new(256, 128).waiting(Duration::from_millis(50));
-    let bulk = budget.admit(128 * 1024).await.unwrap();
+    let bulk = budget.admit(128 * 1024, true).await.unwrap();
     let small = RpcResponse::message(ResponseCode::Success, "small");
     let (mut client, mut server) = pair();
-    deliver_responses(Some(small), &mut server, &budget)
+    deliver_responses(Some(small.clone()), &mut server, &budget, true)
         .await
         .unwrap();
     drop(server);
     assert_eq!(read_reply(&mut client).await.code, 0);
+    // The reserve is for control work: any other reply waits, however small.
+    let (_client, mut server) = pair();
+    let error = deliver_responses(Some(small), &mut server, &budget, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
     // A large reply waits for memory, and gives up without writing anything.
     let large = RpcResponse::message(ResponseCode::Success, "x".repeat(100 * 1024));
     let (mut client, mut server) = pair();
-    let error = deliver_responses(Some(large.clone()), &mut server, &budget)
+    let error = deliver_responses(Some(large.clone()), &mut server, &budget, true)
         .await
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
@@ -1197,11 +1212,47 @@ async fn replies_wait_for_reply_memory_and_small_ones_use_the_reserve() {
     drop(bulk);
     let (mut client, mut server) = tokio::io::duplex(4096);
     let reading = tokio::spawn(async move { read_reply(&mut client).await });
-    deliver_responses(Some(large), &mut server, &budget)
+    deliver_responses(Some(large), &mut server, &budget, false)
         .await
         .unwrap();
     drop(server);
     assert_eq!(reading.await.unwrap().code, 0);
+    assert_eq!(budget.available_kib(), (128, 128));
+}
+
+#[tokio::test]
+async fn stalled_bulk_replies_cannot_use_up_the_reserve_a_status_reply_needs() {
+    // 128 KiB general memory and a 128 KiB reserve, both shared by replies.
+    let budget = Arc::new(admission::Budget::new(256, 128).waiting(Duration::from_millis(200)));
+    let held = budget.admit(128 * 1024, false).await.unwrap();
+    // Small bulk replies to clients that never read: before, each took
+    // reserve memory and held it while its write stalled.
+    let mut stalled = Vec::new();
+    let mut readers = Vec::new();
+    for _ in 0..16 {
+        let budget = Arc::clone(&budget);
+        let (client, mut server) = tokio::io::duplex(1024);
+        readers.push(client);
+        let reply = RpcResponse::message(ResponseCode::Success, "x".repeat(16 * 1024));
+        stalled.push(tokio::spawn(async move {
+            deliver_responses(Some(reply), &mut server, &budget, false).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(budget.available_kib(), (0, 128), "the reserve stays free");
+    // Status still gets its reply while the general budget is full.
+    let status = RpcResponse::message(ResponseCode::Success, "status");
+    let (mut client, mut server) = pair();
+    deliver_responses(Some(status), &mut server, &budget, true)
+        .await
+        .unwrap();
+    drop(server);
+    assert_eq!(read_reply(&mut client).await.code, 0);
+    for reply in stalled {
+        let error = reply.await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
+    }
+    drop((held, readers));
     assert_eq!(budget.available_kib(), (128, 128));
 }
 
@@ -1270,7 +1321,7 @@ async fn duo_poll_preserves_session_through_async_completion_and_delivery() {
     let (mut client, mut server) = pair();
     let delivery = tokio::spawn(async move {
         let memory = admission::Memory::default();
-        deliver_responses(result.reply, &mut server, &memory.replies)
+        deliver_responses(result.reply, &mut server, &memory.replies, false)
             .await
             .unwrap();
     });

@@ -18,8 +18,10 @@ struct Records<S> {
 }
 
 impl<S: Connection> Records<S> {
-    /// Write one frame once reply memory for it is admitted.
-    async fn send(&mut self, frame: &ChannelFrame) -> std::io::Result<()> {
+    /// Write one frame once reply memory for it is admitted. Only `control`
+    /// frames (channel records and replies to control requests) may use the
+    /// reserve, so stalled bulk replies cannot use it up.
+    async fn send(&mut self, frame: &ChannelFrame, control: bool) -> std::io::Result<()> {
         // The frame header and its tag byte precede the encoded frame.
         let size = match frame {
             ChannelFrame::Response(response) => admission::encoded_len(&**response)?,
@@ -27,22 +29,30 @@ impl<S: Connection> Records<S> {
             ChannelFrame::Closed(closed) => admission::encoded_len(closed)?,
         } + crate::protocol::FRAME_HEADER_LEN
             + 1;
-        let _memory = self.memory.replies.admit(size).await.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::OutOfMemory,
-                "no reply memory became free in time",
-            )
-        })?;
+        let _memory = self
+            .memory
+            .replies
+            .admit(size, control)
+            .await
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    "no reply memory became free in time",
+                )
+            })?;
         let record = encode_channel_frame(frame).map_err(std::io::Error::other)?;
         admission::write_frame(&mut self.half, &record).await
     }
 
     async fn close(&mut self, accepted: u64, reason: &str) {
         let _ = self
-            .send(&ChannelFrame::Closed(ChannelClosed {
-                accepted,
-                reason: reason.to_owned(),
-            }))
+            .send(
+                &ChannelFrame::Closed(ChannelClosed {
+                    accepted,
+                    reason: reason.to_owned(),
+                }),
+                true,
+            )
             .await;
         let _ = self.half.shutdown().await;
     }
@@ -161,20 +171,24 @@ pub(super) async fn serve(
     let mut shutdown = state.shutdown.subscribe();
     if *shutdown.borrow_and_update()
         || out
-            .send(&ChannelFrame::Opened(ChannelOpened {
-                max_in_flight: MAX_CHANNEL_IN_FLIGHT as u16,
-                idle_timeout_seconds: u32::try_from(state.channel_idle.as_secs())
-                    .unwrap_or(u32::MAX),
-            }))
+            .send(
+                &ChannelFrame::Opened(ChannelOpened {
+                    max_in_flight: MAX_CHANNEL_IN_FLIGHT as u16,
+                    idle_timeout_seconds: u32::try_from(state.channel_idle.as_secs())
+                        .unwrap_or(u32::MAX),
+                }),
+                true,
+            )
             .await
             .is_err()
     {
         finish(stop, reading).await;
         return;
     }
-    // Each reply travels with its request's memory, returned once it is written.
+    // Each reply travels with its request's memory, returned once it is
+    // written, and whether it answers control work.
     let (done_tx, mut done) =
-        mpsc::channel::<(Option<RpcResponse>, Option<Admission>)>(MAX_CHANNEL_IN_FLIGHT);
+        mpsc::channel::<(Option<RpcResponse>, Option<Admission>, bool)>(MAX_CHANNEL_IN_FLIGHT);
     let idle = state.channel_idle;
     let mut idle_deadline = tokio::time::Instant::now() + idle;
     let mut accepted = 0u64;
@@ -193,13 +207,13 @@ pub(super) async fn serve(
                 let _ = stopped;
                 break "Server is stopping";
             }
-            Some((reply, memory)) = done.recv() => {
+            Some((reply, memory, control)) = done.recv() => {
                 in_flight -= 1;
                 if in_flight == 0 {
                     idle_deadline = tokio::time::Instant::now() + idle;
                 }
                 match reply {
-                    Some(reply) => (reply, memory),
+                    Some(reply) => (reply, memory, control),
                     None => continue,
                 }
             }
@@ -216,18 +230,19 @@ pub(super) async fn serve(
                 }
                 accepted += 1;
                 idle_deadline = tokio::time::Instant::now() + idle;
+                let control = is_control(&request.command);
                 if request.command.needs_own_connection() {
                     (refusal(
                         &request.request_id,
                         "This request needs its own connection",
                         bound.clone(),
-                    ), None)
+                    ), None, control)
                 } else if in_flight >= MAX_CHANNEL_IN_FLIGHT {
                     (refusal(
                         &request.request_id,
                         "Server is busy; try again after an active request finishes",
                         bound.clone(),
-                    ), None)
+                    ), None, control)
                 } else {
                     in_flight += 1;
                     let mut request_state = state.clone();
@@ -243,11 +258,11 @@ pub(super) async fn serve(
                         match settle_admission(&request_state, &request, memory).await {
                             Ok(memory) => {
                                 let (reply, _) = run_request(request, request_state, worker).await;
-                                let _ = done.send((reply, Some(memory))).await;
+                                let _ = done.send((reply, Some(memory), control)).await;
                             }
                             Err(mut busy) => {
                                 busy.session_id = bound;
-                                let _ = done.send((Some(*busy), None)).await;
+                                let _ = done.send((Some(*busy), None, control)).await;
                             }
                         }
                     });
@@ -261,8 +276,10 @@ pub(super) async fn serve(
         if *sessions.borrow() != bound {
             break "The vault was locked or its unlock session changed";
         }
-        let (reply, memory) = reply;
-        let sent = out.send(&ChannelFrame::Response(Box::new(reply))).await;
+        let (reply, memory, control) = reply;
+        let sent = out
+            .send(&ChannelFrame::Response(Box::new(reply)), control)
+            .await;
         drop(memory);
         if sent.is_err() {
             break "channel connection failed";

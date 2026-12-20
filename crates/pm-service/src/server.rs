@@ -477,7 +477,8 @@ async fn handle_connection(
     else {
         return;
     };
-    let refused = if reserved && !is_control(&request.command) {
+    let control = is_control(&request.command);
+    let refused = if reserved && !control {
         drop(memory);
         Err(Box::new(busy_reply(
             &request.request_id,
@@ -489,7 +490,8 @@ async fn handle_connection(
     let memory = match refused {
         Ok(memory) => memory,
         Err(busy) => {
-            let _ = deliver_responses(Some(*busy), &mut stream, &state.memory.replies).await;
+            let _ =
+                deliver_responses(Some(*busy), &mut stream, &state.memory.replies, control).await;
             let _ = stream.shutdown().await;
             return;
         }
@@ -519,7 +521,7 @@ async fn handle_connection(
     let kill_tx = state.kill_tx.clone();
     let replies = Arc::clone(&state.memory);
     let (reply, stop_server) = run_request(request, state, worker).await;
-    if let Err(error) = deliver_responses(reply, &mut stream, &replies.replies).await {
+    if let Err(error) = deliver_responses(reply, &mut stream, &replies.replies, control).await {
         eprintln!("Could not deliver response: {error}");
     }
     // The request's memory is returned only once its reply is written.
@@ -858,7 +860,7 @@ async fn read_request(
         return Err(INVALID);
     }
     let memory = budget
-        .admit(length.saturating_mul(2))
+        .admit(length.saturating_mul(2), true)
         .await
         .ok_or("server is busy")?;
     let mut body = Zeroizing::new(vec![0u8; length]);

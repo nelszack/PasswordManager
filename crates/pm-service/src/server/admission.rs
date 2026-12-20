@@ -4,7 +4,8 @@
 //! bounds what is actually alive, not just what is being decoded. Replies are
 //! admitted separately, before they are encoded. A small reserve in each
 //! budget keeps lock, stop, status and operation checks admissible while bulk
-//! work holds everything else.
+//! work holds everything else: only their requests keep reserved memory, and
+//! only their replies may take it.
 use super::*;
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -95,11 +96,15 @@ impl Budget {
         self
     }
 
-    /// Admit `bytes` now if possible. A small frame may use the reserve when
-    /// the rest is taken; anything else waits (normally [`ADMISSION_WAIT`]) for
-    /// running work to return memory. `None`: more than the whole budget, or
-    /// the wait ran out.
-    pub(super) async fn admit(&self, bytes: usize) -> Option<Admission> {
+    /// Admit `bytes` now if possible. A small frame that `may_reserve` may use
+    /// the reserve when the rest is taken; anything else waits (normally
+    /// [`ADMISSION_WAIT`]) for running work to return memory. `None`: more
+    /// than the whole budget, or the wait ran out.
+    ///
+    /// A request is admitted before its command is known, so it may reserve
+    /// and then [`Budget::settle`]s. A reply knows its request: only a control
+    /// request's reply may reserve.
+    pub(super) async fn admit(&self, bytes: usize, may_reserve: bool) -> Option<Admission> {
         let kib = kib(bytes)?;
         if kib > self.limit_kib {
             return None;
@@ -111,7 +116,8 @@ impl Budget {
                 reserved: false,
             });
         }
-        if bytes <= SMALL_FRAME
+        if may_reserve
+            && bytes <= SMALL_FRAME
             && let Ok(permit) = Arc::clone(&self.reserve).try_acquire_many_owned(kib)
         {
             return Some(Admission {
