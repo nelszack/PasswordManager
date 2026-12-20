@@ -341,6 +341,40 @@ object DeviceKeys {
         if (BuildConfig.DEBUG) testHook?.invoke(stage)
     }
 
+    /**
+     * Debug builds only: replaces the named [Commit], so instrumentation tests can make one report
+     * failure after its write landed, or without writing. Release builds compile it out.
+     */
+    @androidx.annotation.VisibleForTesting
+    @Volatile
+    internal var testCommit: ((Commit, android.content.SharedPreferences.Editor) -> Boolean)? = null
+
+    internal enum class Commit {
+        /** A save's new alias and ciphertext. */
+        SAVE,
+        /** Pointing back at the previous credential after that commit failed. */
+        ROLLBACK,
+    }
+
+    /** Commits [editor]; false when it reports failure or throws (its write may still land). */
+    private fun commit(kind: Commit, editor: android.content.SharedPreferences.Editor): Boolean {
+        val seam = if (BuildConfig.DEBUG) testCommit else null
+        return try {
+            seam?.invoke(kind, editor) ?: editor.commit()
+        } catch (error: Exception) {
+            Log.w(TAG, "Committing the sync credential failed ($kind)", error)
+            false
+        }
+    }
+
+    /**
+     * Set while a failed commit may have left the preferences on disk differing from those in
+     * memory: either may name the sync key in use, so no sync key is deleted. A later successful
+     * commit writes the whole file, which makes the two agree again; a new process reads the
+     * file and starts settled. Guarded by [tokenLock].
+     */
+    private var unsettled = false
+
     private const val TAG = "PMDeviceKeys"
 
     /**
@@ -359,48 +393,60 @@ object DeviceKeys {
         val previousKey = prefs.getString(TOKEN_KEY, null)
         val previousData = prefs.getString(TOKEN_DATA, null)
         val alias = (if (secure) STRICT_TOKEN else OPEN_TOKEN) + encode(randomBytes(12))
-        try {
-            val cipher =
-                Cipher.getInstance("AES/GCM/NoPadding").apply {
-                    init(Cipher.ENCRYPT_MODE, key(alias, false, unlockedDeviceRequired = secure))
-                }
-            val bytes = token.toByteArray()
-            val encrypted =
-                try {
-                    cipher.doFinal(bytes)
-                } finally {
-                    bytes.fill(0)
-                }
-            hook(Stage.COMMIT)
-            check(
-                prefs
-                    .edit()
-                    .putString(TOKEN_KEY, alias)
-                    .putString(TOKEN_DATA, encode(cipher.iv) + "." + encode(encrypted))
-                    .commit()
-            ) { "Could not save the sync credential" }
-        } catch (error: Throwable) {
-            // A failed commit still changed the in-memory preferences: point them back.
-            if (prefs.getString(TOKEN_KEY, null) == alias)
-                prefs
-                    .edit()
-                    .apply {
-                        if (previousKey == null) remove(TOKEN_KEY).remove(TOKEN_DATA)
-                        else putString(TOKEN_KEY, previousKey).putString(TOKEN_DATA, previousData)
+        val data =
+            try {
+                val cipher =
+                    Cipher.getInstance("AES/GCM/NoPadding").apply {
+                        init(Cipher.ENCRYPT_MODE, key(alias, false, unlockedDeviceRequired = secure))
                     }
-                    .commit()
-            runCatching { store().run { if (containsAlias(alias)) deleteEntry(alias) } }
-                .onFailure { Log.w(TAG, "Could not delete the unsaved sync credential key", it) }
-            throw error
+                val bytes = token.toByteArray()
+                val encrypted =
+                    try {
+                        cipher.doFinal(bytes)
+                    } finally {
+                        bytes.fill(0)
+                    }
+                hook(Stage.COMMIT)
+                encode(cipher.iv) + "." + encode(encrypted)
+            } catch (error: Throwable) {
+                // Nothing was written, so nothing names the new key.
+                runCatching { store().run { if (containsAlias(alias)) deleteEntry(alias) } }
+                    .onFailure { Log.w(TAG, "Could not delete the unsaved sync credential key", it) }
+                throw error
+            }
+        val saved = prefs.edit().putString(TOKEN_KEY, alias).putString(TOKEN_DATA, data)
+        if (commit(Commit.SAVE, saved)) {
+            unsettled = false
+            // Only now: one credential, under one key.
+            deleteOtherTokenKeys(alias)
+            return
         }
-        // Only now: one credential, under one key.
-        deleteOtherTokenKeys(alias)
+        // The write may still land, and memory already names the new key. Point both back at
+        // the previous credential; only once that commit succeeds is the new key unreferenced.
+        unsettled = true
+        val back =
+            prefs.edit().apply {
+                if (previousKey == null) remove(TOKEN_KEY).remove(TOKEN_DATA)
+                else putString(TOKEN_KEY, previousKey).putString(TOKEN_DATA, previousData)
+            }
+        if (commit(Commit.ROLLBACK, back)) {
+            unsettled = false
+            deleteOtherTokenKeys(previousKey)
+        } else {
+            // Disk may name either key: keep both until a later commit settles it.
+            Log.w(TAG, "Could not settle a failed sync credential save; keeping both keys")
+        }
+        throw IllegalStateException("Could not save the sync credential")
     }
 
     private fun randomBytes(size: Int) = ByteArray(size).also { java.security.SecureRandom().nextBytes(it) }
 
-    /** Deletes sync keys other than [current]: the previous one, or any a crash left. */
-    private fun deleteOtherTokenKeys(current: String) {
+    /**
+     * Deletes sync keys other than [current] (all of them for null): the previous one, or any a
+     * crash or failed save left. Nothing while [unsettled].
+     */
+    private fun deleteOtherTokenKeys(current: String?) {
+        if (unsettled) return
         runCatching {
                 val store = store()
                 for (alias in store.aliases().toList())
@@ -466,9 +512,9 @@ object DeviceKeys {
 
     /**
      * Why the credential under [alias] could not be read. [cause] is null for a missing key.
-     * Only a missing or permanently invalidated key means saving again; anything else Keystore
-     * reports (failures it wraps in InvalidKeyException or UnrecoverableKeyException, or a key
-     * that wants a fresh authentication) may pass.
+     * Only a missing, permanently invalidated or corrupted key means saving again; anything else
+     * Keystore reports (failures it wraps in InvalidKeyException or UnrecoverableKeyException, or
+     * a key that wants a fresh authentication) may pass.
      */
     private fun readFailure(context: Context, alias: String, cause: Throwable?): Exception =
         when {
@@ -487,17 +533,28 @@ object DeviceKeys {
         }
 
     /**
-     * Whether [error] says the key is gone for good: Keystore reports a permanently invalidated
-     * key, or one that no longer exists, possibly wrapped (see AOSP KeyStoreCryptoOperationUtils
-     * and AndroidKeyStoreProvider).
+     * Whether [error] says the key is gone for good, possibly wrapped: Keystore reports a
+     * permanently invalidated key, or a code from [permanentKeystoreError].
+     *
+     * Loading a key (AOSP AndroidKeyStoreSpi.engineGetKey) turns KeyPermanentlyInvalidatedException
+     * into an UnrecoverableKeyException with its message and no cause, while its other failures
+     * keep their Keystore cause; the few other cause-less ones are keys this app never makes,
+     * equally unusable.
      */
     internal fun permanentKeyLoss(error: Throwable): Boolean =
         generateSequence(error) { it.cause.takeIf { cause -> cause !== it } }.take(8).any {
             it is KeyPermanentlyInvalidatedException ||
+                (it is java.security.UnrecoverableKeyException && it.cause == null) ||
                 (android.os.Build.VERSION.SDK_INT >= 33 &&
                     it is android.security.KeyStoreException &&
-                    it.numericErrorCode == android.security.KeyStoreException.ERROR_KEY_DOES_NOT_EXIST)
+                    permanentKeystoreError(it.numericErrorCode))
         }
+
+    /** Keystore error codes for a key that will never work again: gone, or corrupted. */
+    internal fun permanentKeystoreError(code: Int) =
+        android.os.Build.VERSION.SDK_INT >= 33 &&
+            (code == android.security.KeyStoreException.ERROR_KEY_DOES_NOT_EXIST ||
+                code == android.security.KeyStoreException.ERROR_KEY_CORRUPTED)
 
     internal const val LOCK_REMOVED =
         "The screen lock was removed, so the saved sync credential can no longer be read. Save it again."

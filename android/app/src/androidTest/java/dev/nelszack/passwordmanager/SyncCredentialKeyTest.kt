@@ -103,6 +103,19 @@ class SyncCredentialKeyTest {
         }
     }
 
+    /** The sync key the preferences file on disk names, read past the in-memory copy. */
+    private fun diskAlias(): String? =
+        Regex("name=\"$KEY\">([^<]*)<")
+            .find(java.io.File(context.dataDir, "shared_prefs/device-keys-v2.xml").readText())
+            ?.groupValues
+            ?.get(1)
+
+    /** Saving [token] must fail with the save's own message. */
+    private fun assertSaveFails(token: String) {
+        val error = runCatching { DeviceKeys.saveToken(context, token) }.exceptionOrNull()
+        assertEquals("Could not save the sync credential", error?.message)
+    }
+
     private fun damage() {
         val (iv, data) = prefs.getString(DATA, null)!!.split('.')
         val bytes = DeviceKeys.decode(data).also { it[0] = (it[0].toInt() xor 1).toByte() }
@@ -119,7 +132,10 @@ class SyncCredentialKeyTest {
     @After
     fun restore() {
         DeviceKeys.testHook = null
+        DeviceKeys.testCommit = null
         pin?.let { runCatching { clearPin() } }
+        // A successful commit settles anything a failed one left for the next test.
+        runCatching { DeviceKeys.saveToken(context, "settle") }
         clean()
     }
 
@@ -232,6 +248,69 @@ class SyncCredentialKeyTest {
         assertEquals("credential-a", DeviceKeys.token(context))
     }
 
+    @Test
+    fun aCommitReportingFailureAfterItsWriteLandedIsRolledBack() {
+        setPin()
+        DeviceKeys.saveToken(context, "credential-a")
+        val previous = only(STRICT)
+        // SharedPreferences can report failure (an interrupted wait) although the write lands.
+        DeviceKeys.testCommit = { kind, editor ->
+            editor.commit().takeIf { kind == DeviceKeys.Commit.ROLLBACK } ?: false
+        }
+        assertSaveFails("credential-b")
+        DeviceKeys.testCommit = null
+        assertEquals(previous, diskAlias())
+        assertEquals(previous, only(STRICT))
+        assertEquals("credential-a", DeviceKeys.token(context))
+    }
+
+    @Test
+    fun aFailedRollbackKeepsBothKeysUntilACommitSettlesThem() {
+        setPin()
+        DeviceKeys.saveToken(context, "credential-a")
+        val previous = only(STRICT)
+        // The save's write lands but reports failure, and pointing back fails too: disk names
+        // the new key, which must survive.
+        DeviceKeys.testCommit = { kind, editor ->
+            if (kind == DeviceKeys.Commit.SAVE) editor.commit()
+            false
+        }
+        assertSaveFails("credential-b")
+        DeviceKeys.testCommit = null
+        val landed = requireNotNull(diskAlias())
+        assertNotEquals(previous, landed)
+        assertEquals(landed, current())
+        assertEquals(setOf(previous, landed), keys().toSet())
+        // Reading does not clean up while it is unsettled.
+        assertEquals("credential-b", DeviceKeys.token(context))
+        assertEquals(setOf(previous, landed), keys().toSet())
+        // A successful save settles it, and only then are the other keys deleted.
+        DeviceKeys.saveToken(context, "credential-c")
+        assertEquals(current(), diskAlias())
+        only(STRICT)
+        assertEquals("credential-c", DeviceKeys.token(context))
+    }
+
+    @Test
+    fun aCommitThatThrowsWithoutWritingKeepsThePreviousKeyOnDisk() {
+        DeviceKeys.saveToken(context, "credential-a")
+        val previous = only(OPEN)
+        // Neither commit writes: disk still names the previous key, which must survive, and
+        // so must the new one in case the write lands later.
+        DeviceKeys.testCommit = { _, _ -> throw java.io.IOException("injected") }
+        assertSaveFails("credential-b")
+        DeviceKeys.testCommit = null
+        assertEquals(previous, diskAlias())
+        assertEquals(previous, current())
+        assertEquals(2, keys().size)
+        assertTrue(previous in keys())
+        assertEquals("credential-a", DeviceKeys.token(context))
+        assertEquals(2, keys().size)
+        DeviceKeys.saveToken(context, "credential-b")
+        only(OPEN)
+        assertEquals("credential-b", DeviceKeys.token(context))
+    }
+
     /**
      * What removing the lock really does here. Before Android 15 Keystore deletes keys that need
      * an unlocked device; Android 15 keeps them, and they stay usable. Forced variants of both
@@ -307,21 +386,63 @@ class SyncCredentialKeyTest {
         only(STRICT)
     }
 
-    /** Keystore's wrapped failures, as loading or initialising a key reports them. */
+    /** Keystore's failures, shaped as AOSP reports them when loading or using a key. */
     @Test
-    fun onlyAPermanentlyInvalidatedKeyCountsAsLost() {
+    fun onlyAKeyThatCanNeverWorkAgainCountsAsLost() {
         val invalidated = KeyPermanentlyInvalidatedException()
         assertTrue(DeviceKeys.permanentKeyLoss(invalidated))
-        assertTrue(
-            DeviceKeys.permanentKeyLoss(
-                UnrecoverableKeyException("Failed to load key").apply { initCause(invalidated) }
-            )
-        )
         assertTrue(DeviceKeys.permanentKeyLoss(InvalidKeyException("wrapped", invalidated)))
-        assertFalse(DeviceKeys.permanentKeyLoss(UnrecoverableKeyException("Failed to load key")))
-        assertFalse(DeviceKeys.permanentKeyLoss(InvalidKeyException("Keystore operation failed")))
+        // AndroidKeyStoreSpi.engineGetKey: an invalidated key becomes a cause-less
+        // UnrecoverableKeyException carrying only the message.
+        assertTrue(DeviceKeys.permanentKeyLoss(UnrecoverableKeyException(invalidated.message)))
         assertFalse(DeviceKeys.permanentKeyLoss(UserNotAuthenticatedException()))
         assertFalse(DeviceKeys.permanentKeyLoss(java.security.ProviderException("busy")))
+
+        // A real Keystore failure (a key without the decrypt purpose), with its numeric code.
+        setPin()
+        DeviceKeys.saveToken(context, "credential-a")
+        replaceKey { KeyGenParameterSpec.Builder(it, KeyProperties.PURPOSE_ENCRYPT) }
+        store.load(null)
+        val refused =
+            runCatching {
+                    javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                        .init(
+                            javax.crypto.Cipher.DECRYPT_MODE,
+                            store.getKey(current(), null),
+                            javax.crypto.spec.GCMParameterSpec(128, ByteArray(12)),
+                        )
+                }
+                .exceptionOrNull()
+        assertTrue("$refused", refused is InvalidKeyException)
+        val keystore =
+            generateSequence(refused) { it.cause }
+                .filterIsInstance<android.security.KeyStoreException>()
+                .first()
+        assertFalse(DeviceKeys.permanentKeystoreError(keystore.numericErrorCode))
+        assertFalse(DeviceKeys.permanentKeyLoss(refused!!))
+        // engineGetKey's other failures keep their Keystore cause: possibly temporary.
+        assertFalse(
+            DeviceKeys.permanentKeyLoss(
+                UnrecoverableKeyException("Failed to obtain information about key").apply {
+                    initCause(keystore)
+                }
+            )
+        )
+
+        // Codes for a key that is gone or corrupted (VALUE_CORRUPTED), and some that may pass.
+        val codes = android.security.KeyStoreException::class.java
+        for (code in listOf("ERROR_KEY_DOES_NOT_EXIST", "ERROR_KEY_CORRUPTED"))
+            assertTrue(code, DeviceKeys.permanentKeystoreError(codes.getField(code).getInt(null)))
+        for (code in
+            listOf(
+                "ERROR_INTERNAL_SYSTEM_ERROR",
+                "ERROR_KEYSTORE_FAILURE",
+                "ERROR_KEYMINT_FAILURE",
+                "ERROR_USER_AUTHENTICATION_REQUIRED",
+                "ERROR_PERMISSION_DENIED",
+                "ERROR_OTHER",
+            ))
+            assertFalse(code, DeviceKeys.permanentKeystoreError(codes.getField(code).getInt(null)))
     }
 
     @Test

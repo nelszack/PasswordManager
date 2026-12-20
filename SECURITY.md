@@ -243,11 +243,14 @@ sync settings say the move is pending until it succeeds.
 Each save wraps the credential with a new key under a fresh alias. The previous
 key and credential are deleted only after the new pair is committed, so a save
 that fails (for example because the phone locked meanwhile) leaves the previous
-credential readable.
+credential readable. If the commit reports failure, its write may still land, so
+the app points the preferences back at the previous credential and deletes the
+new key only once that commit succeeds; if it fails too, both keys are kept
+until a later commit settles which one the stored credential names.
 
 Removing the screen lock makes the stricter key unusable before Android 15,
 which deletes it; Android 15 keeps it working. A credential whose key is gone or
-permanently invalidated is reported as needing to be saved again (naming the
+permanently invalidated or corrupted is reported as needing to be saved again (naming the
 removed screen lock when that is the cause). A credential that fails its
 integrity check is reported as damaged. Any other Keystore refusal, including
 one that wants a fresh authentication, is reported as possibly temporary rather
