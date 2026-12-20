@@ -892,7 +892,9 @@ decoded:
   most 64 KiB may take from the reserve, and once decoded only control work
   (`Lock`, `Kill`, `Status`, `OperationStatus`) keeps it; anything else must
   trade it for general memory or get a busy reply naming its request ID (it
-  never ran, so it may be sent again). Eight connection slots beyond the 128
+  never ran, so it may be sent again). A reply knows its request, so only a
+  control request's reply (and a channel's `opened` and `closed` records) may
+  take reply reserve: stalled bulk replies, however small, cannot use it up. Eight connection slots beyond the 128
   ordinary ones likewise accept only control requests. Lock, stop and status
   therefore stay admissible however much bulk work is queued.
 
@@ -919,6 +921,8 @@ process. On that port:
  replies by ID   ◀─── │ status thread (≤ 2) ───────────────────┼─▶ status connection
  status records       │ watchdog: answers each request by its  │
                       │ deadline; cancel handled by the reader │
+                      │ writer thread: queued answers, control │
+                      │ ones first; nothing else blocks on it  │
                       └─────────────────────────────────────────┘
 ```
 
@@ -932,7 +936,8 @@ process. On that port:
   channel's in-flight limit. Lock and status therefore never wait behind bulk
   reads or a Duo wait, and a full lane answers "busy" at once without sending.
 - **Deadlines.** Each request is answered by its policy `timeoutMs`, counted
-  from when the bridge reads it. A request still queued then was never sent;
+  from when the bridge reads it. A request still queued then was never sent
+  (a worker checks the deadline as it takes the request, under the same lock);
   one already running is answered as timed out (uncertain, with its operation
   ID, when it mutates) and its late reply is discarded. The extension expects
   every answer by the deadline plus five seconds; only a port silent past that
@@ -944,6 +949,13 @@ process. On that port:
   request ID from a thread of its own (at most two per port), on its own
   service connection; the server's limit refusal ends it with an error under
   that ID, and the extension falls back to polling.
+- **Output.** Answers are encoded where they are produced and queued for one
+  writer thread, which writes control answers (and status records) ahead of
+  bulk ones; nothing writes to the browser under a lock. A browser that stops
+  reading therefore blocks only that thread: requests are still read, run,
+  cancelled and expired. If one write stays blocked for 30 seconds, or more
+  than 16 MiB of answers wait, the bridge drops every request and exits, and
+  the browser sees the port close and reconnects.
 - **Receipts.** Mutation receipts, durability uncertainty and the 1 MiB reply
   fallback are unchanged (`request.rs`, `frame.rs`). The extension still runs
   mutations other than lock one at a time and persists their identities first.
@@ -964,7 +976,10 @@ identities, by `kind`) both become `ServerCommand::BrowserItems` and answer an
   keeps only those optional summary fields.
 - **Pages.** A page holds at most 500 summaries and 256 KiB of them, and always
   at least one; `total` counts every match and `cursor` names the next page
-  (absent on the last).
+  (absent on the last). A summary shows at most 256 characters of each name,
+  username, address and tag, and at most 16 addresses and tags, so one item
+  never outgrows a page whatever was imported; IDs and revisions are exact, and
+  searches still read the whole values.
 - **Cursors.** A cursor is the next offset with a keyed BLAKE3 tag over the vault
   ID, revision, offset and query. Its key is random per unlocked vault, so a
   cursor from another unlock session, another query, or before any vault
@@ -1008,7 +1023,10 @@ then on:
   before sending. A request that was accepted but got no reply is uncertain,
   like a lost one-shot reply: a mutation is never resent and stays reviewable
   through its operation ID. A connection that ends without a `closed` record
-  makes every request in flight uncertain.
+  makes every request in flight uncertain. A request whose write fails is
+  sent again only when not one byte of it was written; once any byte went out
+  (on Windows a timed-out write that was cancelled may still complete, wholly
+  or in part, and the bytes it moved are counted) it is uncertain too.
 - **Limits.** At most 16 channels per server (more are refused; the client then
   uses one-shot connections for 30 seconds), 8 requests in flight per channel
   (more get a busy reply; the client never sends them), and a 60-second idle
