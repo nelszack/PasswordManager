@@ -38,7 +38,7 @@
 - `crates/pm-core/src/cloud/engine.rs` - The one sync engine every client runs (desktop service and Android): opt-in binding, conditional upload/download, and conflict review
 - `crates/pm-core/src/vault/conflicts.rs` - Field-level comparison and merging of a local and cloud vault for conflict resolution
 - `crates/pm-core/src/vault/item_rules.rs` - Item rules shared by create, edit, import and restore: shape limits, the reserved passkey field, and duplicate identity (name, username, primary website)
-- `sync-server/` - Independent Go snapshot server, device enrollment, quotas, and Linux service unit; `delta_store.go` stores opaque delta chains
+- `sync-server/` - Independent Go snapshot server, device enrollment, free-disk floor and vault limits, and Linux service unit; `index.go` keeps the in-memory vault index, `storage.go` admits uploads against free space, and `delta_store.go` stores opaque delta chains
 - `crates/pm-core/src/http.rs` - The one outbound HTTP policy (no redirects, bounded connects, product user agent) and size-bounded body reader used by cloud sync, Duo, and breach checks
 - `crates/pm-contracts/src/generator.rs` and `autofill.rs` - Password generator limits/defaults and login, one-time-code, card/identity field rules shared by the CLI, desktop, Android, and (through the generated `extension/shared_rules.js`) the browser extension
 - `crates/pm-core/src/clipboard.rs` - Clipboard operations
@@ -1363,18 +1363,18 @@ cd sync-server
 go test -run '^$' -bench BenchmarkConcurrentSync -benchmem -benchtime=1s -count=3
 ```
 
-It exercises the real handler, quota reservations, encryption-opaque snapshot
+It exercises the real handler, free-space admission, encryption-opaque snapshot
 writes, retention, and fsync with concurrent writers editing distinct vaults.
 Stored-vault counts vary independently from upload concurrency. No external
-service is contacted. Runtime quota accounting assumes this process exclusively
-owns its storage directory (enforced by the server lock); startup reconstructs
-usage, and each commit reconciles its own vault even after a partial failure.
+service is contacted. The in-memory vault index assumes this process
+exclusively owns its storage directory (enforced by the server lock): startup
+reads and verifies every vault once, and each commit updates its own entry.
 
 `BenchmarkUploadV2` (upload workload version 2) adds 64 KiB, 1 MiB and 8 MiB
-bodies in four modes: `single` (sequential commits to one vault), `distinct-16`
+bodies in three modes: `single` (sequential commits to one vault), `distinct-16`
 (16 concurrent writers, one vault each), `same-vault-16` (16 simultaneous
-uploads of one base, exactly one wins the compare-and-swap; the rest get 412)
-and `quota` (the budget only fits by reclaiming history each commit). Besides
+uploads of one base, exactly one wins the compare-and-swap; the rest get 412).
+Besides
 ns/op it reports `commits/s` and per-request `p50-ns/request`/`p95-ns/request`.
 Compare it only between branches on the same machine and filesystem:
 
