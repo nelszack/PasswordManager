@@ -10,7 +10,9 @@ use super::{
 use crate::encryption::{file_key_block, key_block};
 use crate::file::read_bounded_file;
 use crate::operations::VaultHost;
-use crate::vault::{BaseState, ChainError, Outgoing, Vault, VaultCredentials, VaultError};
+use crate::vault::{
+    BaseState, ChainError, Outgoing, Provenance, Vault, VaultCredentials, VaultError,
+};
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -100,6 +102,7 @@ fn new_binding(server_url: &str, vault_id: &str, enabled: bool) -> Binding {
         version: None,
         digest: None,
         enabled,
+        downloaded: false,
     }
 }
 
@@ -349,7 +352,7 @@ pub async fn sync_checked<H: SyncHost>(
     };
     let mut remote = match fetched {
         Fetched::NotModified => {
-            seal_missing_base(host, &client, &snap, checkpoint, &state, &local_digest).await;
+            seal_missing_base(host, &client, &snap, checkpoint, &state, &local_digest).await?;
             return Ok(in_place(UP_TO_DATE, &state));
         }
         Fetched::Missing if state.version.is_none() && !local_changed => {
@@ -416,7 +419,9 @@ pub async fn sync_checked<H: SyncHost>(
             Err(error) => return Ok(Err(error)),
         };
         state.digest = Some(applied.digest);
-        write_base(vault, key, &path, &state, applied.base);
+        if let Some(adopted) = session_key(key) {
+            write_base(vault, key, &path, &state, applied.base, adopted);
+        }
         save_binding(&path, &state)?;
         // Read under the vault owner, so no later edit can be mistaken for it.
         let local = Local::Replaced {
@@ -433,34 +438,72 @@ pub async fn sync_checked<H: SyncHost>(
     applied.map_err(|message| stuck(Some(&version), message))
 }
 
-/// Seals `base` as the sync base of checkpoint `state`. Best effort: a
-/// missing base only means the next transfer is a full snapshot. Written
-/// before the checkpoint, so a base never names a checkpoint that was not
-/// saved after it.
+/// Seals `base` as the sync base of checkpoint `state`, at which the cloud
+/// holds the key block with digest `cloud_key`. Best effort: a missing base
+/// costs a full transfer, and a conflict merge then takes the cloud key
+/// block. Written before the checkpoint, so a base never names a checkpoint
+/// that was not saved after it.
 fn write_base(
     vault: &Vault,
     credentials: &VaultCredentials,
     path: &Path,
     state: &Binding,
     base: BaseState,
+    cloud_key: [u8; 32],
 ) {
     if let (Some(version), Some(digest)) = (&state.version, &state.digest)
-        && let Ok(sealed) = vault.seal_sync_base(credentials, version, digest, base)
+        && let Ok(sealed) = vault.seal_sync_base(credentials, version, digest, base, cloud_key)
     {
         let _ = crate::file::write_private(&base_path(path), &sealed, true);
     }
+}
+
+/// The session's key block digest, which a download or apply just adopted.
+fn session_key(credentials: &VaultCredentials) -> Option<[u8; 32]> {
+    key_block(credentials).map(|block| block.digest())
+}
+
+/// After the first unlock converted a download (a cloud anchor snapshot
+/// installed with its own version), seals the base of exactly that anchor,
+/// before any local edit can replace it, so the device knows from the start
+/// which revision and credentials it synchronized. Only a binding written by
+/// a download counts: a snapshot and checkpoint copied by hand need not be
+/// an anchor, and a chain position is never guessed. The download mark is
+/// cleared either way.
+pub(crate) fn seal_downloaded_base(
+    path: &Path,
+    vault: &Vault,
+    credentials: &VaultCredentials,
+    contents: &[u8],
+) {
+    let Ok(Some(mut state)) = binding(path) else {
+        return;
+    };
+    if !state.downloaded {
+        return;
+    }
+    state.downloaded = false;
+    let local = digest(contents);
+    if state.enabled
+        && state.digest.as_deref() == Some(local.as_str())
+        && let Some(base) = vault.sync_base_at_anchor(&local, contents.len())
+        && let Some(key) = session_key(credentials)
+    {
+        write_base(vault, credentials, path, &state, base, key);
+    }
+    let _ = save_binding(path, &state);
 }
 
 /// Saves checkpoint `state` after a sync that left the local snapshot
 /// synchronized, with `base` (or, for `None`, the base of the local snapshot
 /// as a full cloud snapshot when the session still holds exactly it).
 ///
-/// `uploaded_key` names the key block of the synchronized snapshot. A base
-/// is sealed only while the session still holds that key block: a rewrap or
-/// rotation that finished during the transfer has not reached the cloud, so
-/// sealing the old position under the new credentials would let the next
-/// upload be a delta, which carries no key block. Instead the base is
-/// dropped and the next upload is a full snapshot with the new key block.
+/// `uploaded_key` names the key block of the synchronized snapshot, and the
+/// base records it. A rewrap or rotation that finished during the transfer
+/// has not reached the cloud: the session then holds another key block, so
+/// the base is never used for a delta (which carries no key block), the next
+/// upload is a full snapshot with the new key block, and until then a
+/// conflict merge knows the credentials changed here.
 async fn commit<H: SyncHost>(
     host: &H,
     snap: &Snapshot,
@@ -471,19 +514,26 @@ async fn commit<H: SyncHost>(
     let (path, saved, stamp) = (snap.path.clone(), state.clone(), snap.stamp);
     let len = snap.len;
     let written = with_unlocked(host, snap.session.clone(), move |vault, credentials| {
-        let current_key = key_block(credentials).map(|block| block.digest());
-        if uploaded_key.is_none() || current_key != uploaded_key {
+        let Some(uploaded) = uploaded_key else {
             let _ = std::fs::remove_file(base_path(&path));
             return save_binding(&path, &saved);
-        }
+        };
+        let changed_here = session_key(credentials) != Some(uploaded);
         let base = base.or_else(|| {
             let digest = saved.digest.as_deref()?;
-            (stamp.is_some() && FileStamp::of(&path).ok() == stamp)
+            // The same file means the session holds exactly the uploaded
+            // state. After a credential change the base only records that
+            // change (it is never used for a delta), so the current state
+            // serves.
+            (changed_here || (stamp.is_some() && FileStamp::of(&path).ok() == stamp))
                 .then(|| vault.sync_base_at_anchor(digest, len))
                 .flatten()
         });
-        if let Some(base) = base {
-            write_base(vault, credentials, &path, &saved, base);
+        match base {
+            Some(base) => write_base(vault, credentials, &path, &saved, base, uploaded),
+            None => {
+                let _ = std::fs::remove_file(base_path(&path));
+            }
         }
         save_binding(&path, &saved)
     })
@@ -492,14 +542,13 @@ async fn commit<H: SyncHost>(
     written.or_else(|_| save_binding(&snap.path, state))
 }
 
-/// Best effort, after the cloud reported no change: a synchronized device
-/// without a usable sync base (a fresh download, or a base lost or sealed
-/// under earlier credentials) seals one from the verified cloud chain. Without
-/// it the next upload would be a full snapshot, and a later conflict could not
-/// tell which credentials this device last synchronized, so it would keep its
-/// own even when only the cloud side changed them. The base is sealed only
-/// when the whole chain opens to exactly this unchanged local state under the
-/// session's own key block; a chain position is never guessed.
+/// After the cloud reported no change: a synchronized device without a
+/// usable sync base (a base lost, or a device set up before downloads sealed
+/// one) seals one from the verified cloud chain, so its next upload can be a
+/// delta and a later conflict knows which credentials it synchronized. The
+/// base is sealed only when the whole chain opens to exactly this unchanged
+/// local state under the session's own key block; a chain position is never
+/// guessed. A failed download of the chain is reported, not ignored.
 async fn seal_missing_base<H: SyncHost>(
     host: &H,
     client: &CloudClient,
@@ -507,7 +556,7 @@ async fn seal_missing_base<H: SyncHost>(
     checkpoint: Option<Binding>,
     state: &Binding,
     local_digest: &str,
-) {
+) -> Result<(), String> {
     let (path, version, digest) = (
         snap.path.clone(),
         state.version.clone(),
@@ -515,39 +564,43 @@ async fn seal_missing_base<H: SyncHost>(
     );
     let has_base = with_unlocked(host, snap.session.clone(), move |vault, credentials| {
         let base = read_base(&path);
-        Ok(vault
-            .synced_revision(
-                credentials,
-                base.as_deref(),
-                (version.as_deref(), digest.as_deref()),
-            )
-            .is_some())
+        Ok(vault.sync_provenance(
+            credentials,
+            base.as_deref(),
+            (version.as_deref(), digest.as_deref()),
+        ) != Provenance::Unknown)
     })
     .await
     .unwrap_or(true);
     if has_base {
-        return;
+        return Ok(());
     }
-    let Ok(Fetched::Remote(Remote {
+    let fetched = client.fetch(&snap.id, None).await.map_err(|error| {
+        format!("Vault is up to date, but its sync baseline could not be verified: {error}")
+    })?;
+    let Fetched::Remote(Remote {
         version,
         snapshot: Some((_, bytes)),
         deltas,
-    })) = client.fetch(&snap.id, None).await
+    }) = fetched
     else {
-        return;
+        return Ok(());
     };
     if state.version.as_deref() != Some(version.as_str()) {
-        return;
+        return Ok(());
     }
     let (path, saved, unchanged) = (snap.path.clone(), state.clone(), local_digest.to_owned());
     let _ = with_unlocked(host, snap.session.clone(), move |vault, credentials| {
         unchanged_since(&path, &unchanged, checkpoint.as_ref())?;
-        if let Some(base) = vault.verified_cloud_base(credentials, &bytes, &deltas) {
-            write_base(vault, credentials, &path, &saved, base);
+        if let Some(base) = vault.verified_cloud_base(credentials, &bytes, &deltas)
+            && let Some(key) = session_key(credentials)
+        {
+            write_base(vault, credentials, &path, &saved, base, key);
         }
         Ok(())
     })
     .await;
+    Ok(())
 }
 
 /// Under the vault owner: whether the session's state is the local snapshot
@@ -619,7 +672,9 @@ async fn apply_deltas<H: SyncHost>(
         };
         next.version = Some(remote.version);
         next.digest = Some(applied.digest);
-        write_base(vault, key, &path, &next, applied.base);
+        if let Some(adopted) = session_key(key) {
+            write_base(vault, key, &path, &next, applied.base, adopted);
+        }
         save_binding(&path, &next)?;
         let local = Local::Replaced {
             revision: vault.vault_revision(),
@@ -833,7 +888,7 @@ pub async fn resolve<H: SyncHost>(
         let version = remote.version.clone();
         let bytes = materialize(vault, credentials, &remote)?;
         let checkpoint = snap.state.as_ref();
-        let synced = vault.synced_revision(
+        let provenance = vault.sync_provenance(
             credentials,
             read_base(&snap.path).as_deref(),
             (
@@ -841,7 +896,7 @@ pub async fn resolve<H: SyncHost>(
                 checkpoint.and_then(|state| state.digest.as_deref()),
             ),
         );
-        let merged = vault.merge_cloud(credentials, &bytes, &resolution.choices, synced)?;
+        let merged = vault.merge_cloud(credentials, &bytes, &resolution.choices, provenance)?;
         // Preserve both complete encrypted snapshots, including history and
         // trash, before committing any decision. Recovery copies never auto-sync.
         let local_copy = install_download(

@@ -48,9 +48,10 @@ plaintext = base_revision: u64 BE ‖ summary[32] ‖ record
   data_key ‖ vault_id)` ([storage-log.md](storage-log.md), *Keys*). The server
   never has the data key. A credential change keeps it, so existing records
   stay readable; the device that changed the credential uploads one full
-  snapshot (its sync base, keyed by `data_key ‖ vault_id ‖ BLAKE3(key block)`,
-  no longer opens), which carries the new key block to the other devices, and
-  deltas resume from there. A data-key rotation starts a new chain that only
+  snapshot (its sync base records `BLAKE3(key block)` of the last upload,
+  in its key derivation and associated data, so a base naming another key
+  block is never used for a delta), which carries the new key block to the
+  other devices, and deltas resume from there. A data-key rotation starts a new chain that only
   the vault's credentials open. Format 1 records (a key derived from the
   password) are refused.
 - `anchor` is BLAKE3 of the anchor snapshot's ciphertext (the same digest the
@@ -152,8 +153,10 @@ Threat model: a malicious or compromised sync server, a network attacker
 - **Divergence.** The summary check means a receiver never accepts a state that
   differs (in items or item revisions) from the sender's.
 - **Local files.** The sync base is sealed under the data key's `sync base`
-  subkey (it
-  holds item IDs and revisions only) and names the checkpoint it belongs to.
+  subkey (it holds item IDs and revisions only), names the checkpoint it
+  belongs to, and records the key block the cloud held at that checkpoint;
+  a conflict merge uses it to tell a credential change made here from one
+  made elsewhere ([storage-log.md](storage-log.md)).
   It is written atomically before that checkpoint, so it never names a
   checkpoint that was not saved; a lost or stale base only costs a full
   upload or download. Applying downloaded deltas requires the local file to

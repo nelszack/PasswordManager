@@ -823,7 +823,9 @@ pub(super) fn open_vault_contents(
     );
     match (store, result) {
         (Some(store), Ok(()) | Err(VaultError::Durability(_))) => {
-            Ok(Vault::stored(data, store, filename))
+            let vault = Vault::stored(data, store, filename);
+            crate::cloud::engine::seal_downloaded_base(&path, &vault, candidate, contents);
+            Ok(vault)
         }
         // Another process converted it first: open what it stored.
         (_, Err(VaultError::Conflict(_))) => {
