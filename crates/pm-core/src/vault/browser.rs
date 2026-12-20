@@ -10,6 +10,36 @@ pub const BROWSER_PAGE_BYTES: usize = 256 * 1024;
 /// Summaries in one page, however small.
 pub const BROWSER_PAGE_ITEMS: usize = 500;
 pub const LISTING_CHANGED: &str = "The vault changed since this list was loaded; load it again";
+/// Characters of each name, username, URL and tag a browser listing shows.
+/// Searches still match the whole values; a listing only displays them.
+pub const BROWSER_TEXT_CHARS: usize = 256;
+/// URLs and tags a browser listing shows for one item.
+pub const BROWSER_LIST_VALUES: usize = 16;
+
+/// The start of `value`, at most [`BROWSER_TEXT_CHARS`] characters, copied
+/// without copying the rest.
+fn preview(value: &str) -> String {
+    match value.char_indices().nth(BROWSER_TEXT_CHARS) {
+        Some((end, _)) => value[..end].to_owned(),
+        None => value.to_owned(),
+    }
+}
+
+/// The encoded size of `value` as JSON, without allocating it.
+fn json_len(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_or(usize::MAX, |()| count.0)
+}
 
 fn pad(mac: &[u8]) -> [u8; 32] {
     let mut padded = [0; 32];
@@ -279,20 +309,10 @@ impl Vault {
         let mut items = Vec::new();
         let mut bytes = 0;
         for item in &listed[offset..] {
-            let mut summary = self.summary(item);
-            if !query.fields.is_empty() {
-                if !query.fields.contains(&SummaryField::Username) {
-                    summary.username = None;
-                }
-                if !query.fields.contains(&SummaryField::Urls) {
-                    summary.urls.clear();
-                }
-                if !query.fields.contains(&SummaryField::Tags) {
-                    summary.tags.clear();
-                }
-            }
-            // A page always makes progress, however large one summary is.
-            let size = serde_json::to_vec(&summary).map_or(usize::MAX, |encoded| encoded.len() + 1);
+            let summary = browser_summary(item, &query.fields);
+            // Every summary is bounded, so a page always holds at least one
+            // and makes progress.
+            let size = json_len(&summary) + 1;
             if !items.is_empty()
                 && (bytes + size > BROWSER_PAGE_BYTES || items.len() == BROWSER_PAGE_ITEMS)
             {
@@ -620,6 +640,45 @@ fn site_matches(saved: &Site, requested: &Site) -> bool {
                 .is_some_and(|prefix| prefix.ends_with('.'));
     }
     saved.host == requested.host
+}
+
+/// An item as a browser listing shows it: the requested display fields (all
+/// when none are named), each cut to a bounded preview, so one summary stays
+/// far below [`BROWSER_PAGE_BYTES`] whatever was imported. The ID and
+/// revision are exact.
+fn browser_summary(item: &Item, fields: &[SummaryField]) -> ItemSummary {
+    let shown = |field: SummaryField| fields.is_empty() || fields.contains(&field);
+    ItemSummary {
+        id: item.entry.id,
+        revision: item.revision,
+        name: preview(&item.entry.name),
+        username: item
+            .entry
+            .username
+            .as_deref()
+            .filter(|_| shown(SummaryField::Username))
+            .map(preview),
+        kind: item.metadata.kind,
+        urls: if shown(SummaryField::Urls) {
+            item.urls().take(BROWSER_LIST_VALUES).map(preview).collect()
+        } else {
+            Vec::new()
+        },
+        has_totp: item.authenticator.is_some(),
+        has_duo: item.duo.is_some(),
+        tags: if shown(SummaryField::Tags) {
+            item.metadata
+                .tags
+                .iter()
+                .take(BROWSER_LIST_VALUES)
+                .map(String::as_str)
+                .map(preview)
+                .collect()
+        } else {
+            Vec::new()
+        },
+        favorite: item.metadata.favorite,
+    }
 }
 
 #[cfg(test)]

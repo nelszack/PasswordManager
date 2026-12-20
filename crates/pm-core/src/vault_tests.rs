@@ -883,10 +883,11 @@ fn json_and_csv_exports_refuse_clobber_and_round_trip_exact_credentials() {
 fn browser_listings_page_by_bytes_search_every_match_and_refuse_stale_cursors() {
     use crate::types::{BrowserItemQuery, SummaryField};
     use crate::vault::browser::{BROWSER_PAGE_BYTES, LISTING_CHANGED};
-    // Long names make the byte bound, not the item cap, end each page.
-    let long = "n".repeat(2000);
+    // Names of four-byte characters, as long as a listing shows, make the
+    // byte bound, not the item cap, end each page.
+    let long = "\u{1F600}".repeat(300);
     let entries = (1..=300)
-        .map(|id| entry(id, &format!("{long}{id:04}"), "secret"))
+        .map(|id| entry(id, &format!("{id:04}{long}"), "secret"))
         .collect();
     let mut vault = Vault::from_entries(entries, None);
     let site = BrowserItemQuery {
@@ -926,7 +927,7 @@ fn browser_listings_page_by_bytes_search_every_match_and_refuse_stale_cursors() 
     // Search covers the whole matching set, not the loaded page.
     let found = vault
         .browser_items(&BrowserItemQuery {
-            search: "N0299".into(),
+            search: "0299".into(),
             ..site.clone()
         })
         .unwrap();
@@ -1004,6 +1005,68 @@ fn browser_listings_page_by_bytes_search_every_match_and_refuse_stale_cursors() 
             .total,
         1
     );
+}
+#[test]
+fn browser_listings_show_bounded_previews_of_oversized_imported_values() {
+    use crate::types::{BrowserItemQuery, SummaryField};
+    use crate::vault::browser::{BROWSER_LIST_VALUES, BROWSER_PAGE_BYTES, BROWSER_TEXT_CHARS};
+    // Imported values past both the page cap and the browser's 1 MiB limit.
+    let huge = |tail: String| format!("{}{tail}", "u".repeat(1024 * 1024));
+    let entries = (1..=3)
+        .map(|id| VaultEntry {
+            username: Some(huge(format!("user{id}"))),
+            ..entry(id, &huge(format!("name{id}")), "secret")
+        })
+        .collect();
+    let mut vault = Vault::from_entries(entries, None);
+    let urls = (0..100)
+        .map(|n| format!("https://example.com/{n}"))
+        .collect();
+    vault.set_test_metadata(2, ItemKind::Login, urls, vec![]);
+    for fields in [vec![SummaryField::Username], vec![]] {
+        let query = BrowserItemQuery {
+            origin: Some("https://example.com".into()),
+            fields,
+            ..Default::default()
+        };
+        let (mut seen, mut cursor) = (Vec::new(), None);
+        loop {
+            let page = vault
+                .browser_items(&BrowserItemQuery {
+                    cursor: cursor.clone(),
+                    ..query.clone()
+                })
+                .unwrap();
+            assert!(!page.items.is_empty(), "every page makes progress");
+            let bytes = serde_json::to_vec(&page.items).unwrap().len();
+            assert!(bytes <= BROWSER_PAGE_BYTES, "{bytes}");
+            for item in &page.items {
+                assert_eq!(item.name.chars().count(), BROWSER_TEXT_CHARS);
+                let username = item.username.as_deref().unwrap();
+                assert_eq!(username, "u".repeat(BROWSER_TEXT_CHARS));
+                assert!(item.urls.len() <= BROWSER_LIST_VALUES);
+                // IDs and revisions stay exact.
+                assert_eq!(item.revision, vault.item(item.id).unwrap().revision);
+            }
+            seen.extend(page.items.iter().map(|item| item.id));
+            match page.cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen, [1, 2, 3]);
+        // Searches read the whole value, past what the listing shows.
+        let found = vault
+            .browser_items(&BrowserItemQuery {
+                search: "user2".into(),
+                ..query
+            })
+            .unwrap();
+        assert_eq!(
+            found.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [2]
+        );
+    }
 }
 #[test]
 fn browser_login_selection_and_typed_autofill_are_separate_and_secret_scoped() {
