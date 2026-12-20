@@ -459,6 +459,7 @@ open class MainActivity : ManagementActivity() {
                 current = { ticket.deliverable() && listScreen === screen },
                 sync = { done -> Vault.queueSync { outcome -> ui.post { done(outcome) } } },
                 completed = { outcome ->
+                    showCredentialNotice()
                     val result = outcome.getOrNull() as? JSONObject
                     val message =
                         outcome.exceptionOrNull()?.let {
@@ -1434,6 +1435,8 @@ open class MainActivity : ManagementActivity() {
                 }) { resolved ->
                     // The resolution and recovery copies are saved even if the follow-up sync is
                     // pending.
+                    Vault.noteCredentialNotice(resolved)
+                    showCredentialNotice()
                     items(message = resolved.getString("message"))
                 }
             }

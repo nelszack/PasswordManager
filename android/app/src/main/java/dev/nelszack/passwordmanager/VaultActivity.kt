@@ -9,6 +9,12 @@ import androidx.core.view.ViewCompat
 import org.json.JSONArray
 
 abstract class VaultActivity : SecureActivity() {
+    override fun onStart() {
+        super.onStart()
+        // A background sync may have changed which credentials open the vault.
+        showCredentialNotice()
+    }
+
     protected lateinit var layout: LinearLayout
     protected open val modernUi = false
     /** Material fields and buttons; the compact autofill sheet uses them without the app scaffold. */
@@ -393,9 +399,11 @@ abstract class VaultActivity : SecureActivity() {
     protected fun queueSyncAfterChange(): String {
         if (settings.getString("server", "").isNullOrBlank()) return "Saved locally"
         Vault.queueSync { outcome ->
-            val error = outcome.exceptionOrNull() ?: return@queueSync
+            val error = outcome.exceptionOrNull()
             ui.post {
-                if (!isFinishing && !isDestroyed)
+                if (isFinishing || isDestroyed) return@post
+                if (error == null) showCredentialNotice()
+                else
                     showFailure(
                         IllegalStateException("Saved locally. Sync pending: ${friendlyError(error)}")
                     )
