@@ -1,6 +1,22 @@
 use super::*;
 use std::fs;
 
+// These tests never saturate the derivation budget, so every confirmation
+// checks the credential; these shadow the fallible versions.
+fn password_matches(credentials: &VaultCredentials, password: &str) -> bool {
+    super::password_matches(credentials, password).unwrap()
+}
+fn credentials_match(credentials: &VaultCredentials, key: &PasswordType) -> bool {
+    super::credentials_match(credentials, key).unwrap()
+}
+
+#[test]
+fn a_saturated_derivation_budget_is_a_retryable_conflict_not_a_wrong_key() {
+    assert_eq!(VaultError::from(DecryptError::Busy), VaultError::Busy);
+    assert_eq!(VaultError::Busy.to_string(), crate::kdf::BUSY);
+    assert!(!VaultError::Busy.committed());
+}
+
 fn password(text: &str) -> VaultCredentials {
     VaultCredentials::from(PasswordType::Password(text.into()))
 }

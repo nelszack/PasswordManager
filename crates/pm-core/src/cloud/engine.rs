@@ -755,7 +755,8 @@ pub async fn resolve<H: SyncHost>(
         unchanged_since(&snap.path, &local_digest, snap.state.as_ref())?;
         let version = remote.version.clone();
         let bytes = materialize(vault, credentials, &remote)?;
-        let merged = vault.merge_cloud(credentials, &bytes, &resolution.choices)?;
+        let synced = vault.key_block_synced(credentials, read_base(&snap.path).as_deref());
+        let merged = vault.merge_cloud(credentials, &bytes, &resolution.choices, synced)?;
         // Preserve both complete encrypted snapshots, including history and
         // trash, before committing any decision. Recovery copies never auto-sync.
         let local_copy = install_download(

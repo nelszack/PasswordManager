@@ -593,41 +593,77 @@ fn delta_records_are_never_vault_files() {
     assert!(crate::encryption::validate_vault_header(&record).is_err());
 }
 
-/// A credential change rewraps the data key: it travels as one full snapshot
-/// carrying the new key block, which a device holding the data key adopts (its
-/// local storage then opens with the new password), and deltas resume. After
-/// a rotation the other device's session cannot read the cloud copy at all.
+fn block(host: &Host) -> [u8; 32] {
+    crate::encryption::key_block(&host.vault.lock().unwrap().1)
+        .unwrap()
+        .digest()
+}
+
+fn rekey(host: &Host, password: &PasswordType) {
+    let mut guard = host.vault.lock().unwrap();
+    let (vault, credentials) = &mut *guard;
+    vault.rekey(credentials, password.clone()).unwrap();
+}
+
+/// Opens `host`'s storage from disk with a password alone: it succeeds only
+/// when the stored key block wraps the data key under that password.
+fn reopen(directory: &std::path::Path, host: &Host, password: &PasswordType) -> VaultData {
+    let filename = host.vault.lock().unwrap().0.metadata.filename.clone();
+    let (_, reopened) =
+        persistence::lookup_vault_in(directory, &mut password.clone().into(), Some(&filename))
+            .unwrap()
+            .expect("the stored key block opens with this password");
+    reopened.data
+}
+
+/// A credential change is one full snapshot; every device holding the data
+/// key adopts its key block, whether it downloads that snapshot alone (C) or
+/// as the anchor of a chain whose deltas were uploaded after the change (B),
+/// and its local storage then opens with the new password. Deltas resume.
+/// After a rotation the other device's session cannot read the cloud copy.
 #[tokio::test(flavor = "multi_thread")]
 async fn credential_changes_travel_as_one_snapshot_and_rotations_need_credentials() {
     let (_a_dir, a, remote) = connected(300).await;
     let (b_dir, b) = second_device(&a, &a.url);
+    let (c_dir, c) = second_device(&a, &a.url);
     let password = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
-    {
-        let mut guard = a.vault.lock().unwrap();
-        let (vault, credentials) = &mut *guard;
-        vault.rekey(credentials, password.clone()).unwrap();
-    }
+    rekey(&a, &password);
     engine::sync(&a, None, Bind::Existing).await.unwrap();
     assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(1))]);
-    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    engine::sync(&c, None, Bind::Existing).await.unwrap();
     requests(&remote);
-    assert_eq!(data(&b), data(&a));
-    let filename = b.vault.lock().unwrap().0.metadata.filename.clone();
-    let (_, reopened) =
-        persistence::lookup_vault_in(b_dir.path(), &mut password.clone().into(), Some(&filename))
-            .unwrap()
-            .unwrap();
-    assert_eq!(
-        reopened.data,
-        data(&a),
-        "B's storage took the new key block"
-    );
+    assert_eq!(data(&c), data(&a));
+    assert_eq!(block(&c), block(&a));
+    assert_eq!(reopen(c_dir.path(), &c, &password), data(&a));
 
+    // A's first edit after the change goes up as a delta before B has seen
+    // the change, so B receives the new key block only as the chain anchor.
     rename(&a, 4, "After the credential change");
     engine::sync(&a, None, Bind::Existing).await.unwrap();
     assert_eq!(
         requests(&remote),
         [format!("PUT delta if-match {}", tag(2))]
+    );
+    assert_ne!(block(&b), block(&a));
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    requests(&remote);
+    assert_eq!(data(&b), data(&a));
+    assert_eq!(
+        block(&b),
+        block(&a),
+        "B's session adopted the anchor's key block"
+    );
+    assert_eq!(
+        reopen(b_dir.path(), &b, &password),
+        data(&a),
+        "B's storage persisted the anchor's key block"
+    );
+
+    rename(&a, 5, "Deltas resume");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(3))]
     );
     engine::sync(&b, None, Bind::Existing).await.unwrap();
     requests(&remote);
@@ -638,9 +674,9 @@ async fn credential_changes_travel_as_one_snapshot_and_rotations_need_credential
         let (vault, credentials) = &mut *guard;
         vault.rotate_data_key(credentials, &password).unwrap();
     }
-    rename(&a, 5, "After rotation");
+    rename(&a, 6, "After rotation");
     engine::sync(&a, None, Bind::Existing).await.unwrap();
-    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(3))]);
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(4))]);
     let before = data(&b);
     let error = engine::sync(&b, None, Bind::Existing).await.unwrap_err();
     assert!(error.contains("rotated on another device"), "{error}");
@@ -696,4 +732,88 @@ async fn attachments_round_trip_between_devices_as_local_blobs() {
     assert_eq!(data(&a), data(&b));
     assert_eq!(blobs(a_dir.path(), "a.enc"), 0);
     assert_eq!(blobs(b_dir.path(), "device.enc"), 0);
+}
+
+/// Conflict review merges items field by field, but a credential cannot be
+/// merged: the side that changed it since the last sync keeps it. A cloud
+/// credential change survives B's merge (and the cloud recovery copy opens
+/// with it); a change B made itself survives the next merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn conflict_merges_keep_the_credential_change_of_the_side_that_made_it() {
+    let (_a_dir, a, remote) = connected(100).await;
+    let (b_dir, b) = second_device(&a, &a.url);
+    rename(&a, 2, "Warm-up");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    let resolve = async |host: &Host| {
+        let error = engine::sync_checked(host, None, Bind::Existing)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("conflict"), "{}", error.message);
+        let review = engine::review(host, None).await.unwrap();
+        let choices = review
+            .items
+            .iter()
+            .flat_map(|item| {
+                item.fields.iter().map(|field| crate::cloud::Choice {
+                    id: item.id,
+                    field: field.field.clone(),
+                    side: crate::cloud::Side::Remote,
+                })
+            })
+            .collect();
+        let resolution = crate::cloud::Resolution {
+            token: review.token,
+            choices,
+        };
+        let resolved = engine::resolve(host, None, resolution).await.unwrap();
+        assert!(resolved.synced, "{}", resolved.message);
+        // "Encrypted recovery copies: LOCAL (local), CLOUD (cloud)." The test
+        // host keeps them in the temporary directory.
+        let (_, copies) = resolved.message.split_once("copies: ").unwrap();
+        let (local, rest) = copies.split_once(" (local), ").unwrap();
+        let (cloud, _) = rest.split_once(" (cloud)").unwrap();
+        [local, cloud].map(|name| std::env::temp_dir().join(name))
+    };
+
+    // A changes credentials, then edits as a delta; B edits concurrently.
+    let password = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
+    rekey(&a, &password);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    rename(&a, 1, "From A");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    rename(&b, 1, "From B");
+    requests(&remote);
+    let [local_copy, cloud_copy] = resolve(&b).await;
+    assert_eq!(block(&b), block(&a), "the cloud credential change survives");
+    assert_eq!(reopen(b_dir.path(), &b, &password), data(&b));
+    let mut only_password = VaultCredentials::from(password.clone());
+    let opened = decrypt_file(&mut only_password, &std::fs::read(&cloud_copy).unwrap());
+    for copy in [&local_copy, &cloud_copy] {
+        std::fs::remove_file(copy).unwrap();
+        crate::cloud::remove_binding(copy).unwrap();
+    }
+    assert!(
+        opened.is_ok(),
+        "the cloud recovery copy carries the cloud key block"
+    );
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&a), data(&b));
+    assert_eq!(block(&a), block(&b));
+
+    // Now B changes credentials while A edits the same item.
+    let own = PasswordType::Password("Harbor-Meadow-Violet-6158!".into());
+    rekey(&b, &own);
+    rename(&b, 3, "From B again");
+    rename(&a, 3, "From A again");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    for copy in resolve(&b).await {
+        std::fs::remove_file(&copy).unwrap();
+        crate::cloud::remove_binding(&copy).unwrap();
+    }
+    assert_ne!(block(&b), block(&a), "B kept its own credential change");
+    assert_eq!(reopen(b_dir.path(), &b, &own), data(&b));
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&a), data(&b));
+    assert_eq!(block(&a), block(&b), "A adopted B's credential change");
 }

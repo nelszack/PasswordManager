@@ -90,12 +90,20 @@ Android, so one at a time; 256 MiB elsewhere, four at a time), at most four
 callers wait for room, each for at most 30 seconds, and the rest fail at once
 with "too many unlock attempts are running" (a conflict, not a wrong
 password). A panicking derivation releases its share. The unlock throttle
-still limits guessing; the budget bounds memory.
+still limits guessing; the budget bounds memory. A refused derivation checked
+no credential, so unlock, vault deletion, rotation and passkey confirmation
+return it as a retryable conflict and record no attempt in the throttle
+(`VaultError::Busy`; credential confirmation returns `Result<bool, _>`).
 
 A session caches the data key and key block, never the password or KEK. A
 session that holds the data key opens any file whose key block wraps it and
 adopts that file's key block, which is how a credential change made on another
-device arrives with its snapshot.
+device arrives with its snapshot. Deltas carry no key block, so a device that
+receives the change as the anchor of a chain (snapshot plus later deltas)
+persists the anchor's key block too, and so do materialized cloud copies. A
+conflict merge cannot merge credentials: it keeps the cloud key block when this
+device's key block is still the one it last synchronized (its sealed sync base
+still opens), and its own when it changed credentials since.
 
 ## Credential change (rewrap) and data-key rotation
 
@@ -460,7 +468,10 @@ arbitrary boundary, which the commit protocol already covers.
   requirement.)
 - Deleting removes the manifest, then the storage directory and snapshot.
   Rekey recovery copies are portable snapshots under the old key block (same
-  data key), converted when unlocked.
+  data key), converted when unlocked. Deleting them removes each one the same
+  way, because a converted copy's snapshot still carries the old key block, so
+  the old credential would otherwise keep unwrapping the data key; a cleanup
+  failure is reported, not success.
 - A picked document is one file. A manifest picked for import is refused;
   backups and cloud downloads restore as new layouts.
 - Attachment blobs live in the same app-private storage directory

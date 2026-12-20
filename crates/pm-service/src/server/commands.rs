@@ -49,6 +49,15 @@ fn throttled(state: &ConnectionState, reply: &mut Option<RpcResponse>) -> bool {
     wait.is_some()
 }
 
+/// Records the outcome of a credential-checked attempt. A refusal because
+/// the key-derivation budget is saturated ([`VaultError::Busy`]) checked no
+/// credential, so it is neither a success nor a failed attempt.
+fn record_outcome<T>(state: &ConnectionState, outcome: &Result<T, crate::vault::VaultError>) {
+    if !matches!(outcome, Err(crate::vault::VaultError::Busy)) {
+        record_attempt(state, outcome.is_ok());
+    }
+}
+
 /// Records whether a password-checked attempt succeeded.
 fn record_attempt(state: &ConnectionState, succeeded: bool) {
     let mut throttle = state
@@ -128,7 +137,7 @@ fn handle_command(
             let mut credentials = VaultCredentials::from(info.key);
             let result = unlock_selected_vault(&mut credentials, info.vault_file.as_deref())
                 .and_then(|vault| install_unlocked(&state, session, vault, credentials));
-            record_attempt(&state, result.is_ok());
+            record_outcome(&state, &result);
             match result {
                 Ok(()) => {
                     state
@@ -183,7 +192,15 @@ fn handle_command(
             if throttled(&state, reply) {
                 return;
             }
-            let confirmed = session.confirms_person(&crate::file::data_dir(), secret.expose());
+            let confirmed = match session.confirms_person(&crate::file::data_dir(), secret.expose())
+            {
+                Ok(confirmed) => confirmed,
+                Err(error) => {
+                    // Nothing was checked: the request keeps waiting.
+                    respond_domain_error(&error, reply);
+                    return;
+                }
+            };
             record_attempt(&state, confirmed);
             if !confirmed {
                 respond_failure("That master password or passkey PIN is incorrect.", reply);
@@ -283,15 +300,11 @@ fn handle_command(
                 respond_domain_error(&error, reply);
                 return;
             }
-            match delete_vault(key, keep_key, vault_file.as_deref()) {
-                Ok(()) => {
-                    record_attempt(&state, true);
-                    respond("Vault deleted.", reply)
-                }
-                Err(error) => {
-                    record_attempt(&state, false);
-                    respond_domain_error(&error, reply)
-                }
+            let deleted = delete_vault(key, keep_key, vault_file.as_deref());
+            record_outcome(&state, &deleted);
+            match deleted {
+                Ok(()) => respond("Vault deleted.", reply),
+                Err(error) => respond_domain_error(&error, reply),
             }
         }
         ServerCommand::RestoreBackup(mut request) => {
@@ -425,7 +438,14 @@ fn storage_command(
             key.zeroize();
             return;
         }
-        let confirmed = session.confirms_credentials(key);
+        let confirmed = match session.confirms_credentials(key) {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                key.zeroize();
+                respond_domain_error(&error, reply);
+                return;
+            }
+        };
         record_attempt(state, confirmed);
         if !confirmed {
             key.zeroize();

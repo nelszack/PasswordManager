@@ -373,14 +373,26 @@ impl MobileState {
 
     /// Deletes recovery copies still encrypted with old credentials. Requires
     /// the current credentials, so a biometric session cannot remove them.
+    /// A copy that was unlocked became transaction storage, so each one is
+    /// removed like a deleted vault: manifest first, then its storage
+    /// directory, snapshot cache and sync checkpoint.
     pub(super) fn delete_rekey_recovery(&mut self, confirmed: bool) -> Result<Value, String> {
         if !self.primary_unlock() || !confirmed {
             return Err("Original credential and confirmation required".into());
         }
         let mut deleted = 0;
         for path in self.rekey_recovery_paths()? {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("Invalid recovery copy name")?
+                .to_owned();
             fs::remove_file(&path).map_err(|_| "Could not remove recovery copy")?;
+            let storage = persistence::remove_transaction_storage(&self.directory, &name).map_err(
+                |_| "Recovery copy deleted, but its storage files could not all be removed",
+            );
             crate::cloud::remove_binding(&path)?;
+            storage?;
             deleted += 1;
         }
         Ok(json!({ "deleted": deleted }))
@@ -545,11 +557,15 @@ mod tests {
         let mut old = VaultCredentials::from(PasswordType::Password(PASSWORD.into()));
         assert!(decrypt_file(&mut old, &fs::read(&copy).unwrap()).is_ok());
         // While the copy itself is the open vault, it is never listed or deleted.
-        let copy_name = copy.file_name().unwrap().to_str().unwrap();
+        let copy_name = copy.file_name().unwrap().to_str().unwrap().to_owned();
         request(
             &mut api,
             json!({"op":"unlock","vault":copy_name,"password":PASSWORD}),
         );
+        // Unlocking converted the portable copy to transaction storage.
+        let storage = directory.path().join(format!("{copy_name}.storage"));
+        let snapshot = copy.with_extension("snapshot");
+        assert!(storage.is_dir() && snapshot.is_file());
         assert_eq!(
             request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
             0
@@ -574,6 +590,10 @@ mod tests {
             1
         );
         assert!(!copy.exists() && legacy.exists());
+        assert!(
+            !storage.exists() && !snapshot.exists(),
+            "the converted copy's storage and snapshot are removed with it"
+        );
         assert_eq!(
             request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
             0
