@@ -552,3 +552,80 @@ fn sealed_blobs_move_between_devices_of_a_vault_unchanged() {
     );
     drop(directory);
 }
+
+/// Bytes written by a password edit next to 5 × 5 MiB of attachments, and the
+/// memory an unlock keeps (Linux only: `/proc/self`). Run alone:
+/// `cargo test --release -p pm-core --lib attachment_cost_measurements -- --ignored --nocapture --exact`
+#[test]
+#[ignore = "measurement; see docs/storage-log.md"]
+fn attachment_cost_measurements() {
+    fn proc_value(file: &str, key: &str) -> u64 {
+        let text = std::fs::read_to_string(format!("/proc/self/{file}")).unwrap();
+        text.lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    let vault = Vault::from_entries(
+        (1..=6)
+            .map(|id| VaultEntry {
+                id,
+                name: format!("Holder {id}"),
+                password: "synthetic-secret".into(),
+                ..Default::default()
+            })
+            .collect(),
+        None,
+    );
+    let (directory, mut vault, mut credentials) =
+        crate::vault::test::persist_fixture(vault, "measure.enc");
+    for id in 1..=5 {
+        vault
+            .add_attachment(
+                &Target::Id(id),
+                "large.bin",
+                Zeroizing::new(
+                    (0..5 * 1024 * 1024)
+                        .map(|i| (i % 251) as u8 ^ id as u8)
+                        .collect(),
+                ),
+                &mut credentials,
+            )
+            .unwrap();
+    }
+    let mut edits = Vec::new();
+    for round in 0..20 {
+        let before = proc_value("io", "wchar:");
+        vault
+            .update_entry_with_limit(
+                crate::types::EntryUpdate {
+                    target: Target::Id(1),
+                    update: crate::types::EntryChanges::default(),
+                    password: Some(format!("edited-{round}").into()),
+                },
+                &mut credentials,
+                10,
+            )
+            .unwrap();
+        edits.push(proc_value("io", "wchar:") - before);
+    }
+    drop(vault);
+    let rss_before = proc_value("status", "VmRSS:");
+    let mut key = crate::vault::test::key(42);
+    let (_, reopened) =
+        persistence::lookup_vault_in(directory.path(), &mut key, Some("measure.enc"))
+            .unwrap()
+            .unwrap();
+    let rss_after = proc_value("status", "VmRSS:");
+    let total: u64 = edits.iter().sum();
+    eprintln!(
+        "password edit bytes written: max {} mean {} (20 edits, {} total); unlock RSS growth {} KiB",
+        edits.iter().max().unwrap(),
+        total / edits.len() as u64,
+        total,
+        rss_after.saturating_sub(rss_before)
+    );
+    drop(reopened);
+}
