@@ -155,20 +155,30 @@ uploads a full snapshot instead. It also uploads a full snapshot when:
 The server refuses a delta (`409`) past 64 records, or when the chain's
 deltas would exceed the anchor's size.
 
-The base is sealed under the data key's `sync base` subkey, bound to the key
-block, and written atomically before the checkpoint it names:
+The base also records the digest of the key block the cloud held at its
+checkpoint, which is authenticated: it is part of the sealing key's
+derivation and of the associated data. Only a base naming the session's own
+key block is a delta base, and the same field gives conflict merges their
+provenance (below). The base is sealed under the data key's `sync base`
+subkey and written atomically before the checkpoint it names:
 
 - It is sealed only under the key block of the snapshot that was actually
   uploaded or applied. An upload that finishes after the session changed
   credentials keeps its checkpoint but drops the base, so the next upload is
   a full snapshot with the new key block. A rotation's interim base, which
   escrows the old write key, is kept.
-- A freshly downloaded device whose local file *is* the cloud snapshot (its
-  version equals the checkpoint) seals the anchor as its base on the "not
-  modified" path, without a download.
+- A download marks its checkpoint. Its first unlock, which converts the
+  anchor snapshot to transaction storage, seals the base of exactly that
+  anchor before any edit can happen: its content digest and SHA-256 version
+  must both match the checkpoint.
+- A device without a usable base whose local file *is* the cloud snapshot
+  (its SHA-256 equals the checkpoint's version, which proves it is that
+  record) seals the anchor as its base on the "not modified" path, without a
+  download.
 - Any other device without a usable base verifies the full cloud chain once
   and seals a base only if the chain opens to exactly its local state under
-  its own key block.
+  its own key block. A failed download is reported as a sync error, not as
+  success.
 
 ## Attachment blobs
 
@@ -252,10 +262,15 @@ compared with about 4.4 before (an events request per 25 s plus the 30 s
 - Conflict review and resolution rebuild the cloud state from the full chain
   (with any blobs it needs) on the unlocked device and reuse the comparison,
   merge and recovery-copy code.
-- A merge keeps the cloud key block only when the cloud copy is newer than
-  the authenticated revision this device last synchronized. That revision
-  comes from a base that still opens under this session's key block, so a
-  rolled-back server cannot bring back an older credential.
+- A merge cannot merge credentials, so the base's provenance decides the key
+  block:
+  - *Synced* (the base names this session's key block): the cloud key block
+    is taken only from a cloud copy newer than the synchronized revision, so
+    a rolled-back server cannot bring back an older credential.
+  - *Changed here* (the base names another key block, including a rotation's
+    interim base): the local key block is kept.
+  - *Unknown* (no base for the checkpoint): the cloud key block is taken. A
+    missing base never counts as a local change.
 
 ## Server storage (layout v4)
 

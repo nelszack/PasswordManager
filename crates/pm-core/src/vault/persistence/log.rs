@@ -364,6 +364,9 @@ thread_local! {
     static DURABLE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
     /// A directory whose next sync fails.
     static FAIL_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// Removal and directory-sync events, while a test records them.
+    static TRACE: std::cell::RefCell<Option<Vec<&'static str>>> =
+        const { std::cell::RefCell::new(None) };
 }
 /// Take the directory syncs and manifest replacements this thread made.
 #[cfg(test)]
@@ -384,6 +387,22 @@ pub(in crate::vault) fn bytes_written() -> u64 {
 fn count_written(_bytes: usize) {
     #[cfg(test)]
     WRITTEN.set(WRITTEN.get() + _bytes as u64);
+}
+fn trace(_event: &'static str) {
+    #[cfg(test)]
+    TRACE.with_borrow_mut(|trace| {
+        if let Some(trace) = trace {
+            trace.push(_event);
+        }
+    });
+}
+/// Runs `operation` and returns the removals and directory syncs it made,
+/// in order.
+#[cfg(test)]
+pub(in crate::vault) fn with_trace<T>(operation: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
+    TRACE.set(Some(Vec::new()));
+    let result = operation();
+    (result, TRACE.take().unwrap_or_default())
 }
 /// Tests that exercise the log file itself send every frame there.
 #[cfg(test)]
@@ -533,6 +552,7 @@ fn sync_directory(path: &Path) -> Result<(), VaultError> {
             "transaction storage: injected directory sync failure".into(),
         ));
     }
+    trace("sync directory");
     // `sync_parent` syncs the directory containing its argument.
     sync_parent(&path.join("entry")).map_err(io("sync directory"))?;
     #[cfg(test)]
@@ -1638,23 +1658,41 @@ fn create_layout(
 }
 
 /// Remove a deleted vault's storage directory and snapshot cache. Both are
-/// attempted even when one fails, and the first failure is returned.
+/// attempted even when one fails, and the first failure is returned. On
+/// success the directory is synced, also when a retry found either already
+/// gone, so a caller that removes the manifest next never persists that
+/// removal ahead of these.
 pub(super) fn remove(directory: &Path, filename: &str) -> Result<(), VaultError> {
     let paths = Paths::new(directory, filename);
     let snapshot = match fs::remove_file(&paths.snapshot) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io("remove snapshot")(e)),
-        _ => Ok(()),
+        Ok(()) => {
+            trace("remove snapshot");
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io("remove snapshot")(e)),
     };
     let storage = match fs::symlink_metadata(&paths.root) {
-        Ok(m) if m.file_type().is_dir() => {
-            fs::remove_dir_all(&paths.root).map_err(io("remove storage directory"))?;
-            sync_directory(directory)
-        }
+        Ok(m) if m.file_type().is_dir() => fs::remove_dir_all(&paths.root)
+            .map(|()| trace("remove storage"))
+            .map_err(io("remove storage directory")),
         Ok(_) => Err(invalid("transaction storage must be a real directory")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io("inspect storage directory")(e)),
     };
-    snapshot.and(storage)
+    snapshot.and(storage)?;
+    sync_directory(directory)
+}
+
+/// Remove a vault's manifest (or portable file) and sync its directory, so
+/// the removal is durable before it is reported.
+pub(super) fn remove_manifest(directory: &Path, filename: &str) -> Result<(), VaultError> {
+    match fs::remove_file(directory.join(filename)) {
+        Ok(()) => trace("remove manifest"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io("remove manifest")(e)),
+    }
+    sync_directory(directory)
 }
 
 #[cfg(test)]

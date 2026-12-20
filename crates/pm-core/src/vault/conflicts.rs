@@ -378,23 +378,31 @@ impl Vault {
         ))
     }
     /// Merges the cloud copy into this vault by `choices`. Items merge field
-    /// by field, but the credential cannot. The merged vault takes the cloud
-    /// copy's key block only when the cloud side changed credentials after
-    /// this device last synchronized: `synced_revision` is the authenticated
-    /// revision of that sync, from a sync base that still opens under this
-    /// session's key block (so this device has not changed credentials
-    /// since), and the cloud copy must be newer than it. A restored or
-    /// rolled-back cloud copy is older, so it never brings back a previous
-    /// credential. Otherwise the merge keeps this vault's own key block.
+    /// by field, but the credential cannot, so `provenance` (what this device
+    /// last synchronized, from its sealed sync base) decides the key block:
+    ///
+    /// - [`Provenance::Synced`]: this device still holds the key block it
+    ///   synchronized at that authenticated revision. The cloud key block is
+    ///   taken only from a newer cloud copy, so a restored or rolled-back
+    ///   copy never brings back a previous credential.
+    /// - [`Provenance::ChangedHere`]: this device changed credentials since
+    ///   (its base opens but names another key block), so its own key block
+    ///   is kept.
+    /// - [`Provenance::Unknown`]: nothing shows a local change, so the cloud
+    ///   key block is taken. A missing base never counts as a local change.
     pub(crate) fn merge_cloud(
         &self,
         credentials: &VaultCredentials,
         bytes: &[u8],
         choices: &[Choice],
-        synced_revision: Option<u64>,
+        provenance: Provenance,
     ) -> Result<sync::PreparedCloud, String> {
         let (cloud, cloud_key) = self.conflict_data(credentials, bytes)?;
-        let cloud_is_newer = synced_revision.is_some_and(|synced| cloud.revision > synced);
+        let take_cloud_key = match provenance {
+            Provenance::Synced(synced) => cloud.revision > synced,
+            Provenance::ChangedHere => false,
+            Provenance::Unknown => true,
+        };
         let data = merge(&self.data, &cloud, choices)?;
         drop(cloud);
         let mut plaintext = persistence::encode_document(&data, None).map_err(|e| e.to_string())?;
@@ -406,7 +414,7 @@ impl Vault {
             "merged vault",
         )
         .map_err(|e| e.to_string())?;
-        let mut key = if cloud_is_newer {
+        let mut key = if take_cloud_key {
             cloud_key
         } else {
             credentials.clone()
@@ -685,7 +693,7 @@ mod tests {
         let bytes = encrypt(&remote.data);
         let selected = choices(&local.data, &remote.data, Side::Remote);
         let merged = local
-            .merge_cloud(&credentials, &bytes, &selected, None)
+            .merge_cloud(&credentials, &bytes, &selected, Provenance::Unknown)
             .unwrap();
         let data = local.conflict_data(&credentials, &merged.bytes).unwrap().0;
         assert_eq!(
@@ -704,7 +712,7 @@ mod tests {
         *corrupt.last_mut().unwrap() ^= 1;
         assert!(
             local
-                .merge_cloud(&credentials, &corrupt, &selected, None)
+                .merge_cloud(&credentials, &corrupt, &selected, Provenance::Unknown)
                 .is_err()
         );
     }

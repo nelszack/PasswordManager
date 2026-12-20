@@ -11,6 +11,7 @@ pub(crate) use log::blobs::{BlobDir, BlobId, BlobRef, Staging};
 #[cfg(test)]
 pub(super) use log::{
     bytes_written, fail_next_sync_of, spill_frames, take_durability_events, with_storage_fault,
+    with_trace,
 };
 
 /// New saves always use schema 3. Schema 2 remains readable for existing
@@ -1171,7 +1172,9 @@ pub(super) fn open_vault_contents(
     );
     match (store, result) {
         (Some(store), Ok(()) | Err(VaultError::Durability(_))) => {
-            Ok(Vault::stored(data, store, filename))
+            let vault = Vault::stored(data, store, filename);
+            crate::cloud::engine::seal_downloaded_base(&path, &vault, candidate, contents);
+            Ok(vault)
         }
         // Another process converted it first: open what it stored.
         (_, Err(VaultError::Conflict(_))) => {
@@ -1463,6 +1466,12 @@ pub(super) fn remove_transaction_storage(
     filename: &str,
 ) -> Result<(), VaultError> {
     log::remove(directory, filename)
+}
+
+/// Removes a vault's manifest (or portable file) durably: its directory is
+/// synced before this returns.
+pub(super) fn remove_vault_manifest(directory: &Path, filename: &str) -> Result<(), VaultError> {
+    log::remove_manifest(directory, filename)
 }
 
 /// The vault at `path` is gone: clean up its sync checkpoint and key file even

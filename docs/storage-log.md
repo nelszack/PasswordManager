@@ -106,20 +106,55 @@ adopts that file's key block, which is how a credential change made on another
 device arrives with its snapshot. Deltas carry no key block, so a device that
 receives the change as the anchor of a chain (snapshot plus later deltas)
 persists the anchor's key block too, and so do materialized cloud copies. A
-conflict merge cannot merge credentials: it takes the cloud key block only when
-this device's key block is still the one it last synchronized (its sealed sync
-base for the current checkpoint still opens) and the cloud copy's revision is
-newer than that base's authenticated revision. Otherwise it keeps its own, so a
-local credential change wins and a server restored to an older snapshot cannot
-bring back an older credential.
+conflict merge cannot merge credentials, so it decides the key block from what
+this device last synchronized: its sealed sync base for the current
+checkpoint. The base records the digest of the key block the cloud held at that
+checkpoint and the revision of the synchronized state.
 
-Every synchronized device needs that base. A fresh download has none, so when
-its first sync finds the cloud unchanged it fetches the chain once and seals a
-base if the chain opens to exactly the local state under the same key block (a
-chain position is never guessed). An upload seals its base only while the
-session still holds the key block it uploaded: when a rewrap or rotation
-finished during the transfer, the base is dropped and the next upload is a full
-snapshot carrying the new key block, never a delta.
+- The base names this session's key block: the merge takes the cloud key block
+  only from a cloud copy whose revision is newer than the base's revision, so a
+  server restored to an older snapshot cannot bring back an older credential.
+- The base names another key block: this device changed credentials since, so
+  it keeps its own.
+- No usable base: nothing shows a local change, so the merge takes the cloud
+  key block. A missing base never counts as a local credential change.
+
+Every synchronized device gets that base before it can edit. A download marks
+its checkpoint (`downloaded` in `.sync.json`): the file is the cloud anchor
+snapshot of that version. Its first unlock, which converts it to transaction
+storage, seals the base of exactly that anchor and clears the mark; a snapshot
+and checkpoint copied by hand carry no mark, because they need not be an anchor
+and a chain position is never guessed. A device without a base (one set up
+before this, or whose base was lost) recovers it when a sync finds the cloud
+unchanged: it fetches the chain once and seals a base if the chain opens to
+exactly the local state under the same key block. If that download fails, the
+sync reports the failure instead of success. An upload seals its base under the
+key block it uploaded: when a rewrap or rotation finished during the transfer,
+the session holds another key block, so the base is never used for a delta, the
+next upload is a full snapshot carrying the new key block, and a merge until
+then keeps the local change.
+
+What makes the revision comparison trustworthy, and its limits:
+
+- The cloud copy's revision is inside its AEAD-encrypted payload, under a
+  subkey of the data key. The server cannot forge, raise or lower it; it can
+  only serve a copy that some holder of the data key wrote.
+- The base is sealed under a subkey of the data key bound to the vault ID and to
+  the recorded key-block digest (which is also associated data), and only this
+  device writes it. The server never sees it. Editing the recorded digest makes
+  the base unreadable, which only falls back to "no usable base".
+- Revisions only grow: every local transaction advances it, and a merge moves
+  past both sides. So a copy at or below the synchronized revision is a replay
+  or a rollback, and its key block is ignored. That is what the comparison
+  defends against.
+- It does not order concurrent forks. A revision is a per-vault counter, not a
+  credential version, so a copy written by a device that never saw a credential
+  change can have a higher revision than the change. A malicious server that
+  withholds the change and serves such a fork can make a merge adopt the older
+  key block, which then only opens with the older password. It cannot do this
+  with a copy it made up, because every copy must open under the data key. Item
+  data merges field by field and is not affected. Rotating the data key is the
+  way to retire credentials that are known to be exposed.
 
 ## Credential change (rewrap) and data-key rotation
 
@@ -502,7 +537,11 @@ arbitrary boundary, which the commit protocol already covers.
   snapshot still carries the old key block, so the old credential would
   otherwise keep unwrapping the data key. Those go before the manifest that
   lists the copy, each attempted even if another fails; a copy with files left
-  keeps its manifest, the failure is reported, and a retry finishes it.
+  keeps its manifest, the failure is reported, and a retry finishes it. Once
+  they are all gone the directory is fsynced, also on a retry that finds some
+  already absent, and only then is the manifest removed and the directory
+  fsynced again before the deletion is reported. A crash therefore never
+  persists the manifest's removal without the snapshot's.
 - A picked document is one file. A manifest picked for import is refused;
   backups and cloud downloads restore as new layouts.
 - Attachment blobs live in the same app-private storage directory

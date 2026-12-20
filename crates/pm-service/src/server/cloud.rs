@@ -642,6 +642,7 @@ mod tests {
                 version: None,
                 digest: None,
                 enabled: false,
+                downloaded: false,
             },
         )
         .unwrap();
@@ -684,6 +685,7 @@ mod tests {
             version: Some("c".repeat(32)),
             digest: Some("d".repeat(64)),
             enabled: true,
+            downloaded: false,
         };
         let synced = |local| engine::Synced {
             message: String::new(),
@@ -833,6 +835,7 @@ mod event_tests {
             version: version.map(str::to_owned),
             digest: None,
             enabled: true,
+            downloaded: false,
         }
     }
 

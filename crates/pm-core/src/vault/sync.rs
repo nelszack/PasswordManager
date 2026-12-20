@@ -199,7 +199,7 @@ mod tests {
                 side: crate::cloud::Side::Remote,
             }];
             let prepared = vault
-                .merge_cloud(&credentials, &bytes, &choices, None)
+                .merge_cloud(&credentials, &bytes, &choices, Provenance::Unknown)
                 .unwrap();
             let mut expected = prepared.data.clone();
             assert!(
@@ -291,6 +291,8 @@ pub(super) mod engine_tests {
         /// channel, then answers only after the second one is signalled.
         pub(in crate::vault) hold:
             Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        /// Unconditional downloads (no If-None-Match) still to refuse with 503.
+        pub(in crate::vault) fail_downloads: usize,
     }
     impl Remote {
         /// The version (content digest) of the head record.
@@ -411,6 +413,14 @@ pub(super) mod engine_tests {
                             remote.blobs.insert(blob.unwrap(), body);
                             (204, vec![])
                         }
+                    }
+                    "GET"
+                        if remote.fail_downloads > 0
+                            && blob.is_none()
+                            && header("if-none-match").is_none() =>
+                    {
+                        remote.fail_downloads -= 1;
+                        (503, vec![])
                     }
                     "GET" if blob.is_some() => match remote.blobs.get(&blob.unwrap()) {
                         Some(bytes) => (200, bytes.clone()),
