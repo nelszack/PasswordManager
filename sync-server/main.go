@@ -45,6 +45,11 @@ func versionInfo() serverVersion { return serverVersion{1, version, buildID, cha
 
 const maxVault = 128 << 20
 
+// eventsLongPoll is how long /v1/events waits for a change. Clients give up
+// after 35 s (REQUEST_TIMEOUT in crates/pm-core/src/cloud.rs, whose test
+// parses this line); staying shorter lets an idle long-poll end normally.
+const eventsLongPoll = 25 * time.Second
+
 // diskWriter records write failures so they are not reported as client errors.
 type diskWriter struct {
 	f   *os.File
@@ -432,9 +437,7 @@ func (s *server) events(w http.ResponseWriter, r *http.Request, device string) {
 			return
 		}
 		defer release()
-		// Clients give up after 35 s (REQUEST_TIMEOUT in src/cloud.rs); keep
-		// this wait shorter so an idle long-poll ends normally.
-		timer := time.NewTimer(25 * time.Second)
+		timer := time.NewTimer(eventsLongPoll)
 		defer timer.Stop()
 		select {
 		case <-changed:
