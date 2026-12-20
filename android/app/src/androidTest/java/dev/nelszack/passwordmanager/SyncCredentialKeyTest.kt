@@ -5,10 +5,15 @@ import android.content.Context
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import android.security.keystore.UserNotAuthenticatedException
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
+import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
 import org.junit.After
 import org.junit.Assert.*
@@ -48,45 +53,60 @@ class SyncCredentialKeyTest {
         assertFalse(keyguard.isDeviceSecure)
     }
 
-    private fun aliases(): List<String> {
+    /** Sync keys in Keystore. */
+    private fun keys(): List<String> {
         store.load(null)
-        return store.aliases().toList().filter { it in ALIASES }
+        return store.aliases().toList().filter { it.startsWith(PREFIX) }
     }
 
-    private fun damage(alias: String) {
-        val (iv, data) = prefs.getString(alias, null)!!.split('.')
-        val bytes = DeviceKeys.decode(data).also { it[0] = (it[0].toInt() xor 1).toByte() }
-        check(prefs.edit().putString(alias, iv + "." + DeviceKeys.encode(bytes)).commit())
-    }
+    /** The sync key the saved credential names. */
+    private fun current(): String = requireNotNull(prefs.getString(KEY, null))
 
-    private fun assertDamaged() {
-        val error = failure()
-        assertEquals(DeviceKeys.DAMAGED, error.message)
-        assertTrue("${error.cause}", error.cause is javax.crypto.AEADBadTagException)
+    /** Asserts one sync key exists, the current one, of the given kind; returns it. */
+    private fun only(kind: String): String {
+        val alias = current()
+        assertTrue(alias, alias.startsWith(kind))
+        assertEquals(listOf(alias), keys())
+        return alias
     }
 
     private fun clean() {
         prefs.edit().clear().commit()
         store.load(null)
-        for (alias in ALIASES + "pm.sync-token") if (store.containsAlias(alias)) store.deleteEntry(alias)
+        for (alias in store.aliases().toList())
+            if (alias.startsWith(PREFIX) || alias == "pm.sync-token") store.deleteEntry(alias)
     }
 
     private fun failure(): Throwable =
         runCatching { DeviceKeys.token(context) }.exceptionOrNull()
             ?: throw AssertionError("Reading the credential must fail")
 
-    /** Replaces [alias]'s key with one this app made but that cannot decrypt. */
-    private fun replaceWithEncryptOnlyKey(alias: String) {
+    private fun assertFailure(message: String, cause: Class<*>?) {
+        val error = failure()
+        assertEquals(message, error.message)
+        if (cause == null) assertNull("${error.cause}", error.cause)
+        else assertTrue("${error.cause}", cause.isInstance(error.cause))
+    }
+
+    /** Replaces the current sync key with one made by [spec]. */
+    private fun replaceKey(spec: (String) -> KeyGenParameterSpec.Builder) {
+        val alias = current()
         store.deleteEntry(alias)
         KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
             init(
-                KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT)
+                spec(alias)
                     .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                     .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                     .build()
             )
             generateKey()
         }
+    }
+
+    private fun damage() {
+        val (iv, data) = prefs.getString(DATA, null)!!.split('.')
+        val bytes = DeviceKeys.decode(data).also { it[0] = (it[0].toInt() xor 1).toByte() }
+        check(prefs.edit().putString(DATA, iv + "." + DeviceKeys.encode(bytes)).commit())
     }
 
     @Before
@@ -98,7 +118,7 @@ class SyncCredentialKeyTest {
 
     @After
     fun restore() {
-        DeviceKeys.beforeMigration = null
+        DeviceKeys.testHook = null
         pin?.let { runCatching { clearPin() } }
         clean()
     }
@@ -135,7 +155,7 @@ class SyncCredentialKeyTest {
     @Test
     fun withoutALockTheOpenKeyIsUsedAndALaterLockMovesItToTheStrictKey() {
         DeviceKeys.saveToken(context, "credential-a")
-        assertEquals(listOf(OPEN), aliases())
+        only(OPEN)
         assertEquals("credential-a", DeviceKeys.token(context))
         assertFalse(DeviceKeys.tokenMigrationPending(context))
 
@@ -143,11 +163,12 @@ class SyncCredentialKeyTest {
         assertTrue(DeviceKeys.tokenMigrationPending(context))
         assertEquals("credential-a", DeviceKeys.token(context))
         assertFalse(DeviceKeys.tokenMigrationPending(context))
-        assertEquals(listOf(STRICT), aliases())
+        val first = only(STRICT)
         assertEquals("credential-a", DeviceKeys.token(context))
+        // Every save makes a new key and deletes the previous one.
         DeviceKeys.saveToken(context, "credential-b")
         assertEquals("credential-b", DeviceKeys.token(context))
-        assertEquals(listOf(STRICT), aliases())
+        assertNotEquals(first, only(STRICT))
     }
 
     @Test
@@ -155,35 +176,60 @@ class SyncCredentialKeyTest {
         DeviceKeys.saveToken(context, "credential-a")
         setPin()
         var saver: Thread? = null
-        DeviceKeys.beforeMigration = {
-            DeviceKeys.beforeMigration = null
-            // Settings save a new credential while sync is about to move the old one. Unserialised,
-            // the save finishes here and the migration then writes the old credential back.
-            saver = Thread { DeviceKeys.saveToken(context, "credential-b") }.apply { start() }
-            saver!!.join(1500)
+        DeviceKeys.testHook = { stage ->
+            if (stage == DeviceKeys.Stage.MIGRATE) {
+                DeviceKeys.testHook = null
+                // Settings save a new credential while sync is about to move the old one.
+                // Unserialised, the save finishes here and the migration then writes the old
+                // credential back.
+                saver = Thread { DeviceKeys.saveToken(context, "credential-b") }.apply { start() }
+                saver!!.join(1500)
+            }
         }
         assertEquals("credential-a", DeviceKeys.token(context))
         saver!!.join(10_000)
         assertFalse(saver!!.isAlive)
         assertEquals("credential-b", DeviceKeys.token(context))
-        assertEquals(listOf(STRICT), aliases())
+        only(STRICT)
     }
 
     @Test
     fun aFailedMigrationKeepsTheCredentialWorkingAndIsRetriedOnTheNextRead() {
         DeviceKeys.saveToken(context, "credential-a")
+        val open = only(OPEN)
         setPin()
-        DeviceKeys.beforeMigration = { throw java.security.ProviderException("injected failure") }
-        assertEquals("credential-a", DeviceKeys.token(context))
-        assertTrue(DeviceKeys.tokenMigrationPending(context))
-        assertEquals(listOf(OPEN), aliases())
-        assertEquals("credential-a", DeviceKeys.token(context))
-        assertTrue(DeviceKeys.tokenMigrationPending(context))
-
-        DeviceKeys.beforeMigration = null
+        for (stage in DeviceKeys.Stage.values()) {
+            // Before the migration starts, and after it made the new key and ciphertext.
+            DeviceKeys.testHook = {
+                if (it == stage) throw java.security.ProviderException("injected at $it")
+            }
+            assertEquals("credential-a", DeviceKeys.token(context))
+            assertTrue(DeviceKeys.tokenMigrationPending(context))
+            assertEquals(open, only(OPEN))
+        }
+        DeviceKeys.testHook = null
         assertEquals("credential-a", DeviceKeys.token(context))
         assertFalse(DeviceKeys.tokenMigrationPending(context))
-        assertEquals(listOf(STRICT), aliases())
+        only(STRICT)
+    }
+
+    @Test
+    fun aFailedSaveKeepsThePreviousCredentialAndItsKey() {
+        setPin()
+        DeviceKeys.saveToken(context, "credential-a")
+        val previous = only(STRICT)
+        val data = prefs.getString(DATA, null)
+        // The new key and ciphertext exist; committing them fails (the phone locking while
+        // the connection is tested would fail the same way, earlier).
+        DeviceKeys.testHook = {
+            if (it == DeviceKeys.Stage.COMMIT) throw java.security.ProviderException("injected")
+        }
+        val error = runCatching { DeviceKeys.saveToken(context, "credential-b") }.exceptionOrNull()
+        assertTrue("$error", error is java.security.ProviderException)
+        DeviceKeys.testHook = null
+        assertEquals(previous, only(STRICT))
+        assertEquals(data, prefs.getString(DATA, null))
+        assertEquals("credential-a", DeviceKeys.token(context))
     }
 
     /**
@@ -195,68 +241,112 @@ class SyncCredentialKeyTest {
     fun removingTheScreenLockBehavesAsDocumentedForThisAndroidVersion() {
         setPin()
         DeviceKeys.saveToken(context, "credential-a")
-        assertEquals(listOf(STRICT), aliases())
+        val strict = only(STRICT)
         clearPin()
         if (Build.VERSION.SDK_INT >= 35) {
             assertEquals("credential-a", DeviceKeys.token(context))
         } else {
-            assertFalse(STRICT in aliases())
-            assertEquals(DeviceKeys.LOCK_REMOVED, failure().message)
+            assertFalse(strict in keys())
+            assertFailure(DeviceKeys.LOCK_REMOVED, null)
         }
         DeviceKeys.saveToken(context, "credential-b")
         assertEquals("credential-b", DeviceKeys.token(context))
-        assertEquals(listOf(OPEN), aliases())
+        only(OPEN)
     }
 
     @Test
-    fun aKeyDeletedWithTheScreenLockAsksToSaveAgain() {
+    fun aMissingKeyAsksToSaveAgain() {
         setPin()
         DeviceKeys.saveToken(context, "credential-a")
-        store.deleteEntry(STRICT)
-        assertEquals(DeviceKeys.KEY_LOST, failure().message)
+        store.deleteEntry(current())
+        assertFailure(DeviceKeys.KEY_LOST, null)
         clearPin()
-        assertEquals(DeviceKeys.LOCK_REMOVED, failure().message)
+        assertFailure(DeviceKeys.LOCK_REMOVED, null)
     }
 
     @Test
-    fun aKeyKeptButRefusingToDecryptAfterTheLockIsRemovedAsksToSaveAgain() {
+    fun aKeyNeedingAuthenticationIsTemporaryUntilTheLockIsRemoved() {
         setPin()
         DeviceKeys.saveToken(context, "credential-a")
-        replaceWithEncryptOnlyKey(STRICT)
-        val locked = failure()
-        assertEquals(DeviceKeys.KEY_LOST, locked.message)
-        assertTrue("${locked.cause}", locked.cause is java.security.InvalidKeyException)
+        // A key that needs a screen-lock authentication within the last second.
+        replaceKey {
+            KeyGenParameterSpec.Builder(
+                    it,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                )
+                .setUserAuthenticationRequired(true)
+                .setUserAuthenticationParameters(1, KeyProperties.AUTH_DEVICE_CREDENTIAL)
+        }
+        // Setting the PIN counts as an authentication; let its one second pass.
+        Thread.sleep(2500)
+        assertFailure(DeviceKeys.UNREADABLE, UserNotAuthenticatedException::class.java)
+        // Removing the lock invalidates such keys for good: Keystore reports that, or the key
+        // is gone. Either way the credential must be saved again.
         clearPin()
-        val removed = failure()
-        assertEquals(DeviceKeys.LOCK_REMOVED, removed.message)
-        assertTrue("${removed.cause}", removed.cause is java.security.InvalidKeyException)
-        // Saving again replaces the unusable key.
+        val error = failure()
+        assertEquals(DeviceKeys.LOCK_REMOVED, error.message)
+        assertTrue(
+            "${error.cause}",
+            error.cause == null || error.cause is KeyPermanentlyInvalidatedException,
+        )
+    }
+
+    @Test
+    fun otherKeystoreRefusalsAreTemporary() {
         setPin()
+        DeviceKeys.saveToken(context, "credential-a")
+        // Keystore refuses this key for decryption with a plain InvalidKeyException.
+        replaceKey { KeyGenParameterSpec.Builder(it, KeyProperties.PURPOSE_ENCRYPT) }
+        val error = failure()
+        assertEquals(DeviceKeys.UNREADABLE, error.message)
+        assertTrue("${error.cause}", error.cause is InvalidKeyException)
+        assertFalse("${error.cause}", error.cause is KeyPermanentlyInvalidatedException)
+        // Saving again replaces it.
         DeviceKeys.saveToken(context, "credential-b")
         assertEquals("credential-b", DeviceKeys.token(context))
+        only(STRICT)
+    }
+
+    /** Keystore's wrapped failures, as loading or initialising a key reports them. */
+    @Test
+    fun onlyAPermanentlyInvalidatedKeyCountsAsLost() {
+        val invalidated = KeyPermanentlyInvalidatedException()
+        assertTrue(DeviceKeys.permanentKeyLoss(invalidated))
+        assertTrue(
+            DeviceKeys.permanentKeyLoss(
+                UnrecoverableKeyException("Failed to load key").apply { initCause(invalidated) }
+            )
+        )
+        assertTrue(DeviceKeys.permanentKeyLoss(InvalidKeyException("wrapped", invalidated)))
+        assertFalse(DeviceKeys.permanentKeyLoss(UnrecoverableKeyException("Failed to load key")))
+        assertFalse(DeviceKeys.permanentKeyLoss(InvalidKeyException("Keystore operation failed")))
+        assertFalse(DeviceKeys.permanentKeyLoss(UserNotAuthenticatedException()))
+        assertFalse(DeviceKeys.permanentKeyLoss(java.security.ProviderException("busy")))
     }
 
     @Test
     fun aDamagedCredentialIsNotReportedAsALostKeyOrRemovedScreenLock() {
         DeviceKeys.saveToken(context, "credential-a")
-        damage(OPEN)
-        assertDamaged()
+        damage()
+        assertFailure(DeviceKeys.DAMAGED, AEADBadTagException::class.java)
 
         setPin()
         DeviceKeys.saveToken(context, "credential-b")
-        damage(STRICT)
-        assertDamaged()
+        damage()
+        assertFailure(DeviceKeys.DAMAGED, AEADBadTagException::class.java)
         clearPin()
         // Only where the key survives the lock's removal (Android 15) can the damage still be
         // found; before that the key is gone, which is a removed screen lock.
-        if (Build.VERSION.SDK_INT >= 35) assertDamaged()
-        else assertEquals(DeviceKeys.LOCK_REMOVED, failure().message)
+        if (Build.VERSION.SDK_INT >= 35) assertFailure(DeviceKeys.DAMAGED, AEADBadTagException::class.java)
+        else assertFailure(DeviceKeys.LOCK_REMOVED, null)
     }
 
     private companion object {
         const val PIN = "1111"
-        const val STRICT = "pm.v2.sync-token"
-        const val OPEN = "pm.v2.sync-token.no-lock"
-        val ALIASES = listOf(STRICT, OPEN)
+        const val PREFIX = "pm.v2.sync-token"
+        const val STRICT = "pm.v2.sync-token.strict."
+        const val OPEN = "pm.v2.sync-token.open."
+        const val KEY = "sync-token-alias"
+        const val DATA = "sync-token"
     }
 }

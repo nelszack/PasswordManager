@@ -64,6 +64,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    // BuildConfig.DEBUG gates test-only fault hooks, so release builds compile them out.
+    buildFeatures { buildConfig = true }
     packaging { jniLibs { useLegacyPackaging = false } }
 }
 
