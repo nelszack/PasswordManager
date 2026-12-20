@@ -47,7 +47,7 @@ impl Vault {
             return Ok(result);
         }
         // New attachment content becomes a pending blob of this vault.
-        self.store.adopt(staged.data.items.values_mut(), key)?;
+        let staging = self.store.adopt(staged.data.items.values_mut(), key)?;
         staged.data.revision = next_revision(self.data.revision)
             .ok_or_else(|| VaultError::Conflict("vault revision exhausted".into()))?;
         for (id, item) in &mut staged.data.items {
@@ -71,6 +71,7 @@ impl Vault {
         let write = self
             .store
             .commit_overlay(&self.data, &staged.data, &selected, key);
+        drop(staging);
         if write
             .as_ref()
             .map_or_else(|error| error.committed(), |_| true)

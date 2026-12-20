@@ -234,40 +234,65 @@ impl BlobDir {
     }
 
     /// Under the writer lock, before the manifest commit: make every pending
-    /// blob in `references` durable. A valid existing file is reused (blobs
-    /// are immutable); a damaged one is replaced, which cannot break any valid
-    /// state because only this exact content authenticates under this ID.
+    /// blob in `contents` durable, wherever it was staged (each stored
+    /// attachment names the handle that holds its pending content). A valid
+    /// existing file is reused (blobs are immutable); a damaged one is
+    /// replaced, which cannot break any valid state because only this exact
+    /// content authenticates under this ID. Either way the directory entries
+    /// are synced before returning: a reused file may come from an attempt
+    /// that failed after its rename but before its directory sync, and the
+    /// commit that follows must not name a blob a power loss can still drop.
     pub(super) fn publish<'a>(
         &self,
-        references: impl IntoIterator<Item = &'a BlobRef>,
+        contents: impl IntoIterator<Item = (&'a BlobRef, &'a Arc<BlobDir>)>,
     ) -> Result<(), VaultError> {
-        let pending = self.pending.lock().map_err(|_| VaultError::Locked)?;
-        let mut published = HashSet::new();
-        let mut created_root = false;
-        for reference in references {
-            let Some(bytes) = pending.get(&reference.id) else {
-                continue;
-            };
-            if !published.insert(reference.id)
-                || self
-                    .read_sealed(reference)
-                    .and_then(|sealed| self.open(reference, sealed))
-                    .is_ok()
-            {
+        let mut staged: Vec<(BlobRef, AttachmentBytes)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (reference, source) in contents {
+            if !source.same_store(self) {
+                return Err(invalid(
+                    "attachment content was not stored in this vault before saving",
+                ));
+            }
+            if seen.contains(&reference.id) {
                 continue;
             }
-            if !created_root {
-                self.ensure_root()?;
-                created_root = true;
+            let bytes = source
+                .pending
+                .lock()
+                .map_err(|_| VaultError::Locked)?
+                .get(&reference.id)
+                .cloned();
+            if let Some(bytes) = bytes {
+                seen.insert(reference.id);
+                staged.push((*reference, bytes));
+            }
+        }
+        if staged.is_empty() {
+            return Ok(());
+        }
+        self.ensure_root()?;
+        for (reference, bytes) in &staged {
+            if self
+                .read_sealed(reference)
+                .and_then(|sealed| self.open(reference, sealed))
+                .is_ok()
+            {
+                continue;
             }
             let file = self.seal(reference, bytes)?;
             install(&self.path(&reference.id), &file, true)?;
         }
-        if created_root {
-            sync_directory(&self.root)?;
-        }
-        Ok(())
+        self.make_durable()
     }
+    /// Sync `blobs/` (its entries) and the storage directory (the entry of
+    /// `blobs/` itself), so every blob file present is durable.
+    fn make_durable(&self) -> Result<(), VaultError> {
+        sync_directory(&self.root)?;
+        sync_directory(self.root.parent().expect("blob directories have a parent"))
+    }
+    /// Create `blobs/` (private) if needed; [`Self::make_durable`] then
+    /// syncs the storage directory that holds its entry.
     fn ensure_root(&self) -> Result<(), VaultError> {
         match fs::symlink_metadata(&self.root) {
             Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
@@ -276,14 +301,13 @@ impl BlobDir {
                 step()?;
                 fs::create_dir(&self.root).map_err(io("create attachment blob directory"))?;
                 crate::file::set_private_dir_perms(&self.root)
-                    .map_err(io("protect attachment blob directory"))?;
-                sync_directory(self.root.parent().expect("blob directories have a parent"))
+                    .map_err(io("protect attachment blob directory"))
             }
             Err(error) => Err(io("inspect attachment blob directory")(error)),
         }
     }
     /// Drop pending content once a commit attempt is over.
-    pub(super) fn clear_pending(&self) {
+    pub(crate) fn clear_pending(&self) {
         if let Ok(mut pending) = self.pending.lock() {
             pending.clear();
         }
@@ -336,24 +360,46 @@ impl BlobDir {
         })
     }
     /// Under the writer lock: verify a sealed blob from another device of
-    /// this vault and store it unless a valid copy exists. It stays only if
-    /// the next commit references it (a sweep removes unreferenced blobs).
+    /// this vault and store it unless a valid copy exists, then make it
+    /// durable either way (a copy may be left by an interrupted import). It
+    /// stays only if the next commit references it (a sweep removes
+    /// unreferenced blobs).
     pub(super) fn import_sealed(
         &self,
         reference: &BlobRef,
         sealed: &[u8],
     ) -> Result<(), VaultError> {
         self.open(reference, Zeroizing::new(sealed.to_vec()))?;
+        self.ensure_root()?;
         if self
             .read_sealed(reference)
             .and_then(|existing| self.open(reference, existing))
-            .is_ok()
+            .is_err()
         {
-            return Ok(());
+            install(&self.path(&reference.id), sealed, true)?;
         }
-        self.ensure_root()?;
-        install(&self.path(&reference.id), sealed, true)?;
-        sync_directory(&self.root)
+        self.make_durable()
+    }
+}
+
+/// The pending content of one adopt-and-commit attempt. Dropping it (after
+/// the commit, on any error, or in a panic) drops everything staged in the
+/// handles it covers, so no decrypted or added content outlives the attempt.
+#[derive(Default)]
+#[must_use = "staged content is dropped with the guard; hold it until the commit"]
+pub(crate) struct Staging(Vec<Arc<BlobDir>>);
+impl Staging {
+    pub(crate) fn cover(&mut self, blobs: &Arc<BlobDir>) {
+        if !self.0.iter().any(|held| Arc::ptr_eq(held, blobs)) {
+            self.0.push(blobs.clone());
+        }
+    }
+}
+impl Drop for Staging {
+    fn drop(&mut self) {
+        for blobs in &self.0 {
+            blobs.clear_pending();
+        }
     }
 }
 

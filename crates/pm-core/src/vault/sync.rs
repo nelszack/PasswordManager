@@ -82,8 +82,9 @@ impl Vault {
         bytes: &[u8],
     ) -> Result<(), VaultError> {
         let mut candidate = key;
-        self.store.adopt(data.items.values_mut(), &candidate)?;
+        let staging = self.store.adopt(data.items.values_mut(), &candidate)?;
         let result = self.store.replace(&self.data, &data, bytes, &mut candidate);
+        drop(staging);
         if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
             // A snapshot replacement invalidates every prior Duo review, even
             // when the prepared merge retained an otherwise unchanged item.

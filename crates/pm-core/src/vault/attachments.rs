@@ -40,9 +40,14 @@ impl Content {
         }
     }
     pub(crate) fn reference(&self) -> Option<BlobRef> {
+        self.stored().map(|(reference, _)| *reference)
+    }
+    /// The reference and the handle that reads it (and holds its content
+    /// while the change that adopted it has not committed).
+    pub(crate) fn stored(&self) -> Option<(&BlobRef, &Arc<BlobDir>)> {
         match self {
             Self::Inline(_) => None,
-            Self::Stored(reference, _) => Some(*reference),
+            Self::Stored(reference, blobs) => Some((reference, blobs)),
         }
     }
     /// A private copy of the plaintext, verified against the reference; the
