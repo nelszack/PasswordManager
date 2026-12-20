@@ -349,8 +349,16 @@ object DeviceKeys {
             listOf(TOKEN_ALIAS, OPEN_TOKEN_ALIAS).firstOrNull(prefs::contains)
                 ?: error("Save a sync credential first")
         val parts = requireNotNull(prefs.getString(alias, null)).split('.')
-        val secret =
-            store().getKey(alias, null) as? SecretKey ?: error("Save the sync credential again")
+        // Removing the screen lock makes unlocked-device keys unusable: depending on the Android
+        // version the key is then gone (API 34) or fails to decrypt (API 35).
+        fun unreadable(cause: Throwable? = null) =
+            IllegalStateException(
+                if (alias == TOKEN_ALIAS && !deviceSecure(context))
+                    "The screen lock was removed, so the saved sync credential can no longer be read. Save it again."
+                else "The saved sync credential's key is missing. Save it again.",
+                cause,
+            )
+        val secret = store().getKey(alias, null) as? SecretKey ?: throw unreadable()
         if (deviceLocked(context)) throw DeviceLocked()
         val bytes =
             try {
@@ -362,12 +370,7 @@ object DeviceKeys {
             } catch (error: java.security.GeneralSecurityException) {
                 // The device locked between the check and the decryption.
                 if (deviceLocked(context)) throw DeviceLocked(error)
-                // Removing the screen lock can make unlocked-device keys unusable.
-                if (alias == TOKEN_ALIAS && !deviceSecure(context))
-                    throw IllegalStateException(
-                        "The screen lock was removed, so the saved sync credential can no longer be read. Save it again.",
-                        error,
-                    )
+                if (alias == TOKEN_ALIAS && !deviceSecure(context)) throw unreadable(error)
                 throw error
             }
         return try {

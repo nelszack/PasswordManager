@@ -141,8 +141,9 @@ class MobileIntegrationTest {
             assertEquals("synthetic-device-credential-2", DeviceKeys.token(context))
 
             pin?.let {
-                // Removing the lock again: the credential still reads, or the app says to save
-                // it again. Never a raw Keystore failure.
+                // Removing the lock again: the credential still reads, or the app says why it
+                // must be saved again. API 34 deletes the key, API 35 keeps one that cannot
+                // decrypt; both must end in the same message, never a raw Keystore failure.
                 shell("locksettings clear --old $it")
                 pin = null
                 assertFalse(keyguard.isDeviceSecure)
@@ -150,7 +151,10 @@ class MobileIntegrationTest {
                     .onSuccess { assertEquals("synthetic-device-credential-2", it) }
                     .onFailure { error ->
                         assertTrue("$error", error is IllegalStateException)
-                        assertTrue("$error", error.message.orEmpty().contains("Save it again"))
+                        assertTrue(
+                            "$error",
+                            error.message.orEmpty().startsWith("The screen lock was removed"),
+                        )
                     }
                 // Saving again works without a screen lock.
                 DeviceKeys.saveToken(context, "synthetic-device-credential-3")
