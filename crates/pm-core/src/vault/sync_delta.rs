@@ -231,10 +231,7 @@ fn parse_header(record: &[u8]) -> Option<Header> {
     if count > MAX_BLOBS || record.len() < len + SEAL + PREFIX {
         return None;
     }
-    let blobs: Vec<BlobId> = record[FIXED..len]
-        .chunks_exact(32)
-        .map(|id| id.try_into().expect("32 bytes"))
-        .collect();
+    let blobs: Vec<BlobId> = record[FIXED..len].as_chunks::<32>().0.to_vec();
     if blobs.iter().collect::<BTreeSet<_>>().len() != blobs.len() {
         return None;
     }
