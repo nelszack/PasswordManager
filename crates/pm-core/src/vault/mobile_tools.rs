@@ -373,27 +373,33 @@ impl MobileState {
 
     /// Deletes recovery copies still encrypted with old credentials. Requires
     /// the current credentials, so a biometric session cannot remove them.
-    /// A copy that was unlocked became transaction storage, so each one is
-    /// removed like a deleted vault: manifest first, then its storage
-    /// directory, snapshot cache and sync checkpoint.
+    /// A copy that was unlocked became transaction storage. Its manifest is
+    /// what lists it, so it goes last: first the storage directory, snapshot
+    /// cache and sync checkpoint, each attempted even if another fails. A copy
+    /// whose files could not all be removed keeps its manifest and stays
+    /// listed, so retrying the deletion finds and finishes it.
     pub(super) fn delete_rekey_recovery(&mut self, confirmed: bool) -> Result<Value, String> {
         if !self.primary_unlock() || !confirmed {
             return Err("Original credential and confirmation required".into());
         }
-        let mut deleted = 0;
+        let (mut deleted, mut failed) = (0, false);
         for path in self.rekey_recovery_paths()? {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or("Invalid recovery copy name")?
-                .to_owned();
-            fs::remove_file(&path).map_err(|_| "Could not remove recovery copy")?;
-            let storage = persistence::remove_transaction_storage(&self.directory, &name).map_err(
-                |_| "Recovery copy deleted, but its storage files could not all be removed",
-            );
-            crate::cloud::remove_binding(&path)?;
-            storage?;
-            deleted += 1;
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                failed = true;
+                continue;
+            };
+            let storage = persistence::remove_transaction_storage(&self.directory, name);
+            let binding = crate::cloud::remove_binding(&path);
+            if storage.is_ok() && binding.is_ok() && fs::remove_file(&path).is_ok() {
+                deleted += 1;
+            } else {
+                failed = true;
+            }
+        }
+        if failed {
+            return Err(format!(
+                "Deleted {deleted} recovery copies; some files could not be removed. Try again."
+            ));
         }
         Ok(json!({ "deleted": deleted }))
     }
@@ -582,6 +588,25 @@ mod tests {
             &mut api,
             json!({"op":"unlock","vault":name,"password":"Replacement-Mobile-Tools-9274!"}),
         );
+        // A cleanup step that fails (the snapshot cache cannot be removed)
+        // still lets the others run, and keeps the copy listed for a retry.
+        fs::remove_file(&snapshot).unwrap();
+        fs::create_dir(&snapshot).unwrap();
+        fs::write(snapshot.join("blocker"), b"x").unwrap();
+        let error = api
+            .call(&json!({"op":"delete_rekey_recovery","confirmed":true}).to_string())
+            .unwrap_err();
+        assert!(error.contains("Try again"), "{error}");
+        assert!(
+            copy.exists(),
+            "the manifest stays, so a retry finds the copy"
+        );
+        assert!(!storage.exists(), "the other cleanup steps still ran");
+        assert_eq!(
+            request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
+            1
+        );
+        fs::remove_dir_all(&snapshot).unwrap();
         assert_eq!(
             request(
                 &mut api,
