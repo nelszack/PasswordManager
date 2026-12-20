@@ -4,7 +4,7 @@ mod log;
 pub use log::LogStore;
 /// Storage fault injection for hosts' tests (mobile).
 #[cfg(test)]
-pub(super) use log::{spill_frames, with_storage_fault};
+pub(super) use log::{spill_frames, with_storage_fault, with_trace};
 
 /// New saves always use schema 3. Schema 2 remains readable for existing
 /// vaults, encrypted backups, and synced snapshots.
@@ -1115,6 +1115,12 @@ pub(super) fn remove_transaction_storage(
     filename: &str,
 ) -> Result<(), VaultError> {
     log::remove(directory, filename)
+}
+
+/// Removes a vault's manifest (or portable file) durably: its directory is
+/// synced before this returns.
+pub(super) fn remove_vault_manifest(directory: &Path, filename: &str) -> Result<(), VaultError> {
+    log::remove_manifest(directory, filename)
 }
 
 /// The vault at `path` is gone: clean up its sync checkpoint and key file even
