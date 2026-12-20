@@ -53,3 +53,9 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 pm-platform = { path = "../pm-platform", features = ["clipboard"] }
+
+# Saturates the process-wide key-derivation budget, so it runs in its own
+# process where no other test derives keys.
+[[test]]
+name = "kdf_saturation"
+required-features = ["fixtures"]

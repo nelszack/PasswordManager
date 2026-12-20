@@ -330,6 +330,11 @@ impl MobileState {
                 "Unlock with your original password or key file before changing credentials".into(),
             );
         }
+        // The new key block first: until it exists nothing has changed, so a
+        // refusal (such as a saturated derivation budget) keeps the session
+        // and leaves no recovery copy behind.
+        let replacement = self
+            .with_unlocked(|_, credentials| crate::encryption::rewrap(credentials, &candidate))?;
         let vault = self.vault()?;
         let path = vault.sync_path()?;
         let recovery = self.directory.join(format!(
@@ -340,10 +345,8 @@ impl MobileState {
         ));
         let original = fs::read(&path).map_err(|_| "Could not read recovery snapshot")?;
         crate::file::write_private(&recovery, &original, false)?;
-        let result = self.with_unlocked(|vault, credentials| {
-            let replacement = crate::encryption::rewrap(credentials, &candidate)?;
-            vault.rekey_credentials(credentials, replacement)
-        });
+        let result = self
+            .with_unlocked(|vault, credentials| vault.rekey_credentials(credentials, replacement));
         self.lock();
         result?;
         Ok(json!({ "locked": true }))

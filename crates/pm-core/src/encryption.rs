@@ -749,10 +749,13 @@ pub(crate) fn key_block(credentials: &VaultCredentials) -> Option<KeyBlock> {
     }
 }
 
+/// Encrypts a portable snapshot. Errors stay typed: credentials that still
+/// need a key derivation fail with [`VaultError::Busy`] while the derivation
+/// budget is saturated, which callers report as retryable.
 pub fn try_encrypt_file_in_place(
     key_pass: &mut VaultCredentials,
     plaintext: Vec<u8>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, VaultError> {
     let mut plaintext = Zeroizing::new(plaintext);
     let len = plaintext.len();
     if plaintext.capacity() - len >= ENCRYPTED_FILE_OVERHEAD {
@@ -787,7 +790,7 @@ pub(crate) fn encrypt_storage_manifest(
     }
     let mut framed = framed_plaintext(bytes.len());
     framed.extend_from_slice(bytes);
-    encrypt_framed(&mut key_pass.clone(), framed, KIND_MANIFEST)
+    encrypt_framed(&mut key_pass.clone(), framed, KIND_MANIFEST).map_err(|e| e.to_string())
 }
 
 /// The header kind of encrypted bytes (not authenticated).
@@ -807,11 +810,11 @@ fn encrypt_framed(
     key_pass: &mut VaultCredentials,
     mut framed: SecretBuffer,
     kind: u8,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, VaultError> {
     if framed.len() < HEADER_LEN {
-        return Err("encryption failure".to_string());
+        return Err("encryption failure".into());
     }
-    ensure_session(key_pass).map_err(|error| error.to_string())?;
+    ensure_session(key_pass)?;
     let VaultCredentials::Session {
         data_key,
         key_block,
@@ -836,7 +839,7 @@ fn encrypt_framed(
     framed.reserve(TAG_LEN);
     let tag = cipher
         .encrypt_inout_detached(&nonce, &header, (&mut framed[HEADER_LEN..]).into())
-        .map_err(|_| "encryption failure".to_string())?;
+        .map_err(|_| VaultError::from("encryption failure"))?;
     framed[..HEADER_LEN].copy_from_slice(&header);
     framed.extend_from_slice(&tag);
     Ok(std::mem::take(&mut *framed.into_inner()))

@@ -656,7 +656,7 @@ impl Vault {
         )?;
         let mut candidate = credentials.clone();
         let bytes = try_encrypt_file_in_place(&mut candidate, std::mem::take(&mut *plaintext))
-            .map_err(ChainError::Rejected)?;
+            .map_err(|e| ChainError::Rejected(e.to_string()))?;
         let digest = crate::cloud::digest(&bytes);
         let result = match &self.store {
             VaultStore::Log(_) => {
