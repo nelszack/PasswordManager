@@ -1024,7 +1024,10 @@ listing or the site search's results. The view covers the rows left after its
 own filtering, the worker's search and its 50-row limit, and the popup reports
 it again whenever those rows change. A login is filled or copied only through
 the latest view that holds it. A listing row hidden by a search, or one past
-the row limit, is not usable until it is shown. Copy item names the vault
+the row limit, is not usable until it is shown. "Show more" adds 50 rows at a
+time, up to `SITE_ROWS` (10,000, in `popup_state.js`). That is also the most a
+view may name, so every rendered row is usable; past it, the popup asks for a
+narrower search. Copy item names the vault
 set's number, and Save names the listing's (`listing`).
 
 When the worker does not hold that set (it forgot the popup: at most eight
