@@ -726,9 +726,9 @@ cloud copy belongs to another vault key (rotated or re-created on another device
 preserved";
 
 /// The server refused to create this vault.
-pub(crate) const CREATE_REFUSED: &str = "The sync server refused to create this vault: its \
-administrator must first allow this device to create one (sync-server --allow-create DEVICE_ID; \
-see docs/cloud-sync-admin.md); local vault preserved";
+pub(crate) const CREATE_REFUSED: &str = "The sync server refused to create this vault: \
+creating a vault needs a creation permit for this device from the server's administrator (pm-sync \
+--allow-create DEVICE_ID; see docs/cloud-sync-admin.md); local vault preserved";
 
 /// Fails a transfer step that makes no progress within the idle limit.
 async fn idle<T>(
