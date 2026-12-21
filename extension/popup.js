@@ -15,6 +15,8 @@ let siteRequest = 0;
 // Worker results for a site search, when the listing holds only previews.
 let siteMatches = null;
 let siteSearchTimer = null;
+// Each site search's number; only the latest one's answer applies.
+let siteSearchSequence = 0;
 let searchRequest = 0;
 let localCopyArmed = 0;
 // The opening popupOpen request is in flight; it brings the site's logins.
@@ -169,6 +171,9 @@ async function loadSite() {
 function showSite(next) {
     site = next;
     siteLimit = SITE_PAGE;
+    // Searches sent or scheduled before this listing arrived asked the old one.
+    siteSearchSequence++;
+    siteMatches = null;
     renderSite();
     scheduleSiteSearch(0);
 }
@@ -297,8 +302,9 @@ function scheduleSiteSearch(delay) {
 async function searchSite() {
     const query = element("siteSearch").value.trim();
     const listed = siteRequest;
+    const sequence = ++siteSearchSequence;
     const response = await sendMessage({ action: "popupSiteSearch", query }).catch(error => ({ error: error.message }));
-    if (listed !== siteRequest || query !== element("siteSearch").value.trim()) return;
+    if (sequence !== siteSearchSequence || listed !== siteRequest || query !== element("siteSearch").value.trim()) return;
     siteMatches = response?.success
         ? { site: listed, query, items: response.items || [] }
         : { site: listed, query, items: [], error: response?.error || "Search failed" };

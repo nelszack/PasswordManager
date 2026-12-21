@@ -177,6 +177,31 @@ test("logins a site search found may be filled and copied at the revision it rea
     await assert.rejects(env.service.copy({ id: 6, field: "password" }, env.popup), /no longer available/);
 });
 
+test("a superseded site search records nothing over the latest one's revisions", async () => {
+    const summary = (id, revision) => ({ id, revision, name: "Work", username: null, kind: "login", urls: [], has_totp: false, has_duo: false });
+    const page = items => ({ success: true, sessionId: SESSION, data: { items, total: items.length, truncated: true } });
+    let releaseFirst;
+    const env = environment({
+        logins: fields => {
+            if (!fields.query) return page([summary(4, 1)]);
+            // The first search read revision 1 and answers last.
+            if (fields.query === "first") return new Promise(resolve => { releaseFirst = () => resolve(page([summary(4, 1), summary(6, 1)])); });
+            return page([summary(4, 2)]);
+        },
+    });
+    await env.service.logins({}, env.popup);
+    const first = env.service.siteSearch({ query: "first" }, env.popup);
+    await new Promise(resolve => setImmediate(resolve));
+    const second = await env.service.siteSearch({ query: "second" }, env.popup);
+    assert.deepEqual(second.items.map(item => item.id), [4]);
+    releaseFirst();
+    await assert.rejects(first, /newer search/);
+    await env.service.copy({ id: 4, field: "password" }, env.popup);
+    assert.equal(env.requests.at(-1).expectedRevision, 2, "the revision the shown result was read at");
+    // What only the superseded search found was never recorded.
+    await assert.rejects(env.service.copy({ id: 6, field: "password" }, env.popup), /no longer available/);
+});
+
 test("copies go through the desktop service, bound to the listed revision and session", async () => {
     const env = environment();
     await assert.rejects(env.service.copy({ id: 4, field: "password" }, env.popup), /Reopen the popup/);

@@ -724,6 +724,43 @@ test("a popup search still in the box runs again when the listing reloads", asyn
     assert.notEqual(siteEmpty.textContent, "Searching…");
 });
 
+test("a popup search sent while the listing reloads cannot erase the rerun's results", async () => {
+    const items = Array.from({ length: 5 }, (_, i) => ({ id: i + 1, name: `Login ${i}`, username: `user${i}` }));
+    const unlocked = { native: true, running: true, locked: false };
+    const listing = { success: true, site: "https://example.com", items, searchable: false };
+    let releaseListing;
+    let failEarly;
+    let searches = 0;
+    const env = await popupEnvironment({
+        popupOpen: { success: true, status: unlocked, site: listing },
+        popupLogins: () => new Promise(resolve => { releaseListing = () => resolve(listing); }),
+        popupSiteSearch: message => ++searches === 1
+            // Sent against the old listing; it fails only after the rerun answered.
+            ? new Promise(resolve => { failEarly = () => resolve({ success: false, error: "The vault changed; reopen the popup" }); })
+            : { success: true, query: message.query, items: [items[4]] },
+    });
+    await env.page.bootstrap;
+    const { siteSearch, siteList, siteEmpty } = env.elements;
+    siteSearch.value = "unique-suffix";
+    siteSearch.dispatch("input");
+    // The listing reloads; the typed search's delay ends while it is loading.
+    env.runtimeListener()({ action: "statusChanged", status: { native: true, running: true, locked: true } });
+    env.runtimeListener()({ action: "statusChanged", status: unlocked });
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await settle();
+    assert.equal(searches, 1, "the delayed search went out during the reload");
+    releaseListing();
+    await settle();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await settle();
+    assert.equal(searches, 2, "the new listing searched again");
+    assert.equal(siteList.children.length, 1);
+    failEarly();
+    await settle();
+    assert.equal(siteList.children.length, 1, "the earlier search's failure does not clear the rerun");
+    assert.notEqual(siteEmpty.textContent, "The vault changed; reopen the popup");
+});
+
 test("a picker listing of previews searches through the worker even when complete", async () => {
     const listing = { success: true, kind: "login", origin: "https://example.com", topOrigin: "https://example.com" };
     const env = await pickerEnvironment([{ id: 1, name: "Alpha" }, { id: 2, name: "Beta", username: `${"u".repeat(256)}…` }], {

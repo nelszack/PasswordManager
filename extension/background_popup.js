@@ -76,7 +76,7 @@ module.exports.create = function create({
             fields: ["username"],
         });
         if (epoch !== generation) throw new Error("The vault locked; try again");
-        listing = { tabId: tab.id, origin: site.origin, items, sessionId, found: new Map() };
+        listing = { tabId: tab.id, origin: site.origin, items, sessionId, found: new Map(), searches: 0 };
         return {
             success: true,
             site: site.origin,
@@ -99,6 +99,7 @@ module.exports.create = function create({
         const query = typeof request?.query === "string" ? request.query.trim() : "";
         if (!query) return { success: true, query, items: [] };
         if (new TextEncoder().encode(query).length > 256) throw new Error("Search is too long");
+        const search = ++current.searches;
         const { items, sessionId } = await vaultItems.listAll(nativeRequest, "getLoginItems", {
             domain: current.origin,
             fields: ["username"],
@@ -106,10 +107,13 @@ module.exports.create = function create({
         });
         if (epoch !== generation || listing !== current || sessionId !== current.sessionId)
             throw new Error("The vault changed; reopen the popup");
-        // What a search shows may be filled and copied: the same site, tab and
-        // unlock session as the listing, at the revisions just read (a login
-        // added or changed since the listing included).
-        for (const item of items) current.found.set(item.id, item);
+        // A newer search started meanwhile: the popup shows its results, so
+        // this one must not record older revisions over them.
+        if (search !== current.searches) throw new Error("A newer search replaced this one");
+        // What the latest search shows may be filled and copied: the same
+        // site, tab and unlock session as the listing, at the revisions just
+        // read (a login added or changed since the listing included).
+        current.found = new Map(items.map(item => [item.id, item]));
         return { success: true, query, items: items.map(siteLogin) };
     }
 
