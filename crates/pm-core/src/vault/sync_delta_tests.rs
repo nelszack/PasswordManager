@@ -1790,3 +1790,52 @@ async fn an_unreadable_checkpoint_refuses_a_rotation_instead_of_dropping_keys() 
     assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
     assert_eq!(installed(&remote), Some(own_write_key(&a)));
 }
+
+/// Round 4: a vault's creation commits only after its client gave up (the
+/// reply never came), as the 8th unanswered attempt, and the device then
+/// rotates. The full list is reconciled by a full download, which the
+/// server answers only once that commit ended (the fence, sync-server
+/// fence_test.go): it shows the creation, which is adopted, and the
+/// rotation's snapshot goes on top of it with the creation's key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_creation_is_adopted_by_the_reconciliation_after_a_rotation() {
+    let vault = Vault::from_entries(entries(30), None);
+    let (_directory, vault, credentials) = crate::vault::test::persist_fixture(vault, "a.enc");
+    let remote = Arc::new(Mutex::new(Remote::default()));
+    let a = Host {
+        url: serve(remote.clone()),
+        vault: Mutex::new((vault, credentials)),
+    };
+    rekey(&a, &PasswordType::Password(ROTATION_PASSWORD.into()));
+    for attempt in 0..crate::cloud::MAX_PENDING {
+        rename(&a, 2, &format!("Unanswered creation {attempt}"));
+        {
+            let mut server = remote.lock().unwrap();
+            if attempt + 1 == crate::cloud::MAX_PENDING {
+                server.drop_replies = 1;
+            } else {
+                server.fail_uploads = 1;
+            }
+        }
+        let bind = if attempt == 0 {
+            Bind::Enable
+        } else {
+            Bind::Existing
+        };
+        assert!(engine::sync(&a, None, bind).await.is_err());
+    }
+    assert_eq!(pending(&a), crate::cloud::MAX_PENDING);
+    assert_eq!(remote.lock().unwrap().version, 1, "the last one committed");
+    let created = installed(&remote);
+    rotate(&a);
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        ["GET".to_owned(), format!("PUT if-match {}", tag(1))]
+    );
+    assert_ne!(installed(&remote), created);
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    assert_eq!(cloud_block(&remote), block(&a));
+    assert_eq!(pending(&a), 0);
+}

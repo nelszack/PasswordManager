@@ -407,17 +407,23 @@ async fn sync_attempt<H: SyncHost>(
             .write
             .ok_or("Unlock the vault before synchronizing it")?;
         // Every recorded attempt may still be the cloud head: before one
-        // more, see which (none is ever dropped unseen).
+        // more, see which (none is ever dropped unseen). A full download
+        // (no If-None-Match) is a fence for this device's earlier uploads:
+        // the server answers it only after a commit in progress, and none
+        // that arrived before it commits afterwards, so what it shows is
+        // final for every recorded attempt (all of which ended here first).
         if state.pending.len() >= MAX_PENDING {
             let fetched = client.fetch(&snap.id, None, None).await?;
             if binding(&snap.path)? == checkpoint {
                 match own_upload(&state, &fetched) {
                     Some(own) => adopt(&mut state, own),
-                    // Each attempt was conditional on the checkpoint's
-                    // version and is not the head, so none committed: the
-                    // server abandons a request whose client went away
-                    // before its commit started, and a started commit ends
-                    // within its fsyncs, long before this later sync.
+                    // None is the head, and none can commit any more (the
+                    // fence). Either none committed, or another device has
+                    // written after one that did: then the head is an
+                    // ordinary concurrent change (compared, with a
+                    // comparison copy if this data key cannot open it),
+                    // and the records hold no key, so forgetting them loses
+                    // nothing.
                     None => state.pending.clear(),
                 }
                 save_binding(&snap.path, &state)?;

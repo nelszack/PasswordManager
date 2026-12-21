@@ -288,7 +288,9 @@ admitted transfers wait while another commit to the same vault is being
 written; such a wait ends when the client disconnects, or with `503` and
 `Retry-After` after 60 seconds.
 A failed upload reports its cause: `413` for a vault over the 128 MiB limit,
-`507` when the server's disk is full or the vault limit is reached, `408` when
+`507` when the server's disk is full or the vault limit is reached, `503` when
+the device gave up on the upload (it disconnected, or downloaded the vault in
+full since: see the fence in [docs/sync-deltas.md](sync-deltas.md)), `408` when
 the client stopped sending, `411` when it did not declare `Content-Length`, and
 `400` for an interrupted or empty body.
 

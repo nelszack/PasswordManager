@@ -311,7 +311,8 @@ pub(super) mod engine_tests {
     /// A scripted sync server speaking sync protocol v2
     /// (docs/sync-deltas.md). Versions are the SHA-256 of each record; the
     /// log names them by commit number, as [`tag`] does, so tests read as
-    /// "the second record".
+    /// "the second record". It answers one request at a time, so a full
+    /// download is always fenced the way the real server fences it.
     #[derive(Default)]
     pub(in crate::vault) struct Remote {
         /// The anchor snapshot of the current chain.

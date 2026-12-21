@@ -106,11 +106,21 @@ as usual (compared, never overwritten).
   `4xx`) stored nothing and settles the attempt that added the record at
   once; an earlier unanswered attempt with the same bytes stays pending.
 - No record is dropped to make room. With 8 pending, the next sync first
-  downloads the head: a pending version is adopted as above; any other head
-  means none of them committed (each was conditional on the checkpoint's
-  version), so all are settled. The server abandons a request whose client
-  disconnected before its commit started, and a started commit ends within
-  its fsyncs, long before that later sync.
+  downloads the head in full: a pending version is adopted as above. Any
+  other head settles them all. Either none committed, or another device
+  wrote after one that did; that head is then an ordinary concurrent change
+  (compared, with a comparison copy if this data key cannot open it), and
+  the records hold no key, so forgetting them loses nothing.
+- **The fence.** A full download (`GET` without `If-None-Match`) is a fence
+  for the same device's earlier uploads to that vault, so its answer is
+  final for every attempt the client abandoned before sending it (the
+  client ends each attempt before the next request). The server records
+  the download's start for that device and vault, then reads the state it
+  serves under the vault's commit lock, after any commit in progress (also
+  when the vault does not exist yet: a first commit in progress ends
+  first). An upload checks under the same lock, before committing, that
+  its client is still connected and that it arrived after that device's
+  last fence; otherwise it is refused with `503` and stores nothing.
 - Pending records are cleared by every confirmed commit, download or
   resolution.
 - The checkpoint is replaced without a compare-and-swap: engine operations
@@ -277,7 +287,7 @@ vault as opaque files and serves them to that vault only.
 
 | Request | Response |
 |---|---|
-| `GET /v1/vaults/{id}` + `PM-Sync-Accept: sync-v2` [+ `If-None-Match: "v"`] [+ `Prefer: wait=N`] | `304` if `v` is current (after waiting up to `N` ≤ 25 s for a change, with `Preference-Applied`); otherwise a chain body (`PM-Sync-Format: sync-v2`): only the records after `v` when `v` is in the current chain, else the anchor and every delta. Without `PM-Sync-Accept`, `400` |
+| `GET /v1/vaults/{id}` + `PM-Sync-Accept: sync-v2` [+ `If-None-Match: "v"`] [+ `Prefer: wait=N`] | `304` if `v` is current (after waiting up to `N` ≤ 25 s for a change, with `Preference-Applied`); otherwise a chain body (`PM-Sync-Format: sync-v2`): only the records after `v` when `v` is in the current chain, else the anchor and every delta. Without `If-None-Match`, it is a fence for the device's earlier uploads (*Lost replies*). Without `PM-Sync-Accept`, `400` |
 | `HEAD /v1/vaults/{id}` | The current version (`ETag`) and its anchor snapshot's size |
 | `PUT /v1/vaults/{id}/delta` + `If-Match: "v"` + `PM-Write-Key` | Appends one record after `v`. `412` if `v` is not current, `403` for a wrong key, `409` when a snapshot is required, `424` for missing blobs |
 | `PUT /v1/vaults/{id}` + `If-Match: "v"` or `If-None-Match: *` + `PM-Write-Key` [+ `PM-New-Write-Key`] | A full snapshot, which starts a new chain |
