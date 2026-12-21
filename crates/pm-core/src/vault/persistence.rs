@@ -868,22 +868,36 @@ impl Vault {
         if credentials.is_locked() {
             return Err(VaultError::Locked);
         }
-        let rotated = crate::encryption::rotate(credentials, credential)?;
         // The commit keeps the previous data key's sync write key in the
         // storage manifest's write-key history (docs/sync-deltas.md), and
         // refuses a change past its bound (the server may hold any key in
-        // it) until a sync confirms one. A vault on no sync server needs
-        // none: its history restarts here.
-        let bound = self
-            .store
-            .path()
-            .and_then(|path| crate::cloud::binding(&path).ok().flatten())
-            .is_some();
-        if !bound {
-            let current = crate::vault::write_key(credentials, &self.data.vault_id)
-                .map_err(|_| VaultError::Locked)?;
-            self.store
-                .confirm_write_key(&crate::vault::write_key_id(&current));
+        // it) until a sync confirms one. Only a vault that is certainly on
+        // no sync server restarts its history: an unreadable checkpoint
+        // refuses the rotation rather than drop a key the server may hold.
+        let checkpoint = match self.store.path() {
+            Some(path) => crate::cloud::binding(&path).map_err(|error| {
+                VaultError::Conflict(format!(
+                    "{error}; repair or remove the sync checkpoint before rotating the data key"
+                ))
+            })?,
+            None => None,
+        };
+        let rotated = crate::encryption::rotate(credentials, credential)?;
+        match checkpoint {
+            None => {
+                let current = crate::vault::write_key(credentials, &self.data.vault_id)
+                    .map_err(|_| VaultError::Locked)?;
+                self.store
+                    .confirm_write_key(&crate::vault::write_key_id(&current));
+            }
+            // The key the server last confirmed holding, from the durable
+            // checkpoint, so a session opened after that sync still prunes
+            // the keys older than it in this commit.
+            Some(checkpoint) => {
+                if let Some(installed) = &checkpoint.write_key {
+                    self.store.confirm_write_key(installed);
+                }
+            }
         }
         self.rekey_credentials(credentials, rotated)
     }
