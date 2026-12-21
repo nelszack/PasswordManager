@@ -1019,7 +1019,6 @@ abstract class ManagementActivity : VaultActivity() {
             if (state.getBoolean("enabled")) {
                 button("Synchronize now") {
                     task({ Vault.request("sync", *syncArgs()) }) { result ->
-                        Vault.noteCredentialNotice(result)
                         showCredentialNotice()
                         syncControls()
                     }

@@ -218,12 +218,16 @@ object Vault {
             reply.optString("session").takeUnless { reply.isNull("session") || it.isEmpty() },
             if (reply.has("primary")) reply.optBoolean("primary") else null,
         )
-        if (!reply.getBoolean("ok"))
+        if (!reply.getBoolean("ok")) {
+            // A sync can fail after the credential change it reports committed.
+            credentialNotices.note(reply.opt("notice"))
             throw VaultException(
                 reply.optString("code", "error"),
                 reply.optString("error", "Vault operation failed"),
             )
+        }
         val data = reply.get("data")
+        if (data is JSONObject) credentialNotices.note(data.opt("notice"))
         if (data is JSONObject && data.has("unlock_seconds") && data.has("clipboard_seconds")) {
             // Rust validated these against its settings table.
             val seconds = data.getLong("unlock_seconds")
@@ -331,21 +335,11 @@ object Vault {
         selected: Collection<Long>? = null,
     ) = command(command, expectedRevision, confirmed, selected) as JSONObject
 
-    @Volatile private var credentialNotice: String? = null
-
-    /**
-     * Keeps the credential notice a `sync` or `cloud_resolve` reply carries (Rust's
-     * `credential_notice`): which password or key file opens this vault now, after a concurrent
-     * change on another device was settled, and which recovery copy the other one still opens. It
-     * stays until a screen shows it ([takeCredentialNotice]), so a background sync cannot lose it.
-     */
-    @Synchronized fun noteCredentialNotice(result: Any?) {
-        val notice = (result as? JSONObject)?.optString("notice").orEmpty()
-        if (notice.isNotBlank()) credentialNotice = notice
-    }
+    /** Every reply's credential notice, from successful and failed replies alike ([handle]). */
+    private val credentialNotices = CredentialNotices()
 
     /** The pending credential notice, once. */
-    @Synchronized fun takeCredentialNotice(): String? = credentialNotice.also { credentialNotice = null }
+    fun takeCredentialNotice(): String? = credentialNotices.take()
 
     /**
      * Queues one sync after a change, coalescing changes made while it waits. Rust snapshots the
@@ -371,7 +365,6 @@ object Vault {
                     "background" to true,
                 )
             }
-            noteCredentialNotice(outcome.getOrNull())
             reports.forEach { runCatching { it(outcome) } }
         }
     }
@@ -515,11 +508,17 @@ abstract class SecureActivity : FragmentActivity() {
     }
 
     /**
-     * Shows a pending credential notice ([Vault.noteCredentialNotice]) as a dialog that must be
+     * Whether this screen shows credential notices. The autofill and passkey sheets leave them
+     * pending for the app's own screens.
+     */
+    protected open val showsCredentialNotices = true
+
+    /**
+     * Shows a pending credential notice ([CredentialNotices]) as a dialog that must be
      * acknowledged: the password or key file that opens this vault may have changed. Main thread.
      */
     internal fun showCredentialNotice() {
-        if (isFinishing || isDestroyed) return
+        if (!showsCredentialNotices || isFinishing || isDestroyed) return
         val notice = Vault.takeCredentialNotice() ?: return
         com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
             .setTitle("Vault password or key file")
