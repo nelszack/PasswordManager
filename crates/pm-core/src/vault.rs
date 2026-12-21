@@ -69,7 +69,7 @@ pub use persistence::with_write_fault;
 #[cfg(test)]
 use persistence::write_vault;
 pub use persistence::{LogStore, VaultStore};
-pub use persistence::{create_vault, delete_vault};
+pub use persistence::{create_vault, delete_recovery_copies, delete_vault, recovery_copies};
 pub use persistence::{list_vaults, validate_vault_filename};
 pub(crate) use sync_delta::{BaseState, ChainError, Outgoing, is_delta};
 mod transaction;

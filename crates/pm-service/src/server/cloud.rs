@@ -206,6 +206,25 @@ pub(super) async fn command(
             }
         }
         Action::Check => check(&host).await?,
+        Action::RecoveryCopies => {
+            let copies = worker
+                .with_session(|session| {
+                    let vault = session.vault().ok_or("Unlock a vault first")?;
+                    pm_core::vault::recovery_copies(&data_dir(), vault)
+                })
+                .await??;
+            recovery_summary(&copies)
+        }
+        Action::DeleteRecoveryCopies => {
+            // Under the sync lock, so no sync installs a copy meanwhile.
+            let deleted = worker
+                .with_session(|session| {
+                    let vault = session.vault().ok_or("Unlock a vault first")?;
+                    pm_core::vault::delete_recovery_copies(&data_dir(), vault)
+                })
+                .await??;
+            format!("Deleted {deleted} recovery copies of this vault.")
+        }
         Action::Enable => engine::sync(&host, expected, Bind::Enable).await?,
         Action::Now => engine::sync(&host, expected, Bind::Existing)
             .await
@@ -215,6 +234,19 @@ pub(super) async fn command(
             })?,
     };
     Ok(ResponsePayload::Message(message))
+}
+
+/// The open vault's recovery copies, and what keeping them means.
+fn recovery_summary(copies: &[String]) -> String {
+    if copies.is_empty() {
+        return "This vault has no recovery copies on this device.".into();
+    }
+    format!(
+        "{} recovery copies of this vault: {}. Each opens with the password or key file it was \
+         saved under, which may be an earlier one; delete them once you no longer need them.",
+        copies.len(),
+        copies.join(", ")
+    )
 }
 
 /// The engine's refusal for an unconnected vault, with the desktop's way to connect it.

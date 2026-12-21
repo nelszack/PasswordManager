@@ -893,7 +893,7 @@ fn confirm_irreversible(yes: bool, prompt: &str, canceled: &str, console: &Outpu
     }
 }
 
-fn confirm_permanent(yes: bool, prompt: &str, console: &Output) {
+pub(super) fn confirm_permanent(yes: bool, prompt: &str, console: &Output) {
     use std::io::{self, Write};
     if yes {
         return;

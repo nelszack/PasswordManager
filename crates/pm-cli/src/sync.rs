@@ -59,6 +59,16 @@ pub(super) async fn run(
                 SyncCommands::Status => Action::Status,
                 SyncCommands::Check => Action::Check,
                 SyncCommands::Now => Action::Now,
+                SyncCommands::RecoveryCopies { delete: false, .. } => Action::RecoveryCopies,
+                SyncCommands::RecoveryCopies { delete: true, yes } => {
+                    super::remote::confirm_permanent(
+                        yes,
+                        "Delete this vault's recovery copies? Their earlier passwords and key \
+                         files will no longer open anything.",
+                        console,
+                    );
+                    Action::DeleteRecoveryCopies
+                }
                 SyncCommands::Conflicts => Action::Conflicts,
                 SyncCommands::Resolve { review, choices } => {
                     let choices = choices

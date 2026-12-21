@@ -3222,6 +3222,50 @@ fn cloud_settings(app: &App) -> Element<'_, Message> {
             .spacing(8)
             .wrap(),
         )
+        .push(text("Recovery copies").size(14))
+        .push(
+            text(
+                "Sync and conflict resolution keep the replaced copy of a vault as an encrypted \
+                 recovery copy. It still opens with the password or key file it was saved \
+                 under, which may be an earlier one, until you delete it.",
+            )
+            .size(13),
+        );
+    form = if app.cloud.confirm_recovery_cleanup {
+        form.push(text("Permanently delete this vault's recovery copies on this device?").size(14))
+            .push(
+                row![
+                    action(
+                        "Delete recovery copies",
+                        Message::Cloud(Action::DeleteRecoveryCopies),
+                        open
+                    )
+                    .style(quiet_danger),
+                    action("Cancel", Message::ConfirmRecoveryCleanup(false), true),
+                ]
+                .spacing(8)
+                .wrap(),
+            )
+    } else {
+        form.push(
+            row![
+                action(
+                    "List recovery copies",
+                    Message::Cloud(Action::RecoveryCopies),
+                    open
+                ),
+                action(
+                    "Delete recovery copies…",
+                    Message::ConfirmRecoveryCleanup(true),
+                    open
+                )
+                .style(quiet_danger),
+            ]
+            .spacing(8)
+            .wrap(),
+        )
+    };
+    form = form
         .push(text("3. Download a vault from the server").size(18))
         .push(action(
             "Refresh cloud vaults",

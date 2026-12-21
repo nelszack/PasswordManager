@@ -1143,6 +1143,80 @@ pub(super) fn sync_vault_directory(directory: &Path) -> Result<(), VaultError> {
     log::sync_directory_of(directory)
 }
 
+/// Prefix of the copy Android keeps before a credential change: the vault as
+/// it was, still opened by the old password or key file.
+pub(crate) const REKEY_RECOVERY_PREFIX: &str = "rekey-recovery-";
+/// Prefixes of the copies sync installs before replacing a vault or keeping
+/// this device's state over the cloud's (`cloud::engine`): each keeps the
+/// credentials of its side, which may be an older password or key file.
+const SYNC_RECOVERY_PREFIXES: [&str; 2] = ["recovery-local-", "recovery-cloud-"];
+
+/// `vault`'s recovery copies in `directory`: its rekey copies (named with its
+/// identity) and the sync and resolution copies whose checkpoint names its
+/// identity. Copies from builds that recorded neither are not attributed.
+/// The open vault's own file is never listed, even when it is itself a
+/// recovery copy unlocked with the old credentials.
+pub fn recovery_copies(directory: &Path, vault: &Vault) -> Result<Vec<String>, String> {
+    let id = hex::encode(vault.vault_id());
+    let rekey = format!("{REKEY_RECOVERY_PREFIX}{id}-");
+    let open = vault.metadata.filename.as_str();
+    let names = match crate::file::list_vault_files(directory) {
+        Ok(names) => names,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(error) => return Err(format!("could not list vault directory: {error}")),
+    };
+    Ok(names
+        .into_iter()
+        .filter(|name| name != open)
+        .filter(|name| {
+            name.starts_with(&rekey)
+                || SYNC_RECOVERY_PREFIXES
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                    && crate::cloud::binding(&directory.join(name))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|binding| binding.vault_id == id)
+        })
+        .collect())
+}
+
+/// Deletes `vault`'s recovery copies ([`recovery_copies`]), which keep
+/// earlier passwords and key files usable until they are gone, and returns
+/// how many. A copy that was unlocked became transaction storage. Its
+/// manifest is what lists it, so it goes last: first the sync checkpoint,
+/// storage directory and snapshot cache, each attempted even if another
+/// fails, then a directory sync (also on a retry that finds them gone), so a
+/// crash cannot persist the manifest's removal ahead of theirs. A copy
+/// whose files could not all be removed keeps its manifest and stays
+/// listed, so retrying the deletion finds and finishes it. Success is
+/// reported only after a final directory sync, which runs on every call, so
+/// a retry after that sync failed (and no copy is listed any more) still
+/// makes the earlier removals durable before it succeeds.
+pub fn delete_recovery_copies(directory: &Path, vault: &Vault) -> Result<usize, String> {
+    let (mut deleted, mut failed) = (0, false);
+    for name in recovery_copies(directory, vault)? {
+        // The sync files first, so the storage removal's directory sync
+        // also persists theirs; the manifest only once all are durable.
+        let binding = crate::cloud::remove_binding(&directory.join(&name));
+        let storage = remove_transaction_storage(directory, &name);
+        if binding.is_ok() && storage.is_ok() && remove_vault_manifest(directory, &name).is_ok() {
+            deleted += 1;
+        } else {
+            failed = true;
+        }
+    }
+    if sync_vault_directory(directory).is_err() {
+        failed = true;
+    }
+    if failed {
+        return Err(format!(
+            "Deleted {deleted} recovery copies; some files could not be removed. Try again."
+        ));
+    }
+    Ok(deleted)
+}
+
 /// The vault at `path` is gone: clean up its sync checkpoint and key file even
 /// if one of them fails, then report what is left behind.
 fn remove_deleted_vault_files(path: &Path, key: Option<String>) -> Result<(), VaultError> {
