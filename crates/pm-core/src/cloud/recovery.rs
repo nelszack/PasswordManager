@@ -25,9 +25,7 @@ const KINDS: [(&str, &str); 3] = [
 ];
 const _: () = assert!(KINDS.len() == crate::vault::SYNC_RECOVERY_PREFIXES.len());
 
-/// The prefix of the apply path's copy (`engine`): made before the apply, so
-/// one with this vault's current credentials is from an apply that never
-/// committed and preserves nothing.
+/// The prefix of the apply path's copy (`engine`), made before the apply.
 pub(super) const APPLY_PREFIX: &str = KINDS[2].0;
 
 /// The name prefix of vault `id`'s (hex) copies of the kind `prefix` names.
@@ -35,80 +33,32 @@ pub(super) fn copy_prefix(prefix: &str, id: &str) -> String {
     format!("{prefix}{id}-")
 }
 
-/// Whether apply copy `name` is provably redundant: still byte for byte the
-/// vault's own file (`vault_file`). An apply copies that file before it
-/// replaces anything, so a copy left by an apply that never committed, or by
-/// a crash before it, is identical until either side changes. Unlocking the
-/// copy converts it to transaction storage (rewriting its file), and editing
-/// the vault rewrites the vault's, so any change on either side keeps it.
-fn identical_to_vault(directory: &Path, name: &str, vault_file: &Path) -> bool {
-    let copy = directory.join(name);
-    let storage = directory.join(format!("{name}.storage"));
-    let file = |path: &Path| std::fs::symlink_metadata(path).ok().filter(|m| m.is_file());
-    let (Some(copy_meta), Some(vault_meta)) = (file(&copy), file(vault_file)) else {
-        return false;
-    };
-    if copy_meta.len() != vault_meta.len()
-        || std::fs::symlink_metadata(&storage).is_ok()
-        || header(&copy) != header(vault_file)
-    {
-        return false;
-    }
-    match (
-        read_bounded_file(&copy, super::MAX_BYTES),
-        read_bounded_file(vault_file, super::MAX_BYTES),
-    ) {
-        (Ok(copy), Ok(vault)) => *copy == *vault,
-        _ => false,
-    }
-}
-
-/// The header of an encrypted file (key block and the random payload nonce),
-/// read without decrypting it.
-fn header(path: &Path) -> Option<Vec<u8>> {
+/// The key block digest in a copy's header, read without decrypting it. It
+/// is unauthenticated: it only decides what the notice lists.
+fn header_key(path: &Path) -> Option<[u8; 32]> {
     let mut header = Vec::with_capacity(ENCRYPTED_FILE_OVERHEAD);
     std::fs::File::open(path)
         .ok()?
         .take(ENCRYPTED_FILE_OVERHEAD as u64)
         .read_to_end(&mut header)
         .ok()?;
-    Some(header)
-}
-
-/// The key block digest in a copy's header. It is unauthenticated: it only
-/// decides what the notice lists.
-fn header_key(path: &Path) -> Option<[u8; 32]> {
-    file_key_block(&header(path)?).map(|block| block.digest())
+    file_key_block(&header).map(|block| block.digest())
 }
 
 /// The copies to announce, sorted: those whose key block differs from the
-/// session's (an unreadable one counts as different). Every other copy
-/// stays, unannounced, except an apply-path copy that is still identical to
-/// the vault's own file ([`identical_to_vault`]): it is left by an apply that
-/// did not commit or by a crash before it and holds nothing the vault does
-/// not, so it is removed quietly, best effort. Runs under the vault owner, so
-/// no apply is between installing its copy and committing.
+/// session's (an unreadable one counts as different). Every other copy stays,
+/// unannounced, and is never removed automatically: matching credentials do
+/// not make a copy redundant (the person can unlock and edit it, even from
+/// another session at the same moment). It stays listed among the recovery
+/// copies until the person deletes them.
 fn announced(directory: &Path, vault: &Vault, credentials: &VaultCredentials) -> Vec<String> {
     let current = key_block(credentials).map(|block| block.digest());
     let Ok(names) = crate::vault::sync_recovery_copies(directory, vault) else {
         return vec![];
     };
-    let vault_file = vault.sync_path().ok();
     names
         .into_iter()
-        .filter(|name| {
-            if current.is_none() || header_key(&directory.join(name)) != current {
-                return true;
-            }
-            if name.starts_with(APPLY_PREFIX)
-                && vault_file
-                    .as_deref()
-                    .is_some_and(|file| identical_to_vault(directory, name, file))
-            {
-                let _ = crate::vault::delete_recovery_copy(directory, name);
-            }
-            false
-        })
+        .filter(|name| current.is_none() || header_key(&directory.join(name)) != current)
         .collect()
 }
 

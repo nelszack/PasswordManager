@@ -170,20 +170,17 @@ dialog, which the mobile error envelope also feeds. A lost reply, a crash or a
 dropped connection loses nothing: the next reply recomputes the same notice
 from the copies. Only real changes are announced:
 
-- Before an apply commits, its copy is byte for byte the vault's own file.
-  If the apply fails it is removed at once. If the process dies first, or
-  that removal fails, the next notice removes it quietly (best effort,
-  retried on later replies), but only while it is still identical to the
-  vault's file (`identical_to_vault`). Then it holds nothing the vault does
-  not. Matching credentials alone prove nothing: the person can unlock the
-  copy with them and edit it. Unlocking converts the copy (rewriting its
-  file), and an edit to the vault rewrites the vault's file, so either change
-  keeps the copy, unannounced, for the person to delete.
+- Before an apply commits, its copy has the session's credentials. A copy
+  left by an apply that failed, or by a crash before it, is not announced.
+  It is never removed automatically either: matching credentials do not make
+  it redundant. The person can unlock and edit it, even from another session
+  while this one syncs, and no lock covers both. It stays listed among the
+  recovery copies until the person deletes them (a confirmed action).
 - After the apply commits (even when the directory sync that confirms it, or
   the checkpoint write, failed: `Applied::unconfirmed`), the session holds
   the cloud key block, so the copy differs and is announced.
-- A resolution copy with the vault's own credentials keeps data, so it stays
-  but is not announced.
+- A resolution copy with the vault's own credentials stays the same way, also
+  unannounced. Any copy is announced once the vault's credentials change.
 
 The notice stays until the person dismisses it or deletes the copies.
 Dismissing (Android **OK** on the dialog, desktop **Dismiss notice**, or

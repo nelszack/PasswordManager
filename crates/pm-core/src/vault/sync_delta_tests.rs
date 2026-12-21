@@ -1126,12 +1126,13 @@ async fn a_failed_checkpoint_after_adopting_credentials_still_delivers_the_notic
 
 /// The copy an apply makes before replacing this device's credentials is
 /// a leftover when the apply never committed, or the process died before
-/// it: byte for byte the vault's own file. The next notice removes it
-/// without announcing it. Once the vault changed it is no longer provably
-/// redundant and stays, as a resolution's copy with the same credentials
-/// does; neither is announced.
+/// it. It has this vault's credentials, so it is not announced, and it is
+/// never removed automatically (round 8: another session may be editing
+/// it): it survives syncs, stays listed among the recovery copies, and goes
+/// only when the person deletes them. A same-credential copy is announced
+/// once the vault's credentials change.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_copy_left_by_an_apply_that_never_committed_is_removed_unannounced() {
+async fn a_leftover_apply_copy_is_kept_unannounced_until_deleted() {
     let (_a_dir, a, _remote) = connected(5).await;
     let id = hex::encode(a.vault.lock().unwrap().0.vault_id());
     let install = |prefix: &str| {
@@ -1148,17 +1149,30 @@ async fn a_copy_left_by_an_apply_that_never_committed_is_removed_unannounced() {
         a.directory().join(name)
     };
     let leftover = install("recovery-credentials-");
-    let kept = install("recovery-local-");
+    let resolution = install("recovery-local-");
     assert_eq!(next_notice(&a).await, None, "same credentials");
-    assert!(!leftover.exists(), "the leftover is removed");
-    assert!(crate::cloud::binding(&leftover).unwrap().is_none());
-    assert!(kept.exists(), "a resolution copy stays");
-    let older = install("recovery-credentials-");
     rename(&a, 1, "Edited after the crash");
     assert_eq!(next_notice(&a).await, None);
-    assert!(older.exists(), "an older state of the vault stays");
-    remove_copies(&[older]);
-    // Once the vault's credentials change, the kept copy is announced.
+    assert!(
+        leftover.exists() && resolution.exists(),
+        "both survive syncs"
+    );
+    let directory = a.directory();
+    let listed = |a: &Host| {
+        let guard = a.vault.lock().unwrap();
+        persistence::recovery_copies(&directory, &guard.0).unwrap()
+    };
+    assert_eq!(listed(&a).len(), 2, "both are listed");
+    let deleted = {
+        let guard = a.vault.lock().unwrap();
+        persistence::delete_recovery_copies(&directory, &guard.0).unwrap()
+    };
+    assert_eq!(deleted, 2, "the person's deletion removes them");
+    assert!(!leftover.exists() && !resolution.exists());
+    assert!(crate::cloud::binding(&leftover).unwrap().is_none());
+    assert!(listed(&a).is_empty());
+    // Once the vault's credentials change, a same-credential copy is announced.
+    let kept = install("recovery-credentials-");
     rekey(
         &a,
         &PasswordType::Password("Cedar-Lantern-Quartz-9274!".into()),

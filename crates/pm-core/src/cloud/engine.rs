@@ -480,8 +480,8 @@ async fn sync_snapshot<H: SyncHost>(
             }
             _ => false,
         };
-        let copy = if concurrent {
-            Some(install_download(
+        if concurrent {
+            install_download(
                 &directory,
                 &recovery::copy_prefix(recovery::APPLY_PREFIX, &id),
                 &url,
@@ -489,22 +489,16 @@ async fn sync_snapshot<H: SyncHost>(
                 None,
                 local_bytes,
                 true,
-            )?)
-        } else {
-            None
-        };
+            )?;
+        }
         // A chain that cannot be applied stays unapplicable until it changes.
+        // Nothing was replaced then: this device's credentials still open the
+        // vault, so the copy is not announced. It is never removed
+        // automatically (another session may have opened it); it stays
+        // listed until the person deletes recovery copies.
         let applied = match vault.apply_cloud_chain(key, &bytes, &deltas) {
             Ok(applied) => applied,
-            Err(error) => {
-                // Nothing was replaced: this device's credentials still
-                // open the vault, so the copy preserves nothing. (Left
-                // behind by a crash, the next notice removes it.)
-                if let Some(copy) = &copy {
-                    let _ = crate::vault::delete_recovery_copy(&directory, copy);
-                }
-                return Ok(Err(error));
-            }
+            Err(error) => return Ok(Err(error)),
         };
         // From here on the cloud copy is active. Every later failure keeps
         // the recovery copy, which the notice on this reply already lists.

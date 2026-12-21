@@ -1250,7 +1250,7 @@ pub(crate) fn with_cleanup_crash<T>(at: usize, operation: impl FnOnce() -> T) ->
 /// files could not all be removed keeps its manifest and stays listed, so a
 /// retry finds and finishes it. Not durable until the caller syncs the
 /// directory.
-pub(crate) fn delete_recovery_copy(directory: &Path, name: &str) -> Result<(), String> {
+fn delete_recovery_copy(directory: &Path, name: &str) -> Result<(), String> {
     cleanup_step(0)?;
     let binding = crate::cloud::remove_binding(&directory.join(name));
     cleanup_step(1)?;
