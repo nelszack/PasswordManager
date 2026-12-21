@@ -377,10 +377,15 @@ impl MobileState {
     /// Deletes recovery copies still encrypted with old credentials. Requires
     /// the current credentials, so a biometric session cannot remove them.
     /// A copy that was unlocked became transaction storage. Its manifest is
-    /// what lists it, so it goes last: first the storage directory, snapshot
-    /// cache and sync checkpoint, each attempted even if another fails. A copy
+    /// what lists it, so it goes last: first the sync checkpoint, storage
+    /// directory and snapshot cache, each attempted even if another fails,
+    /// then a directory sync (also on a retry that finds them gone), so a
+    /// crash cannot persist the manifest's removal ahead of theirs. A copy
     /// whose files could not all be removed keeps its manifest and stays
-    /// listed, so retrying the deletion finds and finishes it.
+    /// listed, so retrying the deletion finds and finishes it. Success is
+    /// reported only after a final directory sync, which runs on every call,
+    /// so a retry after that sync failed (and no copy is listed any more)
+    /// still makes the earlier removals durable before it succeeds.
     pub(super) fn delete_rekey_recovery(&mut self, confirmed: bool) -> Result<Value, String> {
         if !self.primary_unlock() || !confirmed {
             return Err("Original credential and confirmation required".into());
@@ -391,13 +396,21 @@ impl MobileState {
                 failed = true;
                 continue;
             };
-            let storage = persistence::remove_transaction_storage(&self.directory, name);
+            // The sync files first, so the storage removal's directory sync
+            // also persists theirs; the manifest only once all are durable.
             let binding = crate::cloud::remove_binding(&path);
-            if storage.is_ok() && binding.is_ok() && fs::remove_file(&path).is_ok() {
+            let storage = persistence::remove_transaction_storage(&self.directory, name);
+            if binding.is_ok()
+                && storage.is_ok()
+                && persistence::remove_vault_manifest(&self.directory, name).is_ok()
+            {
                 deleted += 1;
             } else {
                 failed = true;
             }
+        }
+        if persistence::sync_vault_directory(&self.directory).is_err() {
+            failed = true;
         }
         if failed {
             return Err(format!(
@@ -596,10 +609,16 @@ mod tests {
         fs::remove_file(&snapshot).unwrap();
         fs::create_dir(&snapshot).unwrap();
         fs::write(snapshot.join("blocker"), b"x").unwrap();
-        let error = api
-            .call(&json!({"op":"delete_rekey_recovery","confirmed":true}).to_string())
-            .unwrap_err();
+        let (error, events) = persistence::with_trace(|| {
+            api.call(&json!({"op":"delete_rekey_recovery","confirmed":true}).to_string())
+                .unwrap_err()
+        });
         assert!(error.contains("Try again"), "{error}");
+        assert_eq!(
+            events,
+            ["remove storage", "sync directory"],
+            "the manifest is not touched"
+        );
         assert!(
             copy.exists(),
             "the manifest stays, so a retry finds the copy"
@@ -609,14 +628,40 @@ mod tests {
             request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
             1
         );
+        // The retry finds the storage gone and the old-key snapshot back in
+        // place. Its removal is synced before the manifest goes, so a crash
+        // can never persist the manifest's removal alone. Here the final
+        // sync after the manifest's removal fails (the second directory
+        // sync), so the call reports an error.
         fs::remove_dir_all(&snapshot).unwrap();
+        fs::write(&snapshot, b"old-key snapshot").unwrap();
+        let ((error, _), events) = persistence::with_trace(|| {
+            persistence::with_storage_fault(Some(1), || {
+                api.call(&json!({"op":"delete_rekey_recovery","confirmed":true}).to_string())
+                    .unwrap_err()
+            })
+        });
+        assert!(error.contains("Try again"), "{error}");
         assert_eq!(
+            events,
+            ["remove snapshot", "sync directory", "remove manifest"],
+            "the final directory sync failed"
+        );
+        assert_eq!(
+            request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
+            0,
+            "nothing is listed any more"
+        );
+        // The retry has no copy left to delete, yet syncs the directory
+        // before it reports success.
+        let (reply, events) = persistence::with_trace(|| {
             request(
                 &mut api,
-                json!({"op":"delete_rekey_recovery","confirmed":true})
-            )["deleted"],
-            1
-        );
+                json!({"op":"delete_rekey_recovery","confirmed":true}),
+            )
+        });
+        assert_eq!(reply["deleted"], 0);
+        assert_eq!(events, ["sync directory"]);
         assert!(!copy.exists() && legacy.exists());
         assert!(
             !storage.exists() && !snapshot.exists(),

@@ -49,22 +49,30 @@ encrypts two kinds of object. The data key itself never encrypts anything.
 ### Header and key block
 
 Every encrypted vault file (portable snapshot or manifest) starts with a
-123-byte header, all of which is AEAD associated data:
+131-byte header, all of which is AEAD associated data:
 
 | Offset | Bytes | Field |
 |---:|---:|---|
 | 0 | 8 | magic `PMVAULT\0` |
 | 8 | 1 | encrypted format `3` (1 and 2 are refused, above 3 is "newer release") |
 | 9 | 1 | kind: `1` portable snapshot, `2` storage manifest |
-| 10 | 89 | **key block**: KDF profile (1) ‖ salt (16) ‖ wrap nonce (24) ‖ wrapped data key (32) ‖ wrap tag (16) |
-| 99 | 24 | payload nonce |
+| 10 | 97 | **key block**: KDF profile (1) ‖ credential generation (8, big-endian, ≥ 1) ‖ salt (16) ‖ wrap nonce (24) ‖ wrapped data key (32) ‖ wrap tag (16) |
+| 107 | 24 | payload nonce |
 
-then the XChaCha20-Poly1305 ciphertext and its 16-byte tag (139 bytes of
+then the XChaCha20-Poly1305 ciphertext and its 16-byte tag (147 bytes of
 overhead in all). The data key is wrapped with XChaCha20-Poly1305 under the KEK
 with associated data `"password-manager 2026-12 vault v3 key wrap\0" ‖ 3 ‖
-profile ‖ salt`, so a header cannot be re-labelled to another profile or salt.
+profile ‖ generation ‖ salt`, so a header cannot be re-labelled to another
+profile, generation or salt.
 The manifest and every snapshot of a vault carry the same key block, so a
 downloaded snapshot opens with the same password as the vault it came from.
+
+The **credential generation** orders credential changes. A new vault (and a
+new backup's fresh data key) starts at 1; every credential change (rewrap) and
+every data-key rotation writes the next generation after the session's own;
+a download or an adopted key block keeps its generation. Because a device's
+own generation is never below a generation it has synchronized, a change
+always orders after everything that device has seen. Generation 0 is refused.
 
 Nonces are 192-bit random everywhere (wrap, payload, every storage object),
 including retries after a crash: there is no counter that a crash or rollback
@@ -104,22 +112,62 @@ A session caches the data key and key block, never the password or KEK. A
 session that holds the data key opens any file whose key block wraps it and
 adopts that file's key block, which is how a credential change made on another
 device arrives with its snapshot. Deltas carry no key block, so a device that
-receives the change as the anchor of a chain (snapshot plus later deltas)
-persists the anchor's key block too, and so do materialized cloud copies. A
-conflict merge cannot merge credentials: it takes the cloud key block only when
-this device's key block is still the one it last synchronized (its sealed sync
-base for the current checkpoint still opens) and the cloud copy's revision is
-newer than that base's authenticated revision. Otherwise it keeps its own, so a
-local credential change wins and a server restored to an older snapshot cannot
-bring back an older credential.
+downloads a chain (anchor snapshot plus deltas) adopts and persists the
+anchor's key block, and so do materialized cloud copies.
 
-Every synchronized device needs that base. A fresh download has none, so when
-its first sync finds the cloud unchanged it fetches the chain once and seals a
-base if the chain opens to exactly the local state under the same key block (a
-chain position is never guessed). An upload seals its base only while the
-session still holds the key block it uploaded: when a rewrap or rotation
-finished during the transfer, the base is dropped and the next upload is a full
-snapshot carrying the new key block, never a delta.
+Credentials cannot be merged, so when two copies of a vault meet (a conflict
+merge, or applying a cloud copy) exactly one key block wins, and every device
+decides the same way from the two blocks alone (`KeyChoice` in
+`encryption.rs`):
+
+1. The higher credential generation wins.
+2. At the same generation with different blocks, two devices changed
+   credentials concurrently. The block with the lexicographically larger
+   BLAKE3 digest wins, so both devices settle on it instead of alternating.
+3. The same block: nothing to choose.
+
+A conflict merge encrypts the merged state under the winner. Applying a cloud
+copy (a device with no local change) installs the cloud key block, so it is
+refused when the local block wins ("Cloud copy carries older credentials than
+this vault"); a conflict review then keeps the local credentials. The sync base
+(below) has no say in this; it only decides whether an upload can be a delta.
+
+Nobody loses a credential silently. A conflict resolution keeps both full
+encrypted copies as recovery copies before it commits, and its result names the
+recovery copy the losing credentials still open, as a notice (`Resolved::notice`
+and the resolution message: CLI, desktop, Android dialog). When applying a cloud
+copy settles a concurrent change against this device, the engine first saves
+the local snapshot (under this device's credentials) as a `recovery-local-`
+copy, then applies, and reports the same kind of notice (`Synced::notice`; the
+desktop keeps it as the cloud warning through later quiet background syncs, and
+the Android app shows it as a dialog, also after a background sync).
+
+What this guarantees, and what a malicious server can do:
+
+- The generation is inside the key block and part of the wrap's associated
+  data, so only a holder of a credential that opens the block wrote it. The
+  server cannot raise or lower it, or attach it to another block.
+- A replayed, restored or withheld copy carries a generation no higher than
+  one this device already has, so it is never adopted, whatever its revision.
+  Applying it is refused; a merge keeps the local credentials. (The revision
+  check still rejects replays for item data, as before.)
+- Withholding a credential change only delays it: once the server serves a
+  copy with the higher generation, every device adopts it.
+- A concurrent change converges on one block on every device, with the other
+  credentials kept in a recovery copy and the person told.
+- The server still decides which genuine copies a device sees and when; it
+  cannot make a device adopt a credential that is older than one it has.
+  Rotating the data key is the way to retire credentials known to be exposed.
+
+Every synchronized device keeps a sealed sync base for deltas. It records the
+digest of the key block the cloud held at its checkpoint, in its key derivation
+and associated data, and a delta is uploaded or applied only from a base that
+names the session's own key block: after a credential change the next upload
+is a full snapshot carrying the new key block. An upload records the key block
+it uploaded; when a rewrap or rotation finished during the transfer, the
+session holds another block, so no base is kept and the next upload is a full
+snapshot. A missing or stale base (a fresh download, a crash before a base was
+written) only costs a full transfer.
 
 ## Credential change (rewrap) and data-key rotation
 
@@ -128,7 +176,7 @@ snapshot carrying the new key block, never a delta.
 | Needs | the unlocked session (+ the new password or key file) | the vault's current password or key file, re-verified under the unlock throttle |
 | Data key | unchanged | new random key |
 | Writes | one manifest: new key block and one empty frame (revision + 1); checkpoint, log and epoch untouched | a compacting commit: new epoch, new generation, every object rewritten; old generations removed |
-| Sync | the next upload is one full snapshot carrying the new key block (the sync base no longer opens, by design); deltas resume after it | the next upload is a full snapshot; other devices' sessions cannot decrypt it and ask to unlock a comparison copy with the vault's credentials |
+| Sync | the next upload is one full snapshot carrying the new key block at the next credential generation (the sync base names the old block, so no delta); deltas resume after it | the next upload is a full snapshot; other devices' sessions cannot decrypt it and ask to unlock a comparison copy with the vault's credentials |
 | Biometric enrollment (Android) | still opens the vault (it binds the data key) | stale; re-enroll after a password unlock |
 | Passkey PIN, sync anchors | survive | PIN must be set again; anchors restart from the full snapshot |
 
@@ -499,7 +547,15 @@ arbitrary boundary, which the commit protocol already covers.
   snapshot still carries the old key block, so the old credential would
   otherwise keep unwrapping the data key. Those go before the manifest that
   lists the copy, each attempted even if another fails; a copy with files left
-  keeps its manifest, the failure is reported, and a retry finishes it.
+  keeps its manifest, the failure is reported, and a retry finishes it. Once
+  they are all gone the directory is fsynced, also on a retry that finds some
+  already absent, and only then is the manifest removed. Every call ends with
+  another directory fsync before it reports success, even one that finds no
+  copy left (a retry after that final fsync failed), so the removals are
+  durable whenever success is reported, and a crash never persists the
+  manifest's removal without the snapshot's. (`sync_parent` syncs the
+  directory on Unix, Android included, and is a no-op elsewhere, such as on
+  Windows.)
 - A picked document is one file. A manifest picked for import is refused;
   backups and cloud downloads restore as new layouts.
 - Attachment blobs live in the same app-private storage directory

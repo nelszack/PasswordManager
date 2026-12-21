@@ -24,9 +24,9 @@ digest, sequence, accumulated delta bytes), revision, next item ID, and the
 difference between the current state and that list: items whose revision
 differs or that are new are sent whole, missing IDs are sent as deletions.
 Every transaction that changes an item advances that item's revision
-(`Vault::transaction`), merges advance it past both sides, and a credential
-change or data-key rotation makes the old base unreadable (its key binds the
-key block). Any state that was not produced
+(`Vault::transaction`), merges advance it past both sides, and after a
+credential change or data-key rotation the base names another key block than
+the session's (and a rotation's base no longer opens), so it yields no delta. Any state that was not produced
 by those paths since the base (a resolved conflict, a restored file, an
 external replacement) no longer matches the binding the base names, and the
 client uploads a full snapshot instead.
@@ -48,9 +48,10 @@ plaintext = base_revision: u64 BE ‖ summary[32] ‖ record
   data_key ‖ vault_id)` ([storage-log.md](storage-log.md), *Keys*). The server
   never has the data key. A credential change keeps it, so existing records
   stay readable; the device that changed the credential uploads one full
-  snapshot (its sync base, keyed by `data_key ‖ vault_id ‖ BLAKE3(key block)`,
-  no longer opens), which carries the new key block to the other devices, and
-  deltas resume from there. A data-key rotation starts a new chain that only
+  snapshot (its sync base records `BLAKE3(key block)` of the last upload,
+  in its key derivation and associated data, so a base naming another key
+  block is never used for a delta), which carries the new key block to the
+  other devices, and deltas resume from there. A data-key rotation starts a new chain that only
   the vault's credentials open. Format 1 records (a key derived from the
   password) are refused.
 - `anchor` is BLAKE3 of the anchor snapshot's ciphertext (the same digest the
@@ -157,8 +158,11 @@ Threat model: a malicious or compromised sync server, a network attacker
 - **Divergence.** The summary check means a receiver never accepts a state that
   differs (in items or item revisions) from the sender's.
 - **Local files.** The sync base is sealed under the data key's `sync base`
-  subkey (it
-  holds item IDs and revisions only) and names the checkpoint it belongs to.
+  subkey (it holds item IDs and revisions only), names the checkpoint it
+  belongs to, and records the key block the cloud held at that checkpoint,
+  so it is used for deltas only under that key block. It has no say in which
+  credentials a merge keeps: the key block's authenticated credential
+  generation decides that ([storage-log.md](storage-log.md)).
   It is written atomically before that checkpoint, so it never names a
   checkpoint that was not saved; a lost or stale base only costs a full
   upload or download. Applying downloaded deltas requires the local file to

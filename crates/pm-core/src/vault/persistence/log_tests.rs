@@ -593,6 +593,7 @@ fn every_storage_fault_boundary_leaves_one_complete_old_or_new_state() {
                         data: remote.clone(),
                         bytes: remote_bytes.clone(),
                         credentials: key(42),
+                        key_choice: crate::encryption::KeyChoice::Same,
                     },
                 ),
             });

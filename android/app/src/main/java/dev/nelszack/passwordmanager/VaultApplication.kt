@@ -331,6 +331,22 @@ object Vault {
         selected: Collection<Long>? = null,
     ) = command(command, expectedRevision, confirmed, selected) as JSONObject
 
+    @Volatile private var credentialNotice: String? = null
+
+    /**
+     * Keeps the credential notice a `sync` or `cloud_resolve` reply carries (Rust's
+     * `credential_notice`): which password or key file opens this vault now, after a concurrent
+     * change on another device was settled, and which recovery copy the other one still opens. It
+     * stays until a screen shows it ([takeCredentialNotice]), so a background sync cannot lose it.
+     */
+    @Synchronized fun noteCredentialNotice(result: Any?) {
+        val notice = (result as? JSONObject)?.optString("notice").orEmpty()
+        if (notice.isNotBlank()) credentialNotice = notice
+    }
+
+    /** The pending credential notice, once. */
+    @Synchronized fun takeCredentialNotice(): String? = credentialNotice.also { credentialNotice = null }
+
     /**
      * Queues one sync after a change, coalescing changes made while it waits. Rust snapshots the
      * encrypted vault as soon as the sync starts and may finish uploading it after the app locks;
@@ -355,6 +371,7 @@ object Vault {
                     "background" to true,
                 )
             }
+            noteCredentialNotice(outcome.getOrNull())
             reports.forEach { runCatching { it(outcome) } }
         }
     }
@@ -495,6 +512,20 @@ abstract class SecureActivity : FragmentActivity() {
         super.onStart()
         active = true
         Vault.returnedToApp()
+    }
+
+    /**
+     * Shows a pending credential notice ([Vault.noteCredentialNotice]) as a dialog that must be
+     * acknowledged: the password or key file that opens this vault may have changed. Main thread.
+     */
+    internal fun showCredentialNotice() {
+        if (isFinishing || isDestroyed) return
+        val notice = Vault.takeCredentialNotice() ?: return
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle("Vault password or key file")
+            .setMessage(notice)
+            .setPositiveButton("OK", null)
+            .show()
     }
 
     /**

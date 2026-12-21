@@ -273,6 +273,27 @@ The sync device credential is wrapped by a separate Keystore key that needs an
 unlocked device when the phone has a secure screen lock. Without one there is no
 locked state (and some Android versions cannot create such keys), so it uses a
 key without that rule, replaced by the stricter key once a screen lock is set.
+That move happens when the app next reads the credential, under the same lock as
+saving it, so a new credential saved meanwhile is never overwritten by the old
+one. If the move fails, the credential stays usable on the weaker key so sync
+keeps working; the failure is logged, every later read tries again, and the
+sync settings say the move is pending until it succeeds.
+
+Each save wraps the credential with a new key under a fresh alias. The previous
+key and credential are deleted only after the new pair is committed, so a save
+that fails (for example because the phone locked meanwhile) leaves the previous
+credential readable. If the commit reports failure, its write may still land, so
+the app points the preferences back at the previous credential and deletes the
+new key only once that commit succeeds; if it fails too, both keys are kept
+until a later commit settles which one the stored credential names.
+
+Removing the screen lock makes the stricter key unusable before Android 15,
+which deletes it; Android 15 keeps it working. A credential whose key is gone or
+permanently invalidated or corrupted is reported as needing to be saved again (naming the
+removed screen lock when that is the cause). A credential that fails its
+integrity check is reported as damaged. Any other Keystore refusal, including
+one that wants a fresh authentication, is reported as possibly temporary rather
+than as a lost key.
 
 Optional biometric unlock stores the vault's data key wrapped by an Android
 Keystore key requiring strong biometric authentication for each use and an

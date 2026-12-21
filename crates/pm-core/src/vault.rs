@@ -5,7 +5,8 @@ use crate::types::EntryUpdate;
 use crate::types::PasswordEntry;
 use crate::{
     encryption::{
-        decrypt_file, try_encrypt_file_in_place, try_keyfile_master_key, validate_new_password,
+        KeyChoice, decrypt_file, key_block, try_encrypt_file_in_place, try_keyfile_master_key,
+        validate_new_password,
     },
     file::{data_dir, key_file_path, new_key_file_path, set_private_perms, sync_parent},
     types::{
