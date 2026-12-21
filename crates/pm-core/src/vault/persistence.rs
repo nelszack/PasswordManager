@@ -885,6 +885,20 @@ pub fn with_write_fault<T>(fault: u8, operation: impl FnOnce() -> T) -> T {
     operation()
 }
 
+/// [`with_write_fault`] for the current thread until the guard drops, so a
+/// test can hold a fault across awaits (the test hosts run vault work on
+/// the thread that polls the sync).
+#[cfg(test)]
+pub(crate) fn write_fault_guard(fault: u8) -> impl Drop {
+    struct Guard(u8);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            WRITE_FAULT.set(self.0);
+        }
+    }
+    Guard(WRITE_FAULT.replace(fault))
+}
+
 /// Creates a vault file and returns its name, so every client can name and
 /// open exactly the vault it created.
 pub fn create_vault(

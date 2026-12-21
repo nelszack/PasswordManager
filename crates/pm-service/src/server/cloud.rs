@@ -178,7 +178,9 @@ pub(super) async fn command(
         }
         Action::Resolve(resolution) => {
             let expected = expected.ok_or("Unlock session changed before conflict review")?;
-            let resolved = engine::resolve(&host, Some(expected), resolution).await?;
+            let resolved = engine::resolve(&host, Some(expected), resolution)
+                .await
+                .map_err(engine::SyncError::into_message)?;
             if resolved.synced {
                 worker.set_cloud_warning(None).await;
             }
@@ -536,6 +538,8 @@ fn background_warning(
     match result {
         Ok(synced) => synced.notice.clone().or(notice),
         Err(error) => {
+            // A failure after a committed credential change still carries it.
+            let notice = error.notice.clone().or(notice);
             let error = format!("{SYNC_WARNING}{}", error.message);
             Some(match notice {
                 Some(notice) => format!("{notice}\n{error}"),
@@ -571,6 +575,7 @@ mod tests {
             Err(engine::SyncError {
                 message: "offline".into(),
                 stuck: None,
+                notice: None,
             })
         };
         assert_eq!(background_warning(None, &synced(None)), None);
@@ -598,6 +603,22 @@ mod tests {
         assert_eq!(
             background_warning(again, &synced(None)).as_deref(),
             Some("Password changed")
+        );
+        // A sync that failed after its credential change committed still
+        // reports the change, ahead of the failure.
+        let committed = Err(engine::SyncError {
+            message: "checkpoint not saved".into(),
+            stuck: None,
+            notice: Some("Password changed elsewhere".into()),
+        });
+        let reported = background_warning(None, &committed);
+        assert_eq!(
+            reported.as_deref(),
+            Some("Password changed elsewhere\nCloud sync: checkpoint not saved")
+        );
+        assert_eq!(
+            background_warning(reported, &synced(None)).as_deref(),
+            Some("Password changed elsewhere")
         );
     }
 
@@ -753,6 +774,7 @@ mod event_tests {
             &Err::<(), _>(engine::SyncError {
                 message: "conflict".into(),
                 stuck: Some(stuck.clone()),
+                notice: None,
             }),
             start,
         );

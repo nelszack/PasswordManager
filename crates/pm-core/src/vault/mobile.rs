@@ -795,13 +795,16 @@ impl MobileVault {
             code: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             error: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            notice: Option<String>,
             session: Option<String>,
             primary: bool,
             generation: u64,
         }
-        let (data, code, error) = match &result {
-            Ok(data) => (Some(data), None, None),
-            Err(error) => (None, Some(error_code(error)), Some(error.as_str())),
+        let notice = take_reply_notice();
+        let (data, code, error, notice) = match &result {
+            Ok(data) => (Some(data), None, None, None),
+            Err(error) => (None, Some(error_code(error)), Some(error.as_str()), notice),
         };
         let text = Zeroizing::new(
             serde_json::to_string(&Envelope {
@@ -809,6 +812,7 @@ impl MobileVault {
                 data,
                 code,
                 error,
+                notice,
                 session,
                 primary,
                 generation,
@@ -984,14 +988,13 @@ impl MobileVault {
                 let _turn = self.sync_turn(ticket, background)?;
                 let synced = self
                     .run_sync(ticket, Some(client(&server, token)?), async |host| {
-                        engine::sync_checked(host, None, Bind::Existing)
-                            .await
-                            .map_err(|error| error.message)
+                        Ok(engine::sync_checked(host, None, Bind::Existing).await)
                     })
                     .map_err(|error| match error.as_str() {
                         engine::NOT_BOUND => NOT_BOUND_HINT.to_owned(),
                         _ => error,
-                    })?;
+                    })?
+                    .map_err(failed_sync)?;
                 // The vault revision afterwards, so a list opened before the sync
                 // reloads only when the sync actually changed the vault.
                 let revision = self.state().session.vault().map(Vault::vault_revision);
@@ -1015,21 +1018,26 @@ impl MobileVault {
                 enabled,
             } => {
                 let client = client(&server, token)?;
-                {
+                let notice = {
                     let _turn = self.sync_turn(ticket, false)?;
                     // Enabling connects and synchronizes at once, as on the
                     // desktop; disabling needs an existing connection.
                     self.run_sync(ticket, Some(client.clone()), async |host| {
                         if enabled {
-                            engine::sync(host, None, Bind::Enable).await.map(drop)
+                            Ok(engine::sync_checked(host, None, Bind::Enable)
+                                .await
+                                .map(|synced| synced.notice))
                         } else {
                             engine::set_enabled(host, None, false, Bind::Existing)
                                 .await
-                                .map(drop)
+                                .map(|_| Ok(None))
                         }
-                    })?;
-                }
-                self.sync_status(ticket, Some(client), false)
+                    })?
+                    .map_err(failed_sync)?
+                };
+                let mut status = self.sync_status(ticket, Some(client), false)?;
+                status["notice"] = json!(notice);
+                Ok(status)
             }
             Request::CloudConflicts { server, token } => {
                 let _turn = self.sync_turn(ticket, false)?;
@@ -1050,10 +1058,11 @@ impl MobileVault {
                     choices,
                 };
                 let _turn = self.sync_turn(ticket, false)?;
-                let resolved =
-                    self.run_sync(ticket, Some(client(&server, token)?), async |host| {
-                        engine::resolve(host, None, resolution).await
-                    })?;
+                let resolved = self
+                    .run_sync(ticket, Some(client(&server, token)?), async |host| {
+                        Ok(engine::resolve(host, None, resolution).await)
+                    })?
+                    .map_err(failed_sync)?;
                 Ok(json!({
                     "synced": resolved.synced,
                     "message": resolved.message,
@@ -2303,6 +2312,27 @@ pub fn wipe_response(value: &mut Value) {
     crate::secret::wipe_json(value);
 }
 
+thread_local! {
+    /// The credential notice of the failed `sync` or `cloud_resolve` this
+    /// thread is answering (`SyncError::notice`): the reply envelope, built on
+    /// the same thread right after, carries it as `notice` beside `error`.
+    static REPLY_NOTICE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A sync failure as an error reply that still delivers its notice.
+fn failed_sync(error: engine::SyncError) -> String {
+    REPLY_NOTICE.set(error.notice);
+    match error.message.as_str() {
+        engine::NOT_BOUND => NOT_BOUND_HINT.to_owned(),
+        _ => error.message,
+    }
+}
+
+fn take_reply_notice() -> Option<String> {
+    REPLY_NOTICE.take()
+}
+
 /// A stable class for an error message, so the app chooses its wording by
 /// code instead of matching text. Unlisted errors are shown as written.
 fn error_code(message: &str) -> &'static str {
@@ -2336,6 +2366,7 @@ fn error_code(message: &str) -> &'static str {
 pub fn envelope(vault: Option<&MobileVault>, result: Result<Value, String>) -> Value {
     let (session, primary, generation) =
         vault.map_or((None, false, 0), MobileVault::session_report);
+    let notice = take_reply_notice();
     match result {
         Ok(data) => json!({
             "ok": true,
@@ -2344,14 +2375,20 @@ pub fn envelope(vault: Option<&MobileVault>, result: Result<Value, String>) -> V
             "primary": primary,
             "generation": generation,
         }),
-        Err(error) => json!({
-            "ok": false,
-            "code": error_code(&error),
-            "error": error,
-            "session": session,
-            "primary": primary,
-            "generation": generation,
-        }),
+        Err(error) => {
+            let mut reply = json!({
+                "ok": false,
+                "code": error_code(&error),
+                "error": error,
+                "session": session,
+                "primary": primary,
+                "generation": generation,
+            });
+            if let Some(notice) = notice {
+                reply["notice"] = notice.into();
+            }
+            reply
+        }
     }
 }
 
@@ -2610,6 +2647,39 @@ mod tests {
             assert!(waited >= Duration::from_millis(40), "{patient}");
             assert!(waited < SYNC_TURN_WAIT, "{patient}");
         }
+    }
+
+    /// A sync that fails after its credential change committed still tells
+    /// the app: the error reply carries the notice beside `error`, once, on
+    /// the JSON path too; replies without one have no `notice` field.
+    #[test]
+    fn a_failed_sync_reply_carries_its_credential_notice_once() {
+        use super::*;
+        let failed = |notice: Option<&str>| {
+            failed_sync(engine::SyncError {
+                message: "checkpoint not saved".into(),
+                stuck: None,
+                notice: notice.map(str::to_owned),
+            })
+        };
+        let reply = envelope(None, Err(failed(Some("Password changed"))));
+        assert_eq!(reply["error"], "checkpoint not saved");
+        assert_eq!(reply["notice"], "Password changed");
+        assert!(envelope(None, Err("later".into())).get("notice").is_none());
+        assert!(envelope(None, Err(failed(None))).get("notice").is_none());
+        let not_bound = failed_sync(engine::SyncError::from(engine::NOT_BOUND));
+        assert_eq!(not_bound, NOT_BOUND_HINT);
+
+        let temp = tempfile::tempdir().unwrap();
+        let api = MobileVault::new(temp.path().into()).unwrap();
+        REPLY_NOTICE.set(Some("Password changed".into()));
+        let text = api.call_json(r#"{"op":"no_such_operation"}"#);
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["notice"], "Password changed");
+        let text = api.call_json(r#"{"op":"no_such_operation"}"#);
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert!(reply.get("notice").is_none(), "delivered once");
     }
 
     #[test]

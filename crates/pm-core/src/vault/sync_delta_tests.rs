@@ -719,6 +719,26 @@ async fn resolve_with(
     host: &Host,
     before: impl FnOnce(),
 ) -> (engine::Resolved, [std::path::PathBuf; 2]) {
+    let resolution = reviewed(host).await;
+    before();
+    let resolved = engine::resolve(host, None, resolution).await.unwrap();
+    let copies = named_copies(&resolved.message);
+    (resolved, copies)
+}
+
+/// The recovery copies (LOCAL, CLOUD) a resolution message names:
+/// "Encrypted recovery copies: LOCAL (local), CLOUD (cloud)." The test host
+/// keeps them in the temporary directory.
+fn named_copies(message: &str) -> [std::path::PathBuf; 2] {
+    let (_, copies) = message.split_once("copies: ").unwrap();
+    let (local, rest) = copies.split_once(" (local), ").unwrap();
+    let (cloud, _) = rest.split_once(" (cloud)").unwrap();
+    [local, cloud].map(|name| std::env::temp_dir().join(name))
+}
+
+/// Syncs `host` into a conflict, reviews it, and chooses the cloud side of
+/// every differing field.
+async fn reviewed(host: &Host) -> crate::cloud::Resolution {
     let error = engine::sync_checked(host, None, Bind::Existing)
         .await
         .unwrap_err();
@@ -735,19 +755,10 @@ async fn resolve_with(
             })
         })
         .collect();
-    let resolution = crate::cloud::Resolution {
+    crate::cloud::Resolution {
         token: review.token,
         choices,
-    };
-    before();
-    let resolved = engine::resolve(host, None, resolution).await.unwrap();
-    // "Encrypted recovery copies: LOCAL (local), CLOUD (cloud)." The test
-    // host keeps them in the temporary directory.
-    let (_, copies) = resolved.message.split_once("copies: ").unwrap();
-    let (local, rest) = copies.split_once(" (local), ").unwrap();
-    let (cloud, _) = rest.split_once(" (cloud)").unwrap();
-    let copies = [local, cloud].map(|name| std::env::temp_dir().join(name));
-    (resolved, copies)
+    }
 }
 
 /// The recovery copy a credential notice names (in the test host's
@@ -972,6 +983,128 @@ async fn concurrent_credential_changes_converge_and_keep_the_loser_in_a_recovery
             "{log:?}"
         );
     }
+}
+
+/// Two devices at the same generation with different credentials, A's key
+/// block below B's: B wins the tie. A's change is uploaded, B resolves
+/// against it (keeping its own credentials, so A must apply them next).
+async fn tie_lost_by_a() -> (
+    tempfile::TempDir,
+    Host,
+    tempfile::TempDir,
+    Host,
+    [PasswordType; 2],
+) {
+    let (a_dir, a, _remote) = connected(50).await;
+    let (b_dir, b) = second_device(&a, &a.url);
+    rename(&a, 1, "Warm-up");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    let from_a = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
+    let from_b = PasswordType::Password("Harbor-Meadow-Violet-6158!".into());
+    rekey(&a, &from_a);
+    rekey_ordered(&b, &from_b, block(&a), true);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    let (resolved, copies) = resolve_with(&b, || {}).await;
+    assert!(resolved.synced, "{}", resolved.message);
+    remove_copies(&copies);
+    assert_ne!(block(&a), block(&b));
+    (a_dir, a, b_dir, b, [from_a, from_b])
+}
+
+/// The round-5 P1: applying the winning cloud copy commits, then the
+/// directory sync that confirms it fails. The cloud credentials are active,
+/// so the recovery copy holding this device's credentials stays, and the
+/// error reply still carries the notice that names it. The next sync is
+/// clean and does not repeat it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unconfirmed_apply_keeps_the_losing_credentials_and_reports_them() {
+    let (_a_dir, a, _b_dir, b, [from_a, from_b]) = tie_lost_by_a().await;
+    let error = {
+        let _fault = persistence::write_fault_guard(2);
+        engine::sync_checked(&a, None, Bind::Existing)
+            .await
+            .unwrap_err()
+    };
+    assert!(
+        error.message.contains("durability could not be confirmed"),
+        "{}",
+        error.message
+    );
+    assert_eq!(block(&a), block(&b), "the cloud credentials are active");
+    let notice = error.notice.expect("the error still reports the change");
+    assert!(notice.contains("at the same time"), "{notice}");
+    let copy = notice_copy(&notice);
+    assert!(opens_with(&copy, &from_a), "A's credentials open the copy");
+    assert!(!opens_with(&copy, &from_b));
+    remove_copies(&[copy]);
+    let synced = engine::sync_checked(&a, None, Bind::Existing)
+        .await
+        .unwrap();
+    assert_eq!(synced.notice, None, "delivered once");
+    assert_eq!(data(&a), data(&b));
+}
+
+/// The round-5 P2: the vault adopts the other device's credentials, then
+/// its checkpoint cannot be written. The notice was recorded before the
+/// replacement, so the error reply delivers it; and when the error reply
+/// itself is lost (the notice is still pending, as after a crash), the next
+/// sync delivers it, although the key blocks then already match. A
+/// resolution whose checkpoint fails delivers its notice the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_checkpoint_after_adopting_credentials_still_delivers_the_notice() {
+    let (_a_dir, a, _b_dir, b, [from_a, _]) = tie_lost_by_a().await;
+    crate::cloud::test_faults::fail_binding_saves(&path(&a), 1);
+    let error = engine::sync_checked(&a, None, Bind::Existing)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("injected"), "{}", error.message);
+    assert_eq!(block(&a), block(&b), "the credentials were adopted");
+    let notice = error.notice.expect("the failure carries the notice");
+    let copy = notice_copy(&notice);
+    assert!(opens_with(&copy, &from_a));
+    // Lose that reply: the notice is pending again, as after a crash.
+    crate::cloud::add_notice(&path(&a), &notice).unwrap();
+    let synced = engine::sync_checked(&a, None, Bind::Existing)
+        .await
+        .unwrap();
+    assert_eq!(synced.notice.as_deref(), Some(notice.as_str()));
+    assert!(synced.message.contains(&notice));
+    assert_eq!(data(&a), data(&b), "the retry converges");
+    let again = engine::sync_checked(&a, None, Bind::Existing)
+        .await
+        .unwrap();
+    assert_eq!(again.notice, None);
+    remove_copies(&[copy]);
+
+    // A resolution that changes this device's credentials, then fails to
+    // save its checkpoint, reports the change in its error.
+    let (_c_dir, c) = second_device(&a, &a.url);
+    let from_c = PasswordType::Password("Granite-Willow-Ember-3816!".into());
+    let from_a2 = PasswordType::Password("Tundra-Saffron-Pillar-5027!".into());
+    rekey(&a, &from_a2);
+    rekey_ordered(&c, &from_c, block(&a), false);
+    rename(&a, 2, "From A");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    rename(&c, 2, "From C");
+    let resolution = reviewed(&c).await;
+    crate::cloud::test_faults::fail_binding_saves(&path(&c), 1);
+    let error = engine::resolve(&c, None, resolution).await.unwrap_err();
+    assert!(error.message.contains("injected"), "{}", error.message);
+    assert_eq!(block(&c), block(&a), "A's credentials won and are active");
+    let notice = error.notice.expect("the resolution's notice");
+    let copies = named_copies(&error.message);
+    assert_eq!(notice_copy(&notice), copies[0], "{notice}");
+    assert!(
+        opens_with(&copies[0], &from_c),
+        "C's credentials open its copy"
+    );
+    let next = match engine::sync_checked(&c, None, Bind::Existing).await {
+        Ok(synced) => synced.notice,
+        Err(error) => error.notice,
+    };
+    assert_eq!(next, None, "delivered once");
+    remove_copies(&copies);
 }
 
 /// A server that serves a genuine copy written under an older credential

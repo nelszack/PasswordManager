@@ -181,14 +181,77 @@ pub(crate) fn read_base(vault: &Path) -> Option<Vec<u8>> {
         .ok()
         .map(|mut bytes| std::mem::take(&mut *bytes))
 }
+/// Credential notices a committed sync or resolution has not delivered yet
+/// (see `engine::credential_notice`), beside the vault's checkpoint.
+fn notice_path(vault: &Path) -> PathBuf {
+    vault.with_extension("sync-notice")
+}
+fn read_notices(vault: &Path) -> Result<Vec<String>, String> {
+    match read_bounded_file(&notice_path(vault), 64 * 1024) {
+        // An unreadable list still had something to say.
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            vec![
+                "A sync changed this vault's password or key file; check its recovery copies."
+                    .into(),
+            ]
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(error) => Err(error.to_string()),
+    }
+}
+fn write_notices(vault: &Path, notices: &[String]) -> Result<(), String> {
+    if notices.is_empty() {
+        return match fs::remove_file(notice_path(vault)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
+    }
+    let bytes = serde_json::to_vec(notices).map_err(|e| e.to_string())?;
+    write_private(&notice_path(vault), &bytes, true)
+}
+/// Durably records `notice` before the change it describes commits, so it
+/// survives a failed checkpoint write, an error reply or a crash.
+pub(crate) fn add_notice(vault: &Path, notice: &str) -> Result<(), String> {
+    let mut notices = read_notices(vault)?;
+    if !notices.iter().any(|known| known == notice) {
+        notices.push(notice.to_owned());
+    }
+    write_notices(vault, &notices)
+        .map_err(|error| format!("Could not record the credential notice: {error}"))
+}
+/// Whether any notice is pending, without reading it.
+pub(crate) fn has_notices(vault: &Path) -> bool {
+    notice_path(vault).exists()
+}
+/// Withdraws `notice` when the change it describes definitely did not commit.
+pub(crate) fn withdraw_notice(vault: &Path, notice: &str) {
+    if let Ok(mut notices) = read_notices(vault) {
+        notices.retain(|known| known != notice);
+        let _ = write_notices(vault, &notices);
+    }
+}
+/// The pending notices, for a reply that delivers them. They are removed
+/// only once read; if removing them fails they are delivered again.
+pub(crate) fn take_notices(vault: &Path) -> Option<String> {
+    let notices = read_notices(vault)
+        .ok()
+        .filter(|notices| !notices.is_empty())?;
+    let _ = write_notices(vault, &[]);
+    Some(notices.join("\n"))
+}
 /// Deletes a vault's sync checkpoint, if any, once the vault itself is gone,
 /// so a later vault with the same file name never inherits its binding.
 /// Every client's vault deletion calls this.
 pub(crate) fn remove_binding(vault: &Path) -> Result<(), String> {
-    match fs::remove_file(base_path(vault)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err("Vault removed, but its sync settings could not be removed".into()),
+    for path in [base_path(vault), notice_path(vault)] {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err("Vault removed, but its sync settings could not be removed".into());
+            }
+        }
     }
     match fs::remove_file(binding_path(vault)) {
         Ok(()) => Ok(()),
@@ -212,6 +275,10 @@ pub fn binding(vault: &Path) -> Result<Option<Binding>, String> {
     Ok(Some(state))
 }
 pub fn save_binding(vault: &Path, state: &Binding) -> Result<(), String> {
+    #[cfg(test)]
+    if test_faults::binding_save_fails(vault) {
+        return Err("injected checkpoint write failure".into());
+    }
     write_private(
         &binding_path(vault),
         &serde_json::to_vec(state).map_err(|e| e.to_string())?,
@@ -640,6 +707,35 @@ pub(crate) fn install_download(
     )?;
     write_private(&path, &bytes, false)?;
     Ok(filename)
+}
+/// Test-only failures of a named vault's checkpoint writes. Keyed by path, so
+/// tests running in parallel never see each other's faults.
+#[cfg(test)]
+pub(crate) mod test_faults {
+    use std::{
+        collections::HashMap,
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+    static BINDING_SAVES: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+    /// Fails the next `count` checkpoint writes of `vault`.
+    pub(crate) fn fail_binding_saves(vault: &Path, count: usize) {
+        BINDING_SAVES
+            .lock()
+            .unwrap()
+            .get_or_insert_default()
+            .insert(vault.to_owned(), count);
+    }
+    pub(super) fn binding_save_fails(vault: &Path) -> bool {
+        let mut faults = BINDING_SAVES.lock().unwrap();
+        match faults.as_mut().and_then(|faults| faults.get_mut(vault)) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
