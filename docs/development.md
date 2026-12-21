@@ -1003,17 +1003,50 @@ popup's site search likewise asks the worker (`popupSiteSearch`) for a
 truncated listing, runs again whenever the listing reloads with text still in
 the box, and may fill or copy what it found (a login added or changed since
 the listing included) at the revision it read, for the same tab, site and
-unlock session. Only the latest search counts, on both sides: the worker
-numbers searches per listing and records only the newest one's results
-(replacing the previous ones), and the popup numbers its own, so a superseded
-answer or failure, or one sent against a listing that has since been
-replaced, changes nothing. Every edit of the search text clears the rows shown
-and drops earlier searches, so a row the popup shows is always one the worker
-lets Fill and Copy use, and nothing else is. Each popup document sends a
-random instance ID with its popup actions, and the worker keeps listings,
-search numbers and results per instance (at most eight, all cleared on
-lock), so two open popups never replace each other's. A search follows every page of its matches, one bounded page
+unlock session. A search follows every page of its matches, one bounded page
 per request; matches are a single site's logins, so this is not capped.
+
+What the popup may fill or copy is exactly what it shows. It shows up to
+three result sets, each held by the worker per popup document: the site
+listing, the site search's results and the vault-wide search's results
+(`popupSearch`). Each popup document sends a random instance ID with its popup
+actions and numbers every listing load, search and reset from one counter
+that only grows. For each kind the worker keeps the latest number it has heard
+and the set shown for it: a newer number empties the set (a listing stays
+usable until the next one is recorded), an older one is refused, and an
+answer is recorded only while its number is still the latest, so a superseded
+search, or one sent against a listing since replaced, records nothing. A new
+listing drops the site search's results. Whenever the popup stops showing a
+set (the search text is edited or cleared, a search or listing fails) it sends
+`popupReset` for that kind, and the worker drops the set. Fill, Copy and Save
+name the set a row came from by its number (`set` and `sequence`, or `listing`
+for Save) and act only on what that set holds.
+
+When the worker does not hold that set (it forgot the popup: at most eight
+popups are kept, the least recently used going first, and a lock forgets them
+all; or the number does not match; or the listed page changed), it answers
+`{ success: false, stale: true }`. The popup then clears its rows, lists the
+site again and reruns its vault search. It does not repeat the action: the
+user clicks again. When the vault locks, the popup also cancels searches still
+waiting for their typing delay. `ui_runtime.test.js` drives two real popup
+pages against the real popup service over a vault whose answers are held or
+fail as a script says, both through the reviewed interleavings and through
+seeded random ones (`PM_INTERLEAVING_SEEDS` runs more). After every step it
+checks that each row shown fills or copies its own item, and that no search
+result left unshown can be used with any number the popup sent, or none.
+
+Popup actions (`popup*`) accept only the action popup itself: a sender from
+this extension whose URL is exactly `popup.html`, with no `sender.tab`. Chromium
+gives the action popup exactly that. A `popup.html` opened in a tab, or with a
+query or fragment, is refused, and its popup actions answer "Invalid popup
+request". Such a page still gets status, Lock and Open desktop app through the
+router's page role, which is how the Playwright suites use it: Playwright
+cannot reach an action popup's page. `extended_flows.spec.cjs` opens the real
+action popup with `chrome.action.openPopup()` and sees its opening listing
+request accepted, then sees `popup.html` in a tab refused. Firefox documents
+the same `MessageSender` fields (`url` is the sending page, and `tab` is
+present only for senders in a tab), but the generated Firefox build is not
+covered by browser tests.
 
 #### Persistent channels
 
