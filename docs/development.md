@@ -1003,7 +1003,11 @@ popup's site search likewise asks the worker (`popupSiteSearch`) for a
 truncated listing, runs again whenever the listing reloads with text still in
 the box, and may fill or copy what it found (a login added or changed since
 the listing included) at the revision it read, for the same tab, site and
-unlock session. A search follows every page of its matches, one bounded page
+unlock session. Only the latest search counts, on both sides: the worker
+numbers searches per listing and records only the newest one's results
+(replacing the previous ones), and the popup numbers its own, so a superseded
+answer or failure, or one sent against a listing that has since been
+replaced, changes nothing. A search follows every page of its matches, one bounded page
 per request; matches are a single site's logins, so this is not capped.
 
 #### Persistent channels
