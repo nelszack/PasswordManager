@@ -559,6 +559,39 @@ fn credential_changes_advance_an_authenticated_generation() {
     assert!(KeyBlock::parse(&zero.0).is_err());
 }
 
+/// Two copies of one vault share the data key across a rewrap, yet a server
+/// cannot splice one copy's payload onto the other's key block: the payload
+/// is sealed with the whole header (magic, format, kind, key block with its
+/// generation, nonce) as its associated data, so any such splice fails
+/// authentication under either set of credentials.
+#[test]
+fn a_payload_cannot_be_spliced_onto_another_copys_key_block() {
+    let mut older = password("splice-older");
+    let x = try_encrypt_file_in_place(&mut older, b"older payload".to_vec()).unwrap();
+    let mut newer = rewrap(&older, &password("splice-newer")).unwrap();
+    let y = try_encrypt_file_in_place(&mut newer, b"newer payload".to_vec()).unwrap();
+    let key_block = 10..10 + KEY_BLOCK_LEN;
+    // Y's key block (generation 2) on X's payload, and the reverse.
+    for (header_from, payload_from) in [(&y, &x), (&x, &y)] {
+        let mut spliced = payload_from.clone();
+        spliced[key_block.clone()].copy_from_slice(&header_from[key_block.clone()]);
+        for (name, credentials) in [
+            ("splice-older", &mut password("splice-older")),
+            ("splice-newer", &mut password("splice-newer")),
+            ("session", &mut newer.clone()),
+        ] {
+            assert!(
+                decrypt_file(credentials, &spliced).is_err(),
+                "a spliced copy opened with {name}"
+            );
+        }
+    }
+    // The genuine copies open, the newer only with the newer password.
+    assert!(decrypt_file(&mut password("splice-older"), &x).is_ok());
+    assert!(decrypt_file(&mut password("splice-newer"), &y).is_ok());
+    assert!(decrypt_file(&mut password("splice-older"), &y).is_err());
+}
+
 /// The merge rule every device applies to two key blocks of one vault.
 #[test]
 fn the_higher_generation_wins_and_a_tie_goes_to_the_larger_digest_on_both_sides() {

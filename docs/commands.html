@@ -299,6 +299,16 @@ When a site asks for proof that it is you, the extension&#39;s passkey window ca
       <p>Upload or download changes, preserving both copies on conflict</p>
       <pre><code>Usage: pm sync now</code></pre>
     </section>
+    <section class="command" id="pm-sync-recovery-copies">
+      <h2><code>pm sync recovery-copies</code></h2>
+      <p>List this vault&#39;s recovery copies, which keep earlier passwords and key files usable</p>
+      <pre><code>Usage: pm sync recovery-copies [OPTIONS]</code></pre>
+      <dl class="flags">
+        <dt><code>--delete</code></dt><dd>Permanently delete them (asks for confirmation unless --yes)</dd>
+        <dt><code>--yes</code></dt><dd>Confirm the deletion without prompting</dd>
+        <dt><code>--dismiss</code></dt><dd>Stop showing the notice about them, and keep them</dd>
+      </dl>
+    </section>
     <section class="command" id="pm-lock">
       <h2><code>pm lock</code></h2>
       <p>Remove decrypted vault/key material and clear the server-owned clipboard copy</p>

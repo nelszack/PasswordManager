@@ -15,6 +15,12 @@ abstract class VaultActivity : SecureActivity() {
         showCredentialNotice()
     }
 
+    override fun showFailure(error: Throwable) {
+        super.showFailure(error)
+        // A failed sync or resolution may still report a credential change that committed.
+        showCredentialNotice()
+    }
+
     protected lateinit var layout: LinearLayout
     protected open val modernUi = false
     /** Material fields and buttons; the compact autofill sheet uses them without the app scaffold. */

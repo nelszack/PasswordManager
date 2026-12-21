@@ -1271,6 +1271,33 @@ pub fn with_write_fault<T>(fault: u8, operation: impl FnOnce() -> T) -> T {
     operation()
 }
 
+/// [`with_write_fault`] for the current thread until the guard drops, so a
+/// test can hold a fault across awaits (the test hosts run vault work on
+/// the thread that polls the sync).
+#[cfg(test)]
+pub(crate) fn write_fault_guard(fault: u8) -> impl Drop {
+    struct Guard(u8);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            WRITE_FAULT.set(self.0);
+        }
+    }
+    Guard(WRITE_FAULT.replace(fault))
+}
+
+/// Lowers this thread's vault size limit until the guard drops, so a test
+/// can make every commit fail before it changes anything.
+#[cfg(test)]
+pub(crate) fn vault_limit_guard(limit: u64) -> impl Drop {
+    struct Guard(u64);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_MAX_VAULT_BYTES.set(self.0);
+        }
+    }
+    Guard(TEST_MAX_VAULT_BYTES.replace(limit))
+}
+
 /// Creates a vault file and returns its name, so every client can name and
 /// open exactly the vault it created.
 pub fn create_vault(
@@ -1513,6 +1540,152 @@ pub(super) fn remove_vault_manifest(directory: &Path, filename: &str) -> Result<
 /// platform cannot sync a directory).
 pub(super) fn sync_vault_directory(directory: &Path) -> Result<(), VaultError> {
     log::sync_directory_of(directory)
+}
+
+/// Prefix of the copy Android keeps before a credential change: the vault as
+/// it was, still opened by the old password or key file.
+pub(crate) const REKEY_RECOVERY_PREFIX: &str = "rekey-recovery-";
+/// Prefixes of the copies sync keeps (`cloud::recovery`): this device's and
+/// the cloud's vault before a conflict resolution, and this device's vault
+/// before a sync applied another device's credential change. Each keeps the
+/// credentials of its side, which may be an older password or key file.
+pub(crate) const SYNC_RECOVERY_PREFIXES: [&str; 3] = [
+    "recovery-local-",
+    "recovery-cloud-",
+    "recovery-credentials-",
+];
+
+/// The names of vault `id`'s (hex) copies in `directory` whose prefix is one
+/// of `prefixes`, except the open vault's own file (`open`), which may itself
+/// be a copy unlocked with the old credentials. Every recovery copy is named
+/// exactly `<prefix><vault id>-<random hex>.enc` (16 random hex digits for a
+/// rekey copy, 32 for a sync copy), so it is attributed by its name alone
+/// and stays listed whichever of its other files a cleanup already removed.
+fn copies_named(
+    directory: &Path,
+    id: &str,
+    open: &str,
+    prefixes: &[&str],
+) -> Result<Vec<String>, String> {
+    let names = match crate::file::list_vault_files(directory) {
+        Ok(names) => names,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(error) => return Err(format!("could not list vault directory: {error}")),
+    };
+    Ok(names
+        .into_iter()
+        .filter(|name| name != open)
+        .filter(|name| {
+            prefixes.iter().any(|prefix| {
+                let random = if *prefix == REKEY_RECOVERY_PREFIX {
+                    16
+                } else {
+                    32
+                };
+                name.strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_prefix(id))
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .and_then(|rest| rest.strip_suffix(".enc"))
+                    .is_some_and(|hex| {
+                        hex.len() == random
+                            && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    })
+            })
+        })
+        .collect())
+}
+
+/// `vault`'s recovery copies in `directory`: its rekey copies and the copies
+/// sync keeps ([`SYNC_RECOVERY_PREFIXES`]).
+pub fn recovery_copies(directory: &Path, vault: &Vault) -> Result<Vec<String>, String> {
+    let mut prefixes = vec![REKEY_RECOVERY_PREFIX];
+    prefixes.extend(SYNC_RECOVERY_PREFIXES);
+    copies_named(
+        directory,
+        &hex::encode(vault.vault_id()),
+        &vault.metadata.filename,
+        &prefixes,
+    )
+}
+
+/// Only the copies sync keeps, of `recovery_copies`.
+pub(crate) fn sync_recovery_copies(directory: &Path, vault: &Vault) -> Result<Vec<String>, String> {
+    copies_named(
+        directory,
+        &hex::encode(vault.vault_id()),
+        &vault.metadata.filename,
+        &SYNC_RECOVERY_PREFIXES,
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The cleanup step a test crashes at: nothing from it on runs.
+    static CLEANUP_CRASH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+/// Reaching cleanup step `at` (0 checkpoint, 1 storage, 2 manifest, 3 the
+/// final directory sync); a test's injected crash stops there.
+fn cleanup_step(_at: usize) -> Result<(), String> {
+    #[cfg(test)]
+    if CLEANUP_CRASH.get() == Some(_at) {
+        return Err("injected crash".into());
+    }
+    Ok(())
+}
+/// Runs `operation` as if the process died on reaching cleanup step `at`.
+#[cfg(test)]
+pub(crate) fn with_cleanup_crash<T>(at: usize, operation: impl FnOnce() -> T) -> T {
+    CLEANUP_CRASH.set(Some(at));
+    let result = operation();
+    CLEANUP_CRASH.set(None);
+    result
+}
+
+/// Deletes recovery copy `name` in `directory`. A copy that was unlocked
+/// became transaction storage. Its manifest goes last: first its sync
+/// checkpoint (if that fails, nothing else is removed, so no copy keeps its
+/// checkpoint without its storage), then its storage directory and snapshot
+/// cache (each attempted
+/// even if the other fails, and made durable by a directory sync), so a
+/// crash cannot persist the manifest's removal ahead of theirs. A copy whose
+/// files could not all be removed keeps its manifest and stays listed, so a
+/// retry finds and finishes it. Not durable until the caller syncs the
+/// directory.
+fn delete_recovery_copy(directory: &Path, name: &str) -> Result<(), String> {
+    cleanup_step(0)?;
+    // Stops at a checkpoint that cannot be removed: a copy is never left
+    // with its checkpoint but without its storage.
+    crate::cloud::remove_binding(&directory.join(name))?;
+    cleanup_step(1)?;
+    remove_transaction_storage(directory, name).map_err(|e| e.to_string())?;
+    cleanup_step(2)?;
+    remove_vault_manifest(directory, name).map_err(|e| e.to_string())
+}
+
+/// Deletes `vault`'s recovery copies ([`recovery_copies`]), which keep
+/// earlier passwords and key files usable until they are gone, and returns
+/// how many ([`delete_recovery_copy`]). Success is reported only after a
+/// final directory sync, which runs on every call, so a retry after that sync
+/// failed (and no copy is listed any more) still makes the earlier removals
+/// durable before it succeeds.
+pub fn delete_recovery_copies(directory: &Path, vault: &Vault) -> Result<usize, String> {
+    let (mut deleted, mut failed) = (0, false);
+    for name in recovery_copies(directory, vault)? {
+        match delete_recovery_copy(directory, &name) {
+            Ok(()) => deleted += 1,
+            Err(_) => failed = true,
+        }
+    }
+    cleanup_step(3)?;
+    if sync_vault_directory(directory).is_err() {
+        failed = true;
+    }
+    if failed {
+        return Err(format!(
+            "Deleted {deleted} recovery copies; some files could not be removed. Try again."
+        ));
+    }
+    Ok(deleted)
 }
 
 /// The vault at `path` is gone: clean up its sync checkpoint and key file even

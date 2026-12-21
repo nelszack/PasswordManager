@@ -1470,4 +1470,16 @@ pub enum SyncCommands {
     },
     /// Upload or download changes, preserving both copies on conflict.
     Now,
+    /// List this vault's recovery copies, which keep earlier passwords and key files usable.
+    RecoveryCopies {
+        /// Permanently delete them (asks for confirmation unless --yes).
+        #[arg(long)]
+        delete: bool,
+        /// Confirm the deletion without prompting.
+        #[arg(long, requires = "delete")]
+        yes: bool,
+        /// Stop showing the notice about them, and keep them.
+        #[arg(long, conflicts_with = "delete")]
+        dismiss: bool,
+    },
 }

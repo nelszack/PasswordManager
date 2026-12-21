@@ -629,11 +629,26 @@ pub(crate) struct Outgoing {
     pub write: Option<WriteKeys>,
 }
 
-/// The local state after applying cloud records.
+/// The local state after applying cloud records. Returned whenever the
+/// replacement committed (it is then active), even if its durability could
+/// not be confirmed: an `Err` from an apply always means nothing was replaced.
 pub(crate) struct Applied {
     /// Digest of the local encrypted snapshot now on disk.
     pub digest: String,
     pub base: BaseState,
+    /// Why the committed replacement may not survive a crash (a directory
+    /// sync failed), if so. Report it, but never undo or repeat the apply.
+    pub unconfirmed: Option<String>,
+}
+
+/// Splits a replacement's result into committed (with any durability
+/// warning) and not replaced.
+pub(super) fn commit_status(result: Result<(), VaultError>) -> Result<Option<String>, VaultError> {
+    match result {
+        Ok(()) => Ok(None),
+        Err(error) if error.committed() => Ok(Some(error.to_string())),
+        Err(error) => Err(error),
+    }
 }
 
 impl Vault {
@@ -910,10 +925,11 @@ impl Vault {
             self.metadata.changes = changes;
             *credentials = candidate;
         }
-        result?;
+        let unconfirmed = commit_status(result)?;
         Ok(Applied {
             digest,
             base: BaseState::of(self, position),
+            unconfirmed,
         })
     }
 
@@ -988,13 +1004,14 @@ impl Vault {
         blobs: &[(BlobId, Vec<u8>)],
     ) -> Result<Applied, String> {
         if records.is_empty() {
-            self.apply_cloud(credentials, snapshot)?;
+            let unconfirmed = self.apply_cloud_snapshot(credentials, snapshot)?;
             let base = self
                 .sync_base_at_anchor(&crate::cloud::version(snapshot), snapshot.len())
                 .expect("a SHA-256 version");
             return Ok(Applied {
                 digest: crate::cloud::digest(snapshot),
                 base,
+                unconfirmed,
             });
         }
         let (data, position, mut key) = self.open_chain(credentials, snapshot, records, blobs)?;
@@ -1010,11 +1027,12 @@ impl Vault {
         .map_err(|e| e.to_string())?;
         let bytes = try_encrypt_file_in_place(&mut key, std::mem::take(&mut *plaintext))
             .map_err(|e| e.to_string())?;
-        self.persist_cloud_data(credentials, data, key, &bytes)
+        let unconfirmed = commit_status(self.persist_cloud_data(credentials, data, key, &bytes))
             .map_err(|e| e.to_string())?;
         Ok(Applied {
             digest: crate::cloud::digest(&bytes),
             base: BaseState::of(self, position),
+            unconfirmed,
         })
     }
 }

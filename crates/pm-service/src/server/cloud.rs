@@ -178,9 +178,11 @@ pub(super) async fn command(
         }
         Action::Resolve(resolution) => {
             let expected = expected.ok_or("Unlock session changed before conflict review")?;
-            let resolved = engine::resolve(&host, Some(expected), resolution).await?;
+            let resolved = engine::resolve(&host, Some(expected), resolution)
+                .await
+                .map_err(engine::SyncError::into_message)?;
             if resolved.synced {
-                worker.set_cloud_warning(None).await;
+                worker.set_cloud_warning(resolved.notice).await;
             }
             resolved.message
         }
@@ -190,7 +192,8 @@ pub(super) async fn command(
         }
         Action::Status => {
             let status = engine::status(&host, false).await?;
-            match status.binding {
+            let notice = status.notice;
+            let message = match status.binding {
                 Some(s) => format!(
                     "Vault: {}\nServer: {}\nEnabled: {}\nRemote version: {}\nLocal changes: {}",
                     s.vault_id,
@@ -201,9 +204,52 @@ pub(super) async fn command(
                 ),
                 None if !crate::cloud::device_connected() => crate::cloud::NOT_CONNECTED.into(),
                 None => NOT_BOUND_HINT.into(),
+            };
+            match notice {
+                Some(notice) => format!("{message}\n{notice}"),
+                None => message,
             }
         }
         Action::Check => check(&host).await?,
+        Action::RecoveryCopies => {
+            let (copies, notice) = worker
+                .with_session(|session| {
+                    let vault = session.vault().ok_or("Unlock a vault first")?;
+                    let copies = pm_core::vault::recovery_copies(&data_dir(), vault)?;
+                    Ok::<_, String>((
+                        copies,
+                        pm_core::cloud::recovery_notice(&data_dir(), session),
+                    ))
+                })
+                .await??;
+            match notice {
+                Some(notice) => format!("{}\n{notice}", recovery_summary(&copies)),
+                None => recovery_summary(&copies),
+            }
+        }
+        Action::DismissNotice => {
+            let dismissed = worker
+                .with_session(|session| {
+                    pm_core::cloud::dismiss_recovery_notice(&data_dir(), session, None)
+                })
+                .await??;
+            clear_notice(worker).await;
+            format!(
+                "Dismissed the notice for {dismissed} recovery copies; they stay until you delete \
+                 them."
+            )
+        }
+        Action::DeleteRecoveryCopies => {
+            // Under the sync lock, so no sync installs a copy meanwhile.
+            let deleted = worker
+                .with_session(|session| {
+                    let vault = session.vault().ok_or("Unlock a vault first")?;
+                    pm_core::vault::delete_recovery_copies(&data_dir(), vault)
+                })
+                .await??;
+            clear_notice(worker).await;
+            format!("Deleted {deleted} recovery copies of this vault.")
+        }
         Action::Enable => engine::sync(&host, expected, Bind::Enable).await?,
         Action::Now => engine::sync(&host, expected, Bind::Existing)
             .await
@@ -216,6 +262,29 @@ pub(super) async fn command(
     // re-arm its waiting download now rather than at its next check.
     KICK.notify_one();
     Ok(ResponsePayload::Message(message))
+}
+
+/// Drops the credential notice from the cloud warning, keeping any error.
+async fn clear_notice(worker: &VaultWorker) {
+    let warning = worker.cloud_warning().await.and_then(|warning| {
+        warning
+            .find(SYNC_WARNING)
+            .map(|at| warning[at..].to_owned())
+    });
+    worker.set_cloud_warning(warning).await;
+}
+
+/// The open vault's recovery copies, and what keeping them means.
+fn recovery_summary(copies: &[String]) -> String {
+    if copies.is_empty() {
+        return "This vault has no recovery copies on this device.".into();
+    }
+    format!(
+        "{} recovery copies of this vault: {}. Each opens with the password or key file it was \
+         saved under, which may be an earlier one; delete them once you no longer need them.",
+        copies.len(),
+        copies.join(", ")
+    )
 }
 
 /// The engine's refusal for an unconnected vault, with the desktop's way to connect it.
@@ -562,8 +631,7 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
                 Some(prefetched) => Box::pin(engine::sync_prefetched(&host, prefetched)).await,
                 None => Box::pin(engine::sync_checked(&host, None, Bind::Existing)).await,
             };
-            let warning = background_warning(worker.cloud_warning().await, &result);
-            worker.set_cloud_warning(warning).await;
+            worker.set_cloud_warning(background_warning(&result)).await;
             retry.record(&result, std::time::Instant::now());
             // What the sync itself wrote is not a new local change; anything
             // edited while it ran still differs from this baseline.
@@ -587,31 +655,20 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
 /// Prefix of a background sync's error in the cloud warning.
 const SYNC_WARNING: &str = "Cloud sync: ";
 
-/// The cloud warning after a background sync: its error, or the credential
-/// notice it reported (which credentials open the vault now). A notice is
-/// kept through later quiet syncs and errors until another notice replaces
-/// it or a resolution succeeds, so the person sees it even if they were not
-/// looking when the background sync changed the credentials.
-fn background_warning(
-    current: Option<String>,
-    result: &Result<engine::Synced, engine::SyncError>,
-) -> Option<String> {
-    let notice = current
-        .filter(|warning| !warning.starts_with(SYNC_WARNING))
-        .map(|warning| {
-            warning
-                .split_once(&format!("\n{SYNC_WARNING}"))
-                .map_or(warning.clone(), |(notice, _)| notice.to_owned())
-        });
-    match result {
-        Ok(synced) => synced.notice.clone().or(notice),
-        Err(error) => {
-            let error = format!("{SYNC_WARNING}{}", error.message);
-            Some(match notice {
-                Some(notice) => format!("{notice}\n{error}"),
-                None => error,
-            })
-        }
+/// The cloud warning after a background sync: the credential notice it
+/// reported (recomputed by every sync until the person dismisses it or
+/// deletes the copies), then its error, if any.
+fn background_warning(result: &Result<engine::Synced, engine::SyncError>) -> Option<String> {
+    let (notice, error) = match result {
+        Ok(synced) => (synced.notice.clone(), None),
+        Err(error) => (
+            error.notice.clone(),
+            Some(format!("{SYNC_WARNING}{}", error.message)),
+        ),
+    };
+    match (notice, error) {
+        (Some(notice), Some(error)) => Some(format!("{notice}\n{error}")),
+        (notice, error) => notice.or(error),
     }
 }
 
@@ -621,7 +678,7 @@ mod tests {
     use crate::cloud::save_binding;
 
     #[test]
-    fn a_credential_notice_outlives_quiet_syncs_and_errors() {
+    fn the_cloud_warning_shows_each_syncs_notice_before_its_error() {
         let binding = Binding {
             server_url: "https://one.example".into(),
             vault_id: "b".repeat(32),
@@ -639,37 +696,25 @@ mod tests {
                 local: engine::Local::Unchanged,
             })
         };
-        let failed = || {
+        let failed = |notice: Option<&str>| {
             Err(engine::SyncError {
                 message: "offline".into(),
                 stuck: None,
+                notice: notice.map(str::to_owned),
             })
         };
-        assert_eq!(background_warning(None, &synced(None)), None);
-        let error = background_warning(None, &failed());
-        assert_eq!(error.as_deref(), Some("Cloud sync: offline"));
+        assert_eq!(background_warning(&synced(None)), None);
         assert_eq!(
-            background_warning(error, &synced(None)),
-            None,
-            "an error clears"
-        );
-        let notice = background_warning(None, &synced(Some("Password changed")));
-        assert_eq!(notice.as_deref(), Some("Password changed"));
-        let quiet = background_warning(notice, &synced(None));
-        assert_eq!(quiet.as_deref(), Some("Password changed"));
-        let both = background_warning(quiet, &failed());
-        assert_eq!(
-            both.as_deref(),
-            Some("Password changed\nCloud sync: offline")
-        );
-        let again = background_warning(both, &failed());
-        assert_eq!(
-            again.as_deref(),
-            Some("Password changed\nCloud sync: offline")
+            background_warning(&failed(None)).as_deref(),
+            Some("Cloud sync: offline")
         );
         assert_eq!(
-            background_warning(again, &synced(None)).as_deref(),
-            Some("Password changed")
+            background_warning(&synced(Some("Copies"))).as_deref(),
+            Some("Copies")
+        );
+        assert_eq!(
+            background_warning(&failed(Some("Copies"))).as_deref(),
+            Some("Copies\nCloud sync: offline")
         );
     }
 
@@ -833,6 +878,7 @@ mod event_tests {
             &Err::<(), _>(engine::SyncError {
                 message: "conflict".into(),
                 stuck: Some(stuck.clone()),
+                notice: None,
             }),
             start,
         );

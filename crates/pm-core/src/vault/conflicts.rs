@@ -390,8 +390,7 @@ impl Vault {
         choices: &[Choice],
     ) -> Result<sync::PreparedCloud, String> {
         let (cloud, cloud_key) = self.conflict_data(credentials, bytes)?;
-        let key_choice = sync::key_choice(credentials, &cloud_key)?;
-        let take_cloud_key = key_choice.takes_cloud();
+        let take_cloud_key = sync::key_choice(credentials, &cloud_key)?.takes_cloud();
         let data = merge(&self.data, &cloud, choices)?;
         drop(cloud);
         let mut plaintext = persistence::encode_document(&data, None).map_err(|e| e.to_string())?;
@@ -414,7 +413,6 @@ impl Vault {
             data,
             bytes: encrypted,
             credentials: key,
-            key_choice,
         })
     }
 }

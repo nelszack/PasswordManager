@@ -67,12 +67,35 @@ profile, generation or salt.
 The manifest and every snapshot of a vault carry the same key block, so a
 downloaded snapshot opens with the same password as the vault it came from.
 
+Every copy's payload is sealed with the **whole header** as its associated
+data: magic, format, kind, the key block with its generation, and the payload
+nonce (`encrypt_framed` seals with `&header`, `decrypt_kind` opens with
+`aad: header.bytes`, both in `crates/pm-core/src/encryption.rs`). Copies of one
+vault keep the same data key across credential changes, so a server holding two
+of them could try to splice one copy's payload onto the other's key block, to
+attach old contents to a newer generation or the reverse. The splice changes
+the associated data, so it fails authentication under either set of
+credentials, and also for a session that already holds the data key
+(`a_payload_cannot_be_spliced_onto_another_copys_key_block` in
+`encryption_tests.rs`). Delta records carry no key block; their sync base
+binds them to the key block of the snapshot they follow (below).
+
 The **credential generation** orders credential changes. A new vault (and a
 new backup's fresh data key) starts at 1; every credential change (rewrap) and
 every data-key rotation writes the next generation after the session's own;
 a download or an adopted key block keeps its generation. Because a device's
 own generation is never below a generation it has synchronized, a change
 always orders after everything that device has seen. Generation 0 is refused.
+
+A credential change takes the session's generation + 1 without asking the
+server, so it works offline and never waits on the network. The cost: a
+change made on a device that has not seen another device's later change
+(itself at a higher generation) loses to it at the next sync, and this
+device's new password then opens a recovery copy, with a notice that says
+so. Syncing before a credential change avoids that; the clients do not force
+it, because a sync just before the change could itself adopt the other
+device's credentials. (A v2 client may fetch the cloud key block first and
+write `max(local, cloud) + 1`; the merge rule is unchanged by that.)
 
 Nonces are 192-bit random everywhere (wrap, payload, every storage object),
 including retries after a crash: there is no counter that a crash or rollback
@@ -133,14 +156,62 @@ this vault"); a conflict review then keeps the local credentials. The sync base
 (below) has no say in this; it only decides whether an upload can be a delta.
 
 Nobody loses a credential silently. A conflict resolution keeps both full
-encrypted copies as recovery copies before it commits, and its result names the
-recovery copy the losing credentials still open, as a notice (`Resolved::notice`
-and the resolution message: CLI, desktop, Android dialog). When applying a cloud
+encrypted copies as recovery copies before it commits. When applying a cloud
 copy settles a concurrent change against this device, the engine first saves
-the local snapshot (under this device's credentials) as a `recovery-local-`
-copy, then applies, and reports the same kind of notice (`Synced::notice`; the
-desktop keeps it as the cloud warning through later quiet background syncs, and
-the Android app shows it as a dialog, also after a background sync).
+the local snapshot (under this device's credentials) as a
+`recovery-credentials-` copy, then applies. Every recovery copy is named
+`<kind prefix><vault id>-<suffix>.enc`. The suffix is random, except for the
+apply's copy (`cloud::recovery::keep_credentials`), where up to four
+candidate suffixes are derived from the snapshot it keeps (BLAKE3 with its
+own context over a counter, the payload and the key block). A retry of an
+apply that failed, with the vault unchanged, finds the copy an earlier
+attempt made instead of adding a full copy on every attempt. It relies on an
+existing copy only while that copy is still exactly the snapshot: a regular
+file with the same bytes (so the same key block and authenticated payload),
+its sync checkpoint, and no transaction storage. A copy that was unlocked
+(converted), rekeyed, edited, damaged or partly deleted since is left as it
+is, and the next candidate gets a fresh copy. Nothing is overwritten or
+deleted. When all four are taken by such copies, the apply is refused until
+the person deletes recovery copies. An apply that fails after its copy was
+made names the copy in its error. No lock covers the copy: an unconverted
+copy has no storage, so no writer lock, until something unlocks it. The
+check runs under the vault's owner directly before the apply, which keeps the
+window in which another session could rekey that copy short.
+
+The credential notice is computed, not stored (`cloud::recovery::notice`).
+Every sync, resolve and sync-status reply, success or error, lists this
+vault's sync recovery copies whose key block differs from the session's (an
+unreadable header counts as different) and that the person has not
+dismissed. It is computed under the vault owner, so no apply is between
+installing its copy and committing. It reaches the person as `Synced::notice`,
+`SyncError::notice`, `Resolved::notice` and `Status::notice`: the desktop cloud
+warning (each background sync recomputes it), the CLI message, and the Android
+dialog, which the mobile error envelope also feeds. A lost reply, a crash or a
+dropped connection loses nothing: the next reply recomputes the same notice
+from the copies. Only real changes are announced:
+
+- Before an apply commits, its copy has the session's credentials. A copy
+  left by an apply that failed (whose error named it), or by a crash before
+  it, is not announced.
+  It is never removed automatically either: matching credentials do not make
+  it redundant. The person can unlock and edit it, even from another session
+  while this one syncs, and no lock covers both. It stays listed among the
+  recovery copies until the person deletes them (a confirmed action).
+- After the apply commits (even when the directory sync that confirms it, or
+  the checkpoint write, failed: `Applied::unconfirmed`), the session holds
+  the cloud key block, so the copy differs and is announced.
+- A resolution copy with the vault's own credentials stays the same way, also
+  unannounced. Any copy is announced once the vault's credentials change.
+
+The notice stays until the person dismisses it or deletes the copies.
+Dismissing (Android **OK** on the dialog, desktop **Dismiss notice**, or
+`pm sync recovery-copies --dismiss`) records the names of the copies the
+shown notice lists in `<vault>.sync-dismissed` beside the checkpoint
+(`cloud::recovery::dismiss`). A copy announced later is not covered. Losing
+that file only shows the notice again. The list names only copies that
+still exist, and reading and writing share one 1 MiB limit (over ten
+thousand names). A dismissal that would not fit fails with an error, instead
+of reporting success and then reading as empty.
 
 What this guarantees, and what a malicious server can do:
 
@@ -185,8 +256,8 @@ compromised device's memory, a biometric enrollment, or an earlier rotation's
 leftovers): they can still read every current and future object until the data
 key is rotated. Rotate after a suspected compromise, not just change the
 password. Even a rotation cannot reach copies made before it: encrypted
-backups, other devices' local storage, old server snapshots and Android rekey
-recovery copies keep the old key until they are replaced.
+backups, other devices' local storage, old server snapshots and recovery copies
+(rekey, sync and conflict) keep the old key until they are deleted.
 
 The manifest replacement is the commit point of both operations: a crash before
 it leaves the old credentials working, after it the new ones, never neither
@@ -553,21 +624,32 @@ arbitrary boundary, which the commit protocol already covers.
   after a credential change made in the app; that is UI policy, not a key
   requirement.)
 - Deleting removes the manifest, then the storage directory and snapshot.
-  Rekey recovery copies are portable snapshots under the old key block (same
-  data key), converted when unlocked. Deleting them removes each one's storage
+  Recovery copies are portable snapshots under the key block they were saved
+  with (same data key), converted when unlocked: Android's rekey copies
+  (`rekey-recovery-<vault id>-…`), and the `recovery-local-` and
+  `recovery-cloud-` copies sync and conflict resolution keep, attributed to a
+  vault by their whole file name (`recovery-local-`, `recovery-cloud-` or
+  `recovery-credentials-`, the vault ID, a dash and 32 hex digits, random
+  except for the apply's copy; a rekey copy has 16 random ones). Each keeps
+  the password or key file it was saved under usable, possibly an earlier one, until it is deleted. One action deletes
+  all of a vault's recovery copies (`vault::delete_recovery_copies`: Android
+  **Delete recovery copies**, desktop Sync settings,
+  `pm sync recovery-copies --delete`). Deleting a copy removes its storage
   directory, snapshot and sync checkpoint too, because a converted copy's
   snapshot still carries the old key block, so the old credential would
-  otherwise keep unwrapping the data key. Those go before the manifest that
-  lists the copy, each attempted even if another fails; a copy with files left
-  keeps its manifest, the failure is reported, and a retry finishes it. Once
-  they are all gone the directory is fsynced, also on a retry that finds some
-  already absent, and only then is the manifest removed. Every call ends with
-  another directory fsync before it reports success, even one that finds no
-  copy left (a retry after that final fsync failed), so the removals are
-  durable whenever success is reported, and a crash never persists the
-  manifest's removal without the snapshot's. (`sync_parent` syncs the
-  directory on Unix, Android included, and is a no-op elsewhere, such as on
-  Windows.)
+  otherwise keep unwrapping the data key (`vault::delete_recovery_copy`).
+  The steps run in this order: the checkpoint (if it cannot be removed, the
+  deletion stops there, so no copy keeps its checkpoint without its storage);
+  then the storage directory and snapshot, each attempted even if another
+  fails, followed by a directory fsync; then the manifest. A copy with files left keeps its manifest, the
+  failure is reported, and a retry finishes it. The copy is attributed by its
+  name, so a crash at any step leaves it listed until its manifest is gone.
+  Every call ends with another directory fsync before it reports success, even
+  one that finds no copy left (a retry after that final fsync failed). So the
+  removals are durable whenever success is reported, and a crash never
+  persists the manifest's removal without the snapshot's. (`sync_parent`
+  syncs the directory on Unix, Android included, and is a no-op elsewhere,
+  such as on Windows.)
 - A picked document is one file. A manifest picked for import is refused;
   backups and cloud downloads restore as new layouts.
 - Attachment blobs live in the same app-private storage directory
