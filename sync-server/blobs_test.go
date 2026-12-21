@@ -87,7 +87,8 @@ func TestDeltasRequireTheirBlobsAndBlobsAreServedPerVault(t *testing.T) {
 }
 
 // Blobs stay while a retained delta declares them, or for blobGrace after
-// their upload; everything else is collected after a snapshot commit.
+// their upload. A snapshot supersedes the deltas, so their blobs go once
+// their grace ends.
 func TestBlobCollectionKeepsReferencedAndRecentBlobs(t *testing.T) {
 	s, _, token := fixture(t)
 	s.limits.keep = 2
@@ -105,15 +106,14 @@ func TestBlobCollectionKeepsReferencedAndRecentBlobs(t *testing.T) {
 	for _, n := range []byte{1, 3} {
 		os.Chtimes(filepath.Join(dir, "blobs", blobID(n)), old, old)
 	}
-	head = etag(localPut(s, token, id, head, strings.Repeat("t", 2000)))
+	collectBlobs(dir, time.Now())
 	if got := storedBlobs(dir); !reflect.DeepEqual(got, []string{blobID(1), blobID(2)}) {
-		t.Fatalf("after the first snapshot: %v", got)
+		t.Fatalf("while the delta is current: %v", got)
 	}
-	// Once the anchor of the delta that declared blob 1 is pruned, it goes.
-	time.Sleep(10 * time.Millisecond)
-	localPut(s, token, id, head, strings.Repeat("u", 2000))
+	// A snapshot supersedes the delta that declared blob 1, so it goes.
+	localPut(s, token, id, head, strings.Repeat("t", 2000))
 	if got := storedBlobs(dir); !reflect.DeepEqual(got, []string{blobID(2)}) {
-		t.Fatalf("after pruning the delta: %v", got)
+		t.Fatalf("after the snapshot: %v", got)
 	}
 	// Startup collects the same way, and removes interrupted uploads.
 	collectBlobs(dir, time.Now().Add(2*blobGrace))
@@ -199,6 +199,53 @@ func TestWritesNeedTheVaultWriteKey(t *testing.T) {
 	}
 	if restarted := restart(t, s); restarted.state(id).writeKey != s.state(id).writeKey {
 		t.Fatal("restart lost the write key")
+	}
+	checkStorage(t, s)
+}
+
+// A blob over the vault's attachment storage is refused with a distinct
+// 409, after collecting what can go; the client then uploads a full
+// snapshot, which supersedes the deltas that kept the stored blobs, and
+// collection frees them.
+func TestAFullBlobStoreAsksForASnapshotThatLetsCollectionFreeIt(t *testing.T) {
+	s, _, token := fixture(t)
+	id := strings.Repeat("d", 32)
+	dir := filepath.Join(s.root, "vaults", id)
+	head := etag(localPut(s, token, id, "*", strings.Repeat("s", 2000)))
+	if err := os.Mkdir(filepath.Join(dir, "blobs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Stored blobs past the bound, all older than the grace period and all
+	// declared by a delta of the current chain.
+	old := time.Now().Add(-2 * blobGrace)
+	var declared []string
+	for n := byte(1); int64(len(declared))*(maxBlob-48) <= maxVaultBlobs; n++ {
+		path := filepath.Join(dir, "blobs", blobID(n))
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, maxBlob-48); err != nil {
+			t.Fatal(err)
+		}
+		os.Chtimes(path, old, old)
+		declared = append(declared, blobID(n))
+	}
+	head = etag(deltaPut(s, token, id, head, "attachments", declared...))
+	w := blobPut(s, token, id, blobID(200), sealedBlob("one more"), testWriteKey)
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "full snapshot") {
+		t.Fatalf("blob over the bound: %d %s", w.Code, w.Body)
+	}
+	if got := storedBlobs(dir); len(got) != len(declared) {
+		t.Fatalf("a refused blob changed the store: %d blobs", len(got))
+	}
+	if w := localPut(s, token, id, head, strings.Repeat("t", 2000)); w.Code != 200 {
+		t.Fatalf("snapshot: %d", w.Code)
+	}
+	if got := storedBlobs(dir); len(got) != 0 {
+		t.Fatalf("after the snapshot: %d blobs", len(got))
+	}
+	if w := blobPut(s, token, id, blobID(200), sealedBlob("one more"), testWriteKey); w.Code != 204 {
+		t.Fatalf("blob after the snapshot: %d %s", w.Code, w.Body)
 	}
 	checkStorage(t, s)
 }

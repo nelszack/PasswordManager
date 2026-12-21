@@ -316,7 +316,7 @@ func removeAbandoned(root string) error {
 			_ = os.RemoveAll(filepath.Join(dir, "blobs"))
 			_ = os.Remove(dir) // Only succeeds when nothing else remains.
 		} else {
-			pruneDeltas(dir)
+			pruneDeltas(dir, "")
 			collectBlobs(dir, time.Now())
 		}
 	}
@@ -838,7 +838,7 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		for i := 0; i < len(previous)-max(s.limits.keep-1, 0); i++ {
 			_ = removeSnapshot(filepath.Join(dir, previous[i].Name()))
 		}
-		pruneDeltas(dir)
+		pruneDeltas(dir, version)
 		collectBlobs(dir, time.Now())
 	}
 	if current == nil {

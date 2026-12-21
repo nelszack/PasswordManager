@@ -154,7 +154,7 @@ func (s *server) reclaim(ctx context.Context, need int64) (removed bool, err err
 			removeSnapshot(filepath.Join(dir, old.file.Name())) == nil {
 			removed = true
 			_ = syncDirectory(dir)
-			pruneDeltas(dir)
+			pruneDeltas(dir, state.anchor().Version)
 			collectBlobs(dir, time.Now())
 		}
 		release()

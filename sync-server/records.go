@@ -310,12 +310,15 @@ func retainedDeltas(dir string) map[string]*deltaHeader {
 }
 
 // pruneDeltas removes delta records whose anchor snapshot no longer exists
-// (pruned history, or an abandoned commit). Deltas of the current chain
-// always have their anchor. The caller holds the vault lock or runs offline.
-func pruneDeltas(dir string) {
+// (pruned history, or an abandoned commit) and, when anchor is not empty,
+// every delta of another chain than anchor's: deltas of a superseded chain
+// are never served again, and would keep their blobs stored. Deltas of the
+// current chain always have their anchor. The caller holds the vault lock
+// or runs offline.
+func pruneDeltas(dir, anchor string) {
 	removed := false
 	for name, h := range retainedDeltas(dir) {
-		if h != nil {
+		if h != nil && (anchor == "" || h.anchor == anchor) {
 			if _, err := os.Lstat(filepath.Join(dir, h.anchor+".vault")); !errors.Is(err, os.ErrNotExist) {
 				continue
 			}

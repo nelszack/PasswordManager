@@ -227,8 +227,9 @@ func TestDeltaLimitsRequireSnapshots(t *testing.T) {
 	}
 }
 
-// Retention keeps --keep snapshots; deltas leave with their anchor.
-func TestSnapshotsStartNewChainsAndPruneDeltasWithTheirAnchor(t *testing.T) {
+// Retention keeps --keep snapshots; a snapshot supersedes every earlier
+// chain's deltas.
+func TestSnapshotsStartNewChainsAndPruneTheDeltasTheySupersede(t *testing.T) {
 	s, _, token := fixture(t)
 	id := strings.Repeat("a", 32)
 	dir := filepath.Join(s.root, "vaults", id)
@@ -244,9 +245,15 @@ func TestSnapshotsStartNewChainsAndPruneDeltasWithTheirAnchor(t *testing.T) {
 		head = etag(localPut(s, token, id, head, strings.Repeat("1", 2000+round)))
 		time.Sleep(10 * time.Millisecond) // Distinct modification times order history.
 	}
-	// Three snapshots are kept; only the two older anchors still have deltas.
-	if snapshots, _ := filepath.Glob(filepath.Join(dir, "*.vault")); len(snapshots) != 3 || countDeltas() != 4 {
+	// Three snapshots are kept, and no superseded delta.
+	if snapshots, _ := filepath.Glob(filepath.Join(dir, "*.vault")); len(snapshots) != 3 || countDeltas() != 0 {
 		t.Fatalf("retained %d snapshots %d deltas", len(snapshots), countDeltas())
+	}
+	for i := 0; i < 2; i++ {
+		head = etag(deltaPut(s, token, id, head, "current"))
+	}
+	if countDeltas() != 2 {
+		t.Fatalf("current chain: %d deltas", countDeltas())
 	}
 	checkStorage(t, s)
 }
@@ -417,10 +424,14 @@ func TestStartupRemovesDeltasWithoutAnchors(t *testing.T) {
 	dir := filepath.Join(s.root, "vaults", id)
 	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 2000)))
 	orphan := unquote(etag(deltaPut(s, token, id, base, "delta")))
+	record, err := os.ReadFile(filepath.Join(dir, orphan+".delta"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	head := etag(localPut(s, token, id, `"`+orphan+`"`, "full"))
 	// Simulate a crash after an anchor was pruned but before its deltas were.
 	os.Remove(filepath.Join(dir, unquote(base)+".vault"))
-	if _, err := os.Stat(filepath.Join(dir, orphan+".delta")); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, orphan+".delta"), record, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := removeAbandoned(s.root); err != nil {

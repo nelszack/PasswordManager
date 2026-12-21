@@ -24,8 +24,10 @@ import (
 // Collection: a blob stays while any delta record retained in its vault
 // directory declares it (its cleartext, authenticated header lists them), or
 // for blobGrace after its upload, the window in which a client uploads the
-// blobs a delta needs and then the delta. Collection runs under the vault
-// lock after a snapshot commit (which prunes history) and at startup; a delta
+// blobs a delta needs and then the delta. A snapshot commit prunes every
+// delta of the chains it supersedes, so their blobs go once their grace
+// ends. Collection runs under the vault lock after a snapshot commit, before
+// refusing a blob over maxVaultBlobs, and at startup; a delta
 // commit checks under the same lock that every blob it declares exists, so a
 // committed record never names a collected blob.
 const (
@@ -33,13 +35,18 @@ const (
 	// (MAX_ATTACHMENT_BYTES in crates/pm-core/src/vault/attachments.rs) and
 	// the 48-byte seal.
 	maxBlob = 5<<20 + 48
-	// maxVaultBlobs bounds the blob bytes stored per vault (current and
-	// retained chains together).
+	// maxVaultBlobs bounds the blob bytes stored per vault. A blob past it
+	// is refused with 409 and blobQuotaMessage: the client then uploads a
+	// full snapshot (attachments inline), which supersedes every delta.
 	maxVaultBlobs = 128 << 20
 	blobGrace     = time.Hour
 )
 
 var blobMagic = []byte("PMBLOB\x00\x01")
+
+// blobQuotaMessage is the body of the 409 refusing a blob over
+// maxVaultBlobs; clients fall back to a full snapshot.
+const blobQuotaMessage = "vault attachment storage is full; upload a full snapshot"
 
 // blobRequest validates the blob ID of a request.
 func blobRequest(w http.ResponseWriter, r *http.Request, v *vaultRequest) (string, bool) {
@@ -149,9 +156,13 @@ func (s *server) putBlob(w http.ResponseWriter, r *http.Request, v *vaultRequest
 	if info, err := os.Lstat(target); err == nil {
 		existing = info.Size()
 	}
-	if blobBytes(filepath.Dir(dir))-existing+size > maxVaultBlobs {
-		http.Error(w, "vault attachment storage is full", 507)
-		return
+	over := func() bool { return blobBytes(filepath.Dir(dir))-existing+size > maxVaultBlobs }
+	if over() {
+		collectBlobs(filepath.Dir(dir), time.Now())
+		if over() {
+			http.Error(w, blobQuotaMessage, http.StatusConflict)
+			return
+		}
 	}
 	if err = os.Mkdir(dir, 0700); err == nil {
 		err = syncDirectory(filepath.Dir(dir))
