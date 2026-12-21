@@ -170,10 +170,15 @@ dialog, which the mobile error envelope also feeds. A lost reply, a crash or a
 dropped connection loses nothing: the next reply recomputes the same notice
 from the copies. Only real changes are announced:
 
-- Before an apply commits, its copy has the session's credentials. If the
-  apply fails it is removed at once. If the process dies first, or that
-  removal fails, the next notice finds an apply copy with the vault's own key
-  block and removes it quietly (best effort, retried on later replies).
+- Before an apply commits, its copy is byte for byte the vault's own file.
+  If the apply fails it is removed at once. If the process dies first, or
+  that removal fails, the next notice removes it quietly (best effort,
+  retried on later replies), but only while it is still identical to the
+  vault's file (`identical_to_vault`). Then it holds nothing the vault does
+  not. Matching credentials alone prove nothing: the person can unlock the
+  copy with them and edit it. Unlocking converts the copy (rewriting its
+  file), and an edit to the vault rewrites the vault's file, so either change
+  keeps the copy, unannounced, for the person to delete.
 - After the apply commits (even when the directory sync that confirms it, or
   the checkpoint write, failed: `Applied::unconfirmed`), the session holds
   the cloud key block, so the copy differs and is announced.
@@ -185,7 +190,10 @@ Dismissing (Android **OK** on the dialog, desktop **Dismiss notice**, or
 `pm sync recovery-copies --dismiss`) records the names of the copies the
 shown notice lists in `<vault>.sync-dismissed` beside the checkpoint
 (`cloud::recovery::dismiss`). A copy announced later is not covered. Losing
-that file only shows the notice again.
+that file only shows the notice again. The list names only copies that
+still exist, and reading and writing share one 1 MiB limit (over ten
+thousand names). A dismissal that would not fit fails with an error, instead
+of reporting success and then reading as empty.
 
 What this guarantees, and what a malicious server can do:
 
@@ -463,9 +471,9 @@ arbitrary boundary, which the commit protocol already covers.
   with (same data key), converted when unlocked: Android's rekey copies
   (`rekey-recovery-<vault id>-…`), and the `recovery-local-` and
   `recovery-cloud-` copies sync and conflict resolution keep, attributed to a
-  vault by the vault ID in their file name (`recovery-local-`,
-  `recovery-cloud-` and `recovery-credentials-`, each followed by the vault
-  ID and a dash). Each keeps the password or key file it was saved under
+  vault by their whole file name (`recovery-local-`, `recovery-cloud-` or
+  `recovery-credentials-`, the vault ID, a dash and 32 random hex digits; a
+  rekey copy has 16). Each keeps the password or key file it was saved under
   usable, possibly an earlier one, until it is deleted. One action deletes
   all of a vault's recovery copies (`vault::delete_recovery_copies`: Android
   **Delete recovery copies**, desktop Sync settings,

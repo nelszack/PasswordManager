@@ -1159,7 +1159,8 @@ pub(crate) const SYNC_RECOVERY_PREFIXES: [&str; 3] = [
 /// The names of vault `id`'s (hex) copies in `directory` whose prefix is one
 /// of `prefixes`, except the open vault's own file (`open`), which may itself
 /// be a copy unlocked with the old credentials. Every recovery copy is named
-/// `<prefix><vault id>-<random>.enc`, so it is attributed by its name alone
+/// exactly `<prefix><vault id>-<random hex>.enc` (16 random hex digits for a
+/// rekey copy, 32 for a sync copy), so it is attributed by its name alone
 /// and stays listed whichever of its other files a cleanup already removed.
 fn copies_named(
     directory: &Path,
@@ -1177,9 +1178,19 @@ fn copies_named(
         .filter(|name| name != open)
         .filter(|name| {
             prefixes.iter().any(|prefix| {
+                let random = if *prefix == REKEY_RECOVERY_PREFIX {
+                    16
+                } else {
+                    32
+                };
                 name.strip_prefix(prefix)
                     .and_then(|rest| rest.strip_prefix(id))
-                    .is_some_and(|rest| rest.starts_with('-'))
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .and_then(|rest| rest.strip_suffix(".enc"))
+                    .is_some_and(|hex| {
+                        hex.len() == random
+                            && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    })
             })
         })
         .collect())

@@ -682,6 +682,15 @@ mod tests {
         let applied = install("recovery-credentials-", &id);
         let other = install("recovery-local-", &"0".repeat(32));
         let unattributed = install("recovery-cloud-", "");
+        // Attribution parses the whole name: prefix, identity, 32 hex digits.
+        let malformed = directory
+            .path()
+            .join(format!("recovery-local-{id}-not-a-copy.enc"));
+        fs::copy(&local, &malformed).unwrap();
+        let short = directory
+            .path()
+            .join(format!("recovery-local-{id}-abc123.enc"));
+        fs::copy(&local, &short).unwrap();
         assert_eq!(
             request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
             3
@@ -699,7 +708,7 @@ mod tests {
             assert!(crate::cloud::binding(copy).unwrap().is_none());
         }
         assert!(other.exists() && crate::cloud::binding(&other).unwrap().is_some());
-        assert!(unattributed.exists());
+        assert!(unattributed.exists() && malformed.exists() && short.exists());
         assert_eq!(
             request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
             0

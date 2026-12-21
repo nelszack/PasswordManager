@@ -35,37 +35,76 @@ pub(super) fn copy_prefix(prefix: &str, id: &str) -> String {
     format!("{prefix}{id}-")
 }
 
-/// The key block digest in a copy's header, read without decrypting it. It
-/// is unauthenticated: it only decides what the notice lists.
-fn header_key(path: &Path) -> Option<[u8; 32]> {
+/// Whether apply copy `name` is provably redundant: still byte for byte the
+/// vault's own file (`vault_file`). An apply copies that file before it
+/// replaces anything, so a copy left by an apply that never committed, or by
+/// a crash before it, is identical until either side changes. Unlocking the
+/// copy converts it to transaction storage (rewriting its file), and editing
+/// the vault rewrites the vault's, so any change on either side keeps it.
+fn identical_to_vault(directory: &Path, name: &str, vault_file: &Path) -> bool {
+    let copy = directory.join(name);
+    let storage = directory.join(format!("{name}.storage"));
+    let file = |path: &Path| std::fs::symlink_metadata(path).ok().filter(|m| m.is_file());
+    let (Some(copy_meta), Some(vault_meta)) = (file(&copy), file(vault_file)) else {
+        return false;
+    };
+    if copy_meta.len() != vault_meta.len()
+        || std::fs::symlink_metadata(&storage).is_ok()
+        || header(&copy) != header(vault_file)
+    {
+        return false;
+    }
+    match (
+        read_bounded_file(&copy, super::MAX_BYTES),
+        read_bounded_file(vault_file, super::MAX_BYTES),
+    ) {
+        (Ok(copy), Ok(vault)) => *copy == *vault,
+        _ => false,
+    }
+}
+
+/// The header of an encrypted file (key block and the random payload nonce),
+/// read without decrypting it.
+fn header(path: &Path) -> Option<Vec<u8>> {
     let mut header = Vec::with_capacity(ENCRYPTED_FILE_OVERHEAD);
     std::fs::File::open(path)
         .ok()?
         .take(ENCRYPTED_FILE_OVERHEAD as u64)
         .read_to_end(&mut header)
         .ok()?;
-    file_key_block(&header).map(|block| block.digest())
+    Some(header)
+}
+
+/// The key block digest in a copy's header. It is unauthenticated: it only
+/// decides what the notice lists.
+fn header_key(path: &Path) -> Option<[u8; 32]> {
+    file_key_block(&header(path)?).map(|block| block.digest())
 }
 
 /// The copies to announce, sorted: those whose key block differs from the
-/// session's (an unreadable one counts as different). An apply-path copy
-/// with the session's own credentials is a leftover of an apply that did not
-/// commit or of a crash before it: it is removed quietly, best effort, and
-/// removed again on a later call if a crash undoes that. Resolution copies
-/// with the same credentials keep data and stay, unannounced. Runs under the
-/// vault owner, so no apply is between installing its copy and committing.
+/// session's (an unreadable one counts as different). Every other copy
+/// stays, unannounced, except an apply-path copy that is still identical to
+/// the vault's own file ([`identical_to_vault`]): it is left by an apply that
+/// did not commit or by a crash before it and holds nothing the vault does
+/// not, so it is removed quietly, best effort. Runs under the vault owner, so
+/// no apply is between installing its copy and committing.
 fn announced(directory: &Path, vault: &Vault, credentials: &VaultCredentials) -> Vec<String> {
     let current = key_block(credentials).map(|block| block.digest());
     let Ok(names) = crate::vault::sync_recovery_copies(directory, vault) else {
         return vec![];
     };
+    let vault_file = vault.sync_path().ok();
     names
         .into_iter()
         .filter(|name| {
             if current.is_none() || header_key(&directory.join(name)) != current {
                 return true;
             }
-            if name.starts_with(APPLY_PREFIX) {
+            if name.starts_with(APPLY_PREFIX)
+                && vault_file
+                    .as_deref()
+                    .is_some_and(|file| identical_to_vault(directory, name, file))
+            {
                 let _ = crate::vault::delete_recovery_copy(directory, name);
             }
             false
@@ -73,10 +112,13 @@ fn announced(directory: &Path, vault: &Vault, credentials: &VaultCredentials) ->
         .collect()
 }
 
+/// The largest dismissal list, read and written alike.
+const DISMISSED_LIMIT: usize = 1024 * 1024;
+
 /// The copies the person dismissed the notice for; an unreadable list is
 /// empty, so losing it only shows the notice again.
 fn dismissed(vault: &Path) -> Vec<String> {
-    read_bounded_file(&dismissed_path(vault), 64 * 1024)
+    read_bounded_file(&dismissed_path(vault), DISMISSED_LIMIT as u64)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -147,18 +189,30 @@ pub(crate) fn dismiss(
         }
     }
     let added = list.len() - before;
-    if list.is_empty() {
-        match std::fs::remove_file(dismissed_path(&path)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(error.to_string());
-            }
-            _ => {}
-        }
-    } else {
-        let bytes = serde_json::to_vec(&list).map_err(|e| e.to_string())?;
-        write_private(&dismissed_path(&path), &bytes, true)?;
-    }
+    save_dismissed(&path, &list)?;
     Ok(added)
+}
+
+/// Saves the dismissal list of the vault at `vault`, refusing one that
+/// [`dismissed`] could not read back. The list names only copies that still
+/// exist (about 90 bytes each, so over ten thousand fit); one that does not
+/// fit fails, rather than being reported as dismissed and then read as empty.
+fn save_dismissed(vault: &Path, list: &[String]) -> Result<(), String> {
+    let path = dismissed_path(vault);
+    if list.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+            _ => Ok(()),
+        };
+    }
+    let bytes = serde_json::to_vec(list).map_err(|e| e.to_string())?;
+    if bytes.len() > DISMISSED_LIMIT {
+        return Err(
+            "Too many recovery copies to dismiss the notice for; delete recovery copies instead"
+                .into(),
+        );
+    }
+    write_private(&path, &bytes, true)
 }
 
 /// The credential notice for the unlocked vault of `session`, whose copies
@@ -178,4 +232,27 @@ pub fn dismiss_recovery_notice(
         return Err("Unlock a vault first".into());
     };
     dismiss(directory, vault, credentials, shown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dismissal list is saved only if it reads back: one at the limit
+    /// round-trips, one byte more is refused and leaves the saved list.
+    #[test]
+    fn a_dismissal_list_is_saved_only_if_it_reads_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let vault = directory.path().join("vault.snapshot");
+        // `["…"]`: four bytes around the name.
+        let at_limit = vec!["x".repeat(DISMISSED_LIMIT - 4)];
+        save_dismissed(&vault, &at_limit).unwrap();
+        assert_eq!(dismissed(&vault), at_limit);
+        let over = vec!["y".repeat(DISMISSED_LIMIT - 3)];
+        let error = save_dismissed(&vault, &over).unwrap_err();
+        assert!(error.contains("Too many"), "{error}");
+        assert_eq!(dismissed(&vault), at_limit, "the earlier list stays");
+        save_dismissed(&vault, &[]).unwrap();
+        assert!(!dismissed_path(&vault).exists());
+    }
 }

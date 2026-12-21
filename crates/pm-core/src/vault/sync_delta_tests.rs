@@ -1126,9 +1126,10 @@ async fn a_failed_checkpoint_after_adopting_credentials_still_delivers_the_notic
 
 /// The copy an apply makes before replacing this device's credentials is
 /// a leftover when the apply never committed, or the process died before
-/// it: the vault still opens with the copy's credentials. The next notice
-/// removes it without announcing it. A resolution's copy with the same
-/// credentials keeps data: it stays, unannounced.
+/// it: byte for byte the vault's own file. The next notice removes it
+/// without announcing it. Once the vault changed it is no longer provably
+/// redundant and stays, as a resolution's copy with the same credentials
+/// does; neither is announced.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_left_by_an_apply_that_never_committed_is_removed_unannounced() {
     let (_a_dir, a, _remote) = connected(5).await;
@@ -1152,6 +1153,11 @@ async fn a_copy_left_by_an_apply_that_never_committed_is_removed_unannounced() {
     assert!(!leftover.exists(), "the leftover is removed");
     assert!(crate::cloud::binding(&leftover).unwrap().is_none());
     assert!(kept.exists(), "a resolution copy stays");
+    let older = install("recovery-credentials-");
+    rename(&a, 1, "Edited after the crash");
+    assert_eq!(next_notice(&a).await, None);
+    assert!(older.exists(), "an older state of the vault stays");
+    remove_copies(&[older]);
     // Once the vault's credentials change, the kept copy is announced.
     rekey(
         &a,
@@ -1160,6 +1166,54 @@ async fn a_copy_left_by_an_apply_that_never_committed_is_removed_unannounced() {
     let notice = next_notice(&a).await.expect("now it opens with other ones");
     assert_eq!(notice_copy(&a, &notice), kept);
     remove_copies(&[kept]);
+}
+
+/// Round-7 P1: the copy a crash before an apply left behind has this
+/// vault's credentials, so the person can unlock it and edit it. Matching
+/// credentials do not make it redundant: the next sync of the original
+/// keeps the copy and its edits.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edited_leftover_apply_copy_survives_the_next_sync() {
+    let (a_dir, a, _remote) = connected(5).await;
+    let id = hex::encode(a.vault.lock().unwrap().0.vault_id());
+    let name = crate::cloud::install_download(
+        &a.directory(),
+        &format!("recovery-credentials-{id}-"),
+        &a.url,
+        &id,
+        None,
+        std::fs::read(path(&a)).unwrap(),
+        true,
+    )
+    .unwrap();
+    let mut credentials = a.vault.lock().unwrap().1.clone();
+    let open = |credentials: &mut VaultCredentials| {
+        persistence::lookup_vault_in(a_dir.path(), credentials, Some(&name))
+            .unwrap()
+            .expect("the copy opens with this vault's credentials")
+            .1
+    };
+    let mut copy = open(&mut credentials);
+    copy.update_entry_with_limit(
+        crate::types::EntryUpdate {
+            target: Target::Id(1),
+            update: crate::types::EntryChanges {
+                name: Some("Only in the copy".into()),
+                ..Default::default()
+            },
+            password: None,
+        },
+        &mut credentials,
+        0,
+    )
+    .unwrap();
+    drop(copy);
+    assert_eq!(next_notice(&a).await, None, "same credentials: no notice");
+    let copy = open(&mut credentials);
+    assert!(
+        copy.active_entries().any(|e| e.name == "Only in the copy"),
+        "the copy and its edits survive"
+    );
 }
 
 /// A server that serves a genuine copy written under an older credential
