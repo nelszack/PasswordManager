@@ -59,8 +59,10 @@ caches.
 No key is ever evicted, since the server may hold any key in the history. A
 data-key change that would keep a 17th key is refused ("synchronize it before
 rotating again") until a sync confirms an installed key, after which the next
-commit prunes the older ones. A vault bound to no sync server restarts its
-history at each rotation.
+commit prunes the older ones. The confirmation is the checkpoint's durable
+`write_key`, which a rotation reads, so it holds in a session opened after
+that sync. Only a vault with no checkpoint at all restarts its history at
+each rotation; a checkpoint that cannot be read refuses the rotation.
 
 **Which key an upload presents.** The checkpoint records the ID of the key
 the server last confirmed holding (`write_key`, below). An upload presents
@@ -96,8 +98,24 @@ head is this device's own commit whose reply was lost. The checkpoint and
 the installed key move to it, and the sync starts over from there, with no
 comparison. That matters after a rotation, because the session's next data
 key can no longer open the lost upload. Any other head is a concurrent change
-as usual (compared, never overwritten). Pending records are cleared by every
-confirmed commit, download or resolution.
+as usual (compared, never overwritten).
+
+- Only attempts without a reply stay pending: a network error, a timeout, a
+  `5xx` (the server's outcome may be uncertain) or an unreadable
+  acknowledgement. Any other reply (`412`, `403`, `409`, `424`, another
+  `4xx`) stored nothing and settles the attempt that added the record at
+  once; an earlier unanswered attempt with the same bytes stays pending.
+- No record is dropped to make room. With 8 pending, the next sync first
+  downloads the head: a pending version is adopted as above; any other head
+  means none of them committed (each was conditional on the checkpoint's
+  version), so all are settled. The server abandons a request whose client
+  disconnected before its commit started, and a started commit ends within
+  its fsyncs, long before that later sync.
+- Pending records are cleared by every confirmed commit, download or
+  resolution.
+- The checkpoint is replaced without a compare-and-swap: engine operations
+  on one vault are serialized, and every later step still checks the
+  checkpoint against the one it saved.
 
 A device that still holds the previous data key can no longer write, and
 reports that the vault was rotated elsewhere. A `403` that names no key the
@@ -246,7 +264,10 @@ vault as opaque files and serves them to that vault only.
 - **Full attachment storage.** A blob past the vault's attachment storage
   (128 MiB) is refused with `409`. The client then uploads the change as a
   conditional full snapshot (attachments inline), which supersedes the
-  deltas that filled the store.
+  deltas that filled the store. Their blobs go once their upload grace (one
+  hour, by the server's wall clock and the files' modification times) ends;
+  until then, a later delta that needs a new blob may fall back to a snapshot
+  again. A clock jump shortens or extends the grace.
 - **Download.** Before applying records, the client asks its own blob store
   which declared IDs it lacks, downloads only those (`GET …/blobs/{blob}`)
   and imports them. Each one is verified against its ID under the data key,
