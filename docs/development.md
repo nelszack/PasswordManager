@@ -1018,9 +1018,14 @@ answer is recorded only while its number is still the latest, so a superseded
 search, or one sent against a listing since replaced, records nothing. A new
 listing drops the site search's results. Whenever the popup stops showing a
 set (the search text is edited or cleared, a search or listing fails) it sends
-`popupReset` for that kind, and the worker drops the set. Fill, Copy and Save
-name the set a row came from by its number (`set` and `sequence`, or `listing`
-for Save) and act only on what that set holds.
+`popupReset` for that kind, and the worker drops the set. The popup also
+reports which site rows it renders (`popupView`), as a numbered view of the
+listing or the site search's results. The view covers the rows left after its
+own filtering, the worker's search and its 50-row limit, and the popup reports
+it again whenever those rows change. A login is filled or copied only through
+the latest view that holds it. A listing row hidden by a search, or one past
+the row limit, is not usable until it is shown. Copy item names the vault
+set's number, and Save names the listing's (`listing`).
 
 When the worker does not hold that set (it forgot the popup: at most eight
 popups are kept, the least recently used going first, and a lock forgets them
@@ -1032,8 +1037,12 @@ waiting for their typing delay. `ui_runtime.test.js` drives two real popup
 pages against the real popup service over a vault whose answers are held or
 fail as a script says, both through the reviewed interleavings and through
 seeded random ones (`PM_INTERLEAVING_SEEDS` runs more). After every step it
-checks that each row shown fills or copies its own item, and that no search
-result left unshown can be used with any number the popup sent, or none.
+checks that each row shown fills and copies its own item: the fake page claims
+every fill token, and the fake vault refuses another revision or unlock
+session. It also checks that no item left unshown (the listing's, either site
+set's, the vault search's) can be filled or copied with any number the popup
+sent, or none. Runs alternate between a truncated listing, which the worker
+searches, and a complete one, which the popup filters itself.
 
 Popup actions (`popup*`) accept only the action popup itself: a sender from
 this extension whose URL is exactly `popup.html`, with no `sender.tab`. Chromium
