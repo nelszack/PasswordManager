@@ -3,9 +3,9 @@
 //! review, recovery copies, and checkpoint updates. Network transfers never
 //! hold the vault: every change is rechecked against the snapshot it came from.
 use super::{
-    Binding, CREATE_REFUSED, CloudClient, ConflictReview, DIRECT_UPLOAD_BYTES, DeltaUploaded,
-    Fetched, MAX_BYTES, MAX_PENDING, PendingUpload, Remote, RemoteVault, Resolution, Uploaded,
-    WRITE_REFUSED, WriteAuth, base_path, binding, digest, install_download, read_base,
+    Binding, BlobStored, CREATE_REFUSED, CloudClient, ConflictReview, DIRECT_UPLOAD_BYTES,
+    DeltaUploaded, Fetched, MAX_BYTES, MAX_PENDING, PendingUpload, Remote, RemoteVault, Resolution,
+    Uploaded, WRITE_REFUSED, WriteAuth, base_path, binding, digest, install_download, read_base,
     save_binding, version,
 };
 use crate::encryption::{KeyChoice, file_key_block, key_block};
@@ -744,7 +744,11 @@ async fn upload_delta<H: SyncHost>(
                 })
                 .await?;
                 for (id, bytes) in sealed {
-                    client.put_blob(&snap.id, &id, bytes, auth).await?;
+                    // A full attachment store takes a snapshot (attachments
+                    // inline), which supersedes the deltas that fill it.
+                    if client.put_blob(&snap.id, &id, bytes, auth).await? == BlobStored::Full {
+                        return Ok(DeltaUploaded::Snapshot);
+                    }
                 }
                 sent_blobs = true;
             }

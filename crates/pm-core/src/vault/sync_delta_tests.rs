@@ -1601,3 +1601,53 @@ async fn a_lost_rotation_reply_never_overwrites_a_later_cloud_change() {
     );
     assert_eq!(data(&a).items[&ItemId(3)].entry.name, "Under K2");
 }
+
+/// Round 2, finding 5: a server whose attachment storage for this vault is
+/// full refuses the blob with 409. The change goes up as one conditional
+/// full snapshot (attachments inline) instead of trapping sync, and the
+/// deltas after it are small again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_attachment_store_falls_back_to_a_full_snapshot() {
+    let (_a_dir, a, remote) = connected(20).await;
+    let content = Zeroizing::new((0..300_000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    {
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        vault
+            .add_attachment(&Target::Id(4), "scan.pdf", content.clone(), credentials)
+            .unwrap();
+    }
+    remote.lock().unwrap().blobs_full = true;
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [
+            format!("PUT delta if-match {}", tag(1)),
+            "PUT blob".to_owned(),
+            "HEAD".to_owned(),
+            format!("PUT if-match {}", tag(1)),
+        ]
+    );
+    assert!(remote.lock().unwrap().blobs.is_empty());
+    let (b_dir, b) = second_device(&a, &a.url);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&b), data(&a));
+    assert_eq!(
+        *b.vault
+            .lock()
+            .unwrap()
+            .0
+            .attachment_data(&Target::Id(4), "scan.pdf")
+            .unwrap(),
+        *content
+    );
+    rename(&a, 2, "Small again");
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(2))]
+    );
+    drop(b_dir);
+}

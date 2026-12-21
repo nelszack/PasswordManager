@@ -126,6 +126,14 @@ pub(crate) enum DeltaUploaded {
     MissingBlobs(Vec<crate::vault::BlobId>),
 }
 
+/// The outcome of storing an attachment blob.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BlobStored {
+    Stored,
+    /// The vault's attachment storage is full: upload a full snapshot.
+    Full,
+}
+
 /// An optional anchor snapshot (version, bytes) and the delta records after it.
 type Chain = (Option<(String, Vec<u8>)>, Vec<Vec<u8>>);
 
@@ -679,7 +687,7 @@ impl CloudClient {
         blob: &crate::vault::BlobId,
         sealed: Vec<u8>,
         write: &WriteAuth<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<BlobStored, String> {
         if !valid_id(id) || sealed.len() as u64 > MAX_BLOB {
             return Err("Invalid sync upload".into());
         }
@@ -694,7 +702,12 @@ impl CloudClient {
             .send()
             .await
             .map_err(transport_error)?;
-        Self::checked(response).map(drop)
+        // 409: the vault's attachment storage is full until a snapshot
+        // supersedes the deltas that keep it (sync-server/blobs.go).
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            return Ok(BlobStored::Full);
+        }
+        Self::checked(response).map(|_| BlobStored::Stored)
     }
     /// Downloads one sealed attachment blob of vault `id` (verified when it
     /// is imported).

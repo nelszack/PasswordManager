@@ -340,6 +340,8 @@ pub(super) mod engine_tests {
         pub(in crate::vault) drop_replies: usize,
         /// Uploads still to refuse with 503.
         pub(in crate::vault) fail_uploads: usize,
+        /// Refuses every blob as over the vault's attachment storage (409).
+        pub(in crate::vault) blobs_full: bool,
     }
     impl Remote {
         /// The version (content digest) of the head record.
@@ -461,6 +463,8 @@ pub(super) mod engine_tests {
                     "PUT" if blob.is_some() => {
                         if key_refused {
                             (403, vec![])
+                        } else if remote.blobs_full {
+                            (409, vec![])
                         } else {
                             remote.blobs.insert(blob.unwrap(), body);
                             (204, vec![])
