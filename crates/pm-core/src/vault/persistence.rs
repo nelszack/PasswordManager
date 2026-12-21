@@ -10,8 +10,8 @@ pub(crate) use log::blobs::{BlobDir, BlobId, BlobRef, Staging};
 /// Storage fault injection for hosts' tests (mobile).
 #[cfg(test)]
 pub(super) use log::{
-    bytes_written, fail_next_sync_of, spill_frames, take_durability_events, with_storage_fault,
-    with_trace,
+    bytes_written, fail_next_sync_of, spill_frames, take_durability_events, take_reference_scans,
+    with_storage_fault, with_trace,
 };
 
 /// New saves always use schema 3. Schema 2 remains readable for existing

@@ -312,30 +312,43 @@ impl BlobDir {
             pending.clear();
         }
     }
+    /// Whether `blobs/` exists: without it there is nothing to collect.
+    pub(super) fn exists(&self) -> bool {
+        fs::symlink_metadata(&self.root).is_ok_and(|m| m.file_type().is_dir())
+    }
     /// Under the writer lock, after a durable commit: remove every blob (and
     /// interrupted temporary file) that the committed state does not
     /// reference. Best effort; an interruption only keeps encrypted files for
-    /// the next collection.
-    pub(super) fn sweep(&self, reachable: &HashSet<BlobId>) {
-        if !fs::symlink_metadata(&self.root).is_ok_and(|m| m.file_type().is_dir()) {
-            return;
+    /// the next collection. Returns whether every stale file is gone.
+    pub(super) fn sweep(&self, reachable: &HashSet<BlobId>) -> bool {
+        if !self.exists() {
+            return true;
         }
         let Ok(entries) = fs::read_dir(&self.root) else {
-            return;
+            return false;
         };
-        let mut removed = false;
-        for entry in entries.flatten() {
+        let (mut removed, mut complete) = (false, true);
+        for entry in entries {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let id = parse_id(&name);
             let stale = name.starts_with(".tmp") || id.is_some_and(|id| !reachable.contains(&id));
             if stale && entry.file_type().is_ok_and(|t| t.is_file()) {
-                removed |= step().is_ok() && fs::remove_file(entry.path()).is_ok();
+                if step().is_ok() && fs::remove_file(entry.path()).is_ok() {
+                    removed = true;
+                } else {
+                    complete = false;
+                }
             }
         }
-        if removed {
-            let _ = sync_directory(&self.root);
+        if removed && sync_directory(&self.root).is_err() {
+            complete = false;
         }
+        complete
     }
     /// Blob files and their bytes, for `pm storage status`.
     pub(super) fn footprint(&self) -> u64 {

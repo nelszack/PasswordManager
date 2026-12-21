@@ -439,10 +439,23 @@ already decrypted). The committed session holds references only.
 
 **Garbage collection** runs under the writer lock, only after a fully durable
 commit (not after a durability error: the previous manifest may still be the
-one on disk), when the commit dropped a reference or wrote a new generation.
-It removes every `blobs/` file named like a blob that the newly committed state
-does not reference, and interrupted temporary files; other names are left
-alone. The committed state includes trashed items (restorable with their
+one on disk). It removes every `blobs/` file named like a blob that the newly
+committed state does not reference, and interrupted temporary files; other
+names are left alone.
+
+Whether to collect is decided from the items the commit changed, so a commit
+costs nothing extra for the rest of the vault. A transaction can release only
+references that its replaced or removed items held and its staged items do
+not; with none (any edit that keeps or never had attachments) it collects
+nothing and scans nothing. Otherwise it scans the whole committed state once
+and sweeps if a released blob is no longer referenced, so a blob another item
+still shares survives. A full replacement or explicit compaction always
+sweeps. The session also remembers whether `blobs/` may hold leftovers no
+commit released: set when it opens (another process may have crashed there),
+after a failed commit (it may have published blobs) and after an import,
+cleared by a complete sweep. While it is set, a compaction sweeps too. A
+session that knows `blobs/` is clean skips that sweep; such a leftover then
+costs disk space until the next collection, never a referenced blob. The committed state includes trashed items (restorable with their
 attachments); password history holds no attachments; superseded generations,
 the only other local states, are removed by the same commit. Portable copies
 (the sync snapshot, encrypted backups, exports, recovery copies, cloud

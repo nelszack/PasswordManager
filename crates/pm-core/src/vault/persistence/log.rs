@@ -359,6 +359,7 @@ thread_local! {
     static LOCK_WAIT: std::cell::Cell<u32> = const { std::cell::Cell::new(200) };
     static TAIL_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_TAIL_BYTES) };
     static WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static REFERENCE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Directory syncs and manifest replacements, in order.
     static DURABLE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
     /// A directory whose next sync fails.
@@ -421,6 +422,12 @@ fn step() -> Result<(), VaultError> {
         }
     }
     Ok(())
+}
+/// Full scans of a committed state's blob references, for tests that check a
+/// commit otherwise looks only at the items it changed.
+#[cfg(test)]
+pub(in crate::vault) fn take_reference_scans() -> usize {
+    REFERENCE_SCANS.take()
 }
 /// Run `operation` with a storage fault at boundary `at`, returning its result
 /// and how many boundaries it reached.
@@ -557,6 +564,63 @@ fn sync_directory(path: &Path) -> Result<(), VaultError> {
     #[cfg(test)]
     DURABLE.with_borrow_mut(|events| events.push(path.to_owned()));
     Ok(())
+}
+
+/// After a durable commit of `change` (applied to `live`), remove blobs the
+/// committed state no longer references.
+///
+/// Whether anything can have become garbage is decided from the items the
+/// change touched: a transaction can release only references its replaced
+/// or removed items held and its staged items do not. Only then, or when a
+/// compaction finds `blobs/` possibly holding leftovers (`blobs_unswept`),
+/// or for a full replacement or compaction, is the whole committed state
+/// scanned; the sweep keeps every blob that state references (live and
+/// trashed items alike), so a blob shared with an untouched item stays.
+fn collect_blobs(
+    state: &mut State,
+    blobs: &BlobDir,
+    live: &VaultData,
+    change: Change<'_>,
+    new_generation: bool,
+) {
+    let (released, full) = match change {
+        Change::Overlay(staged, selected) => {
+            let before = blobs::references(
+                selected
+                    .iter()
+                    .chain(staged.items.keys())
+                    .filter_map(|id| live.items.get(id)),
+            );
+            let after = blobs::references(staged.items.values());
+            let released: Vec<_> = before.difference(&after).copied().collect();
+            (released, new_generation && state.blobs_unswept)
+        }
+        Change::Replace(..) | Change::Compact => (Vec::new(), true),
+    };
+    if released.is_empty() && !full {
+        return;
+    }
+    if !blobs.exists() {
+        state.blobs_unswept = false;
+        return;
+    }
+    #[cfg(test)]
+    REFERENCE_SCANS.set(REFERENCE_SCANS.get() + 1);
+    let reachable = match change {
+        Change::Overlay(staged, selected) => blobs::references(
+            live.items
+                .iter()
+                .filter(|(id, _)| !selected.contains(id) && !staged.items.contains_key(id))
+                .map(|(_, item)| item)
+                .chain(staged.items.values()),
+        ),
+        Change::Replace(data, _) => blobs::references(data.items.values()),
+        Change::Compact => blobs::references(live.items.values()),
+    };
+    // A released reference another item still holds frees nothing.
+    if full || released.iter().any(|id| !reachable.contains(id)) {
+        state.blobs_unswept = !blobs.sweep(&reachable);
+    }
 }
 
 /// The commit point: replace the manifest atomically, then sync its directory.
@@ -762,6 +826,11 @@ struct State {
     /// The handle for a new data key whose commit is being prepared
     /// (rotation, or a cloud copy rotated elsewhere); adopted on commit.
     next_blobs: Option<Arc<BlobDir>>,
+    /// `blobs/` may hold files no committed state references: leftovers of
+    /// another process, a failed commit or an import. Set on open and by
+    /// those, cleared by a complete sweep; a compaction then sweeps even
+    /// when it released no reference itself.
+    blobs_unswept: bool,
 }
 
 /// A vault saved in transaction storage. Owned by its `Vault`, so cached
@@ -782,6 +851,7 @@ impl Clone for LogStore {
                 commit: state.commit,
                 blobs: state.blobs.clone(),
                 next_blobs: state.next_blobs.clone(),
+                blobs_unswept: state.blobs_unswept,
             }),
         }
     }
@@ -827,6 +897,7 @@ impl LogStore {
                 commit,
                 blobs,
                 next_blobs: None,
+                blobs_unswept: true,
             }),
         }
     }
@@ -904,7 +975,12 @@ impl LogStore {
             let paths = self.paths();
             paths.check_root()?;
             let _lock = lock(&paths)?;
-            let blobs = self.state()?.blobs.clone();
+            let blobs = {
+                let mut state = self.state()?;
+                // Kept only if a later commit references it.
+                state.blobs_unswept = true;
+                state.blobs.clone()
+            };
             blobs.import_sealed(reference, sealed)
         })
     }
@@ -948,8 +1024,10 @@ impl LogStore {
             // Pending content belongs to this attempt only: published or
             // dropped. A new key's handle that this attempt did not adopt is
             // abandoned: a later attempt selects its own (`blob_dir`).
-            if let Ok(state) = self.state() {
+            if let Ok(mut state) = self.state() {
                 state.blobs.clear_pending();
+                // A failed attempt may have published blobs it never committed.
+                state.blobs_unswept |= result.is_err();
             }
             self.discard_next_blobs();
             result
@@ -1151,24 +1229,13 @@ impl LogStore {
         // Only a durable commit releases blobs: until the directory sync
         // succeeds, the previous manifest may still be the one on disk.
         if result.is_ok() {
-            let reachable = match change {
-                Change::Overlay(staged, selected) => blobs::references(
-                    live.items
-                        .iter()
-                        .filter(|(id, _)| !selected.contains(id) && !staged.items.contains_key(id))
-                        .map(|(_, item)| item)
-                        .chain(staged.items.values()),
-                ),
-                Change::Replace(data, _) => blobs::references(data.items.values()),
-                Change::Compact => blobs::references(live.items.values()),
-            };
-            let released = next.generation != old.generation
-                || blobs::references(live.items.values())
-                    .iter()
-                    .any(|id| !reachable.contains(id));
-            if released {
-                blobs.sweep(&reachable);
-            }
+            collect_blobs(
+                &mut state,
+                &blobs,
+                live,
+                change,
+                next.generation != old.generation,
+            );
         }
         result
     }
