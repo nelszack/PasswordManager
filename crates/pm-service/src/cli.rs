@@ -489,7 +489,7 @@ pub enum CliCommands {
     Start,
     #[command(hide = true)]
     Run,
-    /// Install, update, or run the browser native-messaging bridge.
+    /// Install or update the browser native-messaging bridge.
     NativeHost {
         #[command(subcommand)]
         command: NativeHostCommands,
