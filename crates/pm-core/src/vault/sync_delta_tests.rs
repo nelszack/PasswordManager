@@ -1490,13 +1490,39 @@ fn try_rotate(host: &Host) -> Result<(), VaultError> {
     )
 }
 
+/// `host`'s vault opened again from disk (a lock and unlock).
+fn reopened(directory: &std::path::Path, host: Host) -> Host {
+    let filename = host.vault.lock().unwrap().0.metadata.filename.clone();
+    let url = host.url.clone();
+    drop(host);
+    let mut credentials = VaultCredentials::from(PasswordType::Password(ROTATION_PASSWORD.into()));
+    let (_, vault) = persistence::lookup_vault_in(directory, &mut credentials, Some(&filename))
+        .unwrap()
+        .unwrap();
+    Host {
+        url,
+        vault: Mutex::new((vault, credentials)),
+    }
+}
+
+/// The pending uploads `host`'s checkpoint records.
+fn pending(host: &Host) -> usize {
+    crate::cloud::binding(&path(host))
+        .unwrap()
+        .unwrap()
+        .pending
+        .len()
+}
+
 /// Round 2, finding 1: rotations while the server is unreachable never
 /// drop the write key it holds. Past the history's bound (16) another
 /// rotation is refused until a sync proves the oldest kept key and
-/// installs the newest; then rotating works again.
+/// installs the newest; then rotating works again, also in a session
+/// opened after that sync (round 3, finding 3: the confirmation comes from
+/// the durable checkpoint).
 #[tokio::test(flavor = "multi_thread")]
 async fn offline_rotations_never_drop_the_key_the_server_holds() {
-    let (_a_dir, a, remote) = rotatable(3).await;
+    let (a_dir, a, remote) = rotatable(3).await;
     let held = installed(&remote);
     for _ in 0..16 {
         try_rotate(&a).unwrap();
@@ -1512,6 +1538,8 @@ async fn offline_rotations_never_drop_the_key_the_server_holds() {
     engine::sync(&a, None, Bind::Existing).await.unwrap();
     assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
     assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    let a = reopened(a_dir.path(), a);
+    assert_eq!(kept_write_keys(&a), 16, "nothing pruned yet");
     try_rotate(&a).unwrap();
     assert_eq!(kept_write_keys(&a), 1, "only the key the server holds");
     engine::sync(&a, None, Bind::Existing).await.unwrap();
@@ -1650,4 +1678,115 @@ async fn a_full_attachment_store_falls_back_to_a_full_snapshot() {
         [format!("PUT delta if-match {}", tag(2))]
     );
     drop(b_dir);
+}
+
+/// Round 3, finding 1: K1's upload commits but its reply is lost, the
+/// device rotates to K2, and then more edits than the pending list holds
+/// each get 412 and a failed download. Those replies settle their own
+/// attempts; K1's lost one stays pending, so once a download succeeds it is
+/// recognized instead of becoming a conflict K2 cannot open.
+#[tokio::test(flavor = "multi_thread")]
+async fn settled_attempts_never_push_out_a_lost_upload() {
+    let (_a_dir, a, remote) = rotatable(30).await;
+    rotate(&a);
+    rename(&a, 2, "Under K1");
+    remote.lock().unwrap().drop_replies = 1;
+    assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+    rotate(&a);
+    for edit in 0..10 {
+        rename(&a, 3, &format!("Edit {edit}"));
+        remote.lock().unwrap().fail_downloads = 1;
+        requests(&remote);
+        assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+        assert_eq!(
+            requests(&remote),
+            [format!("PUT if-match {}", tag(2)), "GET".to_owned()]
+        );
+        assert_eq!(pending(&a), 1, "only K1's lost upload");
+    }
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [
+            format!("PUT if-match {}", tag(2)),
+            "GET".to_owned(),
+            format!("PUT if-match {}", tag(3))
+        ]
+    );
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    assert_eq!(cloud_block(&remote), block(&a));
+    assert_eq!(pending(&a), 0);
+}
+
+/// Round 3, finding 1: attempts without a reply are never dropped to make
+/// room. With the pending list full, the next sync first downloads to see
+/// whether one of them is the cloud head: here the last one (its reply was
+/// lost) is, so it is adopted, not uploaded again or compared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pending_list_is_reconciled_before_another_upload() {
+    let (_a_dir, a, remote) = connected(30).await;
+    for edit in 0..crate::cloud::MAX_PENDING {
+        rename(&a, 2, &format!("Unanswered {edit}"));
+        let last = edit + 1 == crate::cloud::MAX_PENDING;
+        {
+            let mut server = remote.lock().unwrap();
+            if last {
+                server.drop_replies = 1;
+            } else {
+                server.fail_uploads = 1;
+            }
+        }
+        assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+    }
+    assert_eq!(pending(&a), crate::cloud::MAX_PENDING);
+    requests(&remote);
+    assert_eq!(
+        engine::sync(&a, None, Bind::Existing).await.unwrap(),
+        "Vault is up to date"
+    );
+    assert_eq!(
+        requests(&remote),
+        ["GET".to_owned(), format!("GET if-none-match {}", tag(2))]
+    );
+    assert_eq!(pending(&a), 0);
+    // None of them the head: all settled, and the upload goes ahead (a
+    // snapshot: the adopted upload's lost reply left no delta base).
+    for edit in 0..crate::cloud::MAX_PENDING {
+        rename(&a, 3, &format!("Refused {edit}"));
+        remote.lock().unwrap().fail_uploads = 1;
+        assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+    }
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        ["GET".to_owned(), format!("PUT if-match {}", tag(2))]
+    );
+    assert_eq!(pending(&a), 0);
+}
+
+/// Round 3, finding 2: a checkpoint that cannot be read is not "no sync
+/// server". The rotation is refused, keeping every key the server may
+/// hold, and works once the checkpoint is repaired.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_checkpoint_refuses_a_rotation_instead_of_dropping_keys() {
+    let (_a_dir, a, remote) = rotatable(3).await;
+    rotate(&a);
+    assert_eq!(kept_write_keys(&a), 1);
+    let checkpoint = path(&a).with_extension("sync.json");
+    let saved = std::fs::read(&checkpoint).unwrap();
+    std::fs::write(&checkpoint, b"{ not a checkpoint").unwrap();
+    let refused = try_rotate(&a).unwrap_err();
+    assert!(
+        matches!(&refused, VaultError::Conflict(message) if message.contains("sync checkpoint")),
+        "{refused:?}"
+    );
+    assert_eq!(kept_write_keys(&a), 1);
+    std::fs::write(&checkpoint, saved).unwrap();
+    try_rotate(&a).unwrap();
+    assert_eq!(kept_write_keys(&a), 2, "the server's key and K1's");
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
 }
