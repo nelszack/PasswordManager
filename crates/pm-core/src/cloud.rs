@@ -225,8 +225,10 @@ pub struct PendingUpload {
     pub write_key: String,
 }
 
-/// At most this many pending uploads are remembered (the oldest go first).
+/// At most this many pending uploads are remembered; at the bound the next
+/// sync reconciles them through a fenced full download before uploading.
 pub(crate) const MAX_PENDING: usize = 8;
+
 pub fn valid_id(id: &str) -> bool {
     id.len() == 32
         && id
