@@ -108,11 +108,9 @@ impl BaseState {
 /// the cloud held at that checkpoint. Any other checkpoint makes it stale,
 /// and a stale or unreadable base only costs a full transfer.
 ///
-/// After a data-key rotation it carries `write_key`, the write key the
-/// server still expects (the previous data key's), until a full snapshot
-/// under the new key has replaced it on the server. Such a base is never a
-/// delta base, and it names the previous key block, so a merge reads it as
-/// a credential change made here.
+/// After a data-key rotation the base is resealed under the new data key,
+/// still naming the cloud's previous key block, so a merge reads it as a
+/// credential change made here and it is never a delta base.
 #[derive(Clone, Debug)]
 pub(crate) struct SyncBase {
     version: String,
@@ -120,7 +118,6 @@ pub(crate) struct SyncBase {
     /// Authenticated: the sealing key is derived from it and the data key.
     key_block: [u8; 32],
     state: BaseState,
-    write_key: Option<Zeroizing<[u8; 32]>>,
 }
 
 /// What this device knows about the credentials it last synchronized, for a
@@ -188,6 +185,13 @@ pub(crate) fn write_key(
     vault_id: &[u8; 16],
 ) -> Result<Zeroizing<[u8; 32]>, String> {
     sync_key(credentials, Purpose::SyncWrite, vault_id)
+}
+
+/// The ID the sync server names write key `key` by (`PM-Write-Key-Id`): the
+/// first 8 bytes, in hex, of the SHA-256 of the SHA-256 it stores.
+pub(crate) fn write_key_id(key: &[u8; 32]) -> String {
+    let stored = crate::cloud::version_of(key);
+    hex::encode(&crate::cloud::version_of(&stored)[..8])
 }
 
 /// BLAKE3 over a state's identity, revision, next item ID and item revisions.
@@ -358,13 +362,6 @@ impl SyncBase {
             }
             None => plain.push(0),
         }
-        match &self.write_key {
-            Some(key) => {
-                plain.push(1);
-                plain.extend_from_slice(&key[..]);
-            }
-            None => plain.push(0),
-        }
         let key = base_key(credentials, vault_id, &self.key_block)?;
         let aad = base_aad(vault_id, &self.key_block);
         let mut file = aad.to_vec();
@@ -401,11 +398,6 @@ impl SyncBase {
             }),
             _ => return None,
         };
-        let write_key = match take::<1>(&mut bytes)? {
-            [0] => None,
-            [1] => Some(Zeroizing::new(take::<32>(&mut bytes)?)),
-            _ => return None,
-        };
         bytes.is_empty().then_some(Self {
             version,
             digest,
@@ -422,7 +414,6 @@ impl SyncBase {
                 next_item_id,
                 commit,
             },
-            write_key,
         })
     }
 }
@@ -602,13 +593,34 @@ fn adopt(data: &mut VaultData, overlay: Overlay, revision: u64, next_item_id: u6
     data.next_item_id = next_item_id;
 }
 
-/// Write keys for one upload.
+/// The write keys an upload may present: this data key's, and those of
+/// earlier data keys the vault keeps (newest first), one of which the
+/// server may still hold after a rotation (docs/sync-deltas.md).
 pub(crate) struct WriteKeys {
-    /// The key the server holds now: this data key's, or after a local
-    /// data-key rotation the previous one's.
-    pub authorize: Zeroizing<[u8; 32]>,
-    /// This data key's write key when it replaces `authorize` (a rotation).
-    pub replace: Option<Zeroizing<[u8; 32]>>,
+    current: Zeroizing<[u8; 32]>,
+    older: Vec<Zeroizing<[u8; 32]>>,
+}
+
+impl WriteKeys {
+    pub(crate) fn new(current: Zeroizing<[u8; 32]>, older: Vec<Zeroizing<[u8; 32]>>) -> Self {
+        let older = older.into_iter().filter(|key| **key != *current).collect();
+        Self { current, older }
+    }
+    /// This data key's write key.
+    pub(crate) fn current(&self) -> &[u8; 32] {
+        &self.current
+    }
+    /// The key with ID `id`, if this vault holds it.
+    pub(crate) fn find(&self, id: &str) -> Option<&[u8; 32]> {
+        std::iter::once(&self.current)
+            .chain(&self.older)
+            .map(|key| &**key)
+            .find(|key| write_key_id(key) == id)
+    }
+    /// Whether any key but the current one could authorize an upload.
+    pub(crate) fn has_older(&self) -> bool {
+        !self.older.is_empty()
+    }
 }
 
 /// An encrypted delta record ready to upload.
@@ -653,8 +665,7 @@ impl Vault {
     }
 
     /// Seals `state` as the base of checkpoint `(version, digest)`, at which
-    /// the cloud held the key block with digest `key_block`. `escrow` keeps a
-    /// rotation's previous write key while the server still expects it.
+    /// the cloud held the key block with digest `key_block`.
     pub(crate) fn seal_sync_base(
         &self,
         credentials: &VaultCredentials,
@@ -662,14 +673,12 @@ impl Vault {
         digest: &str,
         state: BaseState,
         key_block: [u8; 32],
-        escrow: Option<Zeroizing<[u8; 32]>>,
     ) -> Result<Vec<u8>, String> {
         SyncBase {
             version: version.to_owned(),
             digest: digest.to_owned(),
             key_block,
             state,
-            write_key: escrow,
         }
         .seal(credentials, &self.data.vault_id)
     }
@@ -691,7 +700,7 @@ impl Vault {
     /// `base_file` of checkpoint `(version, digest)`. The base opens with the
     /// data key and authenticates the key block synchronized with it, so a
     /// local credential change is told apart from a missing base. A
-    /// rotation's interim base is a change made here.
+    /// rotation's resealed base is a change made here.
     pub(crate) fn sync_provenance(
         &self,
         credentials: &VaultCredentials,
@@ -700,10 +709,7 @@ impl Vault {
     ) -> Provenance {
         match self.checkpoint_base(credentials, base_file, checkpoint) {
             None => Provenance::Unknown,
-            Some(base)
-                if base.write_key.is_none()
-                    && Some(base.key_block) == current_key_block(credentials) =>
-            {
+            Some(base) if Some(base.key_block) == current_key_block(credentials) => {
                 Provenance::Synced(base.state.revision)
             }
             Some(_) => Provenance::ChangedHere,
@@ -733,24 +739,14 @@ impl Vault {
         .then(|| BaseState::of(self, position))
     }
 
-    /// The previous write key a rotation's base (`base_file`, opened under
-    /// this session) escrows, which the server still expects until a full
-    /// snapshot under the new data key replaces it.
-    pub(crate) fn escrowed_write_key(
-        &self,
-        credentials: &VaultCredentials,
-        base_file: Option<&[u8]>,
-    ) -> Option<Zeroizing<[u8; 32]>> {
-        base_file
-            .and_then(|file| SyncBase::open(credentials, &self.data.vault_id, file))
-            .and_then(|base| base.write_key)
-    }
-
     /// After a data-key rotation committed (`old` held the previous data
-    /// key): if this vault is on a sync server, the base beside `path`
-    /// keeps the previous write key under the new credentials, so the next
-    /// full snapshot can prove it and replace it (docs/sync-deltas.md).
-    pub(crate) fn carry_write_key(&self, old: &VaultCredentials, credentials: &VaultCredentials) {
+    /// key): the sync base beside the vault is resealed under the new data
+    /// key, still naming the key block the cloud holds, so a conflict merge
+    /// knows the credentials changed here. Best effort: without it the merge
+    /// sees no base. The write key the server still expects is kept in the
+    /// vault itself (the storage manifest's write-key history), committed
+    /// with the rotation.
+    pub(crate) fn carry_sync_base(&self, old: &VaultCredentials, credentials: &VaultCredentials) {
         if same_data_key(old, credentials) {
             return;
         }
@@ -764,18 +760,10 @@ impl Vault {
         let vault_id = self.data.vault_id;
         let previous =
             crate::cloud::read_base(&path).and_then(|file| SyncBase::open(old, &vault_id, &file));
-        // The cloud still holds the previous key block (and, after a rotation
-        // that never reached it, the write key escrowed before that).
         let Some(cloud_block) = previous
             .as_ref()
             .map(|base| base.key_block)
             .or_else(|| current_key_block(old))
-        else {
-            return;
-        };
-        let Some(key) = previous
-            .and_then(|base| base.write_key)
-            .or_else(|| write_key(old, &vault_id).ok())
         else {
             return;
         };
@@ -795,11 +783,23 @@ impl Vault {
                 next_item_id: 0,
                 commit: None,
             },
-            write_key: Some(key),
         };
         if let Ok(sealed) = base.seal(credentials, &vault_id) {
             let _ = crate::file::write_private(&crate::cloud::base_path(&path), &sealed, true);
         }
+    }
+
+    /// The write keys an upload of this session's state may present.
+    pub(crate) fn sync_write_keys(&self, credentials: &VaultCredentials) -> Option<WriteKeys> {
+        let current = write_key(credentials, &self.data.vault_id).ok()?;
+        let older = self.store.write_keys().ok()?;
+        Some(WriteKeys::new(current, older))
+    }
+
+    /// Records that the sync server holds the write key with ID `id`: the
+    /// next commit drops the earlier write keys this makes unnecessary.
+    pub(crate) fn confirm_write_key(&self, id: &str) {
+        self.store.confirm_write_key(id);
     }
 
     /// Prepares the upload of this (committed, changed) state. `base_file`
@@ -815,26 +815,11 @@ impl Vault {
         local: (&str, usize),
     ) -> Outgoing {
         let full = self.sync_base_at_anchor(local.0, local.1);
-        // A rotation's escrowed write key is read from any base that opens:
-        // the server holds it until a snapshot under the new key replaces it.
-        let escrowed = self.escrowed_write_key(credentials, base_file);
-        let current = write_key(credentials, &self.data.vault_id).ok();
-        let write = match (escrowed, current) {
-            (Some(previous), Some(current)) => Some(WriteKeys {
-                authorize: previous,
-                replace: Some(current),
-            }),
-            (None, Some(current)) => Some(WriteKeys {
-                authorize: current,
-                replace: None,
-            }),
-            (_, None) => None,
-        };
+        let write = self.sync_write_keys(credentials);
         let delta = self
             .checkpoint_base(credentials, base_file, checkpoint)
             .filter(|base| {
-                base.write_key.is_none()
-                    && Some(base.key_block) == current_key_block(credentials)
+                Some(base.key_block) == current_key_block(credentials)
                     && base.state.revision < self.data.revision
                     && base.state.next_item_id <= self.data.next_item_id
             })
@@ -970,8 +955,7 @@ impl Vault {
         let base = self
             .checkpoint_base(credentials, base_file, checkpoint)
             .filter(|base| {
-                base.write_key.is_none()
-                    && Some(base.key_block) == current_key_block(credentials)
+                Some(base.key_block) == current_key_block(credentials)
                     && base.state.revision == self.data.revision
                     && base.state.next_item_id == self.data.next_item_id
             });

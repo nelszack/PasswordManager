@@ -293,6 +293,9 @@ pub(super) mod engine_tests {
             Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
         /// Unconditional downloads (no If-None-Match) still to refuse with 503.
         pub(in crate::vault) fail_downloads: usize,
+        /// Committed uploads still to answer with a dropped connection (a
+        /// reply lost after the commit).
+        pub(in crate::vault) drop_replies: usize,
     }
     impl Remote {
         /// The version (content digest) of the head record.
@@ -374,6 +377,7 @@ pub(super) mod engine_tests {
                 let target = words.next().unwrap().to_owned();
                 let delta = target.ends_with("/delta");
                 let blob = target.rsplit_once("/blobs/").map(|(_, id)| id.to_owned());
+                let blob_request = blob.is_some();
                 let hold = (method == "PUT")
                     .then(|| remote.lock().unwrap().hold.take())
                     .flatten();
@@ -500,11 +504,23 @@ pub(super) mod engine_tests {
                 if method != "HEAD" {
                     remote.down += response.len();
                 }
+                if method == "PUT" && !blob_request && code == 200 && remote.drop_replies > 0 {
+                    remote.drop_replies -= 1;
+                    continue;
+                }
                 let etag = remote
                     .head()
                     .map_or_else(String::new, |version| format!("ETag: \"{version}\"\r\n"));
+                // As the server names the installed key (PM-Write-Key-Id).
+                let installed = remote
+                    .write_key
+                    .as_deref()
+                    .and_then(|key| <[u8; 32]>::try_from(hex::decode(key).ok()?).ok())
+                    .map_or_else(String::new, |key| {
+                        format!("PM-Write-Key-Id: {}\r\n", crate::vault::write_key_id(&key))
+                    });
                 let reply = format!(
-                    "HTTP/1.1 {code} Reply\r\nConnection: close\r\nContent-Length: {}\r\n{etag}\r\n",
+                    "HTTP/1.1 {code} Reply\r\nConnection: close\r\nContent-Length: {}\r\n{etag}{installed}\r\n",
                     response.len(),
                 );
                 let _ = stream.write_all(reply.as_bytes());
@@ -514,6 +530,19 @@ pub(super) mod engine_tests {
             }
         });
         url
+    }
+
+    type Before = Box<dyn FnOnce(&mut Vault, &mut VaultCredentials)>;
+    thread_local! {
+        static BEFORE_SESSION: std::cell::RefCell<Option<Before>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    /// Runs `step` on the vault just before the engine's next access to the
+    /// session (on this thread, which runs the test's sync).
+    pub(in crate::vault) fn before_next_session(
+        step: impl FnOnce(&mut Vault, &mut VaultCredentials) + 'static,
+    ) {
+        BEFORE_SESSION.set(Some(Box::new(step)));
     }
 
     pub(in crate::vault) struct Host {
@@ -531,6 +560,9 @@ pub(super) mod engine_tests {
         {
             let mut guard = self.vault.lock().unwrap();
             let (vault, credentials) = &mut *guard;
+            if let Some(before) = BEFORE_SESSION.take() {
+                before(vault, credentials);
+            }
             let result = apply(vault, credentials);
             async move { Ok(result) }
         }

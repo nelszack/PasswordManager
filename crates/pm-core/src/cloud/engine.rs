@@ -3,16 +3,16 @@
 //! review, recovery copies, and checkpoint updates. Network transfers never
 //! hold the vault: every change is rechecked against the snapshot it came from.
 use super::{
-    Binding, CloudClient, ConflictReview, DIRECT_UPLOAD_BYTES, DeltaUploaded, Fetched, MAX_BYTES,
-    Remote, RemoteVault, Resolution, Uploaded, WRITE_REFUSED, WriteAuth, base_path, binding,
-    digest, install_download, read_base, save_binding, version,
+    Binding, CREATE_REFUSED, CloudClient, ConflictReview, DIRECT_UPLOAD_BYTES, DeltaUploaded,
+    Fetched, MAX_BYTES, Remote, RemoteVault, Resolution, Uploaded, WRITE_REFUSED, WriteAuth,
+    base_path, binding, digest, install_download, read_base, save_binding, version,
 };
 use crate::encryption::{file_key_block, key_block};
 use crate::file::read_bounded_file;
 use crate::operations::VaultHost;
 use crate::vault::{
     BaseState, BlobId, ChainError, Outgoing, Provenance, Vault, VaultCredentials, VaultError,
-    declared_blobs,
+    declared_blobs, write_key_id,
 };
 use std::{
     future::Future,
@@ -104,6 +104,7 @@ fn new_binding(server_url: &str, vault_id: &str, enabled: bool) -> Binding {
         digest: None,
         enabled,
         downloaded: false,
+        write_key: None,
     }
 }
 
@@ -314,12 +315,31 @@ pub async fn sync_prefetched<H: SyncHost>(
     Box::pin(sync_inner(host, None, Bind::Existing, Some(prefetched))).await
 }
 
+/// How often a sync starts over because the vault's credentials changed
+/// between reading its snapshot and preparing the upload.
+const RESTARTS: usize = 3;
+
 async fn sync_inner<H: SyncHost>(
     host: &H,
     expected: Option<&str>,
     bind: Bind,
-    prefetched: Option<Prefetched>,
+    mut prefetched: Option<Prefetched>,
 ) -> Result<Synced, SyncError> {
+    for _ in 0..RESTARTS {
+        if let Some(synced) = sync_attempt(host, expected, bind, &mut prefetched).await? {
+            return Ok(synced);
+        }
+    }
+    Err("The vault's credentials changed during sync; try again".into())
+}
+
+/// One sync; `None` asks to start over from a fresh read.
+async fn sync_attempt<H: SyncHost>(
+    host: &H,
+    expected: Option<&str>,
+    bind: Bind,
+    prefetched: &mut Option<Prefetched>,
+) -> Result<Option<Synced>, SyncError> {
     let mut snap = current(host, expected).await?;
     let client = host.client().await?;
     let mut state = match snap.state.clone() {
@@ -362,64 +382,111 @@ async fn sync_inner<H: SyncHost>(
         }),
     };
     let fetched = if local_changed {
-        let outgoing = prepare(host, &snap, checkpoint.clone(), &state, &local_version).await;
-        let write = outgoing
+        // The upload's authorization belongs to the snapshot's own data key:
+        // if the session's credentials no longer are the snapshot's, start
+        // over rather than mix one with the other.
+        let Some(outgoing) = prepare(
+            host,
+            &snap,
+            checkpoint.clone(),
+            &state,
+            &local_version,
+            uploaded_key,
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        let keys = outgoing
             .write
             .ok_or("Unlock the vault before synchronizing it")?;
-        let auth = WriteAuth {
-            key: &write.authorize,
-            replace: write.replace.as_deref(),
-        };
-        let mut stale = false;
-        let mut refused = false;
-        if let (Some(delta), Some(base)) = (outgoing.delta, state.version.clone()) {
-            let after = delta.after.clone();
-            match Box::pin(upload_delta(host, &client, &snap, &base, delta, &auth)).await? {
-                DeltaUploaded::Committed(version) => {
-                    state.version = Some(version);
-                    state.digest = Some(local_digest.clone());
-                    commit(host, &snap, &state, Some(after), uploaded_key, false).await?;
-                    return Ok(in_place("Uploaded encrypted vault changes", &state));
-                }
-                DeltaUploaded::Stale => stale = true,
-                DeltaUploaded::Refused => refused = true,
-                DeltaUploaded::Snapshot | DeltaUploaded::MissingBlobs(_) => {}
-            }
-        }
-        // Large bodies check the version first instead of risking a doomed transfer.
-        let attempt = if stale || refused {
-            false
-        } else if snap.bytes.len() > DIRECT_UPLOAD_BYTES {
-            let remote = client.head(&snap.id).await?.map(|remote| remote.version);
-            upload_first(state.version.as_deref(), remote.as_deref())
-                .ok_or_else(|| stuck(None, REMOTE_MISSING.into()))?
-        } else {
-            true
-        };
-        if attempt {
-            // The server compares the base version atomically before committing.
-            match client
-                .try_upload(
-                    &snap.id,
-                    state.version.as_deref(),
-                    std::mem::take(&mut snap.bytes),
-                    &auth,
-                )
-                .await?
+        // The key the server last confirmed holding (an earlier data key's
+        // after a rotation), else this data key's.
+        let mut authorize = state
+            .write_key
+            .as_deref()
+            .and_then(|id| keys.find(id))
+            .unwrap_or(keys.current());
+        let installed = write_key_id(keys.current());
+        let mut delta = outgoing.delta;
+        let mut full = outgoing.full;
+        let mut retried = false;
+        loop {
+            // A new data key's write key reaches the server only with a full
+            // snapshot, which replaces the key it authorizes with.
+            let replace = (authorize != keys.current()).then(|| keys.current());
+            let auth = WriteAuth {
+                key: authorize,
+                replace,
+            };
+            let mut stale = false;
+            let mut refusal = None;
+            if replace.is_none()
+                && let (Some(outgoing), Some(base)) = (delta.take(), state.version.clone())
             {
-                Uploaded::Committed(version) => {
-                    state.version = Some(version);
-                    state.digest = Some(local_digest.clone());
-                    let replaced = auth.replace.is_some();
-                    commit(host, &snap, &state, outgoing.full, uploaded_key, replaced).await?;
-                    return Ok(in_place("Uploaded encrypted vault changes", &state));
+                let after = outgoing.after.clone();
+                match Box::pin(upload_delta(host, &client, &snap, &base, outgoing, &auth)).await? {
+                    DeltaUploaded::Committed(version) => {
+                        state.version = Some(version);
+                        state.digest = Some(local_digest.clone());
+                        state.write_key = Some(installed);
+                        commit(host, &snap, &state, Some(after), uploaded_key).await?;
+                        return Ok(Some(in_place("Uploaded encrypted vault changes", &state)));
+                    }
+                    DeltaUploaded::Stale => stale = true,
+                    DeltaUploaded::Refused(named) => refusal = Some(named),
+                    DeltaUploaded::Snapshot | DeltaUploaded::MissingBlobs(_) => {}
                 }
-                // The cloud changed or vanished: compare before declaring a conflict.
-                Uploaded::Stale => {}
-                Uploaded::Refused => refused = true,
             }
-        }
-        if refused {
+            // Large bodies check the version first instead of risking a doomed transfer.
+            let attempt = if stale || refusal.is_some() {
+                false
+            } else if snap.len > DIRECT_UPLOAD_BYTES {
+                let remote = client.head(&snap.id).await?.map(|remote| remote.version);
+                upload_first(state.version.as_deref(), remote.as_deref())
+                    .ok_or_else(|| stuck(None, REMOTE_MISSING.into()))?
+            } else {
+                true
+            };
+            if attempt {
+                // Kept for one retry with another key only when the vault
+                // holds another.
+                let body = if keys.has_older() && !retried {
+                    snap.bytes.clone()
+                } else {
+                    std::mem::take(&mut snap.bytes)
+                };
+                // The server compares the base version atomically before committing.
+                match client
+                    .try_upload(&snap.id, state.version.as_deref(), body, &auth)
+                    .await?
+                {
+                    Uploaded::Committed(version) => {
+                        state.version = Some(version);
+                        state.digest = Some(local_digest.clone());
+                        state.write_key = Some(installed);
+                        commit(host, &snap, &state, full.take(), uploaded_key).await?;
+                        return Ok(Some(in_place("Uploaded encrypted vault changes", &state)));
+                    }
+                    // The cloud changed or vanished: compare before declaring a conflict.
+                    Uploaded::Stale => {}
+                    Uploaded::Refused(named) => refusal = Some(named),
+                }
+            }
+            let Some(named) = refusal else { break };
+            // The server names the key it holds (after a lost reply, or a
+            // rotation elsewhere): retry once with it if this vault keeps it.
+            if let Some(key) = named.as_deref().and_then(|id| keys.find(id))
+                && key != authorize
+                && !retried
+            {
+                authorize = key;
+                retried = true;
+                continue;
+            }
+            if state.version.is_none() {
+                return Err(stuck(None, CREATE_REFUSED.into()));
+            }
             // A refused write key on the version this vault synchronized
             // stays refused: the cloud vault belongs to another vault key.
             // If the cloud moved on, compare as for any concurrent change.
@@ -427,10 +494,11 @@ async fn sync_inner<H: SyncHost>(
             if remote == state.version {
                 return Err(stuck(remote.as_deref(), WRITE_REFUSED.into()));
             }
+            break;
         }
         client.fetch(&snap.id, None, None).await?
     } else {
-        match prefetched {
+        match prefetched.take() {
             Some(prefetched) if state.version.as_ref() == Some(&prefetched.known) => {
                 prefetched.fetched
             }
@@ -453,10 +521,10 @@ async fn sync_inner<H: SyncHost>(
                 &local_version,
             )
             .await?;
-            return Ok(in_place(UP_TO_DATE, &state));
+            return Ok(Some(in_place(UP_TO_DATE, &state)));
         }
         Fetched::Missing if state.version.is_none() && !local_changed => {
-            return Ok(in_place(UP_TO_DATE, &state));
+            return Ok(Some(in_place(UP_TO_DATE, &state)));
         }
         Fetched::Missing => return Err(stuck(None, REMOTE_MISSING.into())),
         Fetched::Remote(remote) => remote,
@@ -479,7 +547,7 @@ async fn sync_inner<H: SyncHost>(
         ))
         .await?
         {
-            Ok(synced) => return Ok(synced),
+            Ok(synced) => return Ok(Some(synced)),
             Err((version, ChainError::Rejected(message))) => {
                 return Err(stuck(Some(&version), message));
             }
@@ -502,8 +570,8 @@ async fn sync_inner<H: SyncHost>(
         Comparison::Same => {
             state.version = Some(version);
             state.digest = Some(local_digest.clone());
-            commit(host, &snap, &state, None, uploaded_key, false).await?;
-            return Ok(in_place(UP_TO_DATE, &state));
+            commit(host, &snap, &state, None, uploaded_key).await?;
+            return Ok(Some(in_place(UP_TO_DATE, &state)));
         }
         Comparison::Conflict => return Err(stuck(Some(&version), CONFLICT.into())),
         Comparison::Download => {}
@@ -511,6 +579,8 @@ async fn sync_inner<H: SyncHost>(
     let blobs = fetch_blobs(host, &client, &snap, &deltas).await?;
     // The version arrived with these records, so a concurrent upload cannot mismatch them.
     state.version = Some(version.clone());
+    // The cloud copy's own data key is the one its uploader installed.
+    state.write_key = None;
     let path = snap.path;
     let unchanged = local_digest.clone();
     let applied = with_unlocked(host, snap.session, move |vault, key| {
@@ -523,7 +593,7 @@ async fn sync_inner<H: SyncHost>(
         };
         state.digest = Some(applied.digest);
         if let Some(adopted) = session_key(key) {
-            write_base(vault, key, &path, &state, applied.base, adopted, None);
+            write_base(vault, key, &path, &state, applied.base, adopted);
         }
         save_binding(&path, &state)?;
         // Read under the vault owner, so no later edit can be mistaken for it.
@@ -538,7 +608,9 @@ async fn sync_inner<H: SyncHost>(
         }))
     })
     .await?;
-    applied.map_err(|message| stuck(Some(&version), message))
+    applied
+        .map(Some)
+        .map_err(|message| stuck(Some(&version), message))
 }
 
 /// Uploads a delta, first storing any blob it references that the server
@@ -630,11 +702,9 @@ fn write_base(
     state: &Binding,
     base: BaseState,
     cloud_key: [u8; 32],
-    escrow: Option<zeroize::Zeroizing<[u8; 32]>>,
 ) {
     if let (Some(version), Some(digest)) = (&state.version, &state.digest)
-        && let Ok(sealed) =
-            vault.seal_sync_base(credentials, version, digest, base, cloud_key, escrow)
+        && let Ok(sealed) = vault.seal_sync_base(credentials, version, digest, base, cloud_key)
     {
         let _ = crate::file::write_private(&base_path(path), &sealed, true);
     }
@@ -675,7 +745,7 @@ pub(crate) fn seal_downloaded_base(
         && let Some(base) = vault.sync_base_at_anchor(&anchor, contents.len())
         && let Some(key) = session_key(credentials)
     {
-        write_base(vault, credentials, path, &state, base, key, None);
+        write_base(vault, credentials, path, &state, base, key);
     }
     let _ = save_binding(path, &state);
 }
@@ -690,25 +760,24 @@ pub(crate) fn seal_downloaded_base(
 /// the base is never used for a delta (which carries no key block), the next
 /// upload is a full snapshot with the new key block, and until then a
 /// conflict merge knows the credentials changed here.
+///
+/// The checkpoint's write key is the one the server now holds: the vault
+/// then keeps no earlier write key than it (pruned at its next commit).
 async fn commit<H: SyncHost>(
     host: &H,
     snap: &Snapshot,
     state: &Binding,
     base: Option<BaseState>,
     uploaded_key: Option<[u8; 32]>,
-    replaced: bool,
 ) -> Result<(), String> {
     let (path, saved, stamp) = (snap.path.clone(), state.clone(), snap.stamp);
     let len = snap.len;
     let written = with_unlocked(host, snap.session.clone(), move |vault, credentials| {
-        // A rotation's escrowed write key stays until an upload replaced it.
-        let escrow = (!replaced)
-            .then(|| vault.escrowed_write_key(credentials, read_base(&path).as_deref()))
-            .flatten();
+        if let Some(installed) = &saved.write_key {
+            vault.confirm_write_key(installed);
+        }
         let Some(uploaded) = uploaded_key else {
-            if escrow.is_none() {
-                let _ = std::fs::remove_file(base_path(&path));
-            }
+            let _ = std::fs::remove_file(base_path(&path));
             return save_binding(&path, &saved);
         };
         let changed_here = session_key(credentials) != Some(uploaded);
@@ -723,11 +792,10 @@ async fn commit<H: SyncHost>(
                 .flatten()
         });
         match base {
-            Some(base) => write_base(vault, credentials, &path, &saved, base, uploaded, escrow),
-            None if escrow.is_none() => {
+            Some(base) => write_base(vault, credentials, &path, &saved, base, uploaded),
+            None => {
                 let _ = std::fs::remove_file(base_path(&path));
             }
-            None => {}
         }
         save_binding(&path, &saved)
     })
@@ -781,7 +849,7 @@ async fn seal_missing_base<H: SyncHost>(
                 && let Some(base) = vault.sync_base_at_anchor(version, len)
                 && let Some(key) = session_key(credentials)
             {
-                write_base(vault, credentials, &path, &saved, base, key, None);
+                write_base(vault, credentials, &path, &saved, base, key);
             }
             Ok(())
         })
@@ -808,7 +876,7 @@ async fn seal_missing_base<H: SyncHost>(
         if let Some(base) = vault.verified_cloud_base(credentials, &bytes, &deltas)
             && let Some(key) = session_key(credentials)
         {
-            write_base(vault, credentials, &path, &saved, base, key, None);
+            write_base(vault, credentials, &path, &saved, base, key);
         }
         Ok(())
     })
@@ -818,14 +886,17 @@ async fn seal_missing_base<H: SyncHost>(
 
 /// Under the vault owner: whether the session's state is the local snapshot
 /// this sync read, and if so the delta (or full-snapshot base) to upload,
-/// and the write keys either needs.
+/// and the write keys either needs. `None` when the session's credentials
+/// are no longer those of the snapshot (key block `uploaded_key`): its
+/// write keys would not be the snapshot's, so the sync starts over.
 async fn prepare<H: SyncHost>(
     host: &H,
     snap: &Snapshot,
     checkpoint: Option<Binding>,
     state: &Binding,
     local_version: &str,
-) -> Outgoing {
+    uploaded_key: Option<[u8; 32]>,
+) -> Option<Outgoing> {
     let (path, stamp, len) = (snap.path.clone(), snap.stamp, snap.len);
     let (version, digest) = (state.version.clone(), state.digest.clone());
     let local = local_version.to_owned();
@@ -835,6 +906,9 @@ async fn prepare<H: SyncHost>(
         write: None,
     };
     with_unlocked(host, snap.session.clone(), move |vault, credentials| {
+        if session_key(credentials) != uploaded_key {
+            return Ok(None);
+        }
         let mut outgoing = vault.prepare_sync_upload(
             credentials,
             read_base(&path).as_deref(),
@@ -842,15 +916,15 @@ async fn prepare<H: SyncHost>(
             (&local, len),
         );
         if stamp.is_none() || FileStamp::of(&path).ok() != stamp || binding(&path)? != checkpoint {
-            // The session no longer holds the file this sync read: upload
-            // it, but record no base for it.
+            // The session no longer holds the file this sync read (but
+            // under the same credentials): upload it, but record no base.
             outgoing.delta = None;
             outgoing.full = None;
         }
-        Ok(outgoing)
+        Ok(Some(outgoing))
     })
     .await
-    .unwrap_or_else(|_| empty())
+    .unwrap_or_else(|_| Some(empty()))
 }
 
 /// Applies delta records that follow the synchronized version. `Err` with
@@ -891,8 +965,9 @@ async fn apply_deltas<H: SyncHost>(
         };
         next.version = Some(remote.version);
         next.digest = Some(applied.digest);
+        next.write_key = None;
         if let Some(adopted) = session_key(key) {
-            write_base(vault, key, &path, &next, applied.base, adopted, None);
+            write_base(vault, key, &path, &next, applied.base, adopted);
         }
         save_binding(&path, &next)?;
         let local = Local::Replaced {

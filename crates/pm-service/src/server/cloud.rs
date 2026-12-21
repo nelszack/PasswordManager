@@ -643,6 +643,7 @@ mod tests {
                 digest: None,
                 enabled: false,
                 downloaded: false,
+                write_key: None,
             },
         )
         .unwrap();
@@ -686,6 +687,7 @@ mod tests {
             digest: Some("d".repeat(64)),
             enabled: true,
             downloaded: false,
+            write_key: None,
         };
         let synced = |local| engine::Synced {
             message: String::new(),
@@ -836,6 +838,7 @@ mod event_tests {
             digest: None,
             enabled: true,
             downloaded: false,
+            write_key: None,
         }
     }
 

@@ -725,6 +725,20 @@ impl VaultStore {
             _ => Ok(None),
         }
     }
+    /// Sync write keys of earlier data keys, newest first (transaction
+    /// storage only; see [`log::WriteKeys`]).
+    pub(super) fn write_keys(&self) -> Result<Vec<Zeroizing<[u8; 32]>>, VaultError> {
+        match self {
+            Self::Log(store) => store.write_keys(),
+            _ => Ok(Vec::new()),
+        }
+    }
+    /// See [`LogStore::confirm_write_key`].
+    pub(super) fn confirm_write_key(&self, id: &str) {
+        if let Self::Log(store) = self {
+            store.confirm_write_key(id);
+        }
+    }
     /// Store a sealed blob from another device of this vault (see
     /// [`Vault::import_blob`]).
     pub(super) fn import_blob(&self, reference: &BlobRef, sealed: &[u8]) -> Result<(), VaultError> {
@@ -858,9 +872,9 @@ impl Vault {
         let previous = credentials.clone();
         let result = self.rekey_credentials(credentials, rotated);
         if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
-            // The sync server still expects the previous data key's write
-            // key until the next full snapshot replaces it.
-            self.carry_write_key(&previous, credentials);
+            // The commit itself kept the previous write key (the storage
+            // manifest's history); the sync base records the change here.
+            self.carry_sync_base(&previous, credentials);
         }
         result
     }

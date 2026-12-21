@@ -76,6 +76,98 @@ struct Manifest {
     /// (same `len ‖ sealed` encoding and chain as the log file).
     #[serde(with = "tail_bytes")]
     tail: Vec<u8>,
+    /// Sync write keys of earlier data keys, newest first, which a sync
+    /// server may still hold (docs/sync-deltas.md, "Write key"). A commit
+    /// that changes the data key adds the previous one in the same manifest
+    /// replacement, so a rotation never loses the key that authorizes its
+    /// first upload.
+    #[serde(default, skip_serializing_if = "WriteKeys::is_empty")]
+    write_keys: WriteKeys,
+}
+
+/// At most this many earlier write keys are kept (32 bytes each).
+const MAX_WRITE_KEYS: usize = 16;
+
+/// Earlier sync write keys, newest first. Secret: never printed, wiped on
+/// drop, and stored only inside the encrypted manifest.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct WriteKeys(Vec<[u8; 32]>);
+impl Drop for WriteKeys {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+impl std::fmt::Debug for WriteKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WriteKeys({} redacted)", self.0.len())
+    }
+}
+impl WriteKeys {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Adds `key` as the newest entry.
+    fn push(&mut self, key: &[u8; 32]) {
+        self.0.retain(|entry| entry != key);
+        self.0.insert(0, *key);
+        if let Some(dropped) = self.0.get_mut(MAX_WRITE_KEYS..) {
+            dropped.iter_mut().for_each(Zeroize::zeroize);
+        }
+        self.0.truncate(MAX_WRITE_KEYS);
+    }
+    /// After the server confirmed that it holds the key with ID `installed`:
+    /// keys older than it are no longer needed, and none are when it is
+    /// `current` (the session's own).
+    fn confirm(&mut self, installed: &str, current: &[u8; 32]) {
+        let keep = if crate::vault::write_key_id(current) == installed {
+            0
+        } else {
+            match self
+                .0
+                .iter()
+                .position(|key| crate::vault::write_key_id(key) == installed)
+            {
+                Some(position) => position + 1,
+                None => return,
+            }
+        };
+        if let Some(dropped) = self.0.get_mut(keep..) {
+            dropped.iter_mut().for_each(Zeroize::zeroize);
+        }
+        self.0.truncate(keep);
+    }
+    pub(crate) fn keys(&self) -> Vec<Zeroizing<[u8; 32]>> {
+        self.0.iter().map(|key| Zeroizing::new(*key)).collect()
+    }
+}
+impl Serialize for WriteKeys {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes = Zeroizing::new(self.0.concat());
+        serializer.serialize_bytes(&bytes)
+    }
+}
+impl<'de> Deserialize<'de> for WriteKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Keys;
+        impl serde::de::Visitor<'_> for Keys {
+            type Value = WriteKeys;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("write keys")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<WriteKeys, E> {
+                let (keys, rest) = value.as_chunks::<32>();
+                if !rest.is_empty() || keys.len() > MAX_WRITE_KEYS {
+                    return Err(E::custom("invalid write keys"));
+                }
+                Ok(WriteKeys(keys.to_vec()))
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, value: Vec<u8>) -> Result<WriteKeys, E> {
+                let value = Zeroizing::new(value);
+                self.visit_bytes(&value)
+            }
+        }
+        deserializer.deserialize_byte_buf(Keys)
+    }
 }
 
 /// Raw MessagePack bytes for the frame tail (an integer array would double it).
@@ -787,6 +879,9 @@ struct State {
     /// The handle for a new data key whose commit is being prepared
     /// (rotation, or a cloud copy rotated elsewhere); adopted on commit.
     next_blobs: Option<Arc<BlobDir>>,
+    /// The ID of the write key the sync server confirmed it holds: the next
+    /// commit drops the earlier write keys it makes unnecessary.
+    confirmed_write_key: Option<String>,
 }
 
 /// A vault saved in transaction storage. Owned by its `Vault`, so cached
@@ -807,6 +902,7 @@ impl Clone for LogStore {
                 commit: state.commit,
                 blobs: state.blobs.clone(),
                 next_blobs: state.next_blobs.clone(),
+                confirmed_write_key: state.confirmed_write_key.clone(),
             }),
         }
     }
@@ -852,6 +948,7 @@ impl LogStore {
                 commit,
                 blobs,
                 next_blobs: None,
+                confirmed_write_key: None,
             }),
         }
     }
@@ -942,6 +1039,29 @@ impl LogStore {
             generation: state.commit.generation,
             sequence: state.commit.sequence,
         })
+    }
+
+    /// The sync write keys of earlier data keys this vault keeps, newest
+    /// first (see [`WriteKeys`]).
+    pub(super) fn write_keys(&self) -> Result<Vec<Zeroizing<[u8; 32]>>, VaultError> {
+        run_blocking_io(|| {
+            let paths = self.paths();
+            let state = self.state()?;
+            let mut key = state.credentials.clone();
+            let manifest = read_manifest(&paths, &mut key)?;
+            if manifest.commit() != state.commit {
+                return Err(VaultError::Conflict(CHANGED.into()));
+            }
+            Ok(manifest.write_keys.keys())
+        })
+    }
+
+    /// Records that the sync server holds the write key with ID `id`, so
+    /// the next commit keeps no older write key.
+    pub(super) fn confirm_write_key(&self, id: &str) {
+        if let Ok(mut state) = self.state() {
+            state.confirmed_write_key = Some(id.to_owned());
+        }
     }
 
     /// The IDs of the items that frames committed after `since` changed or
@@ -1063,6 +1183,18 @@ impl LogStore {
         };
 
         let mut next = old.clone();
+        // The previous data key's write key joins the history in this same
+        // manifest, so a committed rotation always keeps it; one that cannot
+        // be derived fails the commit.
+        let previous_write_key = crate::vault::write_key(&state.credentials, &old.vault_id)
+            .map_err(|_| VaultError::Locked)?;
+        if let Some(installed) = &state.confirmed_write_key {
+            next.write_keys.confirm(installed, &previous_write_key);
+        }
+        if !same_key {
+            next.write_keys.push(&previous_write_key);
+        }
+        drop(previous_write_key);
         let mut removed = Vec::new();
         let full = match change {
             Change::Overlay(staged, selected) => {
@@ -1389,6 +1521,12 @@ fn invalidate_snapshot(paths: &Paths) -> Result<(), VaultError> {
     }
 }
 
+/// The snapshot format a cache record vouches for: 2 is the padded portable
+/// snapshot of sync protocol 2. A record without it (written by an earlier
+/// release, whose snapshot other devices cannot open) never validates, so
+/// the snapshot is regenerated.
+const SNAPSHOT_CACHE_FORMAT: u8 = 2;
+
 /// Install `bytes` as the snapshot of the commit `manifest` names. The cache
 /// record is AEAD-bound to that commit, so it validates for no other state.
 fn install_snapshot_cache(
@@ -1399,10 +1537,12 @@ fn install_snapshot_cache(
 ) -> Result<(), VaultError> {
     install(&paths.snapshot, bytes, true)?;
     let key = storage_key(credentials, Purpose::StorageSnapshotCache, manifest)?;
+    let mut plain = vec![SNAPSHOT_CACHE_FORMAT];
+    plain.extend_from_slice(&digest(&[bytes]));
     let record = seal_storage(
         &key,
         &aad(manifest, KIND_SNAPSHOT, manifest.sequence, &manifest.digest),
-        &digest(&[bytes]),
+        &plain,
     )?;
     install(&paths.snapshot_cache(), &record, true)
 }
@@ -1420,6 +1560,9 @@ fn cached_snapshot(
         &aad(manifest, KIND_SNAPSHOT, manifest.sequence, &manifest.digest),
         &record,
     ) else {
+        return Ok(false);
+    };
+    let Some(expected) = expected.strip_prefix(&[SNAPSHOT_CACHE_FORMAT]) else {
         return Ok(false);
     };
     Ok(
@@ -1606,6 +1749,7 @@ fn create_layout(
         item_count,
         item_bytes,
         tail: Vec::new(),
+        write_keys: WriteKeys::default(),
     };
     validate_encrypted_size(
         manifest.portable_len() as usize,

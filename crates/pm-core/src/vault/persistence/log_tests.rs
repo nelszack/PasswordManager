@@ -864,3 +864,126 @@ proptest! {
         prop_assert_eq!(&decode_document(&decrypt_file(&mut key(42), &snapshot).unwrap()).unwrap(), &vault.data);
     }
 }
+
+/// A cache record from before sync protocol 2 (a bare digest, vouching for
+/// an unpadded snapshot other v2 devices cannot open) is never trusted: the
+/// snapshot is regenerated in the padded v2 format.
+#[test]
+fn a_pre_v2_snapshot_cache_is_regenerated() {
+    let (directory, vault, credentials) = stored(6);
+    vault.sync_path().unwrap();
+    let paths = paths(directory.path());
+    let manifest = manifest(directory.path());
+    // Exactly what a #105-era release wrote: the snapshot, and a record
+    // sealing only its digest under the cache key, bound to this commit.
+    let old = b"unpadded pre-v2 snapshot".to_vec();
+    fs::write(&paths.snapshot, &old).unwrap();
+    let cache_key = storage_key(&credentials, Purpose::StorageSnapshotCache, &manifest).unwrap();
+    let record = seal_storage(
+        &cache_key,
+        &aad(
+            &manifest,
+            KIND_SNAPSHOT,
+            manifest.sequence,
+            &manifest.digest,
+        ),
+        &digest(&[&old]),
+    )
+    .unwrap();
+    fs::write(paths.snapshot_cache(), record).unwrap();
+    let regenerated = fs::read(vault.sync_path().unwrap()).unwrap();
+    assert_ne!(regenerated, old);
+    assert_eq!(
+        decode_document(&decrypt_file(&mut key(42), &regenerated).unwrap()).unwrap(),
+        vault.data
+    );
+    // And the regenerated cache is trusted from then on.
+    assert_eq!(fs::read(vault.sync_path().unwrap()).unwrap(), regenerated);
+}
+
+fn unlocked(directory: &Path, credential: &PasswordType) -> (Vault, VaultCredentials) {
+    let mut credentials = VaultCredentials::from(credential.clone());
+    let (_, vault) = lookup_vault_in(directory, &mut credentials, Some("vault.enc"))
+        .unwrap()
+        .unwrap();
+    (vault, credentials)
+}
+
+/// A rotation commits the previous data key's sync write key in the same
+/// manifest replacement: at every storage fault (a full disk, a crash), the
+/// vault on disk either still holds the old data key, or the new one and
+/// the old write key, never the new key alone.
+#[test]
+fn a_rotation_keeps_the_previous_write_key_in_the_same_commit() {
+    let password = PasswordType::Password(NEW_PASSWORD.into());
+    let mut fault = 0;
+    loop {
+        let (directory, mut vault, mut credentials) = stored(4);
+        vault.rekey(&mut credentials, password.clone()).unwrap();
+        let old_session = credentials.clone();
+        let previous = crate::vault::write_key(&credentials, &vault.data.vault_id).unwrap();
+        let (_, reached) = with_storage_fault(Some(fault), || {
+            vault.rotate_data_key(&mut credentials, &password)
+        });
+        let (reopened, session) = unlocked(directory.path(), &password);
+        let kept = reopened.store.write_keys().unwrap();
+        if crate::encryption::same_data_key(&session, &old_session) {
+            assert!(kept.is_empty(), "fault {fault}: no rotation, no history");
+        } else {
+            assert_eq!(
+                kept.first().map(|key| **key),
+                Some(*previous),
+                "fault {fault}: a committed rotation keeps the previous write key"
+            );
+        }
+        if reached <= fault {
+            assert!(!crate::encryption::same_data_key(&session, &old_session));
+            break;
+        }
+        fault += 1;
+    }
+    assert!(fault > 3, "the rotation crossed several storage boundaries");
+}
+
+#[test]
+fn write_key_history_is_bounded_pruned_on_confirmation_and_never_printed() {
+    let ids: Vec<[u8; 32]> = (1..=20u8).map(|n| [n; 32]).collect();
+    let mut history = WriteKeys::default();
+    for key in &ids {
+        history.push(key);
+    }
+    history.push(&ids[19]);
+    let kept = history.keys();
+    assert_eq!(kept.len(), MAX_WRITE_KEYS);
+    assert_eq!(*kept[0], ids[19], "newest first, without duplicates");
+    assert_eq!(*kept[MAX_WRITE_KEYS - 1], ids[20 - MAX_WRITE_KEYS]);
+    assert!(!format!("{history:?}").contains(&format!("{}", ids[19][0])));
+    // Round trip inside the manifest encoding, and invalid lengths refused.
+    let encoded = rmp_serde::to_vec(&history).unwrap();
+    assert!(rmp_serde::from_slice::<WriteKeys>(&encoded).unwrap() == history);
+    let invalid = rmp_serde::to_vec(&serde_bytes_of(&[0; 33])).unwrap();
+    assert!(rmp_serde::from_slice::<WriteKeys>(&invalid).is_err());
+    let too_many = rmp_serde::to_vec(&serde_bytes_of(&[0; 32 * (MAX_WRITE_KEYS + 1)])).unwrap();
+    assert!(rmp_serde::from_slice::<WriteKeys>(&too_many).is_err());
+    // An unknown key changes nothing; a confirmed older key keeps it and
+    // the newer ones; the session's own key needs none.
+    let current = [99; 32];
+    history.confirm("0000000000000000", &current);
+    assert_eq!(history.keys().len(), MAX_WRITE_KEYS);
+    history.confirm(&crate::vault::write_key_id(&ids[17]), &current);
+    let kept: Vec<_> = history.keys().iter().map(|key| **key).collect();
+    assert_eq!(kept, [ids[19], ids[18], ids[17]]);
+    history.confirm(&crate::vault::write_key_id(&current), &current);
+    assert!(history.keys().is_empty());
+}
+
+/// Raw MessagePack bytes, as the manifest stores a history.
+fn serde_bytes_of(bytes: &[u8]) -> impl serde::Serialize + '_ {
+    struct Raw<'a>(&'a [u8]);
+    impl serde::Serialize for Raw<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_bytes(self.0)
+        }
+    }
+    Raw(bytes)
+}

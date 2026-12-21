@@ -120,8 +120,8 @@ pub(crate) enum DeltaUploaded {
     Stale,
     /// Upload a full snapshot instead (server policy).
     Snapshot,
-    /// The server refused the write key.
-    Refused,
+    /// The server refused the write key, naming the one it holds.
+    Refused(Option<String>),
     /// The server lacks these blobs the delta references.
     MissingBlobs(Vec<crate::vault::BlobId>),
 }
@@ -177,8 +177,8 @@ pub(crate) enum Uploaded {
     Committed(String),
     /// The cloud version no longer matches the base; nothing was replaced.
     Stale,
-    /// The server refused the write key.
-    Refused,
+    /// The server refused the write key, naming the one it holds.
+    Refused(Option<String>),
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -193,6 +193,10 @@ pub struct Binding {
     /// that anchor and clears the mark.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub downloaded: bool,
+    /// The ID of the write key the server confirmed it holds
+    /// (`PM-Write-Key-Id`), which the next upload presents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_key: Option<String>,
 }
 pub fn valid_id(id: &str) -> bool {
     id.len() == 32
@@ -578,7 +582,7 @@ impl CloudClient {
         match response.status().as_u16() {
             412 => return Ok(DeltaUploaded::Stale),
             409 => return Ok(DeltaUploaded::Snapshot),
-            403 => return Ok(DeltaUploaded::Refused),
+            403 => return Ok(DeltaUploaded::Refused(installed_key(&response))),
             424 => {
                 #[derive(Deserialize)]
                 struct Missing {
@@ -633,7 +637,7 @@ impl CloudClient {
         let response = request.body(bytes).send().await.map_err(transport_error)?;
         match response.status().as_u16() {
             412 => return Ok(Uploaded::Stale),
-            403 => return Ok(Uploaded::Refused),
+            403 => return Ok(Uploaded::Refused(installed_key(&response))),
             _ => {}
         }
         let response = Self::checked(response)?;
@@ -702,6 +706,20 @@ impl CloudClient {
     }
 }
 
+/// The installed write key a reply names (`PM-Write-Key-Id`, 16 hex digits).
+fn installed_key(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get("pm-write-key-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| {
+            v.len() == 16
+                && v.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .map(str::to_owned)
+}
+
 /// A write key as a request header value.
 fn write_header(key: &[u8; 32]) -> Zeroizing<String> {
     Zeroizing::new(hex::encode(key))
@@ -711,6 +729,11 @@ fn write_header(key: &[u8; 32]) -> Zeroizing<String> {
 pub(crate) const WRITE_REFUSED: &str = "The sync server refused this vault's write key: the \
 cloud copy belongs to another vault key (rotated or re-created on another device); local vault \
 preserved";
+
+/// The server refused to create this vault.
+pub(crate) const CREATE_REFUSED: &str = "The sync server refused to create this vault: its \
+administrator must first allow this device to create one (sync-server --allow-create DEVICE_ID; \
+see docs/cloud-sync-admin.md); local vault preserved";
 
 /// Fails a transfer step that makes no progress within the idle limit.
 async fn idle<T>(
@@ -768,6 +791,7 @@ pub(crate) fn install_download(
             // must compare on re-enabling sync rather than claim to be current.
             digest: version.as_ref().map(|_| digest(&bytes)),
             downloaded: !independent_copy && version.is_some(),
+            write_key: None,
             version,
             enabled: !independent_copy,
         },
@@ -886,6 +910,7 @@ mod tests {
             digest: None,
             enabled: true,
             downloaded: false,
+            write_key: None,
         };
         save_binding(&path, &state).unwrap();
         assert!(verify_identity(&path, [1; 16]).is_ok());

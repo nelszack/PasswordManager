@@ -1,6 +1,6 @@
 use super::*;
 use crate::cloud::engine::{self, Bind};
-use crate::vault::sync::engine_tests::{Host, Remote, requests, serve, tag};
+use crate::vault::sync::engine_tests::{Host, Remote, before_next_session, requests, serve, tag};
 use std::sync::{Arc, Mutex};
 
 fn entries(count: usize) -> Vec<VaultEntry> {
@@ -552,7 +552,7 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
     let version = "12".repeat(32);
     let own = crate::encryption::key_block(&credentials).unwrap().digest();
     let sealed = vault
-        .seal_sync_base(&credentials, &version, &digest, state.clone(), own, None)
+        .seal_sync_base(&credentials, &version, &digest, state.clone(), own)
         .unwrap();
     // A commit point, not an item list: its size does not grow with the vault.
     assert!(sealed.len() < 400, "{} bytes", sealed.len());
@@ -594,14 +594,7 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
     // A base synchronized under another key block (the cloud's, before a
     // local credential change) shows the change and never yields a delta.
     let earlier = vault
-        .seal_sync_base(
-            &credentials,
-            &version,
-            &digest,
-            state.clone(),
-            [7; 32],
-            None,
-        )
+        .seal_sync_base(&credentials, &version, &digest, state.clone(), [7; 32])
         .unwrap();
     assert_eq!(
         vault.sync_provenance(&credentials, Some(&earlier), checkpoint),
@@ -1165,4 +1158,192 @@ async fn a_refused_write_key_is_reported_and_retried_only_after_a_change() {
         [format!("PUT delta if-match {}", tag(1)), "HEAD".to_owned()]
     );
     assert_eq!(data(&a), before);
+}
+
+const ROTATION_PASSWORD: &str = "Cedar-Lantern-Quartz-9274!";
+
+/// Device A on a password (rotation needs the vault's own credential),
+/// synchronized once more so the cloud holds that key block.
+async fn rotatable(count: usize) -> (tempfile::TempDir, Host, Arc<Mutex<Remote>>) {
+    let (directory, a, remote) = connected(count).await;
+    rekey(&a, &PasswordType::Password(ROTATION_PASSWORD.into()));
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    requests(&remote);
+    (directory, a, remote)
+}
+
+fn rotate_session(vault: &mut Vault, credentials: &mut VaultCredentials) {
+    vault
+        .rotate_data_key(
+            credentials,
+            &PasswordType::Password(ROTATION_PASSWORD.into()),
+        )
+        .unwrap();
+}
+
+fn rotate(host: &Host) {
+    let mut guard = host.vault.lock().unwrap();
+    let (vault, credentials) = &mut *guard;
+    rotate_session(vault, credentials);
+}
+
+/// The write key the server holds, as its header value.
+fn installed(remote: &Mutex<Remote>) -> Option<String> {
+    remote.lock().unwrap().write_key.clone()
+}
+
+/// The session's own write key, as a header value.
+fn own_write_key(host: &Host) -> String {
+    let guard = host.vault.lock().unwrap();
+    hex::encode(*write_key(&guard.1, &guard.0.data.vault_id).unwrap())
+}
+
+/// Earlier write keys the vault keeps.
+fn kept_write_keys(host: &Host) -> usize {
+    host.vault
+        .lock()
+        .unwrap()
+        .0
+        .store
+        .write_keys()
+        .unwrap()
+        .len()
+}
+
+/// The cloud snapshot's key block.
+fn cloud_block(remote: &Mutex<Remote>) -> [u8; 32] {
+    crate::encryption::file_key_block(&remote.lock().unwrap().bytes).unwrap()
+}
+
+/// Review finding 1: the vault's credentials change between reading the
+/// snapshot and preparing its upload. The upload never pairs one data key's
+/// snapshot with another's write keys: the sync starts over, and uploads
+/// the new snapshot with the key the server holds plus its replacement.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_never_pairs_a_snapshot_with_another_data_keys_write_keys() {
+    let (_a_dir, a, remote) = rotatable(30).await;
+    let old = installed(&remote);
+    rename(&a, 2, "Read before the rotation");
+    before_next_session(rotate_session);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
+    assert_eq!(
+        cloud_block(&remote),
+        block(&a),
+        "the new data key's snapshot"
+    );
+    assert_ne!(installed(&remote), old);
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    rename(&a, 3, "Deltas resume");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(3))]
+    );
+}
+
+/// Review finding 2: K0 -> K1, then K1 -> K2 while K1's upload is in flight.
+/// K1's acknowledgement names the key the server now holds (K1's), which the
+/// vault keeps, so the next upload proves it and installs K2's; afterwards
+/// the vault keeps no earlier write key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_during_another_rotations_upload_keeps_the_installed_key() {
+    let (_a_dir, a, remote) = rotatable(30).await;
+    rotate(&a);
+    rename(&a, 2, "Under K1");
+    let k1 = own_write_key(&a);
+    let (arrived, arrival) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    remote.lock().unwrap().hold = Some((arrived, released));
+    let (synced, ()) = tokio::join!(engine::sync(&a, None, Bind::Existing), async {
+        tokio::task::spawn_blocking(move || arrival.recv().unwrap())
+            .await
+            .unwrap();
+        rotate(&a);
+        release.send(()).unwrap();
+    });
+    synced.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
+    assert_eq!(installed(&remote), Some(k1));
+    assert_eq!(kept_write_keys(&a), 2, "K1's and K0's");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT if-match {}", tag(3))],
+        "one upload: K1's key authorizes K2's"
+    );
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    // The next commit drops the keys the server no longer holds.
+    rename(&a, 3, "Under K2");
+    assert_eq!(kept_write_keys(&a), 0);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(4))]
+    );
+}
+
+/// Review finding 3: a rotation's snapshot commits but its reply is lost.
+/// The retry finds the cloud equal to the local file; the next edit presents
+/// the key this device last confirmed, which the server refuses while
+/// naming the key it holds (the new one), and the upload goes through
+/// with that key instead of getting stuck.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_whose_reply_was_lost_recovers_the_installed_key() {
+    let (_a_dir, a, remote) = rotatable(30).await;
+    rotate(&a);
+    rename(&a, 2, "Rotated");
+    remote.lock().unwrap().drop_replies = 1;
+    assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT if-match {}", tag(2)), "GET".to_owned()],
+        "the retry compares and finds both copies equal"
+    );
+    rename(&a, 3, "After the lost reply");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [
+            format!("PUT if-match {}", tag(3)),
+            format!("PUT delta if-match {}", tag(3))
+        ]
+    );
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    assert_eq!(
+        data(&a).items[&ItemId(3)].entry.name,
+        "After the lost reply"
+    );
+}
+
+/// Review finding 4: the device stops right after a rotation, without its
+/// sync base (it could not be written, or the process ended). The vault
+/// reopened from disk still holds the write key the server expects, so
+/// its next upload installs the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_interrupted_before_any_sync_state_is_written_still_uploads() {
+    let (a_dir, a, remote) = rotatable(30).await;
+    rotate(&a);
+    rename(&a, 2, "Rotated, then stopped");
+    let file = path(&a);
+    let filename = a.vault.lock().unwrap().0.metadata.filename.clone();
+    let _ = std::fs::remove_file(crate::cloud::base_path(&file));
+    let url = a.url.clone();
+    drop(a);
+    let mut credentials = VaultCredentials::from(PasswordType::Password(ROTATION_PASSWORD.into()));
+    let (_, vault) = persistence::lookup_vault_in(a_dir.path(), &mut credentials, Some(&filename))
+        .unwrap()
+        .unwrap();
+    let a = Host {
+        url,
+        vault: Mutex::new((vault, credentials)),
+    };
+    let old = installed(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
+    assert_ne!(installed(&remote), old);
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
 }
