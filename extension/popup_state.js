@@ -114,7 +114,11 @@ function shortcutText(commands = []) {
         .map(command => `${labels[command.name]}: ${command.shortcut}`);
     return parts.length ? `Shortcuts — ${parts.join(" · ")}` : "";
 }
+// The most site rows the popup renders, and so the most a view it reports to
+// the worker may name (background_popup.js): "Show more" stops here.
+const SITE_ROWS = 10_000;
 module.exports = {
+    SITE_ROWS,
     stateOf,
     connected,
     presentation,

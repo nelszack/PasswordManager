@@ -1152,6 +1152,38 @@ test("listing rows past the popup's row limit are usable only once shown", async
     assert.deepEqual(copied, [50, 55]);
 });
 
+test("the popup renders no more site rows than a view may name", async () => {
+    const SESSION = "a".repeat(64);
+    const { SITE_ROWS } = require("./popup_state.js");
+    const items = Array.from({ length: SITE_ROWS + 1 }, (_, index) => ({ id: index + 1, revision: 1, name: `Login ${index + 1}`, username: null, kind: "login", urls: [], has_totp: false, has_duo: false }));
+    const copied = [];
+    const worker = popupWorker(async (action, fields) => {
+        if (action === "copyLoginValue") {
+            copied.push(fields.entryId);
+            return { success: true, data: "Copied." };
+        }
+        return { success: true, sessionId: SESSION, data: { items, total: items.length } };
+    });
+    const unlocked = { native: true, running: true, locked: false };
+    const env = await popupEnvironment({
+        popupOpen: async message => ({ success: true, status: unlocked, site: await worker("logins")(message) }),
+        popupView: worker("view"),
+        popupCopy: worker("copy"),
+    });
+    await env.page.bootstrap;
+    await settle();
+    const { siteList, siteMore, siteEmpty } = env.elements;
+    while (!siteMore.hidden) siteMore.dispatch("click");
+    await settle();
+    assert.equal(siteList.children.length, SITE_ROWS, "Show more stops at the bound");
+    assert.equal(siteEmpty.textContent, `Showing the first ${SITE_ROWS} logins. Refine your search to see more.`);
+    const last = siteList.children.at(-1);
+    assert.equal(last.children[0].children[0].textContent, `Login ${SITE_ROWS}`);
+    await last.children[1].children.find(button => button.textContent === "Copy password").dispatch("click");
+    assert.notEqual(env.elements.output.className, "error", env.elements.output.innerText);
+    assert.deepEqual(copied, [SITE_ROWS]);
+});
+
 test("each popup can fill and copy exactly what it shows, in random interleavings", async () => {
     // A seeded generator: a failure names the seed and the steps.
     const random = seed => () => {

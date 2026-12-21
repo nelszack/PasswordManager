@@ -333,13 +333,13 @@ function renderSite() {
     const matches =
         remote && siteMatches && siteMatches.listing === site.sequence && siteMatches.query === query ? siteMatches : null;
     const shown = remote ? matches?.items || [] : State.filterLogins(site.items || [], query);
-    const rows = shown.slice(0, siteLimit);
+    const rows = shown.slice(0, Math.min(siteLimit, State.SITE_ROWS));
     const from = remote ? { set: "site", of: matches?.sequence } : { set: "listing", of: site.sequence };
     const view = { view: showView(from, rows) };
     list.replaceChildren(...rows.map(item => loginRow(item, view)));
     const more = element("siteMore");
     if (more) {
-        const remaining = shown.length - Math.min(siteLimit, shown.length);
+        const remaining = Math.min(shown.length, State.SITE_ROWS) - rows.length;
         more.hidden = remaining === 0;
         more.textContent = `Show ${Math.min(remaining, SITE_PAGE)} more (${remaining} not shown)`;
     }
@@ -348,7 +348,12 @@ function renderSite() {
         ? "Loading…"
         : remote && !matches
         ? "Searching…"
-        : matches?.error || (site.items?.length && !shown.length ? "No logins match your search." : State.siteMessage(site));
+        : matches?.error ||
+          (site.items?.length && !shown.length
+              ? "No logins match your search."
+              : rows.length === State.SITE_ROWS && shown.length > rows.length
+              ? `Showing the first ${State.SITE_ROWS} logins. Refine your search to see more.`
+              : State.siteMessage(site));
     empty.hidden = !empty.textContent;
     // Duo detection runs by itself on Duo's pages and after a Duo-enrolled
     // sign-in; this asks for it on a site whose own page shows the Duo step.

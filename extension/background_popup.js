@@ -4,6 +4,7 @@
 const vaultItems = require("./vault_items.js");
 const credentialFields = require("./credential_fields.js");
 const vaultState = require("./background_state.js");
+const { SITE_ROWS } = require("./popup_state.js");
 module.exports.create = function create({
     chrome,
     security,
@@ -111,7 +112,7 @@ module.exports.create = function create({
         const set = request.set === "site" ? "site" : "listing";
         const listing = state.listing.shown;
         const source = state[set].shown;
-        const ids = Array.isArray(request.ids) ? request.ids.slice(0, 10_000) : [];
+        const ids = Array.isArray(request.ids) ? request.ids.slice(0, SITE_ROWS) : [];
         if (listing && source && source.sequence === request.of) {
             const items = new Map(ids.filter(id => source.items.has(id)).map(id => [id, source.items.get(id)]));
             state.view.shown = { sequence: state.view.sequence, set, listing, source, items };
