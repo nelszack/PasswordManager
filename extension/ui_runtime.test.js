@@ -680,8 +680,8 @@ test("popup searches a site listing of previews through the worker", async () =>
     assert.equal(siteEmpty.textContent, "Searching…");
     await new Promise(resolve => setTimeout(resolve, 250));
     await settle();
-    const { instance, ...sent } = env.messages.at(-1);
-    assert.deepEqual({ ...sent }, { action: "popupSiteSearch", query: "unique-suffix", sequence: 4, listing: 1 });
+    const { instance, ...sent } = env.messages.findLast(message => message.action === "popupSiteSearch");
+    assert.deepEqual({ ...sent }, { action: "popupSiteSearch", query: "unique-suffix", sequence: sent.sequence, listing: 1 });
     assert.match(instance, /^[0-9a-f-]{36}$/, "each popup names its own instance");
     assert.equal(siteList.children.length, 1);
     assert.equal(siteEmpty.hidden, true);
@@ -691,13 +691,13 @@ test("popup searches a site listing of previews through the worker", async () =>
     await settle();
     assert.equal(siteEmpty.textContent, "The vault changed; reopen the popup");
     // Clearing the search shows the listing again without searching; the
-    // worker only hears that the results are gone.
+    // worker only hears that the results are gone and the listing is shown.
     const asked = env.messages.length;
     siteSearch.value = "";
     siteSearch.dispatch("input");
     assert.equal(siteList.children.length, 5);
     await new Promise(resolve => setTimeout(resolve, 250));
-    assert.deepEqual(env.messages.slice(asked).map(({ action, kind }) => [action, kind]), [["popupReset", "site"]]);
+    assert.deepEqual(env.messages.slice(asked).map(({ action, kind, set }) => [action, kind ?? set]), [["popupReset", "site"], ["popupView", "listing"]]);
 });
 
 test("a popup search still in the box runs again when the listing reloads", async () => {
@@ -774,16 +774,26 @@ test("a popup search sent while the listing reloads cannot erase the rerun's res
 function popupWorker(nativeRequest) {
     const id = "abcdefghijklmnopabcdefghijklmnop";
     const tab = { id: 7, url: "https://example.com/login" };
+    // The page's content script claims each fill it is asked for, as content.js does.
+    const page = { id, tab: { id: 7 }, frameId: 0, origin: "https://example.com", url: tab.url };
     const chrome = {
         runtime: { id, getURL: path => `chrome-extension://${id}/${path}` },
-        tabs: { async query() { return [tab]; }, async get() { return tab; }, async sendMessage() { return { success: true }; } },
+        tabs: {
+            async query() { return [tab]; },
+            async get() { return tab; },
+            async sendMessage(_tab, message) {
+                if (message.action !== "pmPopupFill") return { success: true };
+                return service.claim({ token: message.token }, page).then(() => ({ success: true }), error => ({ success: false, error: error.message }));
+            },
+        },
     };
+    let tokens = 0;
     const service = require("./background_popup.js").create({
         chrome,
         security: require("./background_security.js"),
         protocol: require("./native_protocol.js"),
         nativeRequest,
-        crypto: { randomUUID: () => "token" },
+        crypto: { randomUUID: () => `token-${++tokens}` },
         setTimeout() {},
     });
     const sender = { id, url: chrome.runtime.getURL("popup.html") };
@@ -812,6 +822,7 @@ test("every site search row the popup shows can be copied, after typing away and
         popupOpen: async message => ({ success: true, status: unlocked, site: await worker("logins")(message) }),
         popupSiteSearch: worker("siteSearch"),
         popupCopy: worker("copy"),
+        popupView: worker("view"),
     });
     await env.page.bootstrap;
     await settle();
@@ -858,15 +869,19 @@ test("every site search row the popup shows can be copied, after typing away and
 // copied, and no search result that is not shown can be, whatever number a
 // request names. A popup the worker forgot may refuse once, and then shows
 // its refreshed rows.
-async function interleaving(script, label) {
+// `complete`: the listing holds whole values, so the popup filters it itself
+// instead of asking the worker to search.
+async function interleaving(script, label, complete = false) {
     const session = number => number.toString(16).padStart(64, "0");
-    const summary = (id, name) => ({ id, revision: 1, name, username: null, kind: "login", urls: [], has_totp: false, has_duo: false });
+    // Revisions differ by item, so a request naming another item's revision fails.
+    const revisionOf = id => (id % 3) + 1;
+    const summary = (id, name) => ({ id, revision: revisionOf(id), name, username: null, kind: "login", urls: [], has_totp: false, has_duo: false });
     const listed = ["Alpha", "Bravo", "Charlie", "Delta", "Echo"].map((name, index) => summary(index + 1, name));
     // Logins added since a listing (only a site search finds them) and other items.
     const searchOnly = [summary(6, "Alpha later"), summary(7, "Bravo later")];
     const elsewhere = [summary(101, "Alpha card"), summary(102, "Alpha note"), summary(103, "Bravo key")];
     const ids = new Map([...listed, ...searchOnly, ...elsewhere].map(item => [item.name, item.id]));
-    const vault = { session: 1, plan: null, held: [], copies: [], fills: 0, saved: 200 };
+    const vault = { session: 1, plan: null, held: [], copies: [], fills: [], saved: 200 };
     const matching = (items, query) => items.filter(item => item.name.toLowerCase().includes(query.toLowerCase()));
     // Each listing or search answer is held or failed as the current step plans.
     function answer(data) {
@@ -877,7 +892,14 @@ async function interleaving(script, label) {
         return new Promise(resolve => vault.held.push(fail => resolve(settle(fail))));
     }
     const worker = popupWorker(async (action, fields) => {
-        if (action === "copyLoginValue" || action === "copyItem") {
+        // As the desktop service: the item at the revision read, in this unlock session.
+        if (action === "copyLoginValue" || action === "copyItem" || action === "getLoginItem") {
+            if (fields.expectedSession !== session(vault.session) || fields.expectedRevision !== revisionOf(fields.entryId))
+                return { success: false, error: "The item changed" };
+            if (action === "getLoginItem") {
+                vault.fills.push(fields.entryId);
+                return { success: true, data: { username: "", password: "synthetic" } };
+            }
             vault.copies.push(fields.entryId);
             return { success: true, data: "Copied." };
         }
@@ -888,7 +910,7 @@ async function interleaving(script, label) {
         }
         if (action === "getLoginItems") {
             const items = fields.query ? matching([...listed, ...searchOnly], fields.query) : [...listed];
-            return answer({ items, total: items.length, truncated: true });
+            return answer({ items, total: items.length, truncated: !complete });
         }
         if (action === "searchItems") {
             const items = matching(elsewhere, fields.query);
@@ -909,11 +931,8 @@ async function interleaving(script, label) {
         popupSiteSearch: worker("siteSearch"),
         popupReset: worker("reset"),
         popupCopy: worker("copy"),
-        popupFill: async message => {
-            const result = await worker("fill")(message);
-            if (result.success) vault.fills++;
-            return result;
-        },
+        popupFill: worker("fill"),
+        popupView: worker("view"),
         popupSearch: worker("search"),
         popupCopyItem: worker("copyItem"),
         popupSave: worker("save"),
@@ -944,10 +963,11 @@ async function interleaving(script, label) {
         };
     }
 
-    // Click a row's button; true if done, false if the popup refreshed instead.
-    async function use(popup, row, prefix, counter, name) {
+    // Click a row's button; true if it acted on that row's item, false if the
+    // popup refreshed instead.
+    async function use(popup, row, prefix, done, name) {
         const button = row.children[1].children.find(control => control.getAttribute("aria-label")?.startsWith(prefix));
-        const before = counter();
+        const before = done.length;
         popup.elements.output.innerText = "";
         popup.elements.output.className = "";
         await button.dispatch("click");
@@ -955,11 +975,11 @@ async function interleaving(script, label) {
         await settle();
         if (/out of date/.test(popup.elements.output.innerText)) {
             if (!popup.forgotten) fail(`${prefix} ${name} was refused as out of date`);
-            if (counter() !== before) fail("a refused action was performed");
+            if (done.length !== before) fail("a refused action was performed");
             return false;
         }
         if (popup.elements.output.className === "error") fail(`${prefix} ${name}: ${popup.elements.output.innerText}`);
-        if (counter() !== before + 1) fail(`${prefix} ${name} did nothing`);
+        if (done.length !== before + 1 || done.at(-1) !== ids.get(name)) fail(`${prefix} ${name} acted on ${done.slice(before)}`);
         return true;
     }
 
@@ -970,17 +990,12 @@ async function interleaving(script, label) {
             let current = true;
             for (const [index, row] of (visible.site.length ? siteList.children : []).entries()) {
                 const name = visible.site[index];
-                current = await use(popup, row, "Copy password for", () => vault.copies.length, name);
-                if (!current) break;
-                if (vault.copies.at(-1) !== ids.get(name)) fail(`copying ${name} copied ${vault.copies.at(-1)}`);
-                if (index === 0) current = await use(popup, row, "Fill", () => vault.fills, name);
+                current = (await use(popup, row, "Copy password for", vault.copies, name)) && (await use(popup, row, "Fill", vault.fills, name));
                 if (!current) break;
             }
             for (const [index, row] of (current && visible.vault.length ? vaultResults.children : []).entries()) {
-                const name = visible.vault[index];
-                current = await use(popup, row, "Copy password for", () => vault.copies.length, name);
+                current = await use(popup, row, "Copy password for", vault.copies, visible.vault[index]);
                 if (!current) break;
-                if (vault.copies.at(-1) !== ids.get(name)) fail(`copying ${name} copied ${vault.copies.at(-1)}`);
             }
             if (!current) {
                 // Refreshed: its old rows are gone; check what it shows now.
@@ -988,20 +1003,25 @@ async function interleaving(script, label) {
                 await tick();
                 continue;
             }
-            // Search results it does not show cannot be used, by any number it
-            // sent or by none.
+            // Nothing it does not show can be used (the listing's logins, either
+            // site set's, the vault search's), by any number it sent or by none.
             const instance = instanceOf(popup);
             const numbers = [undefined, ...new Set(popup.messages.map(message => message.sequence).filter(Number.isInteger))];
-            const hidden = [...searchOnly, ...elsewhere].filter(item => !visible.site.includes(item.name) && !visible.vault.includes(item.name));
-            const before = vault.copies.length;
-            for (const sequence of numbers) {
+            const hidden = [...listed, ...searchOnly, ...elsewhere].filter(item => !visible.site.includes(item.name) && !visible.vault.includes(item.name));
+            const before = [vault.copies.length, vault.fills.length];
+            for (const number of numbers) {
                 for (const item of hidden) {
-                    const site = await worker("copy")({ instance, id: item.id, field: "password", set: "site", sequence });
-                    const other = await worker("copyItem")({ instance, id: item.id, sequence });
-                    if (site.success || other.success) fail(`popup ${which} could use hidden ${item.name} with number ${sequence}`);
+                    for (const [method, fields] of [
+                        ["copy", { field: "password", view: number }],
+                        ["fill", { view: number }],
+                        ["copyItem", { sequence: number }],
+                    ]) {
+                        if ((await worker(method)({ instance, id: item.id, ...fields })).success)
+                            fail(`popup ${which} could ${method} hidden ${item.name} with number ${number}`);
+                    }
                 }
             }
-            if (vault.copies.length !== before) fail("a hidden result was copied");
+            if (vault.copies.length !== before[0] || vault.fills.length !== before[1]) fail("a hidden item was used");
             return;
         }
         fail(`popup ${which} kept refreshing`);
@@ -1083,6 +1103,8 @@ test("each popup can fill and copy exactly what it shows, in the reviewed interl
         ["late vault search", [["vault", 0, "alpha", null], ["tick", 0, undefined, hold], ["vault", 0, "bravo"], ["tick"], ["release", 0, 0]]],
         // A forgotten popup refreshes on the next click, then works.
         ["forgotten popup", [["vault", 0, "alpha"], ["tick"], ["forget", 0], ["vault", 1, "bravo"], ["tick"]]],
+        // Typing a search hides the listing's rows, before and after it answers.
+        ["search hides the listing", [["site", 0, "alpha"], ["tick", 0, undefined, hold], ["release", 0, 0], ["site", 0, ""]]],
         // A failed or cleared site search leaves nothing it found usable.
         ["failed site search", [["site", 0, "later"], ["tick"], ["site", 0, "bravo"], ["tick", 0, undefined, { fail: true }]]],
         ["cleared site search", [["site", 0, "later"], ["tick"], ["site", 0, ""], ["tick"]]],
@@ -1091,9 +1113,43 @@ test("each popup can fill and copy exactly what it shows, in the reviewed interl
         ["reload during search", [["site", 0, "later"], ["save", 0, undefined, hold], ["tick"], ["release", 0, 0], ["tick"], ["release", 0, 0], ["tick"]]],
         ["lock during searches", [["site", 0, "later"], ["vault", 1, "alpha"], ["tick", 0, undefined, hold], ["lock"], ["release", 0, 0], ["unlock"], ["tick"], ["release", 0, 0], ["tick"]]],
     ]) {
-        const { vault } = await interleaving(script, label);
-        assert.ok(vault.copies.length > 0, `${label} copied something`);
+        for (const complete of [false, true]) {
+            const { vault } = await interleaving(script, `${label}${complete ? ", complete listing" : ""}`, complete);
+            assert.ok(vault.copies.length > 0, `${label} copied something`);
+        }
     }
+});
+
+test("listing rows past the popup's row limit are usable only once shown", async () => {
+    const SESSION = "a".repeat(64);
+    const items = Array.from({ length: 55 }, (_, index) => ({ id: index + 1, revision: 1, name: `Login ${index + 1}`, username: null, kind: "login", urls: [], has_totp: false, has_duo: false }));
+    const copied = [];
+    const worker = popupWorker(async (action, fields) => {
+        if (action === "copyLoginValue") {
+            copied.push(fields.entryId);
+            return { success: true, data: "Copied." };
+        }
+        return { success: true, sessionId: SESSION, data: { items, total: items.length } };
+    });
+    const unlocked = { native: true, running: true, locked: false };
+    const env = await popupEnvironment({
+        popupOpen: async message => ({ success: true, status: unlocked, site: await worker("logins")(message) }),
+        popupView: worker("view"),
+        popupCopy: worker("copy"),
+    });
+    await env.page.bootstrap;
+    await settle();
+    const instance = env.messages[0].instance;
+    const latestView = () => env.messages.findLast(message => message.action === "popupView").sequence;
+    const copy = id => worker("copy")({ instance, id, field: "password", view: latestView() });
+    assert.equal(env.elements.siteList.children.length, 50);
+    assert.equal((await copy(50)).success, true);
+    assert.equal((await copy(51)).error, "That login is no longer available", "not rendered yet");
+    env.elements.siteMore.dispatch("click");
+    await settle();
+    assert.equal(env.elements.siteList.children.length, 55);
+    assert.equal((await copy(55)).success, true);
+    assert.deepEqual(copied, [50, 55]);
 });
 
 test("each popup can fill and copy exactly what it shows, in random interleavings", async () => {
@@ -1123,7 +1179,7 @@ test("each popup can fill and copy exactly what it shows, in random interleaving
                 default: return ["forget", which];
             }
         });
-        await interleaving(script, `seed ${seed}`);
+        await interleaving(script, `seed ${seed}`, seed % 2 === 0);
     }
 });
 
@@ -1152,7 +1208,9 @@ test("popup opens with one request for status and logins, and pages long site li
         popupOpen: { success: true, status: unlocked, site: { success: true, site: "https://example.com", items } },
     });
     await env.page.bootstrap;
-    assert.deepEqual(env.messages.map(message => message.action), ["popupOpen"]);
+    // Besides telling the worker which rows it renders (popupView).
+    const requests = messages => messages.map(message => message.action).filter(action => action !== "popupView");
+    assert.deepEqual(requests(env.messages), ["popupOpen"]);
     assert.equal(env.elements.statusText.innerText, "Unlocked");
     assert.equal(env.elements.recovery.hidden, false);
     assert.equal(env.elements.siteList.children.length, 50);
@@ -1182,7 +1240,7 @@ test("popup opens with one request for status and logins, and pages long site li
     assert.equal(locked.elements.siteSection.hidden, true);
     locked.runtimeListener()({ action: "statusChanged", status: { native: true, running: true, locked: false } });
     await settle();
-    assert.deepEqual(locked.messages.map(message => message.action), ["popupOpen", "popupLogins"]);
+    assert.deepEqual(requests(locked.messages), ["popupOpen", "popupLogins"]);
     assert.equal(locked.elements.siteList.children.length, 1);
 
     // A listing failure is shown in place of the logins.
@@ -1271,7 +1329,9 @@ test("popup lists this site's logins and fills, copies, and adds through the wor
     assert.deepEqual(spare.children[1].children.map(button => button.textContent), ["Fill", "Copy password"]);
     assert.equal(env.elements.duoCheck.hidden, true, "the Duo check is offered only for a Duo-enrolled login");
     await workButtons[2].dispatch("click");
-    assert.equal(JSON.stringify({ ...env.messages.at(-1), instance: undefined }), JSON.stringify({ action: "popupCopy", id: 4, field: "password", set: "listing", sequence: 2 }));
+    const view = env.messages.findLast(message => message.action === "popupView");
+    assert.deepEqual([view.set, view.ids], ["listing", [4, 5]], "the worker hears which rows are rendered");
+    assert.equal(JSON.stringify({ ...env.messages.at(-1), instance: undefined }), JSON.stringify({ action: "popupCopy", id: 4, field: "password", view: view.sequence }));
     assert.match(env.elements.output.innerText, /clears in 30 seconds/);
     await workButtons[3].dispatch("click");
     assert.equal(env.messages.at(-1).field, "totp");
@@ -1331,7 +1391,8 @@ test("popup saves a typed password, regenerates, and reports refused settings an
 
     // Copy username is offered only for logins that have one.
     await env.elements.siteList.children[0].children[1].children[1].dispatch("click");
-    assert.equal(JSON.stringify({ ...env.messages.at(-1), instance: undefined }), JSON.stringify({ action: "popupCopy", id: 4, field: "username", set: "listing", sequence: 2 }));
+    const view = env.messages.findLast(message => message.action === "popupView").sequence;
+    assert.equal(JSON.stringify({ ...env.messages.at(-1), instance: undefined }), JSON.stringify({ action: "popupCopy", id: 4, field: "username", view }));
 
     // Opening the form resets the own-password option to a generated password.
     env.elements.addForm.hidden = true;
