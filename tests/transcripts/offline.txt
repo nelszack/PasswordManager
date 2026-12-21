@@ -18,6 +18,16 @@ $ pm sync conflicts
 $ pm sync disable
 ? 1
 ! Error: This vault is not connected to sync
+# Recovery copies are local files: listing and deleting them needs no server.
+$ pm sync recovery-copies
+? 0
+This vault has no recovery copies on this device.
+$ pm sync recovery-copies --delete
+? 2
+! Error: Permanent deletion requires confirmation. Rerun with --yes to confirm.
+$ pm sync recovery-copies --delete --yes
+? 0
+Deleted 0 recovery copies of this vault.
 $ pm ssh-agent approve 12345
 ? 1
 ! Error: That SSH request is no longer waiting.
