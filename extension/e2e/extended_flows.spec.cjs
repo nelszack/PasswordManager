@@ -937,6 +937,27 @@ mismatchTest("a host from another release shows Update needed, not Not connected
     await expect(popup.locator("#lockBtn")).toBeDisabled();
 });
 
+// Popup actions accept only the action popup itself, not popup.html in a tab.
+// Playwright cannot reach the action popup's page, so the popup's opening
+// listing request is what shows it was accepted.
+test("the action popup lists the active tab's logins; popup.html in a tab may not", async () => {
+    const site = "https://popup.example.test";
+    await withExtension({ accounts: [{ id: 1, name: "Example", username: "alice", password: "synthetic", domain: site }] }, async browser => {
+        await browser.context.route(`${site}/**`, route => route.fulfill({ contentType: "text/html", body: "<!doctype html><title>Sign in</title>" }));
+        const page = browser.context.pages()[0] || await browser.context.newPage();
+        await page.goto(`${site}/login`);
+        await page.bringToFront();
+        const [worker] = browser.context.serviceWorkers();
+        await worker.evaluate(() => chrome.action.openPopup());
+        await waitForNativeRequest(browser.nativeLog, request => request.action === "getLoginItems" && request.domain === site);
+
+        const tab = await browser.context.newPage();
+        await tab.goto(`chrome-extension://${browser.extensionId}/popup.html`);
+        const answer = await tab.evaluate(() => chrome.runtime.sendMessage({ action: "popupOpen", instance: "tab", sequence: 1 }));
+        expect(answer).toEqual({ success: false, error: "Invalid popup request" });
+    });
+});
+
 const lostSaveTest = test.extend({ extensionOptions: { mode: "lost-save" } });
 lostSaveTest("a save with a lost native reply is reconciled by operation ID without a second write", async ({ isolatedExtension }) => {
     test.setTimeout(45_000);
