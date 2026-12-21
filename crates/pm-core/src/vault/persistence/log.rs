@@ -85,8 +85,14 @@ struct Manifest {
     write_keys: WriteKeys,
 }
 
-/// At most this many earlier write keys are kept (32 bytes each).
-const MAX_WRITE_KEYS: usize = 16;
+/// At most this many earlier write keys are kept (32 bytes each). None is
+/// ever evicted (the server may still hold it): a data-key change that would
+/// need one more is refused until a sync confirms a key and prunes.
+pub(crate) const MAX_WRITE_KEYS: usize = 16;
+
+/// The refusal for a data-key change past [`MAX_WRITE_KEYS`].
+pub(crate) const SYNC_BEFORE_ROTATING: &str = "this vault's data key changed too often since its \
+sync server last confirmed a write key; synchronize it before rotating again";
 
 /// Earlier sync write keys, newest first. Secret: never printed, wiped on
 /// drop, and stored only inside the encrypted manifest.
@@ -106,14 +112,16 @@ impl WriteKeys {
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-    /// Adds `key` as the newest entry.
-    fn push(&mut self, key: &[u8; 32]) {
-        self.0.retain(|entry| entry != key);
-        self.0.insert(0, *key);
-        if let Some(dropped) = self.0.get_mut(MAX_WRITE_KEYS..) {
-            dropped.iter_mut().for_each(Zeroize::zeroize);
+    /// Adds `key` as the newest entry; refused when the history is full,
+    /// since every key in it may be the one the server holds.
+    fn push(&mut self, key: &[u8; 32]) -> Result<(), VaultError> {
+        if self.0.contains(key) {
+            self.0.retain(|entry| entry != key);
+        } else if self.0.len() >= MAX_WRITE_KEYS {
+            return Err(VaultError::Conflict(SYNC_BEFORE_ROTATING.into()));
         }
-        self.0.truncate(MAX_WRITE_KEYS);
+        self.0.insert(0, *key);
+        Ok(())
     }
     /// After the server confirmed that it holds the key with ID `installed`:
     /// keys older than it are no longer needed, and none are when it is
@@ -1192,7 +1200,7 @@ impl LogStore {
             next.write_keys.confirm(installed, &previous_write_key);
         }
         if !same_key {
-            next.write_keys.push(&previous_write_key);
+            next.write_keys.push(&previous_write_key)?;
         }
         drop(previous_write_key);
         let mut removed = Vec::new();

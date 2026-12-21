@@ -1417,10 +1417,11 @@ async fn a_rotation_during_another_rotations_upload_keeps_the_installed_key() {
 }
 
 /// Review finding 3: a rotation's snapshot commits but its reply is lost.
-/// The retry finds the cloud equal to the local file; the next edit presents
-/// the key this device last confirmed, which the server refuses while
-/// naming the key it holds (the new one), and the upload goes through
-/// with that key instead of getting stuck.
+/// The retry finds the cloud head is the upload this device recorded as
+/// pending, so it is this device's own commit: the checkpoint and the
+/// installed key move to it without a comparison, and the next edit goes
+/// up under the new key at once (as a snapshot: the lost reply left no
+/// delta base).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rotation_whose_reply_was_lost_recovers_the_installed_key() {
     let (_a_dir, a, remote) = rotatable(30).await;
@@ -1433,18 +1434,16 @@ async fn a_rotation_whose_reply_was_lost_recovers_the_installed_key() {
     engine::sync(&a, None, Bind::Existing).await.unwrap();
     assert_eq!(
         requests(&remote),
-        [format!("PUT if-match {}", tag(2)), "GET".to_owned()],
-        "the retry compares and finds both copies equal"
+        [
+            format!("PUT if-match {}", tag(2)),
+            "GET".to_owned(),
+            format!("GET if-none-match {}", tag(3))
+        ],
+        "the retry recognizes its own upload"
     );
     rename(&a, 3, "After the lost reply");
     engine::sync(&a, None, Bind::Existing).await.unwrap();
-    assert_eq!(
-        requests(&remote),
-        [
-            format!("PUT if-match {}", tag(3)),
-            format!("PUT delta if-match {}", tag(3))
-        ]
-    );
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(3))]);
     assert_eq!(installed(&remote), Some(own_write_key(&a)));
     assert_eq!(
         data(&a).items[&ItemId(3)].entry.name,
@@ -1479,4 +1478,126 @@ async fn a_rotation_interrupted_before_any_sync_state_is_written_still_uploads()
     assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
     assert_ne!(installed(&remote), old);
     assert_eq!(installed(&remote), Some(own_write_key(&a)));
+}
+
+/// The vault behind `host` rotates its data key, or reports why not.
+fn try_rotate(host: &Host) -> Result<(), VaultError> {
+    let mut guard = host.vault.lock().unwrap();
+    let (vault, credentials) = &mut *guard;
+    vault.rotate_data_key(
+        credentials,
+        &PasswordType::Password(ROTATION_PASSWORD.into()),
+    )
+}
+
+/// Round 2, finding 1: rotations while the server is unreachable never
+/// drop the write key it holds. Past the history's bound (16) another
+/// rotation is refused until a sync proves the oldest kept key and
+/// installs the newest; then rotating works again.
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_rotations_never_drop_the_key_the_server_holds() {
+    let (_a_dir, a, remote) = rotatable(3).await;
+    let held = installed(&remote);
+    for _ in 0..16 {
+        try_rotate(&a).unwrap();
+    }
+    assert_eq!(kept_write_keys(&a), 16);
+    let refused = try_rotate(&a).unwrap_err();
+    assert!(
+        matches!(&refused, VaultError::Conflict(message) if message.contains("before rotating again")),
+        "{refused:?}"
+    );
+    assert_eq!(kept_write_keys(&a), 16, "the refusal changed nothing");
+    assert_eq!(installed(&remote), held);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    try_rotate(&a).unwrap();
+    assert_eq!(kept_write_keys(&a), 1, "only the key the server holds");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(3))]);
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+}
+
+/// Round 2, finding 2: K0 -> K1, K1's snapshot commits but its reply is
+/// lost, then K1 -> K2 before the next sync. The retry (authorized by K0's
+/// key, which the server no longer holds) gets 412; the cloud head is the
+/// pending K1 upload, so it is this device's own commit and K2's snapshot
+/// goes on top of it, authorized by K1's kept key. No download of K1's
+/// snapshot and no conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_rotation_reply_followed_by_another_rotation_recovers() {
+    let (_a_dir, a, remote) = rotatable(30).await;
+    rotate(&a);
+    rename(&a, 2, "Under K1");
+    remote.lock().unwrap().drop_replies = 1;
+    assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+    let k1 = own_write_key(&a);
+    assert_eq!(installed(&remote), Some(k1.clone()));
+    rotate(&a);
+    rename(&a, 3, "Under K2");
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [
+            format!("PUT if-match {}", tag(2)),
+            "GET".to_owned(),
+            format!("PUT if-match {}", tag(3))
+        ]
+    );
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    assert_eq!(cloud_block(&remote), block(&a));
+    rename(&a, 4, "Deltas resume");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(4))]
+    );
+}
+
+/// Round 2, finding 2, variant: as above, but another device (holding K1)
+/// wrote after K1's upload. The cloud head is not this device's pending
+/// upload, so it is a concurrent change: a conflict, never an overwrite.
+/// K2's session cannot open K1's copy, so the review asks for a comparison
+/// copy (unlocked with the password, which a rotation keeps) and both
+/// copies stay as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_rotation_reply_never_overwrites_a_later_cloud_change() {
+    let (_a_dir, a, remote) = rotatable(30).await;
+    rotate(&a);
+    rename(&a, 2, "Under K1");
+    remote.lock().unwrap().drop_replies = 1;
+    assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+    let k1 = a.vault.lock().unwrap().1.clone();
+    let mut other = data(&a);
+    other.revision += 1;
+    other.items.get_mut(&ItemId(5)).unwrap().entry.name = "From the other device".into();
+    let cloud = crate::vault::sync::engine_tests::encrypt(&other, &k1);
+    crate::vault::sync::engine_tests::publish(&remote, cloud.clone());
+    rotate(&a);
+    rename(&a, 3, "Under K2");
+    requests(&remote);
+    let error = engine::sync_checked(&a, None, Bind::Existing)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("conflict"), "{}", error.message);
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT if-match {}", tag(2)), "GET".to_owned()]
+    );
+    assert_eq!(remote.lock().unwrap().version, 4);
+    assert_eq!(
+        remote.lock().unwrap().bytes,
+        cloud,
+        "the cloud is untouched"
+    );
+    let review = engine::review(&a, None).await.unwrap_err();
+    assert!(review.contains("comparison copy"), "{review}");
+    assert_eq!(
+        remote.lock().unwrap().bytes,
+        cloud,
+        "the cloud is untouched"
+    );
+    assert_eq!(data(&a).items[&ItemId(3)].entry.name, "Under K2");
 }

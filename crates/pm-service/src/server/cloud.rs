@@ -629,6 +629,7 @@ mod tests {
             digest: None,
             enabled: true,
             write_key: None,
+            pending: Vec::new(),
         };
         let synced = |notice: Option<&str>| {
             Ok(engine::Synced {
@@ -720,6 +721,7 @@ mod tests {
                 digest: None,
                 enabled: false,
                 write_key: None,
+                pending: Vec::new(),
             },
         )
         .unwrap();
@@ -763,6 +765,7 @@ mod tests {
             digest: Some("d".repeat(64)),
             enabled: true,
             write_key: None,
+            pending: Vec::new(),
         };
         let synced = |local| engine::Synced {
             message: String::new(),
@@ -914,6 +917,7 @@ mod event_tests {
             digest: None,
             enabled: true,
             write_key: None,
+            pending: Vec::new(),
         }
     }
 

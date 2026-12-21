@@ -192,7 +192,27 @@ pub struct Binding {
     /// (`PM-Write-Key-Id`), which the next upload presents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_key: Option<String>,
+    /// Uploads sent since the last confirmed checkpoint, recorded before
+    /// each one is sent: a cloud head equal to one of them is this device's
+    /// own commit whose reply was lost (versions are content digests).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<PendingUpload>,
 }
+
+/// An upload that may have committed without its reply arriving.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PendingUpload {
+    /// The version (SHA-256) of the record sent.
+    pub version: String,
+    /// The local file digest the record carries the state of.
+    pub digest: String,
+    /// The ID of the write key the upload installs if it committed.
+    pub write_key: String,
+}
+
+/// At most this many pending uploads are remembered (the oldest go first).
+pub(crate) const MAX_PENDING: usize = 8;
 pub fn valid_id(id: &str) -> bool {
     id.len() == 32
         && id
@@ -786,6 +806,7 @@ pub(crate) fn install_download(
             // must compare on re-enabling sync rather than claim to be current.
             digest: version.as_ref().map(|_| digest(&bytes)),
             write_key: None,
+            pending: Vec::new(),
             version,
             enabled: !independent_copy,
         },
@@ -904,6 +925,7 @@ mod tests {
             digest: None,
             enabled: true,
             write_key: None,
+            pending: Vec::new(),
         };
         save_binding(&path, &state).unwrap();
         assert!(verify_identity(&path, [1; 16]).is_ok());

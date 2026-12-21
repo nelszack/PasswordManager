@@ -948,17 +948,27 @@ fn a_rotation_keeps_the_previous_write_key_in_the_same_commit() {
 
 #[test]
 fn write_key_history_is_bounded_pruned_on_confirmation_and_never_printed() {
-    let ids: Vec<[u8; 32]> = (1..=20u8).map(|n| [n; 32]).collect();
+    let ids: Vec<[u8; 32]> = (1..=MAX_WRITE_KEYS as u8).map(|n| [n; 32]).collect();
     let mut history = WriteKeys::default();
     for key in &ids {
-        history.push(key);
+        history.push(key).unwrap();
     }
-    history.push(&ids[19]);
+    // Full: no key is ever evicted, since the server may hold any of them.
+    assert!(matches!(
+        history.push(&[200; 32]),
+        Err(VaultError::Conflict(_))
+    ));
+    history.push(&ids[0]).unwrap();
     let kept = history.keys();
     assert_eq!(kept.len(), MAX_WRITE_KEYS);
-    assert_eq!(*kept[0], ids[19], "newest first, without duplicates");
-    assert_eq!(*kept[MAX_WRITE_KEYS - 1], ids[20 - MAX_WRITE_KEYS]);
-    assert!(!format!("{history:?}").contains(&format!("{}", ids[19][0])));
+    assert_eq!(*kept[0], ids[0], "newest first, without duplicates");
+    assert_eq!(*kept[MAX_WRITE_KEYS - 1], ids[1]);
+    let ids: Vec<[u8; 32]> = (1..=MAX_WRITE_KEYS)
+        .map(|n| *kept[MAX_WRITE_KEYS - n])
+        .collect();
+    let printed = format!("{history:?}");
+    assert!(!printed.contains(&hex::encode(ids[15])));
+    assert!(!printed.contains(&format!("{:?}", &ids[15][..4])));
     // Round trip inside the manifest encoding, and invalid lengths refused.
     let encoded = rmp_serde::to_vec(&history).unwrap();
     assert!(rmp_serde::from_slice::<WriteKeys>(&encoded).unwrap() == history);
@@ -971,9 +981,9 @@ fn write_key_history_is_bounded_pruned_on_confirmation_and_never_printed() {
     let current = [99; 32];
     history.confirm("0000000000000000", &current);
     assert_eq!(history.keys().len(), MAX_WRITE_KEYS);
-    history.confirm(&crate::vault::write_key_id(&ids[17]), &current);
+    history.confirm(&crate::vault::write_key_id(&ids[13]), &current);
     let kept: Vec<_> = history.keys().iter().map(|key| **key).collect();
-    assert_eq!(kept, [ids[19], ids[18], ids[17]]);
+    assert_eq!(kept, [ids[15], ids[14], ids[13]]);
     history.confirm(&crate::vault::write_key_id(&current), &current);
     assert!(history.keys().is_empty());
 }

@@ -870,7 +870,21 @@ impl Vault {
         }
         let rotated = crate::encryption::rotate(credentials, credential)?;
         // The commit keeps the previous data key's sync write key in the
-        // storage manifest's write-key history (docs/sync-deltas.md).
+        // storage manifest's write-key history (docs/sync-deltas.md), and
+        // refuses a change past its bound (the server may hold any key in
+        // it) until a sync confirms one. A vault on no sync server needs
+        // none: its history restarts here.
+        let bound = self
+            .store
+            .path()
+            .and_then(|path| crate::cloud::binding(&path).ok().flatten())
+            .is_some();
+        if !bound {
+            let current = crate::vault::write_key(credentials, &self.data.vault_id)
+                .map_err(|_| VaultError::Locked)?;
+            self.store
+                .confirm_write_key(&crate::vault::write_key_id(&current));
+        }
         self.rekey_credentials(credentials, rotated)
     }
     /// Commit session `replacement` (a rewrapped or rotated data key) as one
