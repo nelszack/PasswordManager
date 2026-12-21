@@ -124,6 +124,8 @@ pub(crate) enum DeltaUploaded {
     Refused(Option<String>),
     /// The server lacks these blobs the delta references.
     MissingBlobs(Vec<crate::vault::BlobId>),
+    /// Refused for good (another 4xx): nothing was stored.
+    Rejected(String),
 }
 
 /// The outcome of storing an attachment blob.
@@ -187,6 +189,8 @@ pub(crate) enum Uploaded {
     Stale,
     /// The server refused the write key, naming the one it holds.
     Refused(Option<String>),
+    /// Refused for good (another 4xx): nothing was stored.
+    Rejected(String),
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -287,6 +291,14 @@ pub fn binding(vault: &Path) -> Result<Option<Binding>, String> {
     validate_server_url(&state.server_url)?;
     if !valid_id(&state.vault_id) || state.version.as_ref().is_some_and(|v| !valid_version(v)) {
         return Err("Invalid vault identity/version in sync checkpoint".into());
+    }
+    if state.pending.len() > MAX_PENDING
+        || state
+            .pending
+            .iter()
+            .any(|pending| !valid_version(&pending.version))
+    {
+        return Err("Invalid pending uploads in sync checkpoint".into());
     }
     Ok(Some(state))
 }
@@ -622,6 +634,7 @@ impl CloudClient {
                     .ok_or("Invalid missing-blob list")?;
                 return Ok(DeltaUploaded::MissingBlobs(ids));
             }
+            400..=499 => return Ok(DeltaUploaded::Rejected(refusal(response))),
             _ => {}
         }
         let response = Self::checked(response)?;
@@ -661,6 +674,7 @@ impl CloudClient {
         match response.status().as_u16() {
             412 => return Ok(Uploaded::Stale),
             403 => return Ok(Uploaded::Refused(installed_key(&response))),
+            400..=499 => return Ok(Uploaded::Rejected(refusal(response))),
             _ => {}
         }
         let response = Self::checked(response)?;
@@ -732,6 +746,11 @@ impl CloudClient {
         }
         Self::read(Self::checked(response)?, MAX_BLOB).await
     }
+}
+
+/// The message for an upload refused with a 4xx status.
+fn refusal(response: reqwest::Response) -> String {
+    CloudClient::checked(response).map_or_else(|message| message, |_| String::new())
 }
 
 /// The installed write key a reply names (`PM-Write-Key-Id`, 16 hex digits).

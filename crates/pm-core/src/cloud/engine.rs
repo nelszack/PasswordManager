@@ -406,6 +406,24 @@ async fn sync_attempt<H: SyncHost>(
         let keys = outgoing
             .write
             .ok_or("Unlock the vault before synchronizing it")?;
+        // Every recorded attempt may still be the cloud head: before one
+        // more, see which (none is ever dropped unseen).
+        if state.pending.len() >= MAX_PENDING {
+            let fetched = client.fetch(&snap.id, None, None).await?;
+            if binding(&snap.path)? == checkpoint {
+                match own_upload(&state, &fetched) {
+                    Some(own) => adopt(&mut state, own),
+                    // Each attempt was conditional on the checkpoint's
+                    // version and is not the head, so none committed: the
+                    // server abandons a request whose client went away
+                    // before its commit started, and a started commit ends
+                    // within its fsyncs, long before this later sync.
+                    None => state.pending.clear(),
+                }
+                save_binding(&snap.path, &state)?;
+            }
+            return Ok(None);
+        }
         // The key the server last confirmed holding (an earlier data key's
         // after a rotation), else this data key's.
         let mut authorize = state
@@ -432,14 +450,19 @@ async fn sync_attempt<H: SyncHost>(
             {
                 let after = outgoing.after.clone();
                 let sent = version(&outgoing.bytes);
-                checkpoint = Some(remember(
-                    &snap.path,
-                    &mut state,
-                    &sent,
-                    &local_digest,
-                    &installed,
-                )?);
-                match Box::pin(upload_delta(host, &client, &snap, &base, outgoing, &auth)).await? {
+                let (saved, fresh) =
+                    remember(&snap.path, &mut state, &sent, &local_digest, &installed)?;
+                checkpoint = Some(saved);
+                let uploaded =
+                    Box::pin(upload_delta(host, &client, &snap, &base, outgoing, &auth)).await?;
+                // Any reply but a commit settles the attempt: nothing was
+                // stored. Without a reply (an error) it stays pending, and
+                // so does an earlier unanswered attempt with these bytes
+                // (which may be the head this reply refused).
+                if fresh && !matches!(uploaded, DeltaUploaded::Committed(_)) {
+                    checkpoint = Some(settle(&snap.path, &mut state, &sent)?);
+                }
+                match uploaded {
                     DeltaUploaded::Committed(version) => {
                         state.version = Some(version);
                         state.digest = Some(local_digest.clone());
@@ -451,6 +474,7 @@ async fn sync_attempt<H: SyncHost>(
                     DeltaUploaded::Stale => stale = true,
                     DeltaUploaded::Refused(named) => refusal = Some(named),
                     DeltaUploaded::Snapshot | DeltaUploaded::MissingBlobs(_) => {}
+                    DeltaUploaded::Rejected(message) => return Err(message.into()),
                 }
             }
             // Large bodies check the version first instead of risking a doomed transfer.
@@ -471,18 +495,22 @@ async fn sync_attempt<H: SyncHost>(
                 } else {
                     std::mem::take(&mut snap.bytes)
                 };
-                checkpoint = Some(remember(
+                let (saved, fresh) = remember(
                     &snap.path,
                     &mut state,
                     &local_version,
                     &local_digest,
                     &installed,
-                )?);
+                )?;
+                checkpoint = Some(saved);
                 // The server compares the base version atomically before committing.
-                match client
+                let uploaded = client
                     .try_upload(&snap.id, state.version.as_deref(), body, &auth)
-                    .await?
-                {
+                    .await?;
+                if fresh && !matches!(uploaded, Uploaded::Committed(_)) {
+                    checkpoint = Some(settle(&snap.path, &mut state, &local_version)?);
+                }
+                match uploaded {
                     Uploaded::Committed(version) => {
                         state.version = Some(version);
                         state.digest = Some(local_digest.clone());
@@ -494,6 +522,7 @@ async fn sync_attempt<H: SyncHost>(
                     // The cloud changed or vanished: compare before declaring a conflict.
                     Uploaded::Stale => {}
                     Uploaded::Refused(named) => refusal = Some(named),
+                    Uploaded::Rejected(message) => return Err(message.into()),
                 }
             }
             let Some(named) = refusal else { break };
@@ -525,20 +554,11 @@ async fn sync_attempt<H: SyncHost>(
         // the checkpoint moves to it, and the sync starts over from there
         // instead of comparing copies (a later rotation may no longer open
         // that upload). Anything after it is a concurrent change as usual.
-        if let Fetched::Remote(remote) = &fetched
-            && let Some(own) = state
-                .pending
-                .iter()
-                .find(|pending| pending.version == remote.version)
-                .cloned()
-        {
+        if let Some(own) = own_upload(&state, &fetched) {
             // Only over the checkpoint this sync read and recorded; a
             // concurrent change to it makes the restart re-read instead.
             if binding(&snap.path)? == checkpoint {
-                state.version = Some(own.version);
-                state.digest = Some(own.digest);
-                state.write_key = Some(own.write_key);
-                state.pending.clear();
+                adopt(&mut state, own);
                 save_binding(&snap.path, &state)?;
             }
             return Ok(None);
@@ -691,17 +711,26 @@ async fn sync_attempt<H: SyncHost>(
 
 /// Records, durably before it is sent, an upload of record `sent` carrying
 /// the local state with digest `digest` that installs write key `installed`,
-/// and returns the checkpoint as saved.
+/// and returns the checkpoint as saved, and whether the record is new (not
+/// an earlier unanswered attempt with the same bytes). A record is removed
+/// only once the attempt that added it is settled (any reply but a lost one)
+/// or seen as the cloud head, never to make room: [`sync_attempt`]
+/// reconciles a full list first.
+///
+/// The checkpoint is replaced without a comparison: engine operations on
+/// one vault are serialized (the host's sync lock), and every later step
+/// still checks the checkpoint against the one saved here.
 fn remember(
     path: &Path,
     state: &mut Binding,
     sent: &str,
     digest: &str,
     installed: &str,
-) -> Result<Binding, String> {
-    if !state.pending.iter().any(|pending| pending.version == sent) {
+) -> Result<(Binding, bool), String> {
+    let fresh = !state.pending.iter().any(|pending| pending.version == sent);
+    if fresh {
         if state.pending.len() >= MAX_PENDING {
-            state.pending.remove(0);
+            return Err("Too many unconfirmed uploads; synchronize again".into());
         }
         state.pending.push(PendingUpload {
             version: sent.to_owned(),
@@ -710,7 +739,39 @@ fn remember(
         });
     }
     save_binding(path, state)?;
+    Ok((state.clone(), fresh))
+}
+
+/// Forgets the attempt to upload record `sent` after a reply that stored
+/// nothing; returns the checkpoint as saved.
+fn settle(path: &Path, state: &mut Binding, sent: &str) -> Result<Binding, String> {
+    let before = state.pending.len();
+    state.pending.retain(|pending| pending.version != sent);
+    if state.pending.len() != before {
+        save_binding(path, state)?;
+    }
     Ok(state.clone())
+}
+
+/// The pending upload of this device that the fetched cloud head is: its
+/// own commit whose reply was lost (versions are content digests).
+fn own_upload(state: &Binding, fetched: &Fetched) -> Option<PendingUpload> {
+    let Fetched::Remote(remote) = fetched else {
+        return None;
+    };
+    state
+        .pending
+        .iter()
+        .find(|pending| pending.version == remote.version)
+        .cloned()
+}
+
+/// Moves checkpoint `state` to its own upload `own`, now the cloud head.
+fn adopt(state: &mut Binding, own: PendingUpload) {
+    state.version = Some(own.version);
+    state.digest = Some(own.digest);
+    state.write_key = Some(own.write_key);
+    state.pending.clear();
 }
 
 /// Uploads a delta, first storing any blob it references that the server
