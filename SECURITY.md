@@ -415,5 +415,14 @@ Rekey/deletion require an original-credential unlock, and rekey saves an
 encrypted recovery copy before replacement. Sync is opt-in for every vault on
 every client, including recovery and comparison copies.
 
+Recovery copies (Android's rekey copy, and the `recovery-local-` and
+`recovery-cloud-` copies sync and conflict resolution keep) **keep the password
+or key file they were saved under usable until they are deleted**, including an
+older password that was changed because it leaked. Delete them once they are no
+longer needed: Android **Delete recovery copies**, desktop Sync settings, or
+`pm sync recovery-copies --delete`. The deletion is retryable and reports success
+only after the vault directory is fsynced (a no-op on Windows). Rotating the data
+key does not reach them either.
+
 See [the mobile acceptance checklist](docs/mobile-implementation.md) for tested
 behavior and the physical-phone checks still required before a release claim.

@@ -460,6 +460,15 @@ Sync is opt-in for every vault, including recovery and comparison copies: turn
 it on under **Tools → Sync controls**. Old encrypted recovery copies still need
 their original credentials.
 
+**Recovery copies keep the older password usable until you delete them.** The
+rekey copy, and the copies sync and conflict resolution keep (`recovery-local-…`,
+`recovery-cloud-…`), each open with the password or key file they were saved
+under. Anyone who learns an old password and gets one of these files can open
+it. **Vault credentials → Delete recovery copies** (after an original-credential
+unlock) removes all of this vault's recovery copies from the phone; on the
+desktop use **Settings → Sync → Delete recovery copies…**, or
+`pm sync recovery-copies --delete`. `pm sync recovery-copies` lists them first.
+
 **Tools → Sync controls** displays checkpoints, checks the server without applying
 changes, and enables/disables sync per vault. Enabling connects and synchronizes
 immediately; opening/saving never contacts the server until enabled. Downloaded

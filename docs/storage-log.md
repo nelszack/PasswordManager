@@ -63,12 +63,35 @@ profile, generation or salt.
 The manifest and every snapshot of a vault carry the same key block, so a
 downloaded snapshot opens with the same password as the vault it came from.
 
+Every copy's payload is sealed with the **whole header** as its associated
+data: magic, format, kind, the key block with its generation, and the payload
+nonce (`encrypt_framed` seals with `&header`, `decrypt_kind` opens with
+`aad: header.bytes`, both in `crates/pm-core/src/encryption.rs`). Copies of one
+vault keep the same data key across credential changes, so a server holding two
+of them could try to splice one copy's payload onto the other's key block, to
+attach old contents to a newer generation or the reverse. The splice changes
+the associated data, so it fails authentication under either set of
+credentials, and also for a session that already holds the data key
+(`a_payload_cannot_be_spliced_onto_another_copys_key_block` in
+`encryption_tests.rs`). Delta records carry no key block; their sync base
+binds them to the key block of the snapshot they follow (below).
+
 The **credential generation** orders credential changes. A new vault (and a
 new backup's fresh data key) starts at 1; every credential change (rewrap) and
 every data-key rotation writes the next generation after the session's own;
 a download or an adopted key block keeps its generation. Because a device's
 own generation is never below a generation it has synchronized, a change
 always orders after everything that device has seen. Generation 0 is refused.
+
+A credential change takes the session's generation + 1 without asking the
+server, so it works offline and never waits on the network. The cost: a
+change made on a device that has not seen another device's later change
+(itself at a higher generation) loses to it at the next sync, and this
+device's new password then opens a recovery copy, with a notice that says
+so. Syncing before a credential change avoids that; the clients do not force
+it, because a sync just before the change could itself adopt the other
+device's credentials. (A v2 client may fetch the cloud key block first and
+write `max(local, cloud) + 1`; the merge rule is unchanged by that.)
 
 Nonces are 192-bit random everywhere (wrap, payload, every storage object),
 including retries after a crash: there is no counter that a crash or rollback
@@ -138,6 +161,20 @@ copy, then applies, and reports the same kind of notice (`Synced::notice`; the
 desktop keeps it as the cloud warning through later quiet background syncs, and
 the Android app shows it as a dialog, also after a background sync).
 
+The notice is recorded durably **before** the replacement it describes, in a
+small `<vault>.sync-notice` file beside the checkpoint (`cloud::add_notice`),
+and every `sync` and `resolve` reply takes the pending notices with it
+(`engine::pending_notice`): a successful reply in `notice`, a failed one in
+`SyncError::notice`, which the desktop background loop keeps as its warning and
+the Android error envelope carries beside `error`. So a notice survives
+everything after the commit point: a failed checkpoint write, an unconfirmed
+directory sync, an error reply, a crash. It is removed only once a reply has
+carried it, and a failed removal only repeats it. An apply reports whether its
+replacement committed (`Applied::unconfirmed`: `Ok` means it did, even when
+the directory sync that confirms it failed); only an apply that definitely did
+not commit withdraws the recovery copy and the notice, because only then do
+this device's credentials still open the vault.
+
 What this guarantees, and what a malicious server can do:
 
 - The generation is inside the key block and part of the wrap's associated
@@ -181,8 +218,8 @@ compromised device's memory, a biometric enrollment, or an earlier rotation's
 leftovers): they can still read every current and future object until the data
 key is rotated. Rotate after a suspected compromise, not just change the
 password. Even a rotation cannot reach copies made before it: encrypted
-backups, other devices' local storage, old server snapshots and Android rekey
-recovery copies keep the old key until they are replaced.
+backups, other devices' local storage, old server snapshots and recovery copies
+(rekey, sync and conflict) keep the old key until they are deleted.
 
 The manifest replacement is the commit point of both operations: a crash before
 it leaves the old credentials working, after it the new ones, never neither
@@ -410,8 +447,15 @@ arbitrary boundary, which the commit protocol already covers.
   after a credential change made in the app; that is UI policy, not a key
   requirement.)
 - Deleting removes the manifest, then the storage directory and snapshot.
-  Rekey recovery copies are portable snapshots under the old key block (same
-  data key), converted when unlocked. Deleting them removes each one's storage
+  Recovery copies are portable snapshots under the key block they were saved
+  with (same data key), converted when unlocked: Android's rekey copies
+  (`rekey-recovery-<vault id>-…`), and the `recovery-local-` and
+  `recovery-cloud-` copies sync and conflict resolution keep, attributed to a
+  vault by the vault ID in their sync checkpoint. Each keeps the password or
+  key file it was saved under usable, possibly an earlier one, until it is
+  deleted. One action deletes all of a vault's recovery copies
+  (`vault::delete_recovery_copies`: Android **Delete recovery copies**, desktop
+  Sync settings, `pm sync recovery-copies --delete`). Deleting them removes each one's storage
   directory, snapshot and sync checkpoint too, because a converted copy's
   snapshot still carries the old key block, so the old credential would
   otherwise keep unwrapping the data key. Those go before the manifest that
