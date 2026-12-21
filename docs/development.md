@@ -1000,7 +1000,11 @@ again when the vault changes in between. The picker loads one page, shows
 the whole listing and none of it is truncated; otherwise each search goes to
 the server (`searchSecurePicker`), and only the latest answer applies. The
 popup's site search likewise asks the worker (`popupSiteSearch`) for a
-truncated listing.
+truncated listing, runs again whenever the listing reloads with text still in
+the box, and may fill or copy what it found (a login added or changed since
+the listing included) at the revision it read, for the same tab, site and
+unlock session. A search follows every page of its matches, one bounded page
+per request; matches are a single site's logins, so this is not capped.
 
 #### Persistent channels
 
