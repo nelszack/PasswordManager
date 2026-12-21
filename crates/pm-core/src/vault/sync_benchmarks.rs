@@ -98,6 +98,20 @@ fn start_server(binary: &Path) -> Server {
         .output()
         .unwrap();
     assert!(status.status.success(), "{status:?}");
+    // The benchmark device creates the vault, which needs a creation permit
+    // for its credential ID ("Revoke with --revoke-device <ID>").
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    let device = stdout
+        .split_whitespace()
+        .last()
+        .expect("pm-sync --add-device prints the credential ID");
+    let permit = Command::new(binary)
+        .arg("--data")
+        .arg(data.path().join("store"))
+        .args(["--allow-create", device])
+        .output()
+        .unwrap();
+    assert!(permit.status.success(), "{permit:?}");
     let token = std::fs::read_to_string(&token_file)
         .unwrap()
         .trim()
@@ -163,6 +177,29 @@ fn proxy(port: u16, up: Arc<AtomicUsize>, down: Arc<AtomicUsize>) -> String {
     url
 }
 
+fn copy_tree(from: &Path, to: &Path) {
+    if from.is_dir() {
+        std::fs::create_dir(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            copy_tree(&entry.path(), &to.join(entry.file_name()));
+        }
+    } else {
+        std::fs::copy(from, to).unwrap();
+    }
+}
+
+fn tree_bytes(path: &Path) -> u64 {
+    if path.is_dir() {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| tree_bytes(&entry.unwrap().path()))
+            .sum()
+    } else {
+        std::fs::metadata(path).unwrap().len()
+    }
+}
+
 fn open(directory: &Path, filename: &str, credentials: &VaultCredentials) -> Vault {
     let mut credentials = credentials.clone();
     crate::vault::persistence::lookup_vault_in(directory, &mut credentials, Some(filename))
@@ -226,14 +263,22 @@ fn sync_benchmarks() {
         runtime
             .block_on(engine::sync(&a, None, Bind::Enable))
             .unwrap();
-        let snapshot_bytes = std::fs::metadata(a_dir.path().join("a.enc")).unwrap().len();
+        // The encrypted vault on disk: the manifest and its transaction storage.
+        let snapshot_bytes = tree_bytes(&a_dir.path().join("a.enc"))
+            + tree_bytes(&a_dir.path().join("a.enc.storage"));
         let b_dir = tempfile::tempdir().unwrap();
-        std::fs::copy(a_dir.path().join("a.enc"), b_dir.path().join("b.enc")).unwrap();
-        std::fs::copy(
-            a_dir.path().join("a.sync.json"),
-            b_dir.path().join("b.sync.json"),
-        )
-        .unwrap();
+        // Device B starts as a byte copy of A: manifest, transaction storage,
+        // the cloud snapshot cache and sync state (checkpoint and base), so
+        // it is in sync from the start.
+        for (from, to) in [
+            ("a.enc", "b.enc"),
+            ("a.enc.storage", "b.enc.storage"),
+            ("a.snapshot", "b.snapshot"),
+            ("a.sync.json", "b.sync.json"),
+            ("a.sync-base", "b.sync-base"),
+        ] {
+            copy_tree(&a_dir.path().join(from), &b_dir.path().join(to));
+        }
         let b = Device {
             url,
             token: server.token.clone(),
@@ -243,9 +288,13 @@ fn sync_benchmarks() {
                 credentials.clone(),
             )),
         };
-        runtime
-            .block_on(engine::sync(&b, None, Bind::Existing))
-            .unwrap();
+        // A faithful clone has nothing to upload.
+        assert_eq!(
+            runtime
+                .block_on(engine::sync(&b, None, Bind::Existing))
+                .unwrap(),
+            "Vault is up to date"
+        );
         record("snapshot_bytes", size, "bytes", vec![snapshot_bytes as f64]);
 
         let reset = || {
