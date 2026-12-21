@@ -1007,7 +1007,12 @@ unlock session. Only the latest search counts, on both sides: the worker
 numbers searches per listing and records only the newest one's results
 (replacing the previous ones), and the popup numbers its own, so a superseded
 answer or failure, or one sent against a listing that has since been
-replaced, changes nothing. A search follows every page of its matches, one bounded page
+replaced, changes nothing. Every edit of the search text clears the rows shown
+and drops earlier searches, so a row the popup shows is always one the worker
+lets Fill and Copy use, and nothing else is. Each popup document sends a
+random instance ID with its popup actions, and the worker keeps listings,
+search numbers and results per instance (at most eight, all cleared on
+lock), so two open popups never replace each other's. A search follows every page of its matches, one bounded page
 per request; matches are a single site's logins, so this is not capped.
 
 #### Persistent channels
