@@ -247,7 +247,7 @@ function actionButton(label, accessibleName, onClick, primary = false) {
     return button;
 }
 
-// `from` names the set the row came from: { set: "listing" | "site", sequence }.
+// `from` names the view the row is in: { view }.
 async function copyValue(item, from, field, label, button) {
     const response = await sendMessage({ action: "popupCopy", id: item.id, field, ...from });
     if (response?.stale) outdated();
@@ -309,6 +309,20 @@ function loginRow(item, from) {
     ]);
 }
 
+// Tell the worker which site rows are rendered (after filtering, searching and
+// the row limit): only those may be filled or copied. Each change of them is a
+// new view; Fill and Copy name the view their row is in.
+let siteView = { key: null, number: 0 };
+function showView(from, rows) {
+    const ids = rows.map(item => item.id);
+    const key = JSON.stringify([from.set, from.of ?? null, ids]);
+    if (key !== siteView.key) {
+        siteView = { key, number: nextNumber() };
+        sendMessage({ action: "popupView", sequence: siteView.number, ...from, ids });
+    }
+    return siteView.number;
+}
+
 function renderSite() {
     const list = element("siteList");
     const search = element("siteSearch");
@@ -324,8 +338,10 @@ function renderSite() {
     const matches =
         remote && siteMatches && siteMatches.listing === site.sequence && siteMatches.query === query ? siteMatches : null;
     const shown = remote ? matches?.items || [] : State.filterLogins(site.items || [], query);
-    const from = remote ? { set: "site", sequence: matches?.sequence } : { set: "listing", sequence: site.sequence };
-    list.replaceChildren(...shown.slice(0, siteLimit).map(item => loginRow(item, from)));
+    const rows = shown.slice(0, siteLimit);
+    const from = remote ? { set: "site", of: matches?.sequence } : { set: "listing", of: site.sequence };
+    const view = { view: showView(from, rows) };
+    list.replaceChildren(...rows.map(item => loginRow(item, view)));
     const more = element("siteMore");
     if (more) {
         const remaining = shown.length - Math.min(siteLimit, shown.length);

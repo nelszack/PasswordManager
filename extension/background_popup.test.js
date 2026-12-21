@@ -106,11 +106,19 @@ function environment({ url = "https://example.com/login", answer = { success: tr
             reset(kind, sequence = ++number) {
                 return send("reset", { kind, sequence });
             },
-            copy(id, field = "password", set = "listing") {
-                return send("copy", { id, field, set, sequence: shown[set] });
+            // The site rows rendered: `ids` of the listing or the site search.
+            async show(set, ids, sequence = ++number) {
+                await send("view", { sequence, set, of: shown[set], ids });
+                shown.view = sequence;
             },
-            fill(id, set = "listing") {
-                return send("fill", { id, set, sequence: shown[set] });
+            // Fill and Copy render their row first, as the popup does.
+            async copy(id, field = "password", set = "listing") {
+                await this.show(set, [id]);
+                return send("copy", { id, field, view: shown.view });
+            },
+            async fill(id, set = "listing") {
+                await this.show(set, [id]);
+                return send("fill", { id, view: shown.view });
             },
             copyItem(id, field) {
                 return send("copyItem", { id, field, sequence: shown.vault });
@@ -140,7 +148,7 @@ const stale = answer => answer.success === false && answer.stale === true;
 test("popup requests need the action popup itself as sender", async () => {
     const env = environment();
     const page = `chrome-extension://${EXTENSION}/popup.html`;
-    const methods = ["open", "logins", "siteSearch", "reset", "search", "copyItem", "copy", "copyGenerated", "save", "fill", "duoCheck"];
+    const methods = ["open", "logins", "siteSearch", "reset", "view", "search", "copyItem", "copy", "copyGenerated", "save", "fill", "duoCheck"];
     for (const outsider of [
         { id: EXTENSION, url: `chrome-extension://${EXTENSION}/picker.html` },
         // The popup page opened in a tab, or with anything added to its address.
@@ -245,8 +253,39 @@ test("logins a site search found may be filled and copied at the revision it rea
     await popup.logins();
     assert.ok(stale(await popup.copy(6, "password", "site")));
     assert.equal((await popup.copy(4)).success, true);
-    assert.ok(stale(await popup.send("copy", { id: 4, field: "password", set: "listing", sequence: popup.shown.listing - 1 })));
-    await assert.rejects(popup.send("copy", { id: 4, field: "password", set: "vault", sequence: 1 }), /Invalid popup request/);
+    assert.ok(stale(await popup.send("copy", { id: 4, field: "password", view: popup.shown.view - 1 })), "an older view");
+});
+
+test("only the site rows the popup renders may be filled or copied", async () => {
+    const summary = id => ({ id, revision: 1, name: `Login ${id}`, username: null, kind: "login", urls: [], has_totp: false, has_duo: false });
+    const listing = Array.from({ length: 60 }, (_, index) => summary(index + 1));
+    const env = environment({
+        logins: fields => ({
+            success: true,
+            sessionId: SESSION,
+            data: { items: fields.query ? [summary(1)] : listing, total: 60, truncated: true },
+        }),
+    });
+    const popup = env.client();
+    await popup.logins();
+    const copy = id => popup.send("copy", { id, field: "password", view: popup.shown.view });
+    // The first 50 rendered: the rest of the listing is not usable.
+    await popup.show("listing", listing.slice(0, 50).map(item => item.id));
+    assert.equal((await copy(50)).success, true);
+    await assert.rejects(copy(55), /no longer available/);
+    await assert.rejects(popup.send("fill", { id: 55, view: popup.shown.view }), /no longer available/);
+    // A search shows login 1 only: the listing rows it hides are not usable.
+    await popup.siteSearch("one");
+    await popup.show("site", [1]);
+    assert.equal((await copy(1)).success, true);
+    await assert.rejects(copy(2), /no longer available/);
+    assert.ok(stale(await popup.send("copy", { id: 2, field: "password", view: popup.shown.view - 2 })), "the earlier listing view");
+    // A view names only rows its set holds, of the set the worker holds.
+    await popup.show("listing", [999]);
+    await assert.rejects(copy(999), /no longer available/);
+    await popup.send("view", { sequence: 10_000, set: "site", of: popup.shown.site - 1, ids: [1] });
+    assert.ok(stale(await popup.send("copy", { id: 1, field: "password", view: 10_000 })));
+    assert.deepEqual({ ...(await env.client("unknown").send("view", { sequence: 1, set: "listing", of: 1, ids: [1] })) }, { success: true });
 });
 
 test("searches and resets: only the latest number counts, and a reset drops what was shown", async () => {

@@ -3254,6 +3254,7 @@ module.exports.create = function create({
         popupLogins: { handle: (request, sender) => popup.logins(request, sender) },
         popupSiteSearch: { handle: (request, sender) => popup.siteSearch(request, sender) },
         popupReset: { handle: (request, sender) => popup.reset(request, sender) },
+        popupView: { handle: (request, sender) => popup.view(request, sender) },
         popupCopy: { handle: (request, sender) => popup.copy(request, sender) },
         popupSearch: { handle: (request, sender) => popup.search(request, sender) },
         popupCopyItem: { handle: (request, sender) => popup.copyItem(request, sender) },
@@ -4260,9 +4261,11 @@ module.exports.create = function create({
     // grows. Per kind (the site listing, the site search, the vault search)
     // the worker keeps the latest number it has heard and the result set shown
     // for it: a newer number empties the set, an older one is refused, and an
-    // answer is recorded only while its number is still the latest. Fill and
-    // Copy name a set by its number and act only on what that set holds, so
-    // what may be filled or copied is what the popup shows. A popup the worker
+    // answer is recorded only while its number is still the latest. The popup
+    // also reports, numbered the same way, which site rows it renders (after
+    // filtering, searching and its row limit): Fill and Copy of a site login
+    // name that view and act only on its rows, Copy of a vault result names
+    // the vault set, so what may be filled or copied is what the popup shows. A popup the worker
     // no longer knows (forgotten here, or after a lock), or a number that no
     // longer matches, gets a `stale` answer: the popup lists and searches
     // again and the user repeats the action. Two popups never share a set.
@@ -4291,7 +4294,7 @@ module.exports.create = function create({
         else if (!create) return null;
         else {
             const kind = () => ({ sequence: 0, shown: null });
-            state = { instance, listing: kind(), site: kind(), vault: kind() };
+            state = { instance, listing: kind(), site: kind(), vault: kind(), view: kind() };
         }
         popups.set(instance, state);
         while (popups.size > MAX_POPUPS) popups.delete(popups.keys().next().value);
@@ -4330,6 +4333,24 @@ module.exports.create = function create({
         if (!KINDS.has(request?.kind)) throw new Error("Invalid popup request");
         const state = stateOf(request);
         if (state && begin(state, request.kind, numberOf(request)) && request.kind === "listing") showListing(state, null);
+        return { success: true };
+    }
+
+    // The site rows the popup renders: from the listing or the site search's
+    // results (`set`, with that set's number in `of`), by ID. Nothing else in
+    // either set may be filled or copied. A view of a set the worker no longer
+    // holds shows nothing usable.
+    function view(request) {
+        const state = stateOf(request);
+        if (!state || !begin(state, "view", numberOf(request))) return { success: true };
+        const set = request.set === "site" ? "site" : "listing";
+        const listing = state.listing.shown;
+        const source = state[set].shown;
+        const ids = Array.isArray(request.ids) ? request.ids.slice(0, 10_000) : [];
+        if (listing && source && source.sequence === request.of) {
+            const items = new Map(ids.filter(id => source.items.has(id)).map(id => [id, source.items.get(id)]));
+            state.view.shown = { sequence: state.view.sequence, set, listing, source, items };
+        }
         return { success: true };
     }
 
@@ -4474,17 +4495,20 @@ module.exports.create = function create({
         };
     }
 
-    // A login from the listing or the site search the popup shows, named by
-    // the set ("listing" or "site") and its number.
+    // A site login row the popup renders, named by its view's number.
     async function selected(request) {
         const state = stateOf(request);
-        const set = request?.set;
-        if (set !== "listing" && set !== "site") throw new Error("Invalid popup request");
         const listing = state?.listing.shown;
-        const shown = state?.[set].shown;
-        if (!listing || !shown || shown.sequence !== request?.sequence || (set === "site" && shown.listing !== listing))
+        const view = state?.view.shown;
+        if (
+            !listing ||
+            !view ||
+            view.sequence !== request?.view ||
+            view.listing !== listing ||
+            state[view.set].shown !== view.source
+        )
             throw stale("This popup's logins are out of date");
-        const item = shown.items.get(request?.id);
+        const item = view.items.get(request?.id);
         if (!item) throw new Error("That login is no longer available");
         await checkListing(state, listing);
         return { item, origin: listing.origin, tabId: listing.tabId, sessionId: listing.sessionId };
@@ -4682,6 +4706,7 @@ module.exports.create = function create({
         fill: fromPopup(fill),
         duoCheck: fromPopup(duoCheck),
         reset: fromPopup(reset),
+        view: fromPopup(view),
         claim,
         invalidate,
     };

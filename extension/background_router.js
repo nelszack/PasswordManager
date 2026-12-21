@@ -100,6 +100,7 @@ module.exports.create = function create({
         popupLogins: { handle: (request, sender) => popup.logins(request, sender) },
         popupSiteSearch: { handle: (request, sender) => popup.siteSearch(request, sender) },
         popupReset: { handle: (request, sender) => popup.reset(request, sender) },
+        popupView: { handle: (request, sender) => popup.view(request, sender) },
         popupCopy: { handle: (request, sender) => popup.copy(request, sender) },
         popupSearch: { handle: (request, sender) => popup.search(request, sender) },
         popupCopyItem: { handle: (request, sender) => popup.copyItem(request, sender) },
