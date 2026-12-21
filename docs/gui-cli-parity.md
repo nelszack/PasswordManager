@@ -32,7 +32,7 @@ Android sources. It does not mean device acceptance; see the [mobile acceptance 
 | Import and export | `import` (preview, conflict policy, `--new`), `export` (JSON/CSV) | Tools → Import, export & backups | Tools → Files & backups (preview, conflict policy, JSON/CSV) |
 | Change credentials, delete vault | `rekey`, `vaults delete` | Tools → Vault security | Tools → Vault credentials |
 | Vault storage | `storage` status/compact/rotate-key | Not exposed (always transaction storage; rotation is CLI-only) | Not exposed (always transaction storage; rotation is CLI-only) |
-| Cloud sync | `sync` connect/vaults/pull [--copy]/enable/disable/status/check/conflicts/resolve/now/recovery-copies [--delete] | Settings → Sync (including Recovery copies) | Settings → Cloud sync settings / download vault and Review sync conflicts; Tools → Sync controls; Vault credentials → Delete recovery copies |
+| Cloud sync | `sync` connect/vaults/pull [--copy]/enable/disable/status/check/conflicts/resolve/now/recovery-copies [--delete\|--dismiss] | Settings → Sync (including Recovery copies and Dismiss notice) | Settings → Cloud sync settings / download vault and Review sync conflicts; Tools → Sync controls; Vault credentials → Delete recovery copies |
 | Automatic background sync | `config --sync-automatic` | Settings → Sync checkbox | Sync-enabled vaults sync on open and after each change (no background service) |
 | Preferences | `config` | Settings | Settings → Mobile settings (separate device-local values) |
 | Lock | `lock` | Lock | Lock button; also locks on background, screen off and inactivity |

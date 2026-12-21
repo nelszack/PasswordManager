@@ -3227,7 +3227,8 @@ fn cloud_settings(app: &App) -> Element<'_, Message> {
             text(
                 "Sync and conflict resolution keep the replaced copy of a vault as an encrypted \
                  recovery copy. It still opens with the password or key file it was saved \
-                 under, which may be an earlier one, until you delete it.",
+                 under, which may be an earlier one, until you delete it. A notice lists the \
+                 copies that open with other credentials than the vault until you dismiss it.",
             )
             .size(13),
         );
@@ -3252,6 +3253,11 @@ fn cloud_settings(app: &App) -> Element<'_, Message> {
                 action(
                     "List recovery copies",
                     Message::Cloud(Action::RecoveryCopies),
+                    open
+                ),
+                action(
+                    "Dismiss notice",
+                    Message::Cloud(Action::DismissNotice),
                     open
                 ),
                 action(

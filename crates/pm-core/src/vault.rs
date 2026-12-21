@@ -64,11 +64,14 @@ mod persistence;
 mod sync;
 mod sync_delta;
 pub use persistence::unlock_selected_vault;
+#[cfg(test)]
+pub(crate) use persistence::with_cleanup_crash;
 #[cfg(any(test, feature = "fixtures"))]
 pub use persistence::with_write_fault;
 #[cfg(test)]
 use persistence::write_vault;
 pub use persistence::{LogStore, VaultStore};
+pub(crate) use persistence::{SYNC_RECOVERY_PREFIXES, delete_recovery_copy, sync_recovery_copies};
 pub use persistence::{create_vault, delete_recovery_copies, delete_vault, recovery_copies};
 pub use persistence::{list_vaults, validate_vault_filename};
 pub(crate) use sync_delta::{BaseState, ChainError, Outgoing, is_delta};

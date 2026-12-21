@@ -28,6 +28,9 @@ $ pm sync recovery-copies --delete
 $ pm sync recovery-copies --delete --yes
 ? 0
 Deleted 0 recovery copies of this vault.
+$ pm sync recovery-copies --dismiss
+? 0
+Dismissed the notice for 0 recovery copies; they stay until you delete them.
 $ pm ssh-agent approve 12345
 ? 1
 ! Error: That SSH request is no longer waiting.

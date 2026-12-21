@@ -59,8 +59,11 @@ pub(super) async fn run(
                 SyncCommands::Status => Action::Status,
                 SyncCommands::Check => Action::Check,
                 SyncCommands::Now => Action::Now,
+                SyncCommands::RecoveryCopies { dismiss: true, .. } => Action::DismissNotice,
                 SyncCommands::RecoveryCopies { delete: false, .. } => Action::RecoveryCopies,
-                SyncCommands::RecoveryCopies { delete: true, yes } => {
+                SyncCommands::RecoveryCopies {
+                    delete: true, yes, ..
+                } => {
                     super::remote::confirm_permanent(
                         yes,
                         "Delete this vault's recovery copies? Their earlier passwords and key \

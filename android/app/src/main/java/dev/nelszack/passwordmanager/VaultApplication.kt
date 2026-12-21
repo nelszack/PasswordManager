@@ -219,7 +219,7 @@ object Vault {
             if (reply.has("primary")) reply.optBoolean("primary") else null,
         )
         if (!reply.getBoolean("ok")) {
-            // A sync can fail after the credential change it reports committed.
+            // A failed sync reply carries the credential notice too.
             credentialNotices.note(reply.opt("notice"))
             throw VaultException(
                 reply.optString("code", "error"),
@@ -338,8 +338,21 @@ object Vault {
     /** Every reply's credential notice, from successful and failed replies alike ([handle]). */
     private val credentialNotices = CredentialNotices()
 
-    /** The pending credential notice, once. */
+    /** The pending credential notice, once; report its dialog's end to [credentialNoticeClosed]. */
     fun takeCredentialNotice(): String? = credentialNotices.take()
+
+    /**
+     * The dialog showing [notice] closed. A dismissal is recorded in Rust, which stops listing the
+     * copies [notice] names; if that fails, a later reply shows it again.
+     */
+    fun credentialNoticeClosed(notice: String, dismiss: Boolean) {
+        credentialNotices.closed(notice, dismiss)
+        if (!dismiss) return
+        worker.execute {
+            runCatching { json("dismiss_credential_notice", "notice" to notice) }
+                .onFailure { credentialNotices.undismiss(notice) }
+        }
+    }
 
     /**
      * Queues one sync after a change, coalescing changes made while it waits. Rust snapshots the
@@ -514,16 +527,19 @@ abstract class SecureActivity : FragmentActivity() {
     protected open val showsCredentialNotices = true
 
     /**
-     * Shows a pending credential notice ([CredentialNotices]) as a dialog that must be
-     * acknowledged: the password or key file that opens this vault may have changed. Main thread.
+     * Shows a pending credential notice ([CredentialNotices]) as a dialog: recovery copies open
+     * with a password or key file this vault no longer uses. OK dismisses it; closed any other way
+     * (the screen went away), it comes back with a later reply. Main thread.
      */
     internal fun showCredentialNotice() {
         if (!showsCredentialNotices || isFinishing || isDestroyed) return
         val notice = Vault.takeCredentialNotice() ?: return
         com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
-            .setTitle("Vault password or key file")
+            .setTitle("Recovery copies")
             .setMessage(notice)
-            .setPositiveButton("OK", null)
+            .setCancelable(false)
+            .setPositiveButton("OK") { _, _ -> Vault.credentialNoticeClosed(notice, dismiss = true) }
+            .setOnDismissListener { Vault.credentialNoticeClosed(notice, dismiss = false) }
             .show()
     }
 

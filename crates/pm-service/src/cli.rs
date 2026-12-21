@@ -1478,5 +1478,8 @@ pub enum SyncCommands {
         /// Confirm the deletion without prompting.
         #[arg(long, requires = "delete")]
         yes: bool,
+        /// Stop showing the notice about them, and keep them.
+        #[arg(long, conflicts_with = "delete")]
+        dismiss: bool,
     },
 }

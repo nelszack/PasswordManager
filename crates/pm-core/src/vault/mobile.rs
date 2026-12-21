@@ -359,6 +359,11 @@ enum Request {
         #[serde(default)]
         confirmed: bool,
     },
+    /// Stops showing a credential notice the person saw (`notice`, as a
+    /// reply carried it) for the recovery copies it names.
+    DismissCredentialNotice {
+        notice: String,
+    },
     DeleteVault {
         #[serde(default)]
         confirmed: bool,
@@ -998,9 +1003,9 @@ impl MobileVault {
                 // The vault revision afterwards, so a list opened before the sync
                 // reloads only when the sync actually changed the vault.
                 let revision = self.state().session.vault().map(Vault::vault_revision);
-                // `notice`: the vault's credentials changed (a concurrent
-                // password change settled for another device); the app must
-                // show it even after a background sync.
+                // `notice`: recovery copies open with a password or key file
+                // the vault no longer uses; the app shows it, even after a
+                // background sync, until the person dismisses it.
                 Ok(json!({
                     "synced": true,
                     "message": synced.message,
@@ -1035,9 +1040,7 @@ impl MobileVault {
                     })?
                     .map_err(failed_sync)?
                 };
-                let mut status = self.sync_status(ticket, Some(client), false)?;
-                status["notice"] = json!(notice);
-                Ok(status)
+                enabled_reply(notice, || self.sync_status(ticket, Some(client), false))
             }
             Request::CloudConflicts { server, token } => {
                 let _turn = self.sync_turn(ticket, false)?;
@@ -1149,8 +1152,26 @@ impl MobileVault {
             "local_changed": status.local_changed,
             "remote": status.remote,
             "binding": status.binding,
+            "notice": status.notice,
         }))
     }
+}
+
+/// The reply to turning sync on or off: the status afterwards (`status`),
+/// with the credential notice the sync reported (`notice`) unless the status
+/// has a newer one. If reading the status fails, the error reply still
+/// carries that notice.
+fn enabled_reply(
+    notice: Option<String>,
+    status: impl FnOnce() -> Result<Value, String>,
+) -> Result<Value, String> {
+    REPLY_NOTICE.set(notice.clone());
+    let mut status = status()?;
+    REPLY_NOTICE.take();
+    if status["notice"].is_null() {
+        status["notice"] = json!(notice);
+    }
+    Ok(status)
 }
 
 /// Requests on the app's hot paths (status, list/search pages, autofill and
@@ -1710,6 +1731,14 @@ impl MobileState {
             }
             Request::RekeyRecovery => self.rekey_recovery(),
             Request::DeleteRekeyRecovery { confirmed } => self.delete_rekey_recovery(confirmed),
+            Request::DismissCredentialNotice { notice } => {
+                let dismissed = crate::cloud::dismiss_recovery_notice(
+                    &self.directory,
+                    &self.session,
+                    Some(&notice),
+                )?;
+                Ok(json!({ "dismissed": dismissed }))
+            }
             Request::DeleteVault { confirmed } => self.delete_vault(confirmed),
             Request::PurgeExpired => {
                 let days = self.settings.trash_days;
@@ -2313,9 +2342,9 @@ pub fn wipe_response(value: &mut Value) {
 }
 
 thread_local! {
-    /// The credential notice of the failed `sync` or `cloud_resolve` this
-    /// thread is answering (`SyncError::notice`): the reply envelope, built on
-    /// the same thread right after, carries it as `notice` beside `error`.
+    /// The credential notice of the failed sync request this thread is
+    /// answering (`SyncError::notice`): the reply envelope, built on the same
+    /// thread right after, carries it as `notice` beside `error`.
     static REPLY_NOTICE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -2680,6 +2709,26 @@ mod tests {
         let text = api.call_json(r#"{"op":"no_such_operation"}"#);
         let reply: Value = serde_json::from_str(&text).unwrap();
         assert!(reply.get("notice").is_none(), "delivered once");
+    }
+
+    /// Round-6 P2: turning sync on reads the status after the sync. If that
+    /// read fails, the error reply still carries the sync's notice; if it
+    /// succeeds, the status's own (newer) notice wins, or the sync's fills in.
+    #[test]
+    fn enabling_sync_never_drops_the_notice_its_sync_reported() {
+        use super::*;
+        let notice = || Some("Copies".to_owned());
+        let failed = enabled_reply(notice(), || Err("status failed".into()));
+        let reply = envelope(None, failed);
+        assert_eq!(reply["error"], "status failed");
+        assert_eq!(reply["notice"], "Copies");
+        let quiet = enabled_reply(notice(), || Ok(json!({"enabled": true, "notice": null})));
+        let reply = envelope(None, quiet);
+        assert_eq!(reply["data"]["notice"], "Copies");
+        assert!(reply.get("notice").is_none(), "nothing left over");
+        let newer = enabled_reply(notice(), || Ok(json!({"notice": "Newer"}))).unwrap();
+        assert_eq!(newer["notice"], "Newer");
+        assert!(take_reply_notice().is_none());
     }
 
     #[test]

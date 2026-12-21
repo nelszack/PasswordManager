@@ -16,8 +16,6 @@ pub(crate) struct PreparedCloud {
     pub(super) data: VaultData,
     pub(super) bytes: Vec<u8>,
     pub(super) credentials: VaultCredentials,
-    /// Which side's key block the merged state is encrypted under.
-    pub(crate) key_choice: KeyChoice,
 }
 
 /// Start of the error for a cloud copy whose key block loses to this
@@ -518,8 +516,16 @@ pub(super) mod engine_tests {
             });
             async move { snapshot }
         }
+        /// The vault's own directory, as on a real device, so each test
+        /// device sees only its own recovery copies.
         fn directory(&self) -> std::path::PathBuf {
-            std::env::temp_dir()
+            let guard = self.vault.lock().unwrap();
+            guard
+                .0
+                .sync_path()
+                .ok()
+                .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+                .unwrap_or_else(std::env::temp_dir)
         }
     }
 

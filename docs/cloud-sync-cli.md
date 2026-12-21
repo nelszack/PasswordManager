@@ -63,5 +63,8 @@ fields, absent items, password changes, and offline recovery.
 
 Recovery vaults keep the password or key file they were saved under usable,
 possibly an earlier one, until they are deleted. `pm sync recovery-copies` lists
-the open vault's recovery copies on this machine; `pm sync recovery-copies
---delete` removes them after confirmation (`--yes` skips it).
+the open vault's recovery copies on this machine, with the credential notice
+when some open with a password or key file the vault no longer uses. Every sync
+shows that notice until `pm sync recovery-copies --dismiss` dismisses it, and
+`pm sync recovery-copies --delete` removes the copies after confirmation (`--yes`
+skips it).

@@ -4,8 +4,8 @@
 //! hold the vault: every change is rechecked against the snapshot it came from.
 use super::{
     Binding, CloudClient, ConflictReview, DIRECT_UPLOAD_BYTES, DeltaUploaded, Fetched, MAX_BYTES,
-    Remote, RemoteVault, Resolution, Uploaded, add_notice, base_path, binding, digest,
-    install_download, read_base, save_binding, withdraw_notice,
+    Remote, RemoteVault, Resolution, Uploaded, base_path, binding, digest, install_download,
+    read_base, recovery, save_binding,
 };
 use crate::encryption::{KeyChoice, file_key_block, key_block};
 use crate::file::read_bounded_file;
@@ -175,8 +175,9 @@ impl FileStamp {
 pub struct Synced {
     /// What the sync did, including [`Synced::notice`] when there is one.
     pub message: String,
-    /// Something the person must be told even after a background sync: the
-    /// vault's password or key file changed (see [`credential_notice`]).
+    /// Something the person must be told even after a background sync:
+    /// recovery copies open with a password or key file this vault no
+    /// longer uses (`recovery::notice`). Every reply recomputes it.
     pub notice: Option<String>,
     /// The checkpoint on disk after the sync.
     pub binding: Binding,
@@ -212,9 +213,8 @@ fn unchanged_since(path: &Path, bytes_digest: &str, state: Option<&Binding>) -> 
 pub struct SyncError {
     pub message: String,
     pub stuck: Option<Stuck>,
-    /// A credential notice the person must still be told, as on
-    /// [`Synced::notice`]: the failure may come after the change it
-    /// describes committed (a checkpoint write or directory sync failed).
+    /// The credential notice, as on [`Synced::notice`]: a failure may come
+    /// after a credential change committed, and the notice is due anyway.
     pub notice: Option<String>,
 }
 
@@ -268,22 +268,25 @@ pub async fn sync<H: SyncHost>(
         .map_err(SyncError::into_message)
 }
 
-/// The credential notices pending for the vault at `path` (see
-/// [`crate::cloud::add_notice`]), taken for a reply that delivers them. Each
-/// is recorded before the change it describes commits, so the first reply
-/// after that change delivers it, even an error reply, and so does any reply
-/// after a crash. Taken under the vault owner so a concurrent sync's new
-/// notice is never removed unseen; a session that ended leaves them pending.
-async fn pending_notice<H: SyncHost>(host: &H, session: String, path: PathBuf) -> Option<String> {
-    if !crate::cloud::has_notices(&path) {
-        return None;
-    }
-    with_unlocked(host, session, move |_, _| {
-        Ok(crate::cloud::take_notices(&path))
+/// The credential notice for the vault of unlock `session`
+/// (`recovery::notice`), computed under the vault owner; `None` once the
+/// session ended.
+async fn notice_of<H: SyncHost>(host: &H, session: String) -> Option<String> {
+    let directory = host.directory();
+    with_unlocked(host, session, move |vault, credentials| {
+        Ok(recovery::notice(&directory, vault, credentials))
     })
     .await
     .ok()
     .flatten()
+}
+
+/// `message`, followed by `notice` if there is one.
+fn with_notice(message: String, notice: Option<&String>) -> String {
+    match notice {
+        Some(notice) => format!("{message}\n{notice}"),
+        None => message,
+    }
 }
 
 /// One request in the common cases: a conditional download (If-None-Match)
@@ -298,16 +301,16 @@ pub async fn sync_checked<H: SyncHost>(
     bind: Bind,
 ) -> Result<Synced, SyncError> {
     let snap = current(host, expected).await?;
-    let (path, session) = (snap.path.clone(), snap.session.clone());
+    let session = snap.session.clone();
     let mut result = sync_snapshot(host, snap, bind).await;
-    if let Some(notice) = pending_notice(host, session, path).await {
-        match &mut result {
-            Ok(synced) => {
-                synced.message = format!("{}\n{notice}", synced.message);
-                synced.notice = Some(notice);
-            }
-            Err(error) => error.notice = Some(notice),
+    // Success or not, every reply reports the notice the copies call for.
+    let notice = notice_of(host, session).await;
+    match &mut result {
+        Ok(synced) => {
+            synced.message = with_notice(std::mem::take(&mut synced.message), notice.as_ref());
+            synced.notice = notice;
         }
+        Err(error) => error.notice = notice,
     }
     result
 }
@@ -468,31 +471,25 @@ async fn sync_snapshot<H: SyncHost>(
             .map_err(|_| "Local vault changed during download; both copies preserved")?;
         // Applying replaces this device's key block with the cloud's. When
         // that settles concurrent credential changes against this device,
-        // its own credentials are kept in a recovery copy, and the notice
-        // naming it is recorded, before anything is replaced.
+        // its own credentials are kept in a recovery copy before anything is
+        // replaced. Once the apply commits, the copy's credentials differ
+        // from the vault's, and the notice lists it (`recovery::notice`).
         let concurrent = match (key_block(key), file_key_block(&bytes)) {
             (Some(local), Some(cloud)) => {
                 KeyChoice::between(&local, &cloud) == KeyChoice::Cloud { concurrent: true }
             }
             _ => false,
         };
-        let recovery = if concurrent {
-            let copy = install_download(
+        let copy = if concurrent {
+            Some(install_download(
                 &directory,
-                "recovery-local-",
+                &recovery::copy_prefix(recovery::APPLY_PREFIX, &id),
                 &url,
                 &id,
                 None,
                 local_bytes,
                 true,
-            )?;
-            let notice = credential_notice(KeyChoice::Cloud { concurrent: true }, &copy, "")
-                .expect("a credential change");
-            if let Err(error) = add_notice(&path, &notice) {
-                remove_copy(&directory, &copy);
-                return Err(error);
-            }
-            Some((copy, notice))
+            )?)
         } else {
             None
         };
@@ -501,16 +498,16 @@ async fn sync_snapshot<H: SyncHost>(
             Ok(applied) => applied,
             Err(error) => {
                 // Nothing was replaced: this device's credentials still
-                // open the vault, so the copy and notice are withdrawn.
-                if let Some((copy, notice)) = &recovery {
-                    withdraw_notice(&path, notice);
-                    remove_copy(&directory, copy);
+                // open the vault, so the copy preserves nothing. (Left
+                // behind by a crash, the next notice removes it.)
+                if let Some(copy) = &copy {
+                    let _ = crate::vault::delete_recovery_copy(&directory, copy);
                 }
                 return Ok(Err(error));
             }
         };
         // From here on the cloud copy is active. Every later failure keeps
-        // the recovery copy and leaves the notice pending for delivery.
+        // the recovery copy, which the notice on this reply already lists.
         state.digest = Some(applied.digest);
         if let Some(adopted) = session_key(key) {
             write_base(vault, key, &path, &state, applied.base, adopted);
@@ -555,13 +552,6 @@ fn write_base(
     {
         let _ = crate::file::write_private(&base_path(path), &sealed, true);
     }
-}
-
-/// Removes a recovery copy this sync made before an apply that did not commit.
-fn remove_copy(directory: &Path, copy: &str) {
-    let copy = directory.join(copy);
-    let _ = std::fs::remove_file(&copy);
-    let _ = super::remove_binding(&copy);
 }
 
 /// The session's key block digest, which a download or apply just adopted.
@@ -725,6 +715,8 @@ pub struct Status {
     pub local_changed: bool,
     /// The cloud head, when requested.
     pub remote: Option<RemoteVault>,
+    /// The credential notice, as on [`Synced::notice`].
+    pub notice: Option<String>,
 }
 
 pub async fn status<H: SyncHost>(host: &H, check_remote: bool) -> Result<Status, String> {
@@ -737,6 +729,7 @@ pub async fn status<H: SyncHost>(host: &H, check_remote: bool) -> Result<Status,
     Ok(Status {
         local_changed: snap.state.as_ref().and_then(|b| b.digest.as_deref())
             != Some(&digest(&snap.bytes)),
+        notice: notice_of(host, snap.session).await,
         binding: snap.state,
         remote,
     })
@@ -886,16 +879,15 @@ pub async fn review<H: SyncHost>(
 pub struct Resolved {
     /// What the resolution did, including [`Resolved::notice`].
     pub message: String,
-    /// Set when the resolution changed which password or key file opens the
-    /// vault here, or kept this device's over another device's.
+    /// The credential notice, as on [`Synced::notice`]: set when a recovery
+    /// copy opens with other credentials than the vault now does.
     pub notice: Option<String>,
     /// Whether the follow-up sync after applying the resolution succeeded.
     pub synced: bool,
 }
 
 /// Applies reviewed choices, preserving both full encrypted copies first, then
-/// syncs. A credential notice is recorded before the resolution commits and
-/// delivered with this reply, or with the next one if this one fails.
+/// syncs. The reply, success or not, carries the credential notice.
 pub async fn resolve<H: SyncHost>(
     host: &H,
     expected: Option<&str>,
@@ -909,18 +901,17 @@ pub async fn resolve<H: SyncHost>(
     }
     let directory = host.directory();
     let local_digest = digest(&snap.bytes);
-    let (path, session) = (snap.path.clone(), snap.session.clone());
+    let session = snap.session.clone();
     let result = with_unlocked(host, session.clone(), move |vault, credentials| {
         unchanged_since(&snap.path, &local_digest, snap.state.as_ref())?;
         let version = remote.version.clone();
         let bytes = materialize(vault, credentials, &remote)?;
         let merged = vault.merge_cloud(credentials, &bytes, &resolution.choices)?;
-        let key_choice = merged.key_choice;
         // Preserve both complete encrypted snapshots, including history and
         // trash, before committing any decision. Recovery copies never auto-sync.
         let local_copy = install_download(
             &directory,
-            "recovery-local-",
+            &recovery::copy_prefix("recovery-local-", &snap.id),
             &url,
             &snap.id,
             None,
@@ -930,7 +921,7 @@ pub async fn resolve<H: SyncHost>(
         let remote_digest = digest(&bytes);
         let remote_copy = install_download(
             &directory,
-            "recovery-cloud-",
+            &recovery::copy_prefix("recovery-cloud-", &snap.id),
             &url,
             &snap.id,
             Some(version.clone()),
@@ -939,19 +930,10 @@ pub async fn resolve<H: SyncHost>(
         )?;
         let copies =
             format!("Encrypted recovery copies: {local_copy} (local), {remote_copy} (cloud).");
-        let notice = credential_notice(key_choice, &local_copy, &remote_copy);
-        if let Some(notice) = &notice {
-            add_notice(&snap.path, notice).map_err(|error| format!("{error}. {copies}"))?;
-        }
         let unconfirmed = match vault.apply_prepared_cloud(credentials, merged) {
             Ok(()) => None,
             Err(error) if error.committed() => Some(error.to_string()),
-            Err(error) => {
-                if let Some(notice) = &notice {
-                    withdraw_notice(&snap.path, notice);
-                }
-                return Err(format!("Resolution not saved: {error}. {copies}"));
-            }
+            Err(error) => return Err(format!("Resolution not saved: {error}. {copies}")),
         };
         // Committed: the resolution is active from here on.
         let mut state = snap.state.ok_or("Sync binding removed")?;
@@ -974,65 +956,29 @@ pub async fn resolve<H: SyncHost>(
             return Err(SyncError {
                 message,
                 stuck: None,
-                notice: pending_notice(host, session, path).await,
+                notice: notice_of(host, session).await,
             });
         }
     };
-    let (mut message, synced, mut notice) = match sync_checked(host, expected, Bind::Existing).await
-    {
-        // A delivered notice is already part of the sync's message.
-        Ok(synced) => (format!("{saved}\n{}", synced.message), true, synced.notice),
-        Err(error) => {
-            let message = format!(
+    let synced = match current(host, expected).await {
+        Ok(snap) => sync_snapshot(host, snap, Bind::Existing).await,
+        Err(error) => Err(error.into()),
+    };
+    let (message, synced) = match synced {
+        Ok(synced) => (format!("{saved}\n{}", synced.message), true),
+        Err(error) => (
+            format!(
                 "{saved}\nSync pending: {}. Review current state before retrying.",
                 error.message
-            );
-            match error.notice {
-                Some(notice) => (format!("{message}\n{notice}"), false, Some(notice)),
-                None => (message, false, None),
-            }
-        }
+            ),
+            false,
+        ),
     };
-    if notice.is_none() {
-        // The follow-up sync could not start: deliver it here instead.
-        notice = pending_notice(host, session, path).await;
-        if let Some(notice) = &notice {
-            message = format!("{message}\n{notice}");
-        }
-    }
+    let notice = notice_of(host, session).await;
     Ok(Resolved {
-        message,
+        message: with_notice(message, notice.as_ref()),
         notice,
         synced,
-    })
-}
-
-/// What to tell the person when two copies' key blocks met and differed
-/// ([`KeyChoice`]): which credentials now open the vault here, and which
-/// recovery copy (`local_copy` holds this device's previous state,
-/// `cloud_copy` the cloud's) the other credentials still open.
-fn credential_notice(choice: KeyChoice, local_copy: &str, cloud_copy: &str) -> Option<String> {
-    Some(match choice {
-        KeyChoice::Same => return None,
-        KeyChoice::Cloud { concurrent: true } => format!(
-            "The vault password or key file was also changed on another device at the same \
-             time, and that change now applies here: unlock with the other device's password \
-             or key file. This device's password or key file opens recovery copy {local_copy}."
-        ),
-        KeyChoice::Cloud { concurrent: false } => format!(
-            "The vault password or key file was changed on another device and now applies \
-             here. This device's previous password or key file opens recovery copy \
-             {local_copy}."
-        ),
-        KeyChoice::Local { concurrent: true } => format!(
-            "The vault password or key file was also changed on another device at the same \
-             time; this device's change is kept and will apply there too. The other device's \
-             password or key file opens recovery copy {cloud_copy}."
-        ),
-        KeyChoice::Local { concurrent: false } => format!(
-            "This device's newer password or key file is kept and will apply on other devices. \
-             The cloud copy's older password or key file opens recovery copy {cloud_copy}."
-        ),
     })
 }
 

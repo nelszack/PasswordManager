@@ -652,36 +652,39 @@ mod tests {
         let (_directory, mut api, _) = fixture();
         request(&mut api, json!({"op":"delete_vault","confirmed":true}));
     }
+    /// Installs a recovery copy of the fixture's vault named `prefix`, the
+    /// vault identity `id` and a dash, with a sync checkpoint.
+    fn install_copy(directory: &Path, name: &str, prefix: &str, id: &str) -> PathBuf {
+        let copy = crate::cloud::install_download(
+            directory,
+            &format!("{prefix}{id}-"),
+            "https://sync.example.com",
+            id,
+            None,
+            fs::read(directory.join(name)).unwrap(),
+            true,
+        )
+        .unwrap();
+        directory.join(copy)
+    }
+
     /// The copies sync and conflict resolution keep (each opens with the
     /// credentials of its side) are recovery copies too: counted and deleted
-    /// with the rekey copies, with their checkpoints. Another vault's copy,
-    /// and a copy with no checkpoint naming this vault, are left alone.
+    /// with the rekey copies, with their checkpoints. They are attributed by
+    /// name, so another vault's copy and an unnamed one are left alone.
     #[test]
     fn sync_recovery_copies_are_deleted_with_the_rekey_copies() {
         let (directory, mut api, name) = fixture();
         let id = name.trim_end_matches(".enc").to_owned();
-        let bytes = fs::read(directory.path().join(&name)).unwrap();
-        let install = |prefix: &str, id: &str| {
-            let copy = crate::cloud::install_download(
-                directory.path(),
-                prefix,
-                "https://sync.example.com",
-                id,
-                None,
-                bytes.clone(),
-                true,
-            )
-            .unwrap();
-            directory.path().join(copy)
-        };
+        let install = |prefix: &str, id: &str| install_copy(directory.path(), &name, prefix, id);
         let local = install("recovery-local-", &id);
         let cloud = install("recovery-cloud-", &id);
+        let applied = install("recovery-credentials-", &id);
         let other = install("recovery-local-", &"0".repeat(32));
-        let unattributed = directory.path().join("recovery-cloud-unbound.enc");
-        fs::write(&unattributed, &bytes).unwrap();
+        let unattributed = install("recovery-cloud-", "");
         assert_eq!(
             request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
-            2
+            3
         );
         let (reply, events) = persistence::with_trace(|| {
             request(
@@ -689,9 +692,9 @@ mod tests {
                 json!({"op":"delete_rekey_recovery","confirmed":true}),
             )
         });
-        assert_eq!(reply["deleted"], 2);
+        assert_eq!(reply["deleted"], 3);
         assert_eq!(events.last(), Some(&"sync directory"), "{events:?}");
-        for copy in [&local, &cloud] {
+        for copy in [&local, &cloud, &applied] {
             assert!(!copy.exists());
             assert!(crate::cloud::binding(copy).unwrap().is_none());
         }
@@ -701,6 +704,45 @@ mod tests {
             request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
             0
         );
+    }
+
+    /// A deletion that crashes at any step leaves the copy listed until its
+    /// manifest is gone, so the next deletion finds and finishes it: its
+    /// name, not its checkpoint, says whose copy it is.
+    #[test]
+    fn a_cleanup_interrupted_at_any_step_leaves_the_copy_listed_for_a_retry() {
+        let (directory, mut api, name) = fixture();
+        let id = name.trim_end_matches(".enc").to_owned();
+        let delete = json!({"op":"delete_rekey_recovery","confirmed":true}).to_string();
+        for step in 0..4 {
+            let copy = install_copy(directory.path(), &name, "recovery-credentials-", &id);
+            let filename = copy.file_name().unwrap().to_str().unwrap().to_owned();
+            // An unlocked copy also has transaction storage.
+            let storage = directory.path().join(format!("{filename}.storage"));
+            fs::create_dir(&storage).unwrap();
+            fs::write(storage.join("log"), b"synthetic").unwrap();
+            let crashed = crate::vault::with_cleanup_crash(step, || api.call(&delete));
+            assert!(crashed.is_err(), "step {step}");
+            let bound = crate::cloud::binding(&copy).unwrap().is_some();
+            assert_eq!(bound, step == 0, "step {step}");
+            assert_eq!(storage.exists(), step <= 1, "step {step}");
+            assert_eq!(copy.exists(), step <= 2, "step {step}");
+            let listed = usize::from(step <= 2);
+            assert_eq!(
+                request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
+                listed,
+                "step {step}"
+            );
+            assert_eq!(
+                request(&mut api, serde_json::from_str(&delete).unwrap())["deleted"],
+                listed
+            );
+            assert!(!copy.exists() && !storage.exists(), "step {step}");
+            assert!(
+                crate::cloud::binding(&copy).unwrap().is_none(),
+                "step {step}"
+            );
+        }
     }
 
     #[test]

@@ -169,9 +169,11 @@ Linux shortcuts are platform-specific and do not need mobile equivalents.
   the data key is rotated with `pm storage rotate-key`). After the first original-credential unlock with the new credentials, the app offers
   once to delete it, warning that anyone with the old credentials can open it; Vault
   credentials → "Delete recovery copies" remains available. It also deletes the
-  `recovery-local-`/`recovery-cloud-` copies sync and conflict resolution keep for this vault
-  (attributed by the vault ID in their checkpoint), which keep their side's password or key file
-  usable the same way. Copies made by earlier
+  `recovery-local-`/`recovery-cloud-`/`recovery-credentials-` copies sync and conflict
+  resolution keep for this vault (attributed by the vault ID in their file name), which keep their
+  side's password or key file usable the same way. Every sync and sync-status reply carries the
+  notice listing the copies that open with credentials the vault no longer uses. The app shows it
+  as a dialog until **OK** dismisses it (`dismiss_credential_notice`). Copies made by earlier
   builds are not attributed to a vault and are left alone. With sync, the server also keeps (by
   default) two earlier snapshots per vault; ones uploaded before the change stay encrypted with
   the old credentials until newer uploads replace them, or an administrator removes them.
