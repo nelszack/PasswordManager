@@ -29,7 +29,13 @@ let bootPending = true;
 // Long site lists show this many rows at a time.
 const SITE_PAGE = 50;
 let siteLimit = SITE_PAGE;
-const sendMessage = PasswordManagerUiTransport.send;
+// This popup document's own listing and search results in the worker: two
+// open popups never replace each other's.
+const popupInstance = crypto.randomUUID();
+const sendMessage = message =>
+    PasswordManagerUiTransport.send(
+        message.action.startsWith("popup") ? { ...message, instance: popupInstance } : message
+    );
 const element = id => document.getElementById(id);
 const State = PasswordManagerPopupState;
 
@@ -289,6 +295,10 @@ element("duoCheck")?.addEventListener("click", async () => {
 });
 element("siteSearch")?.addEventListener("input", () => {
     siteLimit = SITE_PAGE;
+    // Rows shown are only ever the latest search's, the one the worker lets
+    // Fill and Copy use: an edit drops earlier results and searches.
+    siteSearchSequence++;
+    siteMatches = null;
     renderSite();
     scheduleSiteSearch(200);
 });

@@ -202,6 +202,38 @@ test("a superseded site search records nothing over the latest one's revisions",
     await assert.rejects(env.service.copy({ id: 6, field: "password" }, env.popup), /no longer available/);
 });
 
+test("two open popups keep their own listings, searches and results", async () => {
+    const summary = (id, revision) => ({ id, revision, name: "Work", username: null, kind: "login", urls: [], has_totp: false, has_duo: false });
+    const page = items => ({ success: true, sessionId: SESSION, data: { items, total: items.length, truncated: true } });
+    let releaseFirst;
+    const env = environment({
+        logins: fields => {
+            if (!fields.query) return page([summary(4, 1)]);
+            if (fields.query === "only-a") return new Promise(resolve => { releaseFirst = () => resolve(page([summary(6, 1)])); });
+            return page([summary(7, 1)]);
+        },
+    });
+    const a = { instance: "popup-a" };
+    const b = { instance: "popup-b" };
+    await env.service.logins(a, env.popup);
+    await env.service.logins(b, env.popup);
+    // Popup A starts its only search; popup B searches and finishes first.
+    const first = env.service.siteSearch({ ...a, query: "only-a" }, env.popup);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual((await env.service.siteSearch({ ...b, query: "only-b" }, env.popup)).items.map(item => item.id), [7]);
+    releaseFirst();
+    assert.deepEqual((await first).items.map(item => item.id), [6], "B's search does not replace A's");
+    // Each popup may use what it shows, and only that.
+    await env.service.copy({ ...a, id: 6, field: "password" }, env.popup);
+    assert.equal(env.requests.at(-1).entryId, 6);
+    await assert.rejects(env.service.copy({ ...a, id: 7, field: "password" }, env.popup), /no longer available/);
+    await env.service.copy({ ...b, id: 7, field: "password" }, env.popup);
+    await assert.rejects(env.service.copy({ ...b, id: 6, field: "password" }, env.popup), /no longer available/);
+    // Locking ends every popup's state.
+    env.service.invalidate();
+    await assert.rejects(env.service.copy({ ...a, id: 6, field: "password" }, env.popup), /Reopen the popup/);
+});
+
 test("copies go through the desktop service, bound to the listed revision and session", async () => {
     const env = environment();
     await assert.rejects(env.service.copy({ id: 4, field: "password" }, env.popup), /Reopen the popup/);

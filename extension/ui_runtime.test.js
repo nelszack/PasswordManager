@@ -678,7 +678,9 @@ test("popup searches a site listing of previews through the worker", async () =>
     assert.equal(siteEmpty.textContent, "Searching…");
     await new Promise(resolve => setTimeout(resolve, 250));
     await settle();
-    assert.deepEqual({ ...env.messages.at(-1) }, { action: "popupSiteSearch", query: "unique-suffix" });
+    const { instance, ...sent } = env.messages.at(-1);
+    assert.deepEqual({ ...sent }, { action: "popupSiteSearch", query: "unique-suffix" });
+    assert.match(instance, /^[0-9a-f-]{36}$/, "each popup names its own instance");
     assert.equal(siteList.children.length, 1);
     assert.equal(siteEmpty.hidden, true);
     siteSearch.value = "other";
@@ -759,6 +761,87 @@ test("a popup search sent while the listing reloads cannot erase the rerun's res
     await settle();
     assert.equal(siteList.children.length, 1, "the earlier search's failure does not clear the rerun");
     assert.notEqual(siteEmpty.textContent, "The vault changed; reopen the popup");
+});
+
+// The worker's real popup service behind the popup page, over a fake vault.
+function popupWorker(nativeRequest) {
+    const id = "abcdefghijklmnopabcdefghijklmnop";
+    const tab = { id: 7, url: "https://example.com/login" };
+    const chrome = {
+        runtime: { id, getURL: path => `chrome-extension://${id}/${path}` },
+        tabs: { async query() { return [tab]; }, async get() { return tab; }, async sendMessage() { return { success: true }; } },
+    };
+    const service = require("./background_popup.js").create({
+        chrome,
+        security: require("./background_security.js"),
+        protocol: require("./native_protocol.js"),
+        nativeRequest,
+        crypto: { randomUUID: () => "token" },
+        setTimeout() {},
+    });
+    const sender = { id, url: chrome.runtime.getURL("popup.html") };
+    return method => message => service[method](message, sender).catch(error => ({ success: false, error: error.message }));
+}
+
+test("every site search row the popup shows can be copied, after typing away and back", async () => {
+    const SESSION = "a".repeat(64);
+    const summary = (id, name) => ({ id, revision: 1, name, username: null, kind: "login", urls: [], has_totp: false, has_duo: false });
+    const page = items => ({ success: true, sessionId: SESSION, data: { items, total: items.length, truncated: true } });
+    let releaseB;
+    const copied = [];
+    const worker = popupWorker(async (action, fields) => {
+        if (action === "copyLoginValue") {
+            copied.push(fields.entryId);
+            return { success: true, data: "Password copied." };
+        }
+        if (!fields.query) return page([1, 2, 3, 4, 5].map(id => summary(id, `Login ${id}`)));
+        // Login 6 was added after the listing; only a search shows it.
+        if (fields.query === "a") return page([summary(6, "Added")]);
+        return new Promise(resolve => { releaseB = () => resolve(page([summary(7, "Other")])); });
+    });
+    const unlocked = { native: true, running: true, locked: false };
+    const env = await popupEnvironment({
+        popupOpen: async message => ({ success: true, status: unlocked, site: await worker("logins")(message) }),
+        popupSiteSearch: worker("siteSearch"),
+        popupCopy: worker("copy"),
+    });
+    await env.page.bootstrap;
+    await settle();
+    const { siteSearch, siteList, output } = env.elements;
+    const type = value => {
+        siteSearch.value = value;
+        siteSearch.dispatch("input");
+    };
+    const wait = async ms => {
+        await new Promise(resolve => setTimeout(resolve, ms));
+        await settle();
+    };
+    // Whatever is shown can be copied.
+    const copyEveryRow = async () => {
+        for (const row of siteList.children) {
+            const button = row.children[1].children.find(control => control.textContent === "Copy password");
+            await button.dispatch("click");
+            await settle();
+            assert.notEqual(output.className, "error", output.innerText);
+        }
+    };
+    type("a");
+    await wait(250);
+    assert.equal(siteList.children.length, 1);
+    await copyEveryRow();
+    // Search B goes out and is still running when the text goes back to A.
+    type("b");
+    await wait(250);
+    type("a");
+    releaseB();
+    await settle();
+    await copyEveryRow();
+    // A's own search runs again and shows login 6, which copies.
+    await wait(250);
+    assert.equal(siteList.children.length, 1);
+    await copyEveryRow();
+    assert.deepEqual(copied, [6, 6]);
+    assert.ok(env.messages.filter(message => message.action === "popupSiteSearch").every(message => message.instance));
 });
 
 test("a picker listing of previews searches through the worker even when complete", async () => {
@@ -905,7 +988,7 @@ test("popup lists this site's logins and fills, copies, and adds through the wor
     assert.deepEqual(spare.children[1].children.map(button => button.textContent), ["Fill", "Copy password"]);
     assert.equal(env.elements.duoCheck.hidden, true, "the Duo check is offered only for a Duo-enrolled login");
     await workButtons[2].dispatch("click");
-    assert.equal(JSON.stringify(env.messages.at(-1)), JSON.stringify({ action: "popupCopy", id: 4, field: "password" }));
+    assert.equal(JSON.stringify({ ...env.messages.at(-1), instance: undefined }), JSON.stringify({ action: "popupCopy", id: 4, field: "password" }));
     assert.match(env.elements.output.innerText, /clears in 30 seconds/);
     await workButtons[3].dispatch("click");
     assert.equal(env.messages.at(-1).field, "totp");
@@ -965,7 +1048,7 @@ test("popup saves a typed password, regenerates, and reports refused settings an
 
     // Copy username is offered only for logins that have one.
     await env.elements.siteList.children[0].children[1].children[1].dispatch("click");
-    assert.equal(JSON.stringify(env.messages.at(-1)), JSON.stringify({ action: "popupCopy", id: 4, field: "username" }));
+    assert.equal(JSON.stringify({ ...env.messages.at(-1), instance: undefined }), JSON.stringify({ action: "popupCopy", id: 4, field: "username" }));
 
     // Opening the form resets the own-password option to a generated password.
     env.elements.addForm.hidden = true;

@@ -20,10 +20,25 @@ module.exports.create = function create({
     const FILL_LIFETIME = 15_000;
     const FIELDS = new Set(["username", "password", "totp"]);
     const pendingFills = new Map();
-    let listing = null;
-    // The latest vault-wide search, so a copy names one of its results.
-    let found = null;
+    // Each open popup document has its own state, keyed by the instance ID it
+    // sends (only this extension's popup page can send popup actions): its
+    // listing (with the latest site search's results) and the latest
+    // vault-wide search, so a copy names one of its results. Two popups never
+    // replace each other's. Bounded; cleared on lock.
+    const MAX_POPUPS = 8;
+    const popups = new Map();
     let generation = 0;
+
+    function popupOf(request) {
+        const instance = typeof request?.instance === "string" ? request.instance.slice(0, 64) : "";
+        let state = popups.get(instance);
+        if (state) popups.delete(instance);
+        else state = { listing: null, found: null };
+        // The most recently used last; the oldest goes first.
+        popups.set(instance, state);
+        while (popups.size > MAX_POPUPS) popups.delete(popups.keys().next().value);
+        return state;
+    }
 
     // Every popup action must come from this extension's own popup page.
     const fromPopup =
@@ -35,10 +50,11 @@ module.exports.create = function create({
         };
 
     // The listing's tab must still show the listed origin.
-    async function checkListing() {
+    async function checkListing(popup) {
+        const listing = popup.listing;
         const tab = await chrome.tabs.get(listing.tabId).catch(() => null);
         if (!tab || security.urlOrigin(tab.url) !== listing.origin) {
-            listing = null;
+            if (popup.listing === listing) popup.listing = null;
             throw new Error("The page changed; reopen the popup");
         }
     }
@@ -62,12 +78,13 @@ module.exports.create = function create({
         return { origin, reason: null };
     }
 
-    async function logins() {
+    async function logins(request) {
         const epoch = generation;
+        const popup = popupOf(request);
         const tab = await activeTab();
         const site = siteOf(tab);
         if (!site.origin) {
-            listing = null;
+            popup.listing = null;
             return { success: true, site: null, reason: site.reason, host: site.host || null, items: [] };
         }
         // Every login for the site, however many pages; the popup shows no addresses.
@@ -76,7 +93,7 @@ module.exports.create = function create({
             fields: ["username"],
         });
         if (epoch !== generation) throw new Error("The vault locked; try again");
-        listing = { tabId: tab.id, origin: site.origin, items, sessionId, found: new Map(), searches: 0 };
+        popup.listing = { tabId: tab.id, origin: site.origin, items, sessionId, found: new Map(), searches: 0 };
         return {
             success: true,
             site: site.origin,
@@ -94,7 +111,8 @@ module.exports.create = function create({
     // usernames, for a listing whose summaries are previews.
     async function siteSearch(request) {
         const epoch = generation;
-        const current = listing;
+        const popup = popupOf(request);
+        const current = popup.listing;
         if (!current) throw new Error("Open the popup on a site first");
         const query = typeof request?.query === "string" ? request.query.trim() : "";
         if (!query) return { success: true, query, items: [] };
@@ -105,7 +123,7 @@ module.exports.create = function create({
             fields: ["username"],
             query,
         });
-        if (epoch !== generation || listing !== current || sessionId !== current.sessionId)
+        if (epoch !== generation || popup.listing !== current || sessionId !== current.sessionId)
             throw new Error("The vault changed; reopen the popup");
         // A newer search started meanwhile: the popup shows its results, so
         // this one must not record older revisions over them.
@@ -121,10 +139,10 @@ module.exports.create = function create({
     // unlocked, this tab's logins. The tab lookup and listing start with the
     // status request unless the vault is already known to be unavailable;
     // the listing still binds to the session that answered it.
-    async function open() {
+    async function open(request) {
         const known = knownStatus();
         const listingFor = () =>
-            logins().catch(error => ({ success: false, error: error.message, items: [] }));
+            logins(request).catch(error => ({ success: false, error: error.message, items: [] }));
         let site = known && !vaultState.unlocked(known) ? null : listingFor();
         const status = await currentStatus().catch(error => ({
             native: false,
@@ -144,11 +162,13 @@ module.exports.create = function create({
 
     // The selection must come from the latest listing for the same tab and origin.
     async function selected(request) {
+        const popup = popupOf(request);
+        const listing = popup.listing;
         if (!listing) throw new Error("Reopen the popup to see this site's logins");
         const item =
             listing.found.get(request?.id) ?? listing.items.find(candidate => candidate.id === request?.id);
         if (!item) throw new Error("That login is no longer available");
-        await checkListing();
+        await checkListing(popup);
         return { item, origin: listing.origin, tabId: listing.tabId, sessionId: listing.sessionId };
     }
 
@@ -173,7 +193,7 @@ module.exports.create = function create({
         const result = await vaultItems.search(nativeRequest, request?.query, { limit: 50 });
         if (epoch !== generation) throw new Error("The vault locked; try again");
         if (!result) return { success: true, items: [], total: 0 };
-        found = { items: result.items, sessionId: protocol.sessionId(result) };
+        popupOf(request).found = { items: result.items, sessionId: protocol.sessionId(result) };
         return {
             success: true,
             total: result.total,
@@ -190,6 +210,7 @@ module.exports.create = function create({
 
     // Copy a search result's main secret through the desktop service.
     async function copyItem(request) {
+        const found = popupOf(request).found;
         const item = found?.items.find(candidate => candidate.id === request?.id);
         if (!item) throw new Error("Search again to copy this item");
         const field = request?.field || "password";
@@ -222,8 +243,10 @@ module.exports.create = function create({
         // Limits are the command contract's; say which field breaks them.
         const problem = credentialFields.problem({ name, username, password });
         if (problem) throw new Error(problem);
+        const popup = popupOf(request);
+        const listing = popup.listing;
         if (!listing) throw new Error("Reopen the popup to add a login for this site");
-        await checkListing();
+        await checkListing(popup);
         return reply(
             await nativeRequest("saveCredentials", {
                 domain: listing.origin,
@@ -321,8 +344,7 @@ module.exports.create = function create({
     function invalidate() {
         generation++;
         pendingFills.clear();
-        listing = null;
-        found = null;
+        popups.clear();
     }
 
     return {
