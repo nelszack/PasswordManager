@@ -3,10 +3,13 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -20,12 +23,22 @@ import (
 // write key authorizes every write.
 //
 // A permit is root/permits/<device credential ID>.json; at most one per
-// device, so granting again replaces it.
+// device, so granting again replaces it. Using one is crash-safe: before a
+// new vault's commit, the permit is durably marked claimed for that vault
+// (under permitsMu, so one permit never starts two creations); after the
+// commit publishes it is removed, and after a failed commit released. A
+// claimed permit never authorizes another creation. On startup a claimed
+// permit whose vault exists is removed (used) and any other is released.
 type permit struct {
 	// Vault limits the permit to one vault ID; empty for any new vault.
 	Vault   string    `json:"vault,omitempty"`
 	Expires time.Time `json:"expires"`
+	// Claimed names the vault a creation in progress uses it for.
+	Claimed string `json:"claimed,omitempty"`
 }
+
+// errPermitClaimed refuses a creation while the permit is being used.
+var errPermitClaimed = errors.New("permit claimed")
 
 const maxPermitBytes = 4096
 
@@ -55,29 +68,138 @@ func grantPermit(root, device, vault string, ttl time.Duration, now time.Time) e
 	return atomicWrite(permitPath(root, device), b)
 }
 
-// permitted reports whether device holds an unexpired permit to create
-// vault id.
-func (s *server) permitted(device, id string) bool {
+// readPermit reads device's permit.
+func readPermit(root, device string) (permit, error) {
+	var p permit
 	if !validID(device, 32) {
-		return false
+		return p, errors.New("invalid credential ID")
 	}
-	f, err := os.Open(permitPath(s.root, device))
+	f, err := os.Open(permitPath(root, device))
 	if err != nil {
-		return false
+		return p, err
 	}
 	defer f.Close()
-	var p permit
-	if json.NewDecoder(io.LimitReader(f, maxPermitBytes)).Decode(&p) != nil {
-		return false
-	}
-	return time.Now().Before(p.Expires) && (p.Vault == "" || p.Vault == id)
+	err = json.NewDecoder(io.LimitReader(f, maxPermitBytes)).Decode(&p)
+	return p, err
 }
 
-// usePermit consumes device's permit after it created a vault.
-func (s *server) usePermit(device string) {
-	if validID(device, 32) {
-		_ = os.Remove(permitPath(s.root, device))
+// allows reports whether p lets a device create vault id at now.
+func (p permit) allows(id string, now time.Time) bool {
+	return p.Claimed == "" && now.Before(p.Expires) && (p.Vault == "" || p.Vault == id)
+}
+
+// mayCreate reports whether device holds an unclaimed, unexpired permit to
+// create vault id: the early check before an upload is read.
+func (s *server) mayCreate(device, id string) bool {
+	if s.openCreation {
+		return true
 	}
+	p, err := readPermit(s.root, device)
+	return err == nil && p.allows(id, time.Now())
+}
+
+// claimPermit durably marks device's permit as used for creating vault id
+// before that vault's commit starts: errPermitClaimed (or a read error)
+// when the device may not create it, another error when the claim could
+// not be made durable.
+func (s *server) claimPermit(device, id string) error {
+	if s.openCreation {
+		return nil
+	}
+	s.permitsMu.Lock()
+	defer s.permitsMu.Unlock()
+	p, err := readPermit(s.root, device)
+	if err != nil {
+		return errPermitClaimed
+	}
+	if !p.allows(id, time.Now()) {
+		return errPermitClaimed
+	}
+	p.Claimed = id
+	b, _ := json.Marshal(p)
+	if err = atomicWrite(permitPath(s.root, device), b); err != nil {
+		// Possibly visible but not durable: keep it claimed (unusable)
+		// until the startup recovery decides.
+		log.Printf("could not claim the creation permit of device %s: %v", device, err)
+		return err
+	}
+	return nil
+}
+
+// releasePermit returns device's permit claimed for vault id after that
+// vault's commit failed without publishing it.
+func (s *server) releasePermit(device, id string) {
+	if s.openCreation {
+		return
+	}
+	s.permitsMu.Lock()
+	defer s.permitsMu.Unlock()
+	if err := unclaimPermit(s.root, device, id); err != nil {
+		log.Printf("could not release the creation permit of device %s: %v", device, err)
+	}
+}
+
+func unclaimPermit(root, device, id string) error {
+	p, err := readPermit(root, device)
+	if err != nil || p.Claimed != id {
+		return err
+	}
+	p.Claimed = ""
+	b, _ := json.Marshal(p)
+	return atomicWrite(permitPath(root, device), b)
+}
+
+// usePermit removes device's permit after it created vault id. A permit
+// that cannot be removed stays claimed, so it is never used again; the
+// startup recovery removes it.
+func (s *server) usePermit(device, id string) {
+	if s.openCreation {
+		return
+	}
+	s.permitsMu.Lock()
+	defer s.permitsMu.Unlock()
+	if err := removePermit(s.root, device); err != nil {
+		log.Printf("creation permit of device %s (used for vault %s) not removed: %v", device, id, err)
+	}
+}
+
+func removePermit(root, device string) error {
+	if err := os.Remove(permitPath(root, device)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncDirectory(filepath.Join(root, "permits"))
+}
+
+// recoverPermits settles the permits claimed by creations a stop
+// interrupted: used if the vault exists (has a committed head), released
+// otherwise. Run before serving.
+func recoverPermits(root string, exists func(id string) bool) error {
+	entries, err := os.ReadDir(filepath.Join(root, "permits"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		device, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok || !validID(device, 32) {
+			continue
+		}
+		p, err := readPermit(root, device)
+		if err != nil || p.Claimed == "" {
+			continue
+		}
+		if exists(p.Claimed) {
+			err = removePermit(root, device)
+		} else {
+			err = unclaimPermit(root, device, p.Claimed)
+		}
+		if err != nil {
+			return fmt.Errorf("creation permit of device %s: %w", device, err)
+		}
+	}
+	return nil
 }
 
 func createRefused(w http.ResponseWriter) {

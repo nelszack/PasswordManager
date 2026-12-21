@@ -3,9 +3,12 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -18,7 +21,7 @@ func keyID(key string) string {
 
 func TestCreatingAVaultNeedsAnUnexpiredPermitForThatDeviceAndVault(t *testing.T) {
 	s, _, owner := fixture(t)
-	s.mayCreate = s.permitted
+	s.openCreation = false
 	other := addDevice(t, s)
 	id, elsewhere := strings.Repeat("c", 32), strings.Repeat("d", 32)
 	refusedCreate := func(w *httptest.ResponseRecorder) bool {
@@ -70,7 +73,7 @@ func TestCreatingAVaultNeedsAnUnexpiredPermitForThatDeviceAndVault(t *testing.T)
 		t.Fatal(err)
 	}
 	restarted := restart(t, s)
-	restarted.mayCreate = restarted.permitted
+	restarted.openCreation = false
 	if w := localPut(restarted, other, elsewhere, "*", "other"); w.Code != 200 {
 		t.Fatalf("unrestricted permit: %d %s", w.Code, w.Body)
 	}
@@ -118,5 +121,100 @@ func TestRepliesNameTheInstalledWriteKey(t *testing.T) {
 	}
 	if w := chainGet(s, token, id, unquote(etag(w))); w.Code != 304 || w.Header().Get(writeKeyIDHeader) != keyID(rotated) {
 		t.Fatalf("not modified: %d %q", w.Code, w.Header().Get(writeKeyIDHeader))
+	}
+}
+
+// One unrestricted permit never creates two vaults, even when both
+// creations run at once: it is claimed under permitsMu, durably, before
+// either commit publishes, and a claimed permit allows nothing else.
+func TestOnePermitNeverCreatesTwoVaultsAtOnce(t *testing.T) {
+	s, _, owner := fixture(t)
+	s.openCreation = false
+	device := deviceID(owner)
+	for round := 0; round < 20; round++ {
+		if err := grantPermit(s.root, device, "", time.Hour, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		codes := make([]int, 2)
+		var done sync.WaitGroup
+		for i := range codes {
+			done.Add(1)
+			go func() {
+				defer done.Done()
+				<-start
+				codes[i] = localPut(s, owner, fmt.Sprintf("%032x", 2*round+i), "*", "racing").Code
+			}()
+		}
+		close(start)
+		done.Wait()
+		if !(codes[0] == 200 && codes[1] == 403 || codes[0] == 403 && codes[1] == 200) {
+			t.Fatalf("round %d: %v", round, codes)
+		}
+		if _, err := os.Stat(permitPath(s.root, device)); !os.IsNotExist(err) {
+			t.Fatalf("round %d: permit not consumed: %v", round, err)
+		}
+	}
+	// A claim blocks other creations until it is released.
+	if err := grantPermit(s.root, device, "", time.Hour, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	first, second := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	if err := s.claimPermit(device, first); err != nil {
+		t.Fatal(err)
+	}
+	if s.mayCreate(device, second) || !errors.Is(s.claimPermit(device, second), errPermitClaimed) {
+		t.Fatal("a claimed permit allowed a second creation")
+	}
+	s.releasePermit(device, first)
+	if w := localPut(s, owner, second, "*", "after release"); w.Code != 200 {
+		t.Fatalf("released permit: %d %s", w.Code, w.Body)
+	}
+}
+
+// A stop during a creation leaves its permit claimed. On restart it is used
+// up if the vault exists, and released if the vault was never committed.
+func TestAnInterruptedCreationSettlesItsPermitOnRestart(t *testing.T) {
+	s, _, owner := fixture(t)
+	s.openCreation = false
+	device := deviceID(owner)
+	created, uncommitted := strings.Repeat("c", 32), strings.Repeat("d", 32)
+	// Stopped after the vault's head was published, before the permit was
+	// removed.
+	if err := grantPermit(s.root, device, "", time.Hour, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.claimPermit(device, created); err != nil {
+		t.Fatal(err)
+	}
+	s.openCreation = true
+	if w := localPut(s, owner, created, "*", "made"); w.Code != 200 {
+		t.Fatalf("create: %d", w.Code)
+	}
+	restarted := restart(t, s)
+	restarted.openCreation = false
+	if _, err := os.Stat(permitPath(s.root, device)); !os.IsNotExist(err) {
+		t.Fatalf("used permit kept: %v", err)
+	}
+	if w := localPut(restarted, owner, uncommitted, "*", "second"); w.Code != 403 {
+		t.Fatalf("used permit created another vault: %d", w.Code)
+	}
+	// Stopped after the claim, before the vault's head was written.
+	if err := grantPermit(s.root, device, "", time.Hour, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.claimPermit(device, uncommitted); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.mayCreate(device, uncommitted) {
+		t.Fatal("a claimed permit is usable before the restart settles it")
+	}
+	again := restart(t, restarted)
+	again.openCreation = false
+	if w := localPut(again, owner, uncommitted, "*", "retried"); w.Code != 200 {
+		t.Fatalf("released permit: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(permitPath(s.root, device)); !os.IsNotExist(err) {
+		t.Fatalf("permit not consumed: %v", err)
 	}
 }

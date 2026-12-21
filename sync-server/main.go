@@ -119,16 +119,21 @@ type server struct {
 	devices         map[string]*deviceUse
 	deviceTransfers int
 	deviceWaits     int
-	// mayCreate reports whether a device may create a vault (permits.go);
-	// a field so tests that create many vaults can allow them all.
-	mayCreate func(device, id string) bool
-	mux       *http.ServeMux
+	// permitsMu serializes claiming creation permits (permits.go).
+	permitsMu sync.Mutex
+	// openCreation lets any device create vaults without a permit: only
+	// for tests that create many vaults.
+	openCreation bool
+	mux          *http.ServeMux
 }
 
 // newServer serves the storage under root, reading its vault index.
 func newServer(root string, l limits) (*server, error) {
 	vaults, err := loadIndex(root)
 	if err != nil {
+		return nil, err
+	}
+	if err = recoverPermits(root, func(id string) bool { return vaults[id] != nil }); err != nil {
 		return nil, err
 	}
 	s := &server{
@@ -143,7 +148,6 @@ func newServer(root string, l limits) (*server, error) {
 		deviceTransfers: deviceTransfers,
 		deviceWaits:     deviceWaits,
 	}
-	s.mayCreate = s.permitted
 	s.routes()
 	return s, nil
 }
@@ -750,10 +754,6 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		keyRefused(w, current)
 		return
 	}
-	if current == nil && !s.mayCreate(v.device, id) {
-		createRefused(w)
-		return
-	}
 	if delta {
 		if next.seq != current.head().seq+1 || next.base != current.anchor().Version {
 			http.Error(w, "delta does not continue the current chain", 400)
@@ -779,6 +779,22 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 			return
 		}
 		defer s.unclaimVault(id)
+		// The permit is claimed durably before anything of the vault is
+		// published, and released unless the commit publishes the vault (a
+		// head visible but not confirmed durable keeps it claimed, for the
+		// startup recovery to settle).
+		if err = s.claimPermit(v.device, id); errors.Is(err, errPermitClaimed) {
+			createRefused(w)
+			return
+		} else if err != nil {
+			http.Error(w, "could not claim the creation permit", 500)
+			return
+		}
+		defer func() {
+			if s.state(id) == nil {
+				s.releasePermit(v.device, id)
+			}
+		}()
 	}
 	// A visible head proves an earlier commit flushed this directory's entry
 	// in its parent before publishing; only a headless directory (new, or
@@ -826,7 +842,7 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		collectBlobs(dir, time.Now())
 	}
 	if current == nil {
-		s.usePermit(v.device)
+		s.usePermit(v.device, id)
 	}
 	s.publish(id, committed)
 	logCommit(id, committed.head(), v.device, "")

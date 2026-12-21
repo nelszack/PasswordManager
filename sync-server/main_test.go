@@ -178,7 +178,7 @@ func fixture(t testing.TB) (*server, *httptest.Server, string) {
 		t.Fatal(e)
 	}
 	// Most tests create many vaults; permits.go's tests check permits.
-	s.mayCreate = anyDevice
+	s.openCreation = true
 	h := httptest.NewServer(s)
 	t.Cleanup(h.Close)
 	return s, h, token
@@ -191,11 +191,9 @@ func restart(t testing.TB, s *server) *server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	restarted.mayCreate = anyDevice
+	restarted.openCreation = true
 	return restarted
 }
-
-func anyDevice(string, string) bool { return true }
 
 // testWriteKey is the write key every test vault is created with.
 var testWriteKey = strings.Repeat("7", 64)
