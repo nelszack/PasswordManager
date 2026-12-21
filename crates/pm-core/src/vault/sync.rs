@@ -410,6 +410,12 @@ pub(super) mod engine_tests {
                 while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
                     head.push(byte[0]);
                 }
+                // A connection closed before a whole request (a client's
+                // spare or abandoned connection) is skipped, not a failure
+                // of the scripted server.
+                if !head.ends_with(b"\r\n\r\n") {
+                    continue;
+                }
                 let head = String::from_utf8(head).unwrap().to_lowercase();
                 let header = |name: &str| {
                     head.lines()
@@ -418,7 +424,9 @@ pub(super) mod engine_tests {
                 };
                 let length = header("content-length").map_or(0, |v| v.parse().unwrap());
                 let mut body = vec![0; length];
-                stream.read_exact(&mut body).unwrap();
+                if stream.read_exact(&mut body).is_err() {
+                    continue;
+                }
                 let mut words = head.split_whitespace();
                 let method = words.next().unwrap().to_uppercase();
                 let target = words.next().unwrap().to_owned();
