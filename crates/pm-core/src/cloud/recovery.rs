@@ -101,7 +101,40 @@ fn still_kept(path: &Path, metadata: &std::fs::Metadata, snapshot: &[u8]) -> boo
         && metadata.len() == snapshot.len() as u64
         && matches!(super::binding(path), Ok(Some(_)))
         && matches!(std::fs::symlink_metadata(storage), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        && read_bounded_file(path, snapshot.len() as u64).is_ok_and(|bytes| bytes[..] == *snapshot)
+        && same_contents(path, snapshot)
+}
+
+/// Whether the file at `path` holds exactly `snapshot`, compared in chunks
+/// so a large vault is never held in memory twice.
+fn same_contents(path: &Path, snapshot: &[u8]) -> bool {
+    const CHUNK: usize = 64 * 1024;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == snapshot.len() as u64)
+    {
+        return false;
+    }
+    let mut chunk = vec![0; CHUNK];
+    let mut compared = 0;
+    loop {
+        let read = match file.read(&mut chunk) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        if read == 0 {
+            // End of file, exactly at the snapshot's end.
+            return compared == snapshot.len();
+        }
+        match snapshot.get(compared..compared + read) {
+            Some(expected) if *expected == chunk[..read] => compared += read,
+            // Different bytes, or more of them than the snapshot has.
+            _ => return false,
+        }
+    }
 }
 
 /// The key block digest in a copy's header, read without decrypting it. It
@@ -275,5 +308,35 @@ mod tests {
         assert_eq!(dismissed(&vault), at_limit, "the earlier list stays");
         save_dismissed(&vault, &[]).unwrap();
         assert!(!dismissed_path(&vault).exists());
+    }
+
+    /// A copy is compared with the snapshot in chunks: only the same bytes
+    /// and the same length match.
+    #[test]
+    fn a_copy_matches_only_the_same_bytes_compared_in_chunks() {
+        let directory = tempfile::tempdir().unwrap();
+        let copy = directory.path().join("copy.enc");
+        // Several chunks and a partial last one.
+        let snapshot: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+        let matches = |bytes: &[u8]| {
+            std::fs::write(&copy, bytes).unwrap();
+            same_contents(&copy, &snapshot)
+        };
+        assert!(matches(&snapshot), "equal");
+        let mut later = snapshot.clone();
+        later[150_000] ^= 1;
+        assert!(!matches(&later), "one byte differs in a later chunk");
+        let mut last = snapshot.clone();
+        *last.last_mut().unwrap() ^= 1;
+        assert!(!matches(&last), "the last byte differs");
+        assert!(!matches(&snapshot[..snapshot.len() - 1]), "shorter");
+        let mut longer = snapshot.clone();
+        longer.push(0);
+        assert!(!matches(&longer), "longer");
+        assert!(!matches(&[]), "empty");
+        std::fs::remove_file(&copy).unwrap();
+        assert!(!same_contents(&copy, &snapshot), "missing");
+        std::fs::create_dir(&copy).unwrap();
+        assert!(!same_contents(&copy, &snapshot), "not a file");
     }
 }
