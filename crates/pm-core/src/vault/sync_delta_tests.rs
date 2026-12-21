@@ -1064,6 +1064,102 @@ async fn an_unconfirmed_apply_keeps_the_losing_credentials_and_reports_them() {
     assert_eq!(data(&a), data(&b));
 }
 
+/// Round-9 P2: an apply that has to keep this device's credentials fails
+/// before it changes anything, again and again (here the vault exceeds the
+/// size limit; a rolled-back or unreadable cloud chain fails the same way). Every
+/// retry of the unchanged vault reuses the one copy the first attempt made,
+/// without rewriting it, and every error names it. A copy whose deletion
+/// did not finish is never reused. Once the apply succeeds, the copy is
+/// announced as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_apply_keeps_one_recovery_copy_and_names_it() {
+    let (_a_dir, a, _b_dir, b, [from_a, _]) = tie_lost_by_a().await;
+    let kept = || -> Vec<std::path::PathBuf> {
+        let mut copies: Vec<_> = std::fs::read_dir(a.directory())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("recovery-credentials-") && name.ends_with(".enc")
+            })
+            .collect();
+        copies.sort();
+        copies
+    };
+    let failing_sync = || async {
+        let _limit = persistence::vault_limit_guard(1);
+        engine::sync_checked(&a, None, Bind::Existing)
+            .await
+            .unwrap_err()
+    };
+    let local = block(&a);
+    let mut first = None;
+    for attempt in 0..3 {
+        let error = failing_sync().await;
+        assert!(
+            error.message.contains("encrypted-file limit"),
+            "attempt {attempt}: {}",
+            error.message
+        );
+        assert_eq!(error.notice, None, "nothing was replaced");
+        assert_eq!(block(&a), local, "the apply did not commit");
+        let copies = kept();
+        assert_eq!(copies.len(), 1, "attempt {attempt}: {copies:?}");
+        let copy = &copies[0];
+        let name = copy.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            error.message.contains(&format!("recovery copy {name}")),
+            "{}",
+            error.message
+        );
+        let written = (
+            std::fs::metadata(copy).unwrap().modified().unwrap(),
+            std::fs::metadata(crate::cloud::binding_path(copy))
+                .unwrap()
+                .modified()
+                .unwrap(),
+        );
+        match &first {
+            None => first = Some((copy.clone(), written)),
+            Some(first) => assert_eq!(first, &(copy.clone(), written), "reused, not rewritten"),
+        }
+    }
+    let (copy, _) = first.unwrap();
+    assert!(opens_with(&copy, &from_a));
+
+    // A copy whose deletion stopped after its checkpoint went is not reused.
+    crate::cloud::remove_binding(&copy).unwrap();
+    let error = engine::sync_checked(&a, None, Bind::Existing)
+        .await
+        .unwrap_err();
+    assert!(
+        error.message.contains("only partly deleted"),
+        "{}",
+        error.message
+    );
+    assert_eq!(block(&a), local, "refused before the apply");
+    let directory = a.directory();
+    let deleted = {
+        let guard = a.vault.lock().unwrap();
+        persistence::delete_recovery_copies(&directory, &guard.0).unwrap()
+    };
+    assert_eq!(deleted, 1);
+    assert!(kept().is_empty());
+
+    // The next apply succeeds: a fresh copy, under the same name, is
+    // announced because the vault now opens with the other credentials.
+    let synced = engine::sync_checked(&a, None, Bind::Existing)
+        .await
+        .unwrap();
+    assert_eq!(kept(), vec![copy.clone()]);
+    let notice = synced.notice.expect("the copy is announced");
+    assert_eq!(notice_copy(&a, &notice), copy);
+    assert!(opens_with(&copy, &from_a));
+    assert_eq!(block(&a), block(&b));
+    assert_eq!(data(&a), data(&b));
+    remove_copies(&[copy]);
+}
+
 /// The round-5 P2 and round-6 P2s: the vault adopts the other device's
 /// credentials, then its checkpoint cannot be written. The error reply
 /// lists the recovery copy; when that reply is lost (a crash or a dropped

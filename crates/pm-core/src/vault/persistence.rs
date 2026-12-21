@@ -899,6 +899,19 @@ pub(crate) fn write_fault_guard(fault: u8) -> impl Drop {
     Guard(WRITE_FAULT.replace(fault))
 }
 
+/// Lowers this thread's vault size limit until the guard drops, so a test
+/// can make every commit fail before it changes anything.
+#[cfg(test)]
+pub(crate) fn vault_limit_guard(limit: u64) -> impl Drop {
+    struct Guard(u64);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_MAX_VAULT_BYTES.set(self.0);
+        }
+    }
+    Guard(TEST_MAX_VAULT_BYTES.replace(limit))
+}
+
 /// Creates a vault file and returns its name, so every client can name and
 /// open exactly the vault it created.
 pub fn create_vault(

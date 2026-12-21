@@ -480,25 +480,33 @@ async fn sync_snapshot<H: SyncHost>(
             }
             _ => false,
         };
-        if concurrent {
-            install_download(
+        // An unchanged retry reuses the copy an earlier attempt made.
+        let kept = if concurrent {
+            Some(recovery::keep_credentials(
                 &directory,
-                &recovery::copy_prefix(recovery::APPLY_PREFIX, &id),
                 &url,
                 &id,
-                None,
-                local_bytes,
-                true,
-            )?;
-        }
+                &local_bytes,
+            )?)
+        } else {
+            None
+        };
         // A chain that cannot be applied stays unapplicable until it changes.
         // Nothing was replaced then: this device's credentials still open the
-        // vault, so the copy is not announced. It is never removed
-        // automatically (another session may have opened it); it stays
-        // listed until the person deletes recovery copies.
+        // vault, so the copy is not announced, but the error names it. It is
+        // never removed automatically (another session may have opened it);
+        // it stays listed until the person deletes recovery copies.
         let applied = match vault.apply_cloud_chain(key, &bytes, &deltas) {
             Ok(applied) => applied,
-            Err(error) => return Ok(Err(error)),
+            Err(error) => {
+                return Ok(Err(match kept {
+                    Some(name) => format!(
+                        "{error}. This vault, with its current password or key file, is \
+                         also kept in recovery copy {name}"
+                    ),
+                    None => error,
+                }));
+            }
         };
         // From here on the cloud copy is active. Every later failure keeps
         // the recovery copy, which the notice on this reply already lists.

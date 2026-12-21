@@ -169,7 +169,7 @@ pub fn validate_server_url(value: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn binding_path(vault: &Path) -> PathBuf {
+pub(crate) fn binding_path(vault: &Path) -> PathBuf {
     vault.with_extension("sync.json")
 }
 /// The sealed sync base beside a vault's checkpoint (docs/sync-deltas.md).
@@ -639,22 +639,41 @@ pub(crate) fn install_download(
         }
     }
     let filename = format!("{prefix}{}.enc", hex::encode(rand::random::<[u8; 16]>()));
-    let path = directory.join(&filename);
+    install_copy(
+        &directory.join(&filename),
+        server_url,
+        id,
+        version,
+        &bytes,
+        independent_copy,
+    )?;
+    Ok(filename)
+}
+
+/// Installs `bytes` at `path`, which must not exist yet, with its sync
+/// checkpoint ([`install_download`]).
+pub(crate) fn install_copy(
+    path: &Path,
+    server_url: &str,
+    id: &str,
+    version: Option<String>,
+    bytes: &[u8],
+    independent_copy: bool,
+) -> Result<(), String> {
     // Install identity binding first: a crash must never leave an unbound download.
     save_binding(
-        &path,
+        path,
         &Binding {
             server_url: server_url.to_owned(),
             vault_id: id.into(),
             // A local recovery snapshot has no shared remote baseline. It
             // must compare on re-enabling sync rather than claim to be current.
-            digest: version.as_ref().map(|_| digest(&bytes)),
+            digest: version.as_ref().map(|_| digest(bytes)),
             version,
             enabled: !independent_copy,
         },
     )?;
-    write_private(&path, &bytes, false)?;
-    Ok(filename)
+    write_private(path, bytes, false)
 }
 /// Test-only failures of a named vault's checkpoint writes. Keyed by path, so
 /// tests running in parallel never see each other's faults.

@@ -33,6 +33,48 @@ pub(super) fn copy_prefix(prefix: &str, id: &str) -> String {
     format!("{prefix}{id}-")
 }
 
+/// Keeps `snapshot`, vault `id`'s (hex) encrypted sync snapshot, as the apply
+/// path's recovery copy before an apply replaces this device's credentials,
+/// and returns the copy's name.
+///
+/// The name is derived from the snapshot (its payload and its key block), so
+/// a retry of an apply that failed, with the vault unchanged, names the same
+/// copy instead of piling up another full one on every attempt. An existing
+/// copy is used as it is: nothing is created, overwritten or deleted. It
+/// holds this state, perhaps with the person's own edits made since, and
+/// either way the data is kept. One without a sync checkpoint was left by a
+/// deletion that did not finish (the checkpoint goes first), and may have
+/// lost its storage, so the apply is refused until the person deletes the
+/// recovery copies again.
+pub(super) fn keep_credentials(
+    directory: &Path,
+    server_url: &str,
+    id: &str,
+    snapshot: &[u8],
+) -> Result<String, String> {
+    let mut hasher = blake3::Hasher::new_derive_key(
+        "password-manager 2026-12 recovery copy of an applied vault v1",
+    );
+    let suffix = hasher.update(snapshot).finalize();
+    let name = format!(
+        "{}{}.enc",
+        copy_prefix(APPLY_PREFIX, id),
+        hex::encode(&suffix.as_bytes()[..16])
+    );
+    let path = directory.join(&name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) if super::binding(&path)?.is_some() => Ok(name),
+        Ok(_) => Err(format!(
+            "Recovery copy {name} was only partly deleted; delete recovery copies again, then sync"
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            super::install_copy(&path, server_url, id, None, snapshot, true)?;
+            Ok(name)
+        }
+        Err(error) => Err(format!("could not check recovery copy {name}: {error}")),
+    }
+}
+
 /// The key block digest in a copy's header, read without decrypting it. It
 /// is unauthenticated: it only decides what the notice lists.
 fn header_key(path: &Path) -> Option<[u8; 32]> {

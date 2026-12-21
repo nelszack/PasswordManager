@@ -156,7 +156,17 @@ encrypted copies as recovery copies before it commits. When applying a cloud
 copy settles a concurrent change against this device, the engine first saves
 the local snapshot (under this device's credentials) as a
 `recovery-credentials-` copy, then applies. Every recovery copy is named
-`<kind prefix><vault id>-<random>.enc`.
+`<kind prefix><vault id>-<suffix>.enc`. The suffix is random, except for the
+apply's copy, where it is derived from the snapshot it keeps (BLAKE3 with its
+own context, so its payload and its key block): a retry of an apply that
+failed, with the vault unchanged, names the same copy and uses it as it is
+(`cloud::recovery::keep_credentials`), instead of adding a full copy on every
+attempt. Nothing is created, overwritten or deleted then; the copy holds that
+state, perhaps with the person's edits since. A copy at that name without a
+sync checkpoint was left by a deletion that did not finish (the checkpoint
+goes first, so its storage may be gone), and the apply is refused until the
+person deletes the recovery copies again. An apply that fails after its copy
+was made names the copy in its error.
 
 The credential notice is computed, not stored (`cloud::recovery::notice`).
 Every sync, resolve and sync-status reply, success or error, lists this
@@ -171,7 +181,8 @@ dropped connection loses nothing: the next reply recomputes the same notice
 from the copies. Only real changes are announced:
 
 - Before an apply commits, its copy has the session's credentials. A copy
-  left by an apply that failed, or by a crash before it, is not announced.
+  left by an apply that failed (whose error named it), or by a crash before
+  it, is not announced.
   It is never removed automatically either: matching credentials do not make
   it redundant. The person can unlock and edit it, even from another session
   while this one syncs, and no lock covers both. It stays listed among the
@@ -469,8 +480,8 @@ arbitrary boundary, which the commit protocol already covers.
   (`rekey-recovery-<vault id>-…`), and the `recovery-local-` and
   `recovery-cloud-` copies sync and conflict resolution keep, attributed to a
   vault by their whole file name (`recovery-local-`, `recovery-cloud-` or
-  `recovery-credentials-`, the vault ID, a dash and 32 random hex digits; a
-  rekey copy has 16). Each keeps the password or key file it was saved under
+  `recovery-credentials-`, the vault ID, a dash and 32 hex digits, random
+  except for the apply's copy; a rekey copy has 16 random ones). Each keeps the password or key file it was saved under
   usable, possibly an earlier one, until it is deleted. One action deletes
   all of a vault's recovery copies (`vault::delete_recovery_copies`: Android
   **Delete recovery copies**, desktop Sync settings,
