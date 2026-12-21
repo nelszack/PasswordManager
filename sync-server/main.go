@@ -106,13 +106,20 @@ type vaultInfo struct {
 	Size    int64  `json:"size"`
 }
 type server struct {
-	root       string
-	limits     limits
-	mu         sync.Mutex
-	watchers   map[string]chan struct{} // Closed by a vault's next commit (index.go).
-	instance   string                   // This process's ID, as /v1/health and server.lock report it.
-	pending    int64                    // Free space held for admitted uploads (storage.go).
-	vaults     map[string]*vaultState   // The vault index (index.go); nil marks a claimed new vault.
+	root     string
+	limits   limits
+	mu       sync.Mutex
+	watchers map[string]chan struct{} // Closed by a vault's next commit (index.go).
+	// fences holds, per vault and device ("vault/device"), when that
+	// device's last full download began (fenceUploads), under mu.
+	fences map[string]time.Time
+	// commitHook, when set (tests only), runs at points of a record commit:
+	// "locked" right after the vault lock is taken, "publishing" before the
+	// new head is written.
+	commitHook func(point string, r *http.Request)
+	instance   string                 // This process's ID, as /v1/health and server.lock report it.
+	pending    int64                  // Free space held for admitted uploads (storage.go).
+	vaults     map[string]*vaultState // The vault index (index.go); nil marks a claimed new vault.
 	vaultLocks map[string]*vaultLock
 	// Admission (admission.go), under mu. Fields so tests can change them.
 	slots           chan struct{}
@@ -140,6 +147,7 @@ func newServer(root string, l limits) (*server, error) {
 		root:            root,
 		limits:          l,
 		watchers:        make(map[string]chan struct{}),
+		fences:          make(map[string]time.Time),
 		instance:        randomID(),
 		vaults:          vaults,
 		vaultLocks:      make(map[string]*vaultLock),
@@ -200,6 +208,29 @@ func (s *server) lockVault(ctx context.Context, id string) (func(), error) {
 
 // lockRefused answers a request whose vault lock wait ended (if the client
 // cancelled, nobody reads it).
+// fence makes a full download (GET without If-None-Match) of vault id a
+// fence for device's own earlier uploads to it. Called before the download
+// takes the vault lock, which waits for a commit in progress and under
+// which it reads the state it serves; no upload by that device that
+// arrived before the fence commits afterwards (putRecord checks under the
+// same lock). A client that gave up on an upload without a reply
+// downloads this way before forgetting it (docs/sync-deltas.md, Lost
+// replies), so what it sees is final for those attempts.
+func (s *server) fence(id, device string) {
+	s.mu.Lock()
+	s.fences[id+"/"+device] = time.Now()
+	s.mu.Unlock()
+}
+
+// fenced reports whether an upload of vault id by device that arrived at
+// arrived predates that device's last full download of it (fence).
+func (s *server) fenced(id, device string, arrived time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fence, ok := s.fences[id+"/"+device]
+	return ok && arrived.Before(fence)
+}
+
 func lockRefused(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "5")
 	http.Error(w, "vault busy", http.StatusServiceUnavailable)
@@ -472,6 +503,23 @@ func requestedWait(r *http.Request) time.Duration {
 // head and Prefer: wait=N, it first waits (at most maxWait) for the next
 // commit: 304 if none came, otherwise the records after the named version.
 func (s *server) getVault(w http.ResponseWriter, r *http.Request, v *vaultRequest) {
+	if v.state == nil && r.Method == http.MethodGet && r.Header.Get("If-None-Match") == "" {
+		// A full download fences the device's earlier uploads (fence),
+		// also when it finds no vault: a first commit in progress ends
+		// first, and its vault is served if it committed.
+		s.fence(v.id, v.device)
+		unlock, err := s.lockVault(r.Context(), v.id)
+		if err != nil {
+			lockRefused(w)
+			return
+		}
+		v.state = s.state(v.id)
+		unlock()
+		if v.state != nil && v.state.err != nil {
+			http.Error(w, "invalid vault metadata", 500)
+			return
+		}
+	}
 	if v.state == nil {
 		http.NotFound(w, r)
 		return
@@ -654,6 +702,7 @@ func declaredSize(w http.ResponseWriter, r *http.Request, limit int64) (int64, b
 }
 
 func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultRequest, delta bool) {
+	arrived := time.Now()
 	id, state := v.id, v.state
 	dir := filepath.Join(s.root, "vaults", id)
 	// A delta always names an existing head; If-None-Match never applies.
@@ -745,6 +794,15 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		return
 	}
 	defer unlock()
+	if s.commitHook != nil {
+		s.commitHook("locked", r)
+	}
+	// An attempt its client gave up on, or one that a later full download
+	// by the same device fenced, never commits (fenceUploads).
+	if r.Context().Err() != nil || s.fenced(id, v.device, arrived) {
+		http.Error(w, "upload abandoned by its client; retry", http.StatusServiceUnavailable)
+		return
+	}
 	current := s.state(id)
 	if !uploadMatches(r, current) || (delta && (current == nil || next.prev != current.head().Version)) {
 		http.Error(w, "vault changed; reconcile both copies", 412)
@@ -823,6 +881,9 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		return
 	}
 	committed := current.advance(next, committedKey)
+	if s.commitHook != nil {
+		s.commitHook("publishing", r)
+	}
 	if err = publishHead(dir, name, committedKey); err != nil {
 		if errors.Is(err, errNotDurable) {
 			// Visible on disk: readers must see what a restart would serve.

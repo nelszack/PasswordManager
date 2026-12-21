@@ -346,8 +346,12 @@ func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequ
 		return
 	}
 	defer slot()
+	if since == "" {
+		s.fence(v.id, v.device)
+	}
 	// Lock while opening records, so retention cannot remove them first,
-	// and serve the state current under the lock.
+	// and serve the state current under the lock (after any commit in
+	// progress).
 	unlock, err := s.lockVault(r.Context(), v.id)
 	if err != nil {
 		lockRefused(w)
