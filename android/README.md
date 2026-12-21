@@ -133,7 +133,9 @@ The JNI adapter caches its first storage directory for the process lifetime.
 Run each isolated class in a separate instrumentation process with the target
 app force-stopped first. Cache-only classes prime JNI before launching UI;
 `MobileIntegrationTest` and `CredentialEntryTest` use normal app storage and
-settings and are **emulator-only**.
+settings and are **emulator-only**. So is `SyncCredentialKeyTest`, which uses the
+app's real sync-credential keys and sets and clears a test screen-lock PIN; it
+fails at once on a device that already has a screen lock.
 Never run the complete instrumentation suite against a personal phone.
 
 The JNI integration tests create and remove synthetic vaults. Run them only on

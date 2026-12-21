@@ -1018,7 +1018,11 @@ abstract class ManagementActivity : VaultActivity() {
             // Sync is opt-in: only a vault turned on above can synchronize.
             if (state.getBoolean("enabled")) {
                 button("Synchronize now") {
-                    task({ Vault.request("sync", *syncArgs()) }) { syncControls() }
+                    task({ Vault.request("sync", *syncArgs()) }) { result ->
+                        Vault.noteCredentialNotice(result)
+                        showCredentialNotice()
+                        syncControls()
+                    }
                 }
             }
             button("Back to tools") { tools() }

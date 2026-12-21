@@ -459,6 +459,7 @@ open class MainActivity : ManagementActivity() {
                 current = { ticket.deliverable() && listScreen === screen },
                 sync = { done -> Vault.queueSync { outcome -> ui.post { done(outcome) } } },
                 completed = { outcome ->
+                    showCredentialNotice()
                     val result = outcome.getOrNull() as? JSONObject
                     val message =
                         outcome.exceptionOrNull()?.let {
@@ -1434,6 +1435,8 @@ open class MainActivity : ManagementActivity() {
                 }) { resolved ->
                     // The resolution and recovery copies are saved even if the follow-up sync is
                     // pending.
+                    Vault.noteCredentialNotice(resolved)
+                    showCredentialNotice()
                     items(message = resolved.getString("message"))
                 }
             }
@@ -1758,6 +1761,10 @@ open class MainActivity : ManagementActivity() {
         label(
             "The credential field clears when you connect. If the connection fails, paste the credential again to retry. A blank field keeps a previously saved credential."
         )
+        if (DeviceKeys.tokenMigrationPending(this))
+            notice(
+                "The saved credential is not yet protected by your screen lock. The app retries with each sync; saving the connection again also moves it."
+            )
         primary("Save connection") {
             val endpoint = server.text.toString().trim()
             val supplied = token.text.toString().trim()

@@ -1828,14 +1828,20 @@ pub(super) fn remove(directory: &Path, filename: &str) -> Result<(), VaultError>
     sync_directory(directory)
 }
 
-/// Remove a vault's manifest (or portable file) and sync its directory, so
-/// the removal is durable before it is reported.
+/// Remove a vault's manifest (or portable file). The caller syncs the
+/// directory ([`sync_directory_of`]) before it reports the removal.
 pub(super) fn remove_manifest(directory: &Path, filename: &str) -> Result<(), VaultError> {
     match fs::remove_file(directory.join(filename)) {
         Ok(()) => trace("remove manifest"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(io("remove manifest")(e)),
     }
+    Ok(())
+}
+
+/// Sync `directory`, so removals in it are durable. A no-op where the
+/// platform cannot sync a directory (`sync_parent`; Windows).
+pub(super) fn sync_directory_of(directory: &Path) -> Result<(), VaultError> {
     sync_directory(directory)
 }
 

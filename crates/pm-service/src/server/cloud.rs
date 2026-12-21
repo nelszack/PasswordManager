@@ -562,14 +562,8 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
                 Some(prefetched) => Box::pin(engine::sync_prefetched(&host, prefetched)).await,
                 None => Box::pin(engine::sync_checked(&host, None, Bind::Existing)).await,
             };
-            worker
-                .set_cloud_warning(
-                    result
-                        .as_ref()
-                        .err()
-                        .map(|e| format!("Cloud sync: {}", e.message)),
-                )
-                .await;
+            let warning = background_warning(worker.cloud_warning().await, &result);
+            worker.set_cloud_warning(warning).await;
             retry.record(&result, std::time::Instant::now());
             // What the sync itself wrote is not a new local change; anything
             // edited while it ran still differs from this baseline.
@@ -590,10 +584,93 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
     })
 }
 
+/// Prefix of a background sync's error in the cloud warning.
+const SYNC_WARNING: &str = "Cloud sync: ";
+
+/// The cloud warning after a background sync: its error, or the credential
+/// notice it reported (which credentials open the vault now). A notice is
+/// kept through later quiet syncs and errors until another notice replaces
+/// it or a resolution succeeds, so the person sees it even if they were not
+/// looking when the background sync changed the credentials.
+fn background_warning(
+    current: Option<String>,
+    result: &Result<engine::Synced, engine::SyncError>,
+) -> Option<String> {
+    let notice = current
+        .filter(|warning| !warning.starts_with(SYNC_WARNING))
+        .map(|warning| {
+            warning
+                .split_once(&format!("\n{SYNC_WARNING}"))
+                .map_or(warning.clone(), |(notice, _)| notice.to_owned())
+        });
+    match result {
+        Ok(synced) => synced.notice.clone().or(notice),
+        Err(error) => {
+            let error = format!("{SYNC_WARNING}{}", error.message);
+            Some(match notice {
+                Some(notice) => format!("{notice}\n{error}"),
+                None => error,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cloud::save_binding;
+
+    #[test]
+    fn a_credential_notice_outlives_quiet_syncs_and_errors() {
+        let binding = Binding {
+            server_url: "https://one.example".into(),
+            vault_id: "b".repeat(32),
+            version: None,
+            digest: None,
+            enabled: true,
+            write_key: None,
+        };
+        let synced = |notice: Option<&str>| {
+            Ok(engine::Synced {
+                message: String::new(),
+                notice: notice.map(str::to_owned),
+                binding: binding.clone(),
+                local: engine::Local::Unchanged,
+            })
+        };
+        let failed = || {
+            Err(engine::SyncError {
+                message: "offline".into(),
+                stuck: None,
+            })
+        };
+        assert_eq!(background_warning(None, &synced(None)), None);
+        let error = background_warning(None, &failed());
+        assert_eq!(error.as_deref(), Some("Cloud sync: offline"));
+        assert_eq!(
+            background_warning(error, &synced(None)),
+            None,
+            "an error clears"
+        );
+        let notice = background_warning(None, &synced(Some("Password changed")));
+        assert_eq!(notice.as_deref(), Some("Password changed"));
+        let quiet = background_warning(notice, &synced(None));
+        assert_eq!(quiet.as_deref(), Some("Password changed"));
+        let both = background_warning(quiet, &failed());
+        assert_eq!(
+            both.as_deref(),
+            Some("Password changed\nCloud sync: offline")
+        );
+        let again = background_warning(both, &failed());
+        assert_eq!(
+            again.as_deref(),
+            Some("Password changed\nCloud sync: offline")
+        );
+        assert_eq!(
+            background_warning(again, &synced(None)).as_deref(),
+            Some("Password changed")
+        );
+    }
 
     #[tokio::test]
     async fn idle_probe_tracks_file_binding_session_and_configuration_without_decryption() {
@@ -642,7 +719,6 @@ mod tests {
                 version: None,
                 digest: None,
                 enabled: false,
-                downloaded: false,
                 write_key: None,
             },
         )
@@ -686,11 +762,11 @@ mod tests {
             version: Some("c".repeat(32)),
             digest: Some("d".repeat(64)),
             enabled: true,
-            downloaded: false,
             write_key: None,
         };
         let synced = |local| engine::Synced {
             message: String::new(),
+            notice: None,
             binding: binding.clone(),
             local,
         };
@@ -837,7 +913,6 @@ mod event_tests {
             version: version.map(str::to_owned),
             digest: None,
             enabled: true,
-            downloaded: false,
             write_key: None,
         }
     }

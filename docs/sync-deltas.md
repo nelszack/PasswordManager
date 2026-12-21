@@ -194,28 +194,16 @@ deltas would exceed the anchor's size.
 The base also records the digest of the key block the cloud held at its
 checkpoint, which is authenticated: it is part of the sealing key's
 derivation and of the associated data. Only a base naming the session's own
-key block is a delta base, and the same field gives conflict merges their
-provenance (below). The base is sealed under the data key's `sync base`
-subkey and written atomically before the checkpoint it names:
+key block is a delta base. The base has no say in which credentials a merge
+keeps: the key block's authenticated credential generation decides that
+([storage-log.md](storage-log.md)). The base is sealed under the data key's
+`sync base` subkey and written atomically before the checkpoint it names:
 
 - It is sealed only under the key block of the snapshot that was actually
   uploaded or applied. An upload that finishes after the session changed
-  credentials keeps its checkpoint but drops the base, so the next upload is
-  a full snapshot with the new key block. After a rotation the base is
-  resealed (best effort) under the new data key, still naming the cloud's
-  key block, so a merge reads it as a credential change made here.
-- A download marks its checkpoint. Its first unlock, which converts the
-  anchor snapshot to transaction storage, seals the base of exactly that
-  anchor before any edit can happen: its content digest and SHA-256 version
-  must both match the checkpoint.
-- A device without a usable base whose local file *is* the cloud snapshot
-  (its SHA-256 equals the checkpoint's version, which proves it is that
-  record) seals the anchor as its base on the "not modified" path, without a
-  download.
-- Any other device without a usable base verifies the full cloud chain once
-  and seals a base only if the chain opens to exactly its local state under
-  its own key block. A failed download is reported as a sync error, not as
-  success.
+  credentials keeps its checkpoint but no base, so the next upload is a full
+  snapshot with the new key block.
+- A lost or stale base only costs a full upload or download.
 
 ## Attachment blobs
 
@@ -293,21 +281,20 @@ compared with about 4.4 before (an events request per 25 s plus the 30 s
 - A device whose base is missing, unreadable or not where the server's
   records continue treats the chain as a gap. It downloads the full chain,
   verifies it from the anchor and applies it with the usual revision checks.
-- Applying a chain adopts the anchor's key block, so a credential change made
+- Applying a chain adopts the anchor's key block unless the local one wins
+  the generation rule below, so a credential change made
   elsewhere reaches every device, whether it arrives as a bare snapshot or as
   the anchor of a chain whose deltas came later.
 - Conflict review and resolution rebuild the cloud state from the full chain
   (with any blobs it needs) on the unlocked device and reuse the comparison,
   merge and recovery-copy code.
-- A merge cannot merge credentials, so the base's provenance decides the key
-  block:
-  - *Synced* (the base names this session's key block): the cloud key block
-    is taken only from a cloud copy newer than the synchronized revision, so
-    a rolled-back server cannot bring back an older credential.
-  - *Changed here* (the base names another key block, including a rotation's
-    interim base): the local key block is kept.
-  - *Unknown* (no base for the checkpoint): the cloud key block is taken. A
-    missing base never counts as a local change.
+- A merge cannot merge credentials, so the key blocks' authenticated
+  credential generation decides ([storage-log.md](storage-log.md)): the
+  higher generation wins, and at equal generations the larger key-block
+  digest wins on every device. Applying a cloud copy whose key block loses
+  is refused, so a rolled-back server never brings back older credentials.
+  A rotation takes the next generation, and its commit also adds the
+  previous write key to the write-key history (*Write key*).
 
 ## Server storage (layout v4)
 

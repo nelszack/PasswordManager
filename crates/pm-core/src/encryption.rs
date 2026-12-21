@@ -40,8 +40,14 @@ const FORMAT_VERSION: u8 = 3;
 pub(crate) const KIND_SNAPSHOT: u8 = 1;
 /// The commit point of a vault's local transaction storage.
 pub(crate) const KIND_MANIFEST: u8 = 2;
-/// `profile ‖ salt ‖ wrap nonce ‖ wrapped data key ‖ wrap tag`.
-pub(crate) const KEY_BLOCK_LEN: usize = 1 + SALT_LEN + NONCE_LEN + KEY_LEN + TAG_LEN;
+/// `profile ‖ generation ‖ salt ‖ wrap nonce ‖ wrapped data key ‖ wrap tag`.
+pub(crate) const KEY_BLOCK_LEN: usize =
+    1 + GENERATION_LEN + SALT_LEN + NONCE_LEN + KEY_LEN + TAG_LEN;
+/// The credential generation: a big-endian `u64`, at least 1.
+const GENERATION_LEN: usize = 8;
+const SALT_AT: usize = 1 + GENERATION_LEN;
+const NONCE_AT: usize = SALT_AT + SALT_LEN;
+const WRAPPED_AT: usize = NONCE_AT + NONCE_LEN;
 /// `magic ‖ format ‖ kind ‖ key block ‖ nonce`; all of it is associated data.
 const HEADER_LEN: usize = 8 + 1 + 1 + KEY_BLOCK_LEN + NONCE_LEN;
 pub(crate) const ENCRYPTED_FILE_OVERHEAD: usize = HEADER_LEN + TAG_LEN;
@@ -288,14 +294,25 @@ impl From<DecryptError> for String {
 }
 
 /// The public, authenticated record of how this vault's data key is wrapped:
-/// the KDF profile, salt, and the AEAD-wrapped data key. It is the same in the
-/// local manifest and in every portable snapshot of the vault, so a downloaded
-/// snapshot opens with the same password.
+/// the KDF profile, the credential generation, salt, and the AEAD-wrapped
+/// data key. It is the same in the local manifest and in every portable
+/// snapshot of the vault, so a downloaded snapshot opens with the same
+/// password.
+///
+/// The **credential generation** orders credential changes: a new vault
+/// starts at 1, and every rewrap or data-key rotation takes the next one. It
+/// is part of the wrap's associated data, so only a holder of the credential
+/// that opens the block can have written it ([`KeyChoice`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct KeyBlock([u8; KEY_BLOCK_LEN]);
 impl std::fmt::Debug for KeyBlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "KeyBlock({:?})", self.profile())
+        write!(
+            f,
+            "KeyBlock({:?}, generation {})",
+            self.profile(),
+            self.generation()
+        )
     }
 }
 impl KeyBlock {
@@ -305,52 +322,71 @@ impl KeyBlock {
             .map_err(|_| DecryptError::Invalid("invalid vault key block"))?;
         KdfProfile::from_id(bytes[0])
             .ok_or(DecryptError::Invalid("unsupported vault KDF profile"))?;
-        Ok(Self(bytes))
+        let block = Self(bytes);
+        if block.generation() == 0 {
+            return Err(DecryptError::Invalid("invalid vault key block"));
+        }
+        Ok(block)
     }
     pub(crate) fn profile(&self) -> KdfProfile {
         KdfProfile::from_id(self.0[0]).expect("validated when parsed or built")
     }
-    fn salt(&self) -> &[u8] {
-        &self.0[1..1 + SALT_LEN]
+    /// The credential generation (see [`KeyBlock`]). Authenticated by the
+    /// wrap, so it can be trusted once this block opened, and otherwise only
+    /// names the block (as its digest does).
+    pub(crate) fn generation(&self) -> u64 {
+        u64::from_be_bytes(
+            self.0[1..SALT_AT]
+                .try_into()
+                .expect("a fixed-size generation"),
+        )
     }
-    fn wrap_aad(profile: u8, salt: &[u8]) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(KEY_WRAP_AAD.len() + 2 + SALT_LEN);
+    fn salt(&self) -> &[u8] {
+        &self.0[SALT_AT..NONCE_AT]
+    }
+    fn wrap_aad(profile: u8, generation: &[u8], salt: &[u8]) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(KEY_WRAP_AAD.len() + 2 + GENERATION_LEN + SALT_LEN);
         aad.extend_from_slice(KEY_WRAP_AAD);
         aad.push(FORMAT_VERSION);
         aad.push(profile);
+        aad.extend_from_slice(generation);
         aad.extend_from_slice(salt);
         aad
     }
-    /// Wrap `data_key` under `kek`, which was derived for `profile` and `salt`.
+    /// Wrap `data_key` under `kek`, which was derived for `profile` and
+    /// `salt`, as credential `generation`.
     fn wrap(
         profile: KdfProfile,
+        generation: u64,
         salt: [u8; SALT_LEN],
         kek: &[u8; KEY_LEN],
         data_key: &[u8; KEY_LEN],
     ) -> Result<Self, String> {
         let mut block = [0u8; KEY_BLOCK_LEN];
         block[0] = profile.id();
-        block[1..1 + SALT_LEN].copy_from_slice(&salt);
+        block[1..SALT_AT].copy_from_slice(&generation.to_be_bytes());
+        block[SALT_AT..NONCE_AT].copy_from_slice(&salt);
         let nonce = XNonce::generate();
-        block[1 + SALT_LEN..1 + SALT_LEN + NONCE_LEN].copy_from_slice(&nonce);
-        let body = &mut block[1 + SALT_LEN + NONCE_LEN..KEY_BLOCK_LEN - TAG_LEN];
+        block[NONCE_AT..WRAPPED_AT].copy_from_slice(&nonce);
+        let aad = Self::wrap_aad(profile.id(), &block[1..SALT_AT], &salt);
+        let body = &mut block[WRAPPED_AT..KEY_BLOCK_LEN - TAG_LEN];
         body.copy_from_slice(data_key);
         let tag = XChaCha20Poly1305::new(kek.into())
-            .encrypt_inout_detached(&nonce, &Self::wrap_aad(profile.id(), &salt), body.into())
+            .encrypt_inout_detached(&nonce, &aad, body.into())
             .map_err(|_| "key wrapping failed".to_string())?;
         block[KEY_BLOCK_LEN - TAG_LEN..].copy_from_slice(&tag);
         Ok(Self(block))
     }
     /// The data key, if `kek` is this block's key-encryption key.
     fn unwrap_key(&self, kek: &[u8; KEY_LEN]) -> Option<Zeroizing<[u8; KEY_LEN]>> {
-        let nonce = XNonce::try_from(&self.0[1 + SALT_LEN..1 + SALT_LEN + NONCE_LEN]).ok()?;
+        let nonce = XNonce::try_from(&self.0[NONCE_AT..WRAPPED_AT]).ok()?;
         let plain = Zeroizing::new(
             XChaCha20Poly1305::new(kek.into())
                 .decrypt(
                     &nonce,
                     Payload {
-                        msg: &self.0[1 + SALT_LEN + NONCE_LEN..],
-                        aad: &Self::wrap_aad(self.0[0], self.salt()),
+                        msg: &self.0[WRAPPED_AT..],
+                        aad: &Self::wrap_aad(self.0[0], &self.0[1..SALT_AT], self.salt()),
                     },
                 )
                 .ok()?,
@@ -370,7 +406,47 @@ impl KeyBlock {
         } else {
             KdfProfile::KeyFile.id()
         };
+        block[1..SALT_AT].copy_from_slice(&1u64.to_be_bytes());
         Self(block)
+    }
+}
+
+/// Which key block a vault keeps when its copy (`local`) meets another copy
+/// of the same vault (`cloud`), both wrapping the same data key. Credentials
+/// cannot be merged, so exactly one wins, and every device decides the same
+/// way from the two blocks alone:
+///
+/// - the higher credential generation wins, so a replayed or withheld older
+///   credential (a lower generation) is never adopted;
+/// - at the same generation two devices changed credentials concurrently,
+///   and the block with the lexicographically larger digest wins, so both
+///   devices converge instead of alternating. The losing credentials must be
+///   kept in a recovery copy and the person told (`concurrent`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyChoice {
+    /// Both copies carry the same key block.
+    Same,
+    /// Keep the local key block.
+    Local { concurrent: bool },
+    /// Adopt the cloud copy's key block.
+    Cloud { concurrent: bool },
+}
+impl KeyChoice {
+    pub(crate) fn between(local: &KeyBlock, cloud: &KeyBlock) -> Self {
+        use std::cmp::Ordering;
+        match local.generation().cmp(&cloud.generation()) {
+            Ordering::Greater => Self::Local { concurrent: false },
+            Ordering::Less => Self::Cloud { concurrent: false },
+            Ordering::Equal => match local.digest().cmp(&cloud.digest()) {
+                Ordering::Equal => Self::Same,
+                Ordering::Greater => Self::Local { concurrent: true },
+                Ordering::Less => Self::Cloud { concurrent: true },
+            },
+        }
+    }
+    /// Whether the cloud copy's key block is the one to use.
+    pub(crate) fn takes_cloud(self) -> bool {
+        matches!(self, Self::Cloud { .. })
     }
 }
 
@@ -619,10 +695,12 @@ fn session_for(
     })
 }
 
-/// A key block wrapping `data_key` under supplied `credentials`, with a fresh salt.
+/// A key block wrapping `data_key` under supplied `credentials` as credential
+/// `generation`, with a fresh salt.
 fn new_key_block(
     credentials: &VaultCredentials,
     data_key: &[u8; KEY_LEN],
+    generation: u64,
 ) -> Result<KeyBlock, VaultError> {
     let profile = match credentials {
         VaultCredentials::Unlock(PasswordType::Password(_)) => password_profile(),
@@ -636,17 +714,27 @@ fn new_key_block(
         DecryptError::WrongKey => "could not read the key file".into(),
         other => VaultError::from(other),
     })?;
-    Ok(KeyBlock::wrap(profile, salt, &kek, data_key)?)
+    Ok(KeyBlock::wrap(profile, generation, salt, &kek, data_key)?)
+}
+
+/// The credential generation after `current`'s: a credential change always
+/// orders after every key block this session holds or adopted.
+fn next_generation(current: &KeyBlock) -> Result<u64, VaultError> {
+    current
+        .generation()
+        .checked_add(1)
+        .ok_or_else(|| "the vault's credential generation is exhausted".into())
 }
 
 /// Turn supplied credentials into a session with a **new random data key**
-/// (a new vault or backup). Cached sessions are unchanged.
+/// (a new vault or backup) at credential generation 1. Cached sessions are
+/// unchanged.
 pub(crate) fn ensure_session(credentials: &mut VaultCredentials) -> Result<(), VaultError> {
     if credentials.cached() {
         return Ok(());
     }
     let data_key = Zeroizing::new(<[u8; KEY_LEN]>::generate());
-    let key_block = new_key_block(credentials, &data_key)?;
+    let key_block = new_key_block(credentials, &data_key, 1)?;
     *credentials = VaultCredentials::Session {
         data_key: *data_key,
         key_block,
@@ -655,25 +743,31 @@ pub(crate) fn ensure_session(credentials: &mut VaultCredentials) -> Result<(), V
 }
 
 /// Credential change: the same data key wrapped under `replacement` (a
-/// password or key file) with a fresh salt. Nothing encrypted under the data
-/// key changes, so storage, sync anchors and passkey PINs stay valid.
+/// password or key file) with a fresh salt, at the next credential
+/// generation. Nothing encrypted under the data key changes, so storage,
+/// sync anchors and passkey PINs stay valid.
 pub(crate) fn rewrap(
     current: &VaultCredentials,
     replacement: &VaultCredentials,
 ) -> Result<VaultCredentials, VaultError> {
-    let VaultCredentials::Session { data_key, .. } = current else {
+    let VaultCredentials::Session {
+        data_key,
+        key_block,
+    } = current
+    else {
         return Err("an unlocked session is required".into());
     };
-    let key_block = new_key_block(replacement, data_key)?;
+    let key_block = new_key_block(replacement, data_key, next_generation(key_block)?)?;
     Ok(VaultCredentials::Session {
         data_key: *data_key,
         key_block,
     })
 }
 
-/// Data-key rotation: a new random data key wrapped under `credential`, which
-/// must open the current session's key block. Everything encrypted under the
-/// old data key must then be rewritten by the caller.
+/// Data-key rotation: a new random data key wrapped under `credential`,
+/// which must open the current session's key block, at the next credential
+/// generation. Everything encrypted under the old data key must then be
+/// rewritten by the caller.
 pub(crate) fn rotate(
     current: &VaultCredentials,
     credential: &PasswordType,
@@ -681,9 +775,19 @@ pub(crate) fn rotate(
     if !credentials_match(current, credential)? {
         return Err("the password or key file does not open this vault".into());
     }
-    let mut rotated = VaultCredentials::from(credential.clone());
-    ensure_session(&mut rotated)?;
-    Ok(rotated)
+    let VaultCredentials::Session { key_block, .. } = current else {
+        return Err("an unlocked session is required".into());
+    };
+    let data_key = Zeroizing::new(<[u8; KEY_LEN]>::generate());
+    let key_block = new_key_block(
+        &VaultCredentials::from(credential.clone()),
+        &data_key,
+        next_generation(key_block)?,
+    )?;
+    Ok(VaultCredentials::Session {
+        data_key: *data_key,
+        key_block,
+    })
 }
 
 /// Session credentials from a data key a host kept (biometric unlock): the
@@ -788,12 +892,11 @@ fn subkey_of(data_key: &[u8; KEY_LEN], purpose: Purpose, context: &[u8]) -> Zero
     key
 }
 
-/// The digest of the key block an encrypted file carries, without running a
-/// KDF; `None` for anything that is not a current-format vault file.
-pub(crate) fn file_key_block(encrypted: &[u8]) -> Option<[u8; 32]> {
-    Header::parse(encrypted)
-        .ok()
-        .map(|header| header.key_block.digest())
+/// The key block an encrypted file carries, without running a KDF; `None`
+/// for anything that is not a current-format vault file. Unauthenticated
+/// until the file is decrypted.
+pub(crate) fn file_key_block(encrypted: &[u8]) -> Option<KeyBlock> {
+    Header::parse(encrypted).ok().map(|header| header.key_block)
 }
 
 /// The key block of an unlocked session.

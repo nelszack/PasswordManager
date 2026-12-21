@@ -188,11 +188,6 @@ pub struct Binding {
     pub version: Option<String>,
     pub digest: Option<String>,
     pub enabled: bool,
-    /// Set by a download: the file is the cloud anchor snapshot of `version`
-    /// and has not been opened yet. Its first unlock seals the sync base of
-    /// that anchor and clears the mark.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub downloaded: bool,
     /// The ID of the write key the server confirmed it holds
     /// (`PM-Write-Key-Id`), which the next upload presents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -790,7 +785,6 @@ pub(crate) fn install_download(
             // A local recovery snapshot has no shared remote baseline. It
             // must compare on re-enabling sync rather than claim to be current.
             digest: version.as_ref().map(|_| digest(&bytes)),
-            downloaded: !independent_copy && version.is_some(),
             write_key: None,
             version,
             enabled: !independent_copy,
@@ -909,7 +903,6 @@ mod tests {
             version: None,
             digest: None,
             enabled: true,
-            downloaded: false,
             write_key: None,
         };
         save_binding(&path, &state).unwrap();

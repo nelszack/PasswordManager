@@ -516,3 +516,85 @@ fn production_profile_round_trips_through_the_kdf_budget() {
         );
     });
 }
+
+fn generation_of(credentials: &VaultCredentials) -> u64 {
+    key_block(credentials).unwrap().generation()
+}
+
+/// A new vault starts at credential generation 1; every rewrap and rotation
+/// takes the next one. The generation is bound into the wrap's associated
+/// data, so a block relabeled with another generation no longer opens.
+#[test]
+fn credential_changes_advance_an_authenticated_generation() {
+    let mut first = password("generation-one");
+    try_encrypt_file_in_place(&mut first, b"payload".to_vec()).unwrap();
+    assert_eq!(generation_of(&first), 1);
+    let second = rewrap(&first, &password("generation-two")).unwrap();
+    assert_eq!(generation_of(&second), 2);
+    let third = rotate(&second, &PasswordType::Password("generation-two".into())).unwrap();
+    assert_eq!(generation_of(&third), 3);
+    assert!(password_matches(&third, "generation-two"));
+
+    let VaultCredentials::Session {
+        data_key,
+        key_block,
+    } = &second
+    else {
+        unreachable!()
+    };
+    let mut relabeled = *key_block;
+    relabeled.0[SALT_AT - 1] ^= 1;
+    assert_eq!(relabeled.generation(), 3);
+    let relabeled = VaultCredentials::Session {
+        data_key: *data_key,
+        key_block: relabeled,
+    };
+    assert!(
+        !password_matches(&relabeled, "generation-two"),
+        "the generation is authenticated by the wrap"
+    );
+    // Generation 0 is never written, and a header naming it is refused.
+    let mut zero = *key_block;
+    zero.0[1..SALT_AT].fill(0);
+    assert!(KeyBlock::parse(&zero.0).is_err());
+}
+
+/// The merge rule every device applies to two key blocks of one vault.
+#[test]
+fn the_higher_generation_wins_and_a_tie_goes_to_the_larger_digest_on_both_sides() {
+    let one = key_block(&{
+        let mut session = password("one");
+        ensure_session(&mut session).unwrap();
+        session
+    })
+    .unwrap();
+    let base = VaultCredentials::Session {
+        data_key: [5; 32],
+        key_block: one,
+    };
+    let left = key_block(&rewrap(&base, &password("left")).unwrap()).unwrap();
+    let right = key_block(&rewrap(&base, &password("right")).unwrap()).unwrap();
+    assert_eq!(KeyChoice::between(&one, &one), KeyChoice::Same);
+    assert_eq!(
+        KeyChoice::between(&one, &left),
+        KeyChoice::Cloud { concurrent: false }
+    );
+    assert_eq!(
+        KeyChoice::between(&left, &one),
+        KeyChoice::Local { concurrent: false }
+    );
+    let (winner, loser) = if left.digest() > right.digest() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    assert_eq!(
+        KeyChoice::between(&winner, &loser),
+        KeyChoice::Local { concurrent: true }
+    );
+    assert_eq!(
+        KeyChoice::between(&loser, &winner),
+        KeyChoice::Cloud { concurrent: true },
+        "both devices pick the same block"
+    );
+}

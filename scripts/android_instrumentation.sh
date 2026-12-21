@@ -63,6 +63,7 @@ run() {
 }
 
 run MobileIntegrationTest -e class "$app.MobileIntegrationTest"
+run SyncCredentialKeyTest -e class "$app.SyncCredentialKeyTest"
 run MobileParityNativeTest -e class "$app.MobileParityNativeTest"
 run ListPerformanceTest -e class "$app.ListPerformanceTest"
 run MobileParityTest -e class "$app.MobileParityTest"

@@ -411,7 +411,18 @@ fn rotation_reencrypts_every_blob_under_new_ids_and_removes_the_old_ones() {
     attach(&mut vault, &mut credentials, 1, "doc.bin", &data);
     let before = blob_files(directory.path());
     let revision = vault.item(1).unwrap().revision;
+    let generation = |credentials: &VaultCredentials| {
+        crate::encryption::key_block(credentials)
+            .unwrap()
+            .generation()
+    };
+    let old_generation = generation(&credentials);
     vault.rotate_data_key(&mut credentials, &password).unwrap();
+    assert_eq!(
+        generation(&credentials),
+        old_generation + 1,
+        "a rotation is the next credential generation"
+    );
     let after = blob_files(directory.path());
     assert_eq!(after.len(), 1);
     assert_ne!(after[0].0, before[0].0, "the ID is keyed by the data key");

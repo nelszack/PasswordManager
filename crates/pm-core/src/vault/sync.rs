@@ -16,6 +16,49 @@ pub(crate) struct PreparedCloud {
     pub(super) data: VaultData,
     pub(super) bytes: Vec<u8>,
     pub(super) credentials: VaultCredentials,
+    /// Which side's key block the merged state is encrypted under.
+    pub(crate) key_choice: KeyChoice,
+}
+
+/// Start of the error for a cloud copy whose key block loses to this
+/// vault's ([`KeyChoice`]): an older credential generation (a replayed or
+/// withheld copy), or the losing side of concurrent credential changes. No
+/// host matches on it.
+pub(crate) const OLDER_CREDENTIALS: &str = "Cloud copy carries older credentials than this vault";
+
+/// How the session (`local`) and an opened cloud copy's credentials
+/// (`cloud`, the same data key with the cloud key block adopted) choose a
+/// key block.
+pub(crate) fn key_choice(
+    local: &VaultCredentials,
+    cloud: &VaultCredentials,
+) -> Result<KeyChoice, String> {
+    match (key_block(local), key_block(cloud)) {
+        (Some(local), Some(cloud)) => Ok(KeyChoice::between(&local, &cloud)),
+        _ => Err("an unlocked session is required".into()),
+    }
+}
+
+/// Applying a cloud copy replaces this vault's state with it, including its
+/// key block, so the cloud key block must win: a lower credential
+/// generation, or the losing side of a concurrent change, is refused (a
+/// conflict review keeps the local credentials instead).
+pub(super) fn check_cloud_key(
+    local: &VaultCredentials,
+    cloud: &VaultCredentials,
+) -> Result<KeyChoice, String> {
+    let choice = key_choice(local, cloud)?;
+    if let KeyChoice::Local { .. } = choice {
+        let generation = |credentials| key_block(credentials).map_or(0, |b| b.generation());
+        return Err(format!(
+            "{OLDER_CREDENTIALS} (credential generation {}, local generation {}); it may be \
+             a restored or withheld copy, or the other side of a concurrent password change. \
+             Local vault preserved; review conflicts to keep this device's credentials.",
+            generation(cloud),
+            generation(local),
+        ));
+    }
+    Ok(choice)
 }
 
 /// Server versions are random, so only the authenticated revision orders
@@ -59,6 +102,7 @@ impl Vault {
             return Err("Cloud update has the wrong encrypted vault identity".into());
         }
         check_fresh(&self.data, &data)?;
+        check_cloud_key(credentials, &key)?;
         self.persist_cloud_data(credentials, data, key, bytes)
             .map_err(|error| error.to_string())
     }
@@ -198,9 +242,7 @@ mod tests {
                 field: "name".into(),
                 side: crate::cloud::Side::Remote,
             }];
-            let prepared = vault
-                .merge_cloud(&credentials, &bytes, &choices, Provenance::Unknown)
-                .unwrap();
+            let prepared = vault.merge_cloud(&credentials, &bytes, &choices).unwrap();
             let mut expected = prepared.data.clone();
             assert!(
                 expected.items[&ItemId(2)]
@@ -296,6 +338,8 @@ pub(super) mod engine_tests {
         /// Committed uploads still to answer with a dropped connection (a
         /// reply lost after the commit).
         pub(in crate::vault) drop_replies: usize,
+        /// Uploads still to refuse with 503.
+        pub(in crate::vault) fail_uploads: usize,
     }
     impl Remote {
         /// The version (content digest) of the head record.
@@ -410,6 +454,10 @@ pub(super) mod engine_tests {
                 let key_refused =
                     key.is_none() || (remote.write_key.is_some() && remote.write_key != key);
                 let (code, response) = match method.as_str() {
+                    "PUT" if remote.fail_uploads > 0 => {
+                        remote.fail_uploads -= 1;
+                        (503, vec![])
+                    }
                     "PUT" if blob.is_some() => {
                         if key_refused {
                             (403, vec![])

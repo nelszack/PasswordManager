@@ -5,7 +5,8 @@ use crate::types::EntryUpdate;
 use crate::types::PasswordEntry;
 use crate::{
     encryption::{
-        decrypt_file, try_encrypt_file_in_place, try_keyfile_master_key, validate_new_password,
+        KeyChoice, decrypt_file, key_block, try_encrypt_file_in_place, try_keyfile_master_key,
+        validate_new_password,
     },
     file::{data_dir, key_file_path, new_key_file_path, set_private_perms, sync_parent},
     types::{
@@ -72,8 +73,8 @@ pub use persistence::{LogStore, VaultStore};
 pub use persistence::{create_vault, delete_vault};
 pub use persistence::{list_vaults, validate_vault_filename};
 pub(crate) use sync_delta::{
-    BaseState, ChainError, Outgoing, OutgoingDelta, Provenance, declared_blobs, is_delta,
-    write_key, write_key_id,
+    BaseState, ChainError, Outgoing, OutgoingDelta, declared_blobs, is_delta, write_key,
+    write_key_id,
 };
 mod transaction;
 use transaction::TransactionScope;

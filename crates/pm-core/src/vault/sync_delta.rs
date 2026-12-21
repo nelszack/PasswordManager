@@ -9,8 +9,7 @@
 //! transferred separately and only when the other side lacks them.
 use super::*;
 use crate::encryption::{
-    DELTA_PAD_FLOOR, Purpose, key_block, open_storage, pad, same_data_key, seal_storage, subkey,
-    unpadded_len,
+    DELTA_PAD_FLOOR, Purpose, key_block, open_storage, pad, seal_storage, subkey, unpadded_len,
 };
 use persistence::{BlobDir, BlobId, BlobRef, CommitPoint};
 use std::collections::BTreeSet;
@@ -120,19 +119,6 @@ pub(crate) struct SyncBase {
     state: BaseState,
 }
 
-/// What this device knows about the credentials it last synchronized, for a
-/// conflict merge (which cannot merge credentials).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Provenance {
-    /// This device synchronized its current key block at this authenticated
-    /// revision.
-    Synced(u64),
-    /// This device changed credentials since it last synchronized.
-    ChangedHere,
-    /// No usable base for the current checkpoint.
-    Unknown,
-}
-
 /// An empty state with this identity, revision and next item ID.
 fn empty(vault_id: [u8; 16], revision: u64, next_item_id: u64) -> VaultData {
     VaultData {
@@ -156,11 +142,13 @@ fn sync_key(
     subkey(credentials, purpose, vault_id)
 }
 
-/// The local base binds the key block it was synchronized under: the sealing
-/// key is derived from it. Only a base for the session's own key block is
-/// used for deltas, so after a credential change the next upload is a full
-/// snapshot that carries the new key block to the cloud anchor (and to
-/// devices that download it).
+/// The local base binds the key block the cloud held at its checkpoint: the
+/// sealing key is derived from it. Only a base for the session's own key
+/// block is used for deltas (which carry no key block), so after a
+/// credential change the next upload is a full snapshot that carries the new
+/// key block to the cloud anchor (and to devices that download it). The base
+/// never decides which credentials a merge keeps: the key block's credential
+/// generation does ([`crate::encryption::KeyChoice`]).
 fn base_key(
     credentials: &VaultCredentials,
     vault_id: &[u8; 16],
@@ -649,15 +637,6 @@ pub(crate) struct Applied {
 }
 
 impl Vault {
-    /// The vault's own file (`<name>.enc`), beside which its sync binding
-    /// and base live.
-    fn store_path(&self) -> Result<std::path::PathBuf, String> {
-        match &self.store {
-            VaultStore::Log(store) => Ok(store.path()),
-            _ => Err("Only saved vaults can synchronize".into()),
-        }
-    }
-
     /// The sync base to keep for this state if a sync leaves it synchronized
     /// at the full snapshot with this version and size.
     pub(crate) fn sync_base_at_anchor(&self, version: &str, len: usize) -> Option<BaseState> {
@@ -694,99 +673,6 @@ impl Vault {
         base_file
             .and_then(|file| SyncBase::open(credentials, &self.data.vault_id, file))
             .filter(|base| checkpoint == (Some(base.version.as_str()), Some(base.digest.as_str())))
-    }
-
-    /// What this device last synchronized, from the sealed sync base
-    /// `base_file` of checkpoint `(version, digest)`. The base opens with the
-    /// data key and authenticates the key block synchronized with it, so a
-    /// local credential change is told apart from a missing base. A
-    /// rotation's resealed base is a change made here.
-    pub(crate) fn sync_provenance(
-        &self,
-        credentials: &VaultCredentials,
-        base_file: Option<&[u8]>,
-        checkpoint: (Option<&str>, Option<&str>),
-    ) -> Provenance {
-        match self.checkpoint_base(credentials, base_file, checkpoint) {
-            None => Provenance::Unknown,
-            Some(base) if Some(base.key_block) == current_key_block(credentials) => {
-                Provenance::Synced(base.state.revision)
-            }
-            Some(_) => Provenance::ChangedHere,
-        }
-    }
-
-    /// The sync base for this unchanged local state, if the cloud chain
-    /// (`snapshot` and `records`) opens to exactly it under this session's own
-    /// key block: the same data key and wrapping, revision and contents. A
-    /// position is never guessed, because other devices verify every
-    /// record's chain position. Blobs the records reference must already be
-    /// local, as they are for a state equal to the chain's.
-    pub(crate) fn verified_cloud_base(
-        &self,
-        credentials: &VaultCredentials,
-        snapshot: &[u8],
-        records: &[Vec<u8>],
-    ) -> Option<BaseState> {
-        let (data, position, key) = self.open_chain(credentials, snapshot, records, &[]).ok()?;
-        let same_key = matches!(
-            (key_block(&key), key_block(credentials)),
-            (Some(cloud), Some(local)) if cloud.digest() == local.digest()
-        );
-        (same_key
-            && data.revision == self.data.revision
-            && super::conflicts::equivalent(&self.data, &data))
-        .then(|| BaseState::of(self, position))
-    }
-
-    /// After a data-key rotation committed (`old` held the previous data
-    /// key): the sync base beside the vault is resealed under the new data
-    /// key, still naming the key block the cloud holds, so a conflict merge
-    /// knows the credentials changed here. Best effort: without it the merge
-    /// sees no base. The write key the server still expects is kept in the
-    /// vault itself (the storage manifest's write-key history), committed
-    /// with the rotation.
-    pub(crate) fn carry_sync_base(&self, old: &VaultCredentials, credentials: &VaultCredentials) {
-        if same_data_key(old, credentials) {
-            return;
-        }
-        let Ok(path) = self.store_path() else { return };
-        let Ok(Some(binding)) = crate::cloud::binding(&path) else {
-            return;
-        };
-        let Some(version) = binding.version else {
-            return;
-        };
-        let vault_id = self.data.vault_id;
-        let previous =
-            crate::cloud::read_base(&path).and_then(|file| SyncBase::open(old, &vault_id, &file));
-        let Some(cloud_block) = previous
-            .as_ref()
-            .map(|base| base.key_block)
-            .or_else(|| current_key_block(old))
-        else {
-            return;
-        };
-        let base = SyncBase {
-            version,
-            digest: binding.digest.unwrap_or_else(|| "0".repeat(64)),
-            key_block: cloud_block,
-            state: BaseState {
-                position: Position {
-                    anchor: [0; 32],
-                    last: [0; 32],
-                    seq: 0,
-                    delta_bytes: 0,
-                    anchor_bytes: 0,
-                },
-                revision: 0,
-                next_item_id: 0,
-                commit: None,
-            },
-        };
-        if let Ok(sealed) = base.seal(credentials, &vault_id) {
-            let _ = crate::file::write_private(&crate::cloud::base_path(&path), &sealed, true);
-        }
     }
 
     /// The write keys an upload of this session's state may present.
@@ -1113,6 +999,7 @@ impl Vault {
         }
         let (data, position, mut key) = self.open_chain(credentials, snapshot, records, blobs)?;
         sync::check_fresh(&self.data, &data)?;
+        sync::check_cloud_key(credentials, &key)?;
         let mut plaintext = persistence::encode_document(&data, None).map_err(|e| e.to_string())?;
         persistence::validate_encrypted_size(
             plaintext.len(),

@@ -982,9 +982,11 @@ impl MobileVault {
                     }));
                 }
                 let _turn = self.sync_turn(ticket, background)?;
-                let message = self
+                let synced = self
                     .run_sync(ticket, Some(client(&server, token)?), async |host| {
-                        engine::sync(host, None, Bind::Existing).await
+                        engine::sync_checked(host, None, Bind::Existing)
+                            .await
+                            .map_err(|error| error.message)
                     })
                     .map_err(|error| match error.as_str() {
                         engine::NOT_BOUND => NOT_BOUND_HINT.to_owned(),
@@ -993,7 +995,15 @@ impl MobileVault {
                 // The vault revision afterwards, so a list opened before the sync
                 // reloads only when the sync actually changed the vault.
                 let revision = self.state().session.vault().map(Vault::vault_revision);
-                Ok(json!({ "synced": true, "message": message, "revision": revision }))
+                // `notice`: the vault's credentials changed (a concurrent
+                // password change settled for another device); the app must
+                // show it even after a background sync.
+                Ok(json!({
+                    "synced": true,
+                    "message": synced.message,
+                    "notice": synced.notice,
+                    "revision": revision,
+                }))
             }
             Request::SyncStatus => self.sync_status(ticket, None, false),
             Request::SyncCheck { server, token } => {
@@ -1044,7 +1054,11 @@ impl MobileVault {
                     self.run_sync(ticket, Some(client(&server, token)?), async |host| {
                         engine::resolve(host, None, resolution).await
                     })?;
-                Ok(json!({ "synced": resolved.synced, "message": resolved.message }))
+                Ok(json!({
+                    "synced": resolved.synced,
+                    "message": resolved.message,
+                    "notice": resolved.notice,
+                }))
             }
             _ => Err(MISROUTED.into()),
         }

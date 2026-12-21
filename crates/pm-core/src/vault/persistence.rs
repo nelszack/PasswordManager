@@ -869,14 +869,9 @@ impl Vault {
             return Err(VaultError::Locked);
         }
         let rotated = crate::encryption::rotate(credentials, credential)?;
-        let previous = credentials.clone();
-        let result = self.rekey_credentials(credentials, rotated);
-        if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
-            // The commit itself kept the previous write key (the storage
-            // manifest's history); the sync base records the change here.
-            self.carry_sync_base(&previous, credentials);
-        }
-        result
+        // The commit keeps the previous data key's sync write key in the
+        // storage manifest's write-key history (docs/sync-deltas.md).
+        self.rekey_credentials(credentials, rotated)
     }
     /// Commit session `replacement` (a rewrapped or rotated data key) as one
     /// revision. The store rewrites everything only when the data key changed.
@@ -1186,9 +1181,7 @@ pub(super) fn open_vault_contents(
     );
     match (store, result) {
         (Some(store), Ok(()) | Err(VaultError::Durability(_))) => {
-            let vault = Vault::stored(data, store, filename);
-            crate::cloud::engine::seal_downloaded_base(&path, &vault, candidate, contents);
-            Ok(vault)
+            Ok(Vault::stored(data, store, filename))
         }
         // Another process converted it first: open what it stored.
         (_, Err(VaultError::Conflict(_))) => {
@@ -1482,10 +1475,16 @@ pub(super) fn remove_transaction_storage(
     log::remove(directory, filename)
 }
 
-/// Removes a vault's manifest (or portable file) durably: its directory is
-/// synced before this returns.
+/// Removes a vault's manifest (or portable file). Not durable until
+/// [`sync_vault_directory`] returns.
 pub(super) fn remove_vault_manifest(directory: &Path, filename: &str) -> Result<(), VaultError> {
     log::remove_manifest(directory, filename)
+}
+
+/// Syncs a vault directory, so removals in it are durable (a no-op where the
+/// platform cannot sync a directory).
+pub(super) fn sync_vault_directory(directory: &Path) -> Result<(), VaultError> {
+    log::sync_directory_of(directory)
 }
 
 /// The vault at `path` is gone: clean up its sync checkpoint and key file even
