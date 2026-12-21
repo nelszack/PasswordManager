@@ -139,9 +139,42 @@ test("a site listing of previews is searched on the server, over whole values", 
     // Results from another unlock session do not belong to this listing.
     session = "b".repeat(64);
     await assert.rejects(env.service.siteSearch({ query: "unique" }, env.popup), /vault changed/);
+    session = SESSION;
     // A listing of whole values stays searchable in the popup.
     const whole = environment();
     assert.equal((await whole.service.logins({}, whole.popup)).searchable, true);
+});
+
+test("logins a site search found may be filled and copied at the revision it read", async () => {
+    const summary = (id, revision, name) => ({ id, revision, name, username: null, kind: "login", urls: [], has_totp: false, has_duo: false });
+    let found = [summary(4, 2, "Work"), summary(6, 1, "Added")];
+    const env = environment({
+        logins: fields => ({
+            success: true,
+            sessionId: SESSION,
+            data: fields.query
+                ? { items: found, total: found.length, truncated: true }
+                : { items: [summary(4, 1, "Work")], total: 1, truncated: true },
+        }),
+    });
+    await env.service.logins({}, env.popup);
+    await assert.rejects(env.service.copy({ id: 6, field: "password" }, env.popup), /no longer available/);
+    await env.service.siteSearch({ query: "a" }, env.popup);
+    // A login added since the listing, and one changed since, at its new revision.
+    for (const [id, revision] of [[6, 1], [4, 2]]) {
+        await env.service.copy({ id, field: "password" }, env.popup);
+        const sent = env.requests.at(-1);
+        assert.deepEqual([sent.action, sent.entryId, sent.expectedRevision, sent.expectedSession], ["copyLoginValue", id, revision, SESSION]);
+        assert.equal(sent.domain, "https://example.com", "still this tab's site");
+    }
+    await env.service.fill({ id: 6 }, env.popup);
+    await env.service.claim({ token: "token-1" }, env.page);
+    const fetched = env.requests.find(request => request.action === "getLoginItem");
+    assert.deepEqual([fetched.entryId, fetched.expectedRevision], [6, 1]);
+    // A new listing starts over: earlier search results are not carried into it.
+    found = [];
+    await env.service.logins({}, env.popup);
+    await assert.rejects(env.service.copy({ id: 6, field: "password" }, env.popup), /no longer available/);
 });
 
 test("copies go through the desktop service, bound to the listed revision and session", async () => {

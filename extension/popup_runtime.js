@@ -150,11 +150,7 @@ function applyBootstrap(response) {
     bootPending = false;
     if (!State.usable(response.status)) return;
     siteRequest++;
-    siteLimit = SITE_PAGE;
-    site = response.site?.success
-        ? response.site
-        : { items: [], error: response.site?.error || "Could not load logins" };
-    renderSite();
+    showSite(response.site?.success ? response.site : { items: [], error: response.site?.error || "Could not load logins" });
 }
 const bootstrap = sendMessage({ action: "popupOpen" }).then(applyBootstrap);
 
@@ -170,9 +166,16 @@ async function loadSite() {
     const request = ++siteRequest;
     const response = await sendMessage({ action: "popupLogins" });
     if (request !== siteRequest) return;
-    site = response?.success ? response : { items: [], error: response?.error || "Could not load logins" };
+    showSite(response?.success ? response : { items: [], error: response?.error || "Could not load logins" });
+}
+
+// Show a new listing. A search still in the box runs again against it: the
+// previous listing's results no longer apply.
+function showSite(next) {
+    site = next;
     siteLimit = SITE_PAGE;
     renderSite();
+    scheduleSiteSearch(0);
 }
 
 function actionButton(label, accessibleName, onClick, primary = false) {
@@ -282,10 +285,17 @@ element("duoCheck")?.addEventListener("click", async () => {
 element("siteSearch")?.addEventListener("input", () => {
     siteLimit = SITE_PAGE;
     renderSite();
-    clearTimeout(siteSearchTimer);
-    if (site.searchable === false && element("siteSearch").value.trim())
-        siteSearchTimer = setTimeout(searchSite, 200);
+    scheduleSiteSearch(200);
 });
+
+// Search in the worker when the shown listing holds previews and the box
+// (if shown) has text; otherwise renderSite filters locally.
+function scheduleSiteSearch(delay) {
+    clearTimeout(siteSearchTimer);
+    const search = element("siteSearch");
+    if (site.searchable === false && search && !search.hidden && search.value.trim())
+        siteSearchTimer = setTimeout(searchSite, delay);
+}
 
 // Ask the worker to search this site's logins. Only the answer for the
 // current listing and text applies, a failure included.

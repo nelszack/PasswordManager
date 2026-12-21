@@ -695,6 +695,35 @@ test("popup searches a site listing of previews through the worker", async () =>
     assert.equal(env.messages.length, asked);
 });
 
+test("a popup search still in the box runs again when the listing reloads", async () => {
+    const items = Array.from({ length: 5 }, (_, i) => ({ id: i + 1, name: `Login ${i}`, username: `user${i}` }));
+    const unlocked = { native: true, running: true, locked: false };
+    const listing = { success: true, site: "https://example.com", items, searchable: false };
+    const answers = [[items[4]], [items[4], { id: 6, name: "Added", username: "unique-suffix" }]];
+    const env = await popupEnvironment({
+        popupOpen: { success: true, status: unlocked, site: listing },
+        popupLogins: { ...listing, items: [...items, { id: 6, name: "Added", username: "u…" }] },
+        popupSiteSearch: message => ({ success: true, query: message.query, items: answers.shift() || [] }),
+    });
+    await env.page.bootstrap;
+    const { siteSearch, siteList, siteEmpty } = env.elements;
+    siteSearch.value = "unique-suffix";
+    siteSearch.dispatch("input");
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await settle();
+    assert.equal(siteList.children.length, 1);
+    // The vault locks and unlocks (as after a save, the listing reloads).
+    env.runtimeListener()({ action: "statusChanged", status: { native: true, running: true, locked: true } });
+    env.runtimeListener()({ action: "statusChanged", status: unlocked });
+    await settle();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await settle();
+    const searches = env.messages.filter(message => message.action === "popupSiteSearch");
+    assert.equal(searches.length, 2, "the search ran again for the new listing");
+    assert.equal(siteList.children.length, 2, "its results are shown, not Searching… forever");
+    assert.notEqual(siteEmpty.textContent, "Searching…");
+});
+
 test("a picker listing of previews searches through the worker even when complete", async () => {
     const listing = { success: true, kind: "login", origin: "https://example.com", topOrigin: "https://example.com" };
     const env = await pickerEnvironment([{ id: 1, name: "Alpha" }, { id: 2, name: "Beta", username: `${"u".repeat(256)}…` }], {

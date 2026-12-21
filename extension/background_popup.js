@@ -76,7 +76,7 @@ module.exports.create = function create({
             fields: ["username"],
         });
         if (epoch !== generation) throw new Error("The vault locked; try again");
-        listing = { tabId: tab.id, origin: site.origin, items, sessionId };
+        listing = { tabId: tab.id, origin: site.origin, items, sessionId, found: new Map() };
         return {
             success: true,
             site: site.origin,
@@ -106,6 +106,10 @@ module.exports.create = function create({
         });
         if (epoch !== generation || listing !== current || sessionId !== current.sessionId)
             throw new Error("The vault changed; reopen the popup");
+        // What a search shows may be filled and copied: the same site, tab and
+        // unlock session as the listing, at the revisions just read (a login
+        // added or changed since the listing included).
+        for (const item of items) current.found.set(item.id, item);
         return { success: true, query, items: items.map(siteLogin) };
     }
 
@@ -137,7 +141,8 @@ module.exports.create = function create({
     // The selection must come from the latest listing for the same tab and origin.
     async function selected(request) {
         if (!listing) throw new Error("Reopen the popup to see this site's logins");
-        const item = listing.items.find(candidate => candidate.id === request?.id);
+        const item =
+            listing.found.get(request?.id) ?? listing.items.find(candidate => candidate.id === request?.id);
         if (!item) throw new Error("That login is no longer available");
         await checkListing();
         return { item, origin: listing.origin, tabId: listing.tabId, sessionId: listing.sessionId };
