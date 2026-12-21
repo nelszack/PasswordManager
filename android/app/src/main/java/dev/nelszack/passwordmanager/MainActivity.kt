@@ -1435,7 +1435,6 @@ open class MainActivity : ManagementActivity() {
                 }) { resolved ->
                     // The resolution and recovery copies are saved even if the follow-up sync is
                     // pending.
-                    Vault.noteCredentialNotice(resolved)
                     showCredentialNotice()
                     items(message = resolved.getString("message"))
                 }

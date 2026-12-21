@@ -1,10 +1,12 @@
 //! Encrypted snapshot transport and durable synchronization checkpoints.
 //! No password or decrypted entry is sent to the server.
 pub mod engine;
+pub(crate) mod recovery;
 use crate::{
     config::SyncConfig,
     file::{config_dir, read_bounded_file, write_private},
 };
+pub use recovery::{dismiss_recovery_notice, recovery_notice};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -167,7 +169,7 @@ pub fn validate_server_url(value: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn binding_path(vault: &Path) -> PathBuf {
+pub(crate) fn binding_path(vault: &Path) -> PathBuf {
     vault.with_extension("sync.json")
 }
 /// The sealed sync base beside a vault's checkpoint (docs/sync-deltas.md).
@@ -181,14 +183,23 @@ pub(crate) fn read_base(vault: &Path) -> Option<Vec<u8>> {
         .ok()
         .map(|mut bytes| std::mem::take(&mut *bytes))
 }
+/// The recovery copies whose notice the person dismissed
+/// (`recovery::dismiss_notice`), beside the vault's checkpoint.
+fn dismissed_path(vault: &Path) -> PathBuf {
+    vault.with_extension("sync-dismissed")
+}
 /// Deletes a vault's sync checkpoint, if any, once the vault itself is gone,
 /// so a later vault with the same file name never inherits its binding.
 /// Every client's vault deletion calls this.
 pub(crate) fn remove_binding(vault: &Path) -> Result<(), String> {
-    match fs::remove_file(base_path(vault)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err("Vault removed, but its sync settings could not be removed".into()),
+    for path in [base_path(vault), dismissed_path(vault)] {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err("Vault removed, but its sync settings could not be removed".into());
+            }
+        }
     }
     match fs::remove_file(binding_path(vault)) {
         Ok(()) => Ok(()),
@@ -212,6 +223,10 @@ pub fn binding(vault: &Path) -> Result<Option<Binding>, String> {
     Ok(Some(state))
 }
 pub fn save_binding(vault: &Path, state: &Binding) -> Result<(), String> {
+    #[cfg(test)]
+    if test_faults::binding_save_fails(vault) {
+        return Err("injected checkpoint write failure".into());
+    }
     write_private(
         &binding_path(vault),
         &serde_json::to_vec(state).map_err(|e| e.to_string())?,
@@ -624,22 +639,70 @@ pub(crate) fn install_download(
         }
     }
     let filename = format!("{prefix}{}.enc", hex::encode(rand::random::<[u8; 16]>()));
-    let path = directory.join(&filename);
+    install_copy(
+        &directory.join(&filename),
+        server_url,
+        id,
+        version,
+        &bytes,
+        independent_copy,
+    )?;
+    Ok(filename)
+}
+
+/// Installs `bytes` at `path`, which must not exist yet, with its sync
+/// checkpoint ([`install_download`]).
+pub(crate) fn install_copy(
+    path: &Path,
+    server_url: &str,
+    id: &str,
+    version: Option<String>,
+    bytes: &[u8],
+    independent_copy: bool,
+) -> Result<(), String> {
     // Install identity binding first: a crash must never leave an unbound download.
     save_binding(
-        &path,
+        path,
         &Binding {
             server_url: server_url.to_owned(),
             vault_id: id.into(),
             // A local recovery snapshot has no shared remote baseline. It
             // must compare on re-enabling sync rather than claim to be current.
-            digest: version.as_ref().map(|_| digest(&bytes)),
+            digest: version.as_ref().map(|_| digest(bytes)),
             version,
             enabled: !independent_copy,
         },
     )?;
-    write_private(&path, &bytes, false)?;
-    Ok(filename)
+    write_private(path, bytes, false)
+}
+/// Test-only failures of a named vault's checkpoint writes. Keyed by path, so
+/// tests running in parallel never see each other's faults.
+#[cfg(test)]
+pub(crate) mod test_faults {
+    use std::{
+        collections::HashMap,
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+    static BINDING_SAVES: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+    /// Fails the next `count` checkpoint writes of `vault`.
+    pub(crate) fn fail_binding_saves(vault: &Path, count: usize) {
+        BINDING_SAVES
+            .lock()
+            .unwrap()
+            .get_or_insert_default()
+            .insert(vault.to_owned(), count);
+    }
+    pub(super) fn binding_save_fails(vault: &Path) -> bool {
+        let mut faults = BINDING_SAVES.lock().unwrap();
+        match faults.as_mut().and_then(|faults| faults.get_mut(vault)) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 #[cfg(test)]
 mod tests {

@@ -364,6 +364,8 @@ enum Message {
     CloudVault(String),
     CloudChoice(u64, String, pm_service::cloud::Side),
     CloudChooseAll(pm_service::cloud::Side),
+    /// Ask (true) or stop asking whether to delete the open vault's recovery copies.
+    ConfirmRecoveryCleanup(bool),
     ResolveCloud,
     /// Verify the server address and credential, then save both.
     ConnectCloud,
@@ -717,6 +719,7 @@ impl App {
                 vault: None,
                 review: None,
                 choices: vec![],
+                confirm_recovery_cleanup: false,
             },
             ui: presentation::State::default(),
             names: vault_names::Names::default(),
@@ -1175,6 +1178,7 @@ impl App {
             message @ (Message::Cloud(..)
             | Message::CloudChoice(..)
             | Message::CloudChooseAll(..)
+            | Message::ConfirmRecoveryCleanup(..)
             | Message::ResolveCloud
             | Message::CloudToken(..)
             | Message::CloudVault(..)

@@ -10,6 +10,8 @@ import android.view.autofill.AutofillValue
 import org.json.JSONArray
 
 class FillActivity : VaultActivity() {
+    override val showsCredentialNotices = false
+
     // The same Material fields and buttons as the app, in the compact sheet.
     override val materialWidgets = true
 

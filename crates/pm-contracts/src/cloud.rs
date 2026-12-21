@@ -20,6 +20,12 @@ pub enum Action {
     List,
     Pull(String),
     PullCopy(String),
+    /// Count the open vault's recovery copies on this device.
+    RecoveryCopies,
+    /// Delete them: each keeps an earlier password or key file usable.
+    DeleteRecoveryCopies,
+    /// Stop showing the credential notice for the copies it lists now.
+    DismissNotice,
 }
 
 /// Review contains labels and redacted comparisons, never credentials.

@@ -16,8 +16,6 @@ pub(crate) struct PreparedCloud {
     pub(super) data: VaultData,
     pub(super) bytes: Vec<u8>,
     pub(super) credentials: VaultCredentials,
-    /// Which side's key block the merged state is encrypted under.
-    pub(crate) key_choice: KeyChoice,
 }
 
 /// Start of the error for a cloud copy whose key block loses to this
@@ -90,11 +88,24 @@ impl Vault {
             .snapshot_path(&self.data)
             .map_err(|error| error.to_string())
     }
+    #[cfg(test)]
     pub(crate) fn apply_cloud(
         &mut self,
         credentials: &mut VaultCredentials,
         bytes: &[u8],
     ) -> Result<(), String> {
+        match self.apply_cloud_snapshot(credentials, bytes)? {
+            None => Ok(()),
+            Some(unconfirmed) => Err(unconfirmed),
+        }
+    }
+    /// [`Vault::apply_cloud`] with its commit status: `Ok` whenever the
+    /// snapshot replaced this vault, with the durability warning if any.
+    pub(super) fn apply_cloud_snapshot(
+        &mut self,
+        credentials: &mut VaultCredentials,
+        bytes: &[u8],
+    ) -> Result<Option<String>, String> {
         let mut key = credentials.clone();
         let plaintext = decrypt_file(&mut key, bytes).map_err(|_| ROTATED_ELSEWHERE)?;
         let data = persistence::decode_document(&plaintext).map_err(|e| e.to_string())?;
@@ -103,7 +114,7 @@ impl Vault {
         }
         check_fresh(&self.data, &data)?;
         check_cloud_key(credentials, &key)?;
-        self.persist_cloud_data(credentials, data, key, bytes)
+        super::sync_delta::commit_status(self.persist_cloud_data(credentials, data, key, bytes))
             .map_err(|error| error.to_string())
     }
     pub(crate) fn apply_prepared_cloud(
@@ -507,8 +518,16 @@ pub(super) mod engine_tests {
             });
             async move { snapshot }
         }
+        /// The vault's own directory, as on a real device, so each test
+        /// device sees only its own recovery copies.
         fn directory(&self) -> std::path::PathBuf {
-            std::env::temp_dir()
+            let guard = self.vault.lock().unwrap();
+            guard
+                .0
+                .sync_path()
+                .ok()
+                .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+                .unwrap_or_else(std::env::temp_dir)
         }
     }
 

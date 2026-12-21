@@ -60,3 +60,11 @@ as local recovery vaults with sync disabled before the result is applied and
 uploaded. A changed local or cloud snapshot invalidates the review. See
 [conflict recovery](cloud-sync-admin.md#conflicts-and-password-changes) for grouped
 fields, absent items, password changes, and offline recovery.
+
+Recovery vaults keep the password or key file they were saved under usable,
+possibly an earlier one, until they are deleted. `pm sync recovery-copies` lists
+the open vault's recovery copies on this machine, with the credential notice
+when some open with a password or key file the vault no longer uses. Every sync
+shows that notice until `pm sync recovery-copies --dismiss` dismisses it, and
+`pm sync recovery-copies --delete` removes the copies after confirmation (`--yes`
+skips it).
