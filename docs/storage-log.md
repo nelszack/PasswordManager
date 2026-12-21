@@ -263,7 +263,8 @@ the **write-key history**: the sync write keys of earlier data keys, newest
 first, at most 16 (32 bytes each, absent when empty). A commit that changes
 the data key adds the previous data key's write key in the same manifest, and
 the commit after the sync server confirmed which key it holds drops the older
-ones ([sync-deltas.md](sync-deltas.md), *Write key*). It
+ones ([sync-deltas.md](sync-deltas.md), *Write key*). None is evicted: a
+data-key change that would keep a 17th is refused until a sync confirms a key. It
 must satisfy `revision − base_revision = sequence − base_sequence ≤ 256` (every
 frame advances the revision by exactly one).
 

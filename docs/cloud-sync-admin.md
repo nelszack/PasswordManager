@@ -151,6 +151,13 @@ device and, with `--vault`, for one vault ID. It expires after `--permit-ttl`
 (default one hour), and the first vault the device creates uses it up.
 Granting again replaces the device's permit, and revoking the device removes
 it. Permits are files in `permits/` and take effect without a restart.
+
+A creation durably marks the permit as claimed for its vault before the commit
+starts, so one permit never creates two vaults, even at the same time. After
+the commit publishes, the permit is removed; if the commit fails, the claim is
+released. If the server stops in between, startup removes a claimed permit
+whose vault exists and releases any other. A permit that could not be removed
+is logged and stays claimed (unusable) until the next start.
 Writes to an existing vault need no permit: its write key authorizes them.
 
 Enrollment is an administration command, not an unauthenticated network endpoint.
@@ -328,12 +335,14 @@ released together; run the same version of each.
 After a full snapshot, clients upload only the items that changed, as
 end-to-end encrypted delta records chained to that snapshot. At most 64
 deltas follow one snapshot and their total never exceeds the snapshot's
-size, so clients upload a new full snapshot regularly; deltas are pruned
-with their snapshot. Deltas reference attachments as blobs that are
-uploaded once per vault. The server keeps a blob while a retained delta
-declares it, or for an hour after its upload, and limits a vault's blobs
-to 128 MiB. That cap is checked when a blob commits, under the vault's lock,
-so space is not reserved per device. A device can stage at most two
+size, so clients upload a new full snapshot regularly. A full snapshot
+removes every delta of the chains it supersedes. Deltas reference
+attachments as blobs that are uploaded once per vault. The server keeps a
+blob while a retained delta declares it, or for an hour after its upload,
+and limits a vault's blobs to 128 MiB. That cap is checked when a blob
+commits, under the vault's lock, so space is not reserved per device. A blob
+past it is refused with `409` (not `507`). The client then uploads a full
+snapshot, after which the superseded blobs are collected. A device can stage at most two
 transfers at a time (each blob at most 5 MiB), so one device cannot hold the
 staging space of a vault. Every write must carry the vault's write key, a key
 derived from the vault's data key whose hash the first upload stores; a

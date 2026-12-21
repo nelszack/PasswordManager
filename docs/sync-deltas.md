@@ -56,6 +56,12 @@ key the server may still hold, and a rotation whose previous key cannot be
 derived fails instead of committing. Nothing about the write key lives in sync
 caches.
 
+No key is ever evicted, since the server may hold any key in the history. A
+data-key change that would keep a 17th key is refused ("synchronize it before
+rotating again") until a sync confirms an installed key, after which the next
+commit prunes the older ones. A vault bound to no sync server restarts its
+history at each rotation.
+
 **Which key an upload presents.** The checkpoint records the ID of the key
 the server last confirmed holding (`write_key`, below). An upload presents
 that key if the vault keeps it, else the current one. A key other than the
@@ -70,9 +76,8 @@ full snapshot of an existing vault.
   hex, of the SHA-256 of the stored hash. This reveals nothing usable about a
   256-bit key.
 - A `403` that names another key the vault keeps is retried once with that
-  key. This covers a rotation whose reply was lost (the next upload presents
-  the old key, and the server names the new one) and several rotations on
-  one device with an upload in flight.
+  key. This covers several rotations on one device with an upload in
+  flight, and a lost reply whose upload is no longer the cloud head.
 - After a committed upload, the installed key is the current key of the
   data key the upload was prepared under. The checkpoint records its ID, and
   the vault's next commit drops every older key. A server restored from a
@@ -82,6 +87,17 @@ full snapshot of an existing vault.
   longer the read snapshot's (a rotation between reading and preparing), the
   sync starts over from a fresh read, at most three times. Content changes
   under the same data key only drop the sync base, as before.
+
+**Lost replies.** Before each upload, the checkpoint durably records it as
+pending (`pending`: the record's version, the local digest it carries and the
+key it installs; at most 8). Versions are content digests, so when a later
+conditional upload gets `412` and the cloud head is a pending version, the
+head is this device's own commit whose reply was lost. The checkpoint and
+the installed key move to it, and the sync starts over from there, with no
+comparison. That matters after a rotation, because the session's next data
+key can no longer open the lost upload. Any other head is a concurrent change
+as usual (compared, never overwritten). Pending records are cleared by every
+confirmed commit, download or resolution.
 
 A device that still holds the previous data key can no longer write, and
 reports that the vault was rotated elsewhere. A `403` that names no key the
@@ -227,6 +243,10 @@ vault as opaque files and serves them to that vault only.
   nothing. The client uploads exactly those blobs (`PUT
   /v1/vaults/{id}/blobs/{blob}`, write key required) and sends the delta
   again, once.
+- **Full attachment storage.** A blob past the vault's attachment storage
+  (128 MiB) is refused with `409`. The client then uploads the change as a
+  conditional full snapshot (attachments inline), which supersedes the
+  deltas that filled the store.
 - **Download.** Before applying records, the client asks its own blob store
   which declared IDs it lacks, downloads only those (`GET …/blobs/{blob}`)
   and imports them. Each one is verified against its ID under the data key,
@@ -240,7 +260,7 @@ vault as opaque files and serves them to that vault only.
 | `HEAD /v1/vaults/{id}` | The current version (`ETag`) and its anchor snapshot's size |
 | `PUT /v1/vaults/{id}/delta` + `If-Match: "v"` + `PM-Write-Key` | Appends one record after `v`. `412` if `v` is not current, `403` for a wrong key, `409` when a snapshot is required, `424` for missing blobs |
 | `PUT /v1/vaults/{id}` + `If-Match: "v"` or `If-None-Match: *` + `PM-Write-Key` [+ `PM-New-Write-Key`] | A full snapshot, which starts a new chain |
-| `PUT /v1/vaults/{id}/blobs/{blob}` + `PM-Write-Key` | Stores one blob (`204`) |
+| `PUT /v1/vaults/{id}/blobs/{blob}` + `PM-Write-Key` | Stores one blob (`204`); `409` when the vault's attachment storage is full (upload a full snapshot) |
 | `GET /v1/vaults/{id}/blobs/{blob}` | One blob of this vault |
 | `GET /v1/health`, `pm-sync-server --version` | `"protocol": 2`, `"features": "sync-v2"` |
 
@@ -315,14 +335,15 @@ loads a vault. To commit, it:
 4. fsyncs the directory before acknowledging.
 
 A write-key change rides on the same rename. Retention keeps `--keep`
-snapshots; deltas whose anchor was pruned go with it.
+snapshots. A snapshot commit removes every delta of the chains it
+supersedes, since they are never served again.
 
 Blobs are bounded per blob (5 MiB attachment plus 48 bytes) and per vault
 (128 MiB), and are subject to the free-disk floor and admission. A blob is
 collected once no retained delta declares it and it is older than one hour
 (the window between uploading a delta's blobs and the delta itself).
-Collection runs under the vault lock after each snapshot commit and at
-startup. A delta commit checks under the same lock that its blobs exist, so
+Collection runs under the vault lock after each snapshot commit, before a
+blob is refused over the per-vault bound, and at startup. A delta commit checks under the same lock that its blobs exist, so
 a committed record never names a collected blob.
 
 ## Security analysis
