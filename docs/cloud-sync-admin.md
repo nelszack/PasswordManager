@@ -132,6 +132,27 @@ Revoke a device immediately, without restarting the server:
 ~/.local/bin/pm-sync --data ~/.local/share/pm-sync --revoke-device ID_PRINTED_DURING_ENROLLMENT
 ```
 
+### Creation permits
+
+The first snapshot of a vault ID registers that vault's write key, so the
+server accepts it only from a device that holds a **creation permit**.
+Otherwise any enrolled (or stolen) device token that knows a vault ID could
+create it first, for example after the upgrade below moves the old vaults
+aside, and lock its owner out. Before a device's first `pm sync enable` of a
+new vault, allow it:
+
+```bash
+~/.local/bin/pm-sync --data ~/.local/share/pm-sync --allow-create DEVICE_ID \
+  [--vault VAULT_ID] [--permit-ttl 1h]
+```
+
+`DEVICE_ID` is the revocation ID printed at enrollment. A permit is for one
+device and, with `--vault`, for one vault ID. It expires after `--permit-ttl`
+(default one hour), and the first vault the device creates uses it up.
+Granting again replaces the device's permit, and revoking the device removes
+it. Permits are files in `permits/` and take effect without a restart.
+Writes to an existing vault need no permit: its write key authorizes them.
+
 Enrollment is an administration command, not an unauthenticated network endpoint.
 Transfer each device credential privately. There is no client-side SSH enrollment
 or single-use pairing-code exchange.
@@ -298,9 +319,12 @@ size, so clients upload a new full snapshot regularly; deltas are pruned
 with their snapshot. Deltas reference attachments as blobs that are
 uploaded once per vault. The server keeps a blob while a retained delta
 declares it, or for an hour after its upload, and limits a vault's blobs
-to 128 MiB. Every write must carry the vault's write key, a key derived
-from the vault's data key whose hash the first upload stores; a device
-token alone cannot change a vault. `GET /v1/health` reports
+to 128 MiB. That cap is checked when a blob commits, under the vault's lock,
+so space is not reserved per device. A device can stage at most two
+transfers at a time (each blob at most 5 MiB), so one device cannot hold the
+staging space of a vault. Every write must carry the vault's write key, a key
+derived from the vault's data key whose hash the first upload stores; a
+device token alone cannot change a vault, and creating one needs a permit. `GET /v1/health` reports
 `"features": "sync-v2"` and `pm-sync-server --version` reports
 `"protocol": 2`.
 
@@ -328,9 +352,12 @@ every client together:
 3. Install and start the new server, then update the CLI, desktop app,
    extension host and Android app on every device.
 4. On each device, delete the stale checkpoint and base next to the vault
-   (`<vault>.sync.json` and `<vault>.sync-base`). Then, on one device, run
-   `pm sync enable` (or turn on sync in Settings), which uploads its vault as
-   the first protocol 2 snapshot and registers its write key. On the other
+   (`<vault>.sync.json` and `<vault>.sync-base`). A cached snapshot from the
+   earlier release is regenerated automatically. Allow the first device to
+   create each vault (`pm-sync --allow-create DEVICE_ID --vault VAULT_ID`,
+   see *Creation permits*). Then, on that device, run `pm sync enable` (or
+   turn on sync in Settings), which uploads its vault as the first protocol 2
+   snapshot and registers its write key. On the other
    devices, download that copy with `pm sync pull VAULT_ID`, or run
    `pm sync enable` with their checkpoints deleted, which reports a conflict
    to review instead of overwriting.

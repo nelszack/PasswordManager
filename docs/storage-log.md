@@ -163,7 +163,7 @@ What makes the revision comparison trustworthy, and its limits:
 | Needs | the unlocked session (+ the new password or key file) | the vault's current password or key file, re-verified under the unlock throttle |
 | Data key | unchanged | new random key |
 | Writes | one manifest: new key block and one empty frame (revision + 1); checkpoint, log and epoch untouched | a compacting commit: new epoch, new generation, every object rewritten; old generations removed |
-| Sync | the next upload is one full snapshot carrying the new key block (the sync base no longer opens, by design); deltas resume after it | the sync base escrows the previous write key under the new credentials; the next upload is a full snapshot that proves the old write key and replaces it on the server in the same commit; other devices' sessions cannot decrypt it and ask to unlock a comparison copy with the vault's credentials |
+| Sync | the next upload is one full snapshot carrying the new key block (the sync base no longer opens, by design); deltas resume after it | the same commit adds the previous write key to the manifest's write-key history; the next upload is a full snapshot that proves the old write key and replaces it on the server in the same server commit; other devices' sessions cannot decrypt it and ask to unlock a comparison copy with the vault's credentials |
 | Biometric enrollment (Android) | still opens the vault (it binds the data key) | stale; re-enroll after a password unlock |
 | Passkey PIN, sync anchors | survive | PIN must be set again; anchors restart from the full snapshot |
 
@@ -208,7 +208,7 @@ setting and no migration command any more.
   lock                     writer lock file; never replaced or removed
   <generation>.checkpoint  immutable sealed record of every item
   <generation>.log         length-prefixed sealed frames; only the committed prefix counts
-  snapshot-cache           sealed digest binding <stem>.snapshot to one commit
+  snapshot-cache           sealed format byte (2) ‖ digest binding <stem>.snapshot to one commit
   blobs/                   private directory (0700), created with the first attachment
     <blob id, 64 hex>      one immutable sealed attachment blob
 ```
@@ -224,7 +224,10 @@ Associated data is fixed-width: `"PMSTORE\0" ‖ format ‖ schema ‖ kind ‖
 vault_id ‖ epoch ‖ generation ‖ sequence ‖ previous_digest`. Kinds: checkpoint
 (sequence = base, previous = 0), transaction frame (absolute sequence, previous
 frame's digest; the first frame chains from the checkpoint digest), snapshot
-cache (the commit's sequence and digest).
+cache (the commit's sequence and digest). A snapshot cache record seals a
+format byte, 2 for the padded snapshot of sync protocol 2, and the snapshot's
+digest. A record without that format byte (from an earlier release) never
+validates, so its snapshot is regenerated.
 
 A record is MessagePack `{document: <schema-3 vault document>, removed: [id]}`:
 complete changed items, explicit tombstones, the vault revision and next item
@@ -242,7 +245,12 @@ The manifest payload is a named MessagePack map: format, schema, vault ID,
 epoch, generation, checkpoint length and digest, base sequence/revision,
 committed sequence/position/digest, revision, next item ID, and the portable
 item count and byte total, and the **frame tail**: committed frames after the
-log's committed length, in the same encoding and chain (at most 16 KiB). It
+log's committed length, in the same encoding and chain (at most 16 KiB), and
+the **write-key history**: the sync write keys of earlier data keys, newest
+first, at most 16 (32 bytes each, absent when empty). A commit that changes
+the data key adds the previous data key's write key in the same manifest, and
+the commit after the sync server confirmed which key it holds drops the older
+ones ([sync-deltas.md](sync-deltas.md), *Write key*). It
 must satisfy `revision − base_revision = sequence − base_sequence ≤ 256` (every
 frame advances the revision by exactly one).
 

@@ -45,19 +45,55 @@ device token on its own can no longer overwrite or append to a vault: a
 stolen token, or another vault re-created under the same ID.
 
 A password or external-key change keeps the data key, so it keeps the write
-key. A **data-key rotation** (`pm storage rotate-key`) changes it. The
-rotating device seals the previous write key into its sync base under the
-new credentials (an *interim* base, never used as a delta base). Its next
-upload is a full snapshot under the new key that sends `PM-Write-Key: <old>`
-and `PM-New-Write-Key: <new>`. The server checks the old key and swaps the
-hash in the same atomic rename of `head` that commits the snapshot.
-`PM-New-Write-Key` is accepted only on a full snapshot of an existing vault.
+key. A **data-key rotation** (`pm storage rotate-key`) changes it.
+
+**Write-key history.** The vault itself keeps the write keys of its earlier
+data keys, newest first and at most 16, inside its encrypted storage manifest
+([storage-log.md](storage-log.md)). Any commit that changes the data key (a
+rotation, or adopting a cloud copy rotated elsewhere) adds the previous key in
+the same atomic manifest replacement. So a committed rotation always keeps the
+key the server may still hold, and a rotation whose previous key cannot be
+derived fails instead of committing. Nothing about the write key lives in sync
+caches.
+
+**Which key an upload presents.** The checkpoint records the ID of the key
+the server last confirmed holding (`write_key`, below). An upload presents
+that key if the vault keeps it, else the current one. A key other than the
+current one goes only with a full snapshot under the current data key. That
+snapshot sends `PM-Write-Key: <held>` and `PM-New-Write-Key: <current>`, and
+the server checks the held key and swaps the hash in the same atomic rename
+of `head` that commits the snapshot. `PM-New-Write-Key` is accepted only on a
+full snapshot of an existing vault.
+
+- The server names the installed key in every reply about a vault (upload,
+  `403`, `HEAD`, `GET`, `304`) as `PM-Write-Key-Id`: the first 8 bytes, in
+  hex, of the SHA-256 of the stored hash. This reveals nothing usable about a
+  256-bit key.
+- A `403` that names another key the vault keeps is retried once with that
+  key. This covers a rotation whose reply was lost (the next upload presents
+  the old key, and the server names the new one) and several rotations on
+  one device with an upload in flight.
+- After a committed upload, the installed key is the current key of the
+  data key the upload was prepared under. The checkpoint records its ID, and
+  the vault's next commit drops every older key. A server restored from a
+  backup older than that needs an administrator (see *Limitations*).
+- The upload's keys and its bytes come from the same data key. The keys are
+  derived under the vault owner, and if the session's key block is no
+  longer the read snapshot's (a rotation between reading and preparing), the
+  sync starts over from a fresh read, at most three times. Content changes
+  under the same data key only drop the sync base, as before.
 
 A device that still holds the previous data key can no longer write, and
-reports that the vault was rotated elsewhere. A `403` on the version a
-device last synchronized is reported as a stuck error (`WRITE_REFUSED`). It
-is retried only after a change. If the cloud moved on, the client compares
-the copies as for any concurrent change.
+reports that the vault was rotated elsewhere. A `403` that names no key the
+vault keeps is a stuck error (`WRITE_REFUSED`) on the version the device last
+synchronized. It is retried only after a change. If the cloud moved on, the
+client compares the copies as for any concurrent change.
+
+**Creating a vault** registers its write key, so the server accepts a first
+upload only from a device holding a creation permit from its administrator
+([cloud-sync-admin.md](cloud-sync-admin.md)). Otherwise any device token that
+knows a vault ID could claim it first and lock the owner out. A refused first
+upload reports the missing permit.
 
 ### No read key
 
@@ -165,8 +201,9 @@ subkey and written atomically before the checkpoint it names:
 - It is sealed only under the key block of the snapshot that was actually
   uploaded or applied. An upload that finishes after the session changed
   credentials keeps its checkpoint but drops the base, so the next upload is
-  a full snapshot with the new key block. A rotation's interim base, which
-  escrows the old write key, is kept.
+  a full snapshot with the new key block. After a rotation the base is
+  resealed (best effort) under the new data key, still naming the cloud's
+  key block, so a merge reads it as a credential change made here.
 - A download marks its checkpoint. Its first unlock, which converts the
   anchor snapshot to transaction storage, seals the base of exactly that
   anchor before any edit can happen: its content digest and SHA-256 version
@@ -325,9 +362,17 @@ Threat model: a malicious or compromised sync server, a network attacker
 - **Writes.** The write key proves knowledge of the data key, and the server
   holds only its hash, so a server-side leak does not enable writes
   elsewhere. A stolen device token alone can read ciphertext but cannot
-  overwrite, append to or fill a vault with blobs.
+  overwrite, append to or fill a vault with blobs, and cannot create a vault
+  without a creation permit, so it cannot claim a vault ID first.
+- **Write-key history.** Earlier write keys are kept encrypted under the
+  current data key. They prove only knowledge of earlier data keys, which an
+  attacker who has one already has. The server accepts only the hash it
+  holds, and the first full snapshot after a rotation replaces it.
 - **Divergence.** The summary check means a receiver never accepts a state
   that differs, in items or item revisions, from the sender's.
 - **Limitations.** Padding hides sizes only to within a bucket, and the
   number and timing of records stay visible. A server can withhold records,
-  which is equivalent to claiming nothing changed.
+  which is equivalent to claiming nothing changed. A server restored from a
+  backup that holds a write key the vault has already dropped refuses its
+  uploads until an administrator moves that vault aside and a device
+  uploads it again.
