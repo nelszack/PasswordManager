@@ -337,13 +337,19 @@ func pruneDeltas(dir, anchor string) {
 // current chain gets only the records after it; anything else gets the
 // anchor and every delta. Body: "PMC2", then per record kind (1 snapshot,
 // 2 delta) ‖ version[32] ‖ length: u64 BE ‖ bytes.
-func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequest, since string) {
+//
+// slot is the request's transfer admission when it already has one (a
+// download that found no vault before waiting for a first commit), else
+// nil: serveChain is admitted here.
+func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequest, since string, slot func()) {
 	rc := http.NewResponseController(w)
 	dir := filepath.Join(s.root, "vaults", v.id)
-	slot, status := s.admitDevice(v.device, false)
 	if slot == nil {
-		refuse(w, status)
-		return
+		var status int
+		if slot, status = s.admitDevice(v.device, false); slot == nil {
+			refuse(w, status)
+			return
+		}
 	}
 	defer slot()
 	if since == "" {

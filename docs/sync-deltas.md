@@ -120,7 +120,12 @@ as usual (compared, never overwritten).
   when the vault does not exist yet: a first commit in progress ends
   first). An upload checks under the same lock, before committing, that
   its client is still connected and that it arrived after that device's
-  last fence; otherwise it is refused with `503` and stores nothing.
+  last fence; otherwise it is refused with `503` and stores nothing. Only
+  uploads in flight can be fenced, so the server keeps fence state per
+  vault and device only while that device has uploads to that vault in
+  flight (bounded by its transfer admission); a download with none records
+  nothing. A full download is a transfer from the start: it is admitted
+  before it waits for a commit, also for a vault that does not exist yet.
 - Pending records are cleared by every confirmed commit, download or
   resolution.
 - The checkpoint is replaced without a compare-and-swap: engine operations

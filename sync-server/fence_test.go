@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -122,4 +123,44 @@ func TestAnUploadItsClientAbandonedNeverCommits(t *testing.T) {
 			t.Fatal("the abandoned upload committed")
 		}
 	})
+}
+
+// Fence state is kept only while the device has uploads to that vault in
+// flight: full downloads of any number of vault IDs (existing or not) add
+// nothing, and finished uploads leave nothing behind.
+func TestFenceStateLivesOnlyWhileUploadsAreInFlight(t *testing.T) {
+	s, _, token := fixture(t)
+	for i := 0; i < 1000; i++ {
+		if w := chainGet(s, token, fmt.Sprintf("%032x", i), ""); w.Code != 404 {
+			t.Fatalf("download of a missing vault: %d", w.Code)
+		}
+	}
+	id := strings.Repeat("e", 32)
+	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 100)))
+	chainGet(s, token, id, "")
+	base = etag(localPut(s, token, id, base, "next"))
+	fences := func() int {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.fences)
+	}
+	if n := fences(); n != 0 {
+		t.Fatalf("%d fence entries without uploads in flight", n)
+	}
+	// An upload in flight has one, which its device's full download sets.
+	hold, err := s.lockVault(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploaded := make(chan *httptest.ResponseRecorder, 1)
+	go func() { uploaded <- localPut(s, token, id, base, "in flight") }()
+	eventually(t, s, func() bool { return s.vaultLocks[id].refs == 2 })
+	if n := fences(); n != 1 {
+		t.Fatalf("%d fence entries with one upload in flight", n)
+	}
+	hold()
+	<-uploaded
+	if n := fences(); n != 0 {
+		t.Fatalf("%d fence entries after the upload", n)
+	}
 }

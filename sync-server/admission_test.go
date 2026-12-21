@@ -239,10 +239,26 @@ func TestWaitTimesOutWithNotModified(t *testing.T) {
 // bound: metadata is answered from the index without the lock, transfers
 // are admitted (per device, per server) before they wait for it, and a
 // cancelled or timed-out wait leaves the queue at once.
+// A slow commit, also a vault's first, queues only admitted transfers: a
+// full download of a vault whose creation is in progress is admitted before
+// it waits for that commit.
 func TestSlowCommitQueuesOnlyAdmittedTransfers(t *testing.T) {
+	for _, creation := range []bool{false, true} {
+		name := "update"
+		if creation {
+			name = "creation"
+		}
+		t.Run(name, func(t *testing.T) { slowCommitQueuesOnlyAdmittedTransfers(t, creation) })
+	}
+}
+
+func slowCommitQueuesOnlyAdmittedTransfers(t *testing.T, creation bool) {
 	s, _, token := fixture(t)
 	id := strings.Repeat("d", 32)
-	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 100)))
+	base := "*"
+	if !creation {
+		base = etag(localPut(s, token, id, "*", strings.Repeat("s", 100)))
+	}
 	// The commit below stalls in its fsync while holding the vault lock.
 	entered, release := make(chan struct{}), make(chan struct{})
 	flush := syncFile
@@ -264,11 +280,13 @@ func TestSlowCommitQueuesOnlyAdmittedTransfers(t *testing.T) {
 	head := httptest.NewRequest("HEAD", "/v1/vaults/"+id, nil)
 	requestHeaders(head, token, "")
 	w := httptest.NewRecorder()
-	if s.ServeHTTP(w, head); w.Code != 200 || etag(w) != base {
+	if s.ServeHTTP(w, head); creation && w.Code != 404 || !creation && (w.Code != 200 || etag(w) != base) {
 		t.Fatalf("HEAD during a commit: %d %s", w.Code, etag(w))
 	}
-	if w := chainGet(s, token, id, base); w.Code != 304 {
-		t.Fatalf("conditional GET during a commit: %d", w.Code)
+	if !creation {
+		if w := chainGet(s, token, id, base); w.Code != 304 {
+			t.Fatalf("conditional GET during a commit: %d", w.Code)
+		}
 	}
 	// 24 downloads and uploads from one device: the commit holds one of its
 	// two transfer slots, so one more waits and the rest are refused.
