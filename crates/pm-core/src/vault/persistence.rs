@@ -1257,7 +1257,9 @@ pub(crate) fn with_cleanup_crash<T>(at: usize, operation: impl FnOnce() -> T) ->
 
 /// Deletes recovery copy `name` in `directory`. A copy that was unlocked
 /// became transaction storage. Its manifest goes last: first its sync
-/// checkpoint, then its storage directory and snapshot cache (each attempted
+/// checkpoint (if that fails, nothing else is removed, so no copy keeps its
+/// checkpoint without its storage), then its storage directory and snapshot
+/// cache (each attempted
 /// even if the other fails, and made durable by a directory sync), so a
 /// crash cannot persist the manifest's removal ahead of theirs. A copy whose
 /// files could not all be removed keeps its manifest and stays listed, so a
@@ -1265,10 +1267,11 @@ pub(crate) fn with_cleanup_crash<T>(at: usize, operation: impl FnOnce() -> T) ->
 /// directory.
 fn delete_recovery_copy(directory: &Path, name: &str) -> Result<(), String> {
     cleanup_step(0)?;
-    let binding = crate::cloud::remove_binding(&directory.join(name));
+    // Stops at a checkpoint that cannot be removed: a copy is never left
+    // with its checkpoint but without its storage.
+    crate::cloud::remove_binding(&directory.join(name))?;
     cleanup_step(1)?;
-    let storage = remove_transaction_storage(directory, name).map_err(|e| e.to_string());
-    binding.and(storage)?;
+    remove_transaction_storage(directory, name).map_err(|e| e.to_string())?;
     cleanup_step(2)?;
     remove_vault_manifest(directory, name).map_err(|e| e.to_string())
 }

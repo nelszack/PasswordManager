@@ -33,46 +33,75 @@ pub(super) fn copy_prefix(prefix: &str, id: &str) -> String {
     format!("{prefix}{id}-")
 }
 
+/// How many copies of one vault state the apply path keeps at most.
+const APPLY_COPIES: u8 = 4;
+
 /// Keeps `snapshot`, vault `id`'s (hex) encrypted sync snapshot, as the apply
 /// path's recovery copy before an apply replaces this device's credentials,
 /// and returns the copy's name.
 ///
-/// The name is derived from the snapshot (its payload and its key block), so
-/// a retry of an apply that failed, with the vault unchanged, names the same
-/// copy instead of piling up another full one on every attempt. An existing
-/// copy is used as it is: nothing is created, overwritten or deleted. It
-/// holds this state, perhaps with the person's own edits made since, and
-/// either way the data is kept. One without a sync checkpoint was left by a
-/// deletion that did not finish (the checkpoint goes first), and may have
-/// lost its storage, so the apply is refused until the person deletes the
-/// recovery copies again.
+/// Candidate names are derived from the snapshot (its payload and its key
+/// block) and a small counter, so a retry of an apply that failed, with the
+/// vault unchanged, finds the copy an earlier attempt made instead of adding
+/// another full one every time. An existing copy is relied on only while it
+/// is still exactly that snapshot ([`still_kept`]); one that was unlocked,
+/// edited, rekeyed, damaged or partly deleted since is left alone, and the
+/// next name gets a new copy. Nothing is ever overwritten or deleted here.
+/// When every name is taken by such a copy, the apply is refused.
+///
+/// No lock covers the copy: an unconverted copy has no storage, so no
+/// writer lock, until something unlocks it. The check runs under the
+/// vault's owner directly before the apply, which keeps the window short.
 pub(super) fn keep_credentials(
     directory: &Path,
     server_url: &str,
     id: &str,
     snapshot: &[u8],
 ) -> Result<String, String> {
-    let mut hasher = blake3::Hasher::new_derive_key(
-        "password-manager 2026-12 recovery copy of an applied vault v1",
-    );
-    let suffix = hasher.update(snapshot).finalize();
-    let name = format!(
-        "{}{}.enc",
-        copy_prefix(APPLY_PREFIX, id),
-        hex::encode(&suffix.as_bytes()[..16])
-    );
-    let path = directory.join(&name);
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) if super::binding(&path)?.is_some() => Ok(name),
-        Ok(_) => Err(format!(
-            "Recovery copy {name} was only partly deleted; delete recovery copies again, then sync"
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            super::install_copy(&path, server_url, id, None, snapshot, true)?;
-            Ok(name)
+    for candidate in 0..APPLY_COPIES {
+        let mut hasher = blake3::Hasher::new_derive_key(
+            "password-manager 2026-12 recovery copy of an applied vault v2",
+        );
+        let suffix = hasher.update(&[candidate]).update(snapshot).finalize();
+        let name = format!(
+            "{}{}.enc",
+            copy_prefix(APPLY_PREFIX, id),
+            hex::encode(&suffix.as_bytes()[..16])
+        );
+        let path = directory.join(&name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if still_kept(&path, &metadata, snapshot) => return Ok(name),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                super::install_copy(&path, server_url, id, None, snapshot, true)?;
+                return Ok(name);
+            }
+            Err(error) => return Err(format!("could not check recovery copy {name}: {error}")),
         }
-        Err(error) => Err(format!("could not check recovery copy {name}: {error}")),
     }
+    Err(format!(
+        "This vault could not be kept in a recovery copy before applying another device's \
+         password or key file: its {APPLY_COPIES} earlier copies were changed since. Delete \
+         recovery copies, then sync again"
+    ))
+}
+
+/// Whether the copy at `path` still is exactly `snapshot`, so it opens with
+/// this vault's current password or key file and holds all of this state: a
+/// regular file with the same bytes (so the same header, key block and
+/// authenticated payload), its sync checkpoint, and no transaction storage
+/// (unlocking converts a copy, and a deletion that stopped part-way may have
+/// left the file without its checkpoint). Anything else is not relied on.
+fn still_kept(path: &Path, metadata: &std::fs::Metadata, snapshot: &[u8]) -> bool {
+    let storage = path.with_file_name(format!(
+        "{}.storage",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    metadata.is_file()
+        && metadata.len() == snapshot.len() as u64
+        && matches!(super::binding(path), Ok(Some(_)))
+        && matches!(std::fs::symlink_metadata(storage), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        && read_bounded_file(path, snapshot.len() as u64).is_ok_and(|bytes| bytes[..] == *snapshot)
 }
 
 /// The key block digest in a copy's header, read without decrypting it. It

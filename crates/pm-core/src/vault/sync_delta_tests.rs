@@ -1068,9 +1068,10 @@ async fn an_unconfirmed_apply_keeps_the_losing_credentials_and_reports_them() {
 /// before it changes anything, again and again (here the vault exceeds the
 /// size limit; a rolled-back or unreadable cloud chain fails the same way). Every
 /// retry of the unchanged vault reuses the one copy the first attempt made,
-/// without rewriting it, and every error names it. A copy whose deletion
-/// did not finish is never reused. Once the apply succeeds, the copy is
-/// announced as before.
+/// without rewriting it, and every error names it. Round 10: a copy is
+/// reused only while it is still exactly this vault; one rekeyed, damaged or
+/// partly deleted since is left alone and a fresh one is made, up to a
+/// bound. Once the apply succeeds, the copy is announced as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failing_apply_keeps_one_recovery_copy_and_names_it() {
     let (_a_dir, a, _b_dir, b, [from_a, _]) = tie_lost_by_a().await;
@@ -1124,40 +1125,121 @@ async fn a_failing_apply_keeps_one_recovery_copy_and_names_it() {
             Some(first) => assert_eq!(first, &(copy.clone(), written), "reused, not rewritten"),
         }
     }
-    let (copy, _) = first.unwrap();
-    assert!(opens_with(&copy, &from_a));
+    let (first, _) = first.unwrap();
+    assert!(opens_with(&first, &from_a));
+    let directory = a.directory();
+    let name_of = |copy: &std::path::Path| copy.file_name().unwrap().to_string_lossy().into_owned();
+    let opens = |copy: &std::path::Path, password: &PasswordType| {
+        let mut credentials = VaultCredentials::from(password.clone());
+        persistence::lookup_vault_in(&directory, &mut credentials, Some(&name_of(copy)))
+            .is_ok_and(|found| found.is_some())
+    };
+    // Each failing retry must keep the vault in a copy it can rely on, and
+    // name that copy; it returns the copy that is new this time.
+    let retry_adds_a_copy = |before: Vec<std::path::PathBuf>| {
+        let (failing_sync, kept, from_a, name_of) = (&failing_sync, &kept, &from_a, &name_of);
+        async move {
+            let error = failing_sync().await;
+            let after = kept();
+            assert_eq!(after.len(), before.len() + 1, "{after:?}");
+            let added = after
+                .into_iter()
+                .find(|copy| !before.contains(copy))
+                .unwrap();
+            assert!(
+                error
+                    .message
+                    .contains(&format!("recovery copy {}", name_of(&added))),
+                "{}",
+                error.message
+            );
+            assert!(opens_with(&added, from_a), "a fresh copy of this vault");
+            added
+        }
+    };
 
-    // A copy whose deletion stopped after its checkpoint went is not reused.
-    crate::cloud::remove_binding(&copy).unwrap();
+    // Round-10 P1: the person unlocks the copy and changes its password. It
+    // no longer opens with this vault's credentials, so it is left as it is
+    // and the retry keeps the vault in a fresh copy.
+    let rekeyed_to = PasswordType::Password("Copper-Thistle-Lagoon-4471!".into());
+    {
+        let mut credentials = VaultCredentials::from(from_a.clone());
+        let (_, mut copy) =
+            persistence::lookup_vault_in(&directory, &mut credentials, Some(&name_of(&first)))
+                .unwrap()
+                .expect("the copy opens with this vault's credentials");
+        copy.rekey(&mut credentials, rekeyed_to.clone()).unwrap();
+    }
+    let second = retry_adds_a_copy(kept()).await;
+    assert!(opens(&first, &rekeyed_to), "the rekeyed copy is untouched");
+    assert!(!opens(&first, &from_a));
+
+    // A damaged copy fails verification and is left as it is.
+    let mut damaged = std::fs::read(&second).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(&second, &damaged).unwrap();
+    let third = retry_adds_a_copy(kept()).await;
+    assert_eq!(std::fs::read(&second).unwrap(), damaged);
+
+    // So is a copy whose deletion stopped after its checkpoint went.
+    crate::cloud::remove_binding(&third).unwrap();
+    let fourth = retry_adds_a_copy(kept()).await;
+    let error = failing_sync().await;
+    assert!(
+        error
+            .message
+            .contains(&format!("recovery copy {}", name_of(&fourth))),
+        "an intact copy is reused: {}",
+        error.message
+    );
+
+    // Growth is bounded: with every name taken by a copy it cannot rely on,
+    // the apply is refused before it changes anything.
+    crate::cloud::remove_binding(&fourth).unwrap();
     let error = engine::sync_checked(&a, None, Bind::Existing)
         .await
         .unwrap_err();
     assert!(
-        error.message.contains("only partly deleted"),
+        error.message.contains("earlier copies were changed"),
         "{}",
         error.message
     );
     assert_eq!(block(&a), local, "refused before the apply");
-    let directory = a.directory();
-    let deleted = {
+    assert_eq!(kept().len(), 4);
+
+    // A copy whose checkpoint cannot be removed keeps its storage: the
+    // deletion stops there, and the copy still opens.
+    let blocked = crate::cloud::binding_path(&first);
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::create_dir_all(blocked.join("in-use")).unwrap();
+    let delete = || {
         let guard = a.vault.lock().unwrap();
-        persistence::delete_recovery_copies(&directory, &guard.0).unwrap()
+        persistence::delete_recovery_copies(&directory, &guard.0)
     };
-    assert_eq!(deleted, 1);
+    assert!(delete().is_err());
+    assert!(
+        directory
+            .join(format!("{}.storage", name_of(&first)))
+            .is_dir(),
+        "storage kept"
+    );
+    std::fs::remove_dir_all(&blocked).unwrap();
+    assert!(opens(&first, &rekeyed_to), "still usable");
+    assert_eq!(delete().unwrap(), 1, "the rest went on the first attempt");
     assert!(kept().is_empty());
 
-    // The next apply succeeds: a fresh copy, under the same name, is
+    // The next apply succeeds: a fresh copy, under the first name, is
     // announced because the vault now opens with the other credentials.
     let synced = engine::sync_checked(&a, None, Bind::Existing)
         .await
         .unwrap();
-    assert_eq!(kept(), vec![copy.clone()]);
+    assert_eq!(kept(), vec![first.clone()]);
     let notice = synced.notice.expect("the copy is announced");
-    assert_eq!(notice_copy(&a, &notice), copy);
-    assert!(opens_with(&copy, &from_a));
+    assert_eq!(notice_copy(&a, &notice), first);
+    assert!(opens_with(&first, &from_a));
     assert_eq!(block(&a), block(&b));
     assert_eq!(data(&a), data(&b));
-    remove_copies(&[copy]);
+    remove_copies(&[first]);
 }
 
 /// The round-5 P2 and round-6 P2s: the vault adopts the other device's
