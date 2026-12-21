@@ -532,11 +532,15 @@ async fn sync_attempt<H: SyncHost>(
                 .find(|pending| pending.version == remote.version)
                 .cloned()
         {
-            state.version = Some(own.version);
-            state.digest = Some(own.digest);
-            state.write_key = Some(own.write_key);
-            state.pending.clear();
-            save_binding(&snap.path, &state)?;
+            // Only over the checkpoint this sync read and recorded; a
+            // concurrent change to it makes the restart re-read instead.
+            if binding(&snap.path)? == checkpoint {
+                state.version = Some(own.version);
+                state.digest = Some(own.digest);
+                state.write_key = Some(own.write_key);
+                state.pending.clear();
+                save_binding(&snap.path, &state)?;
+            }
             return Ok(None);
         }
         fetched
