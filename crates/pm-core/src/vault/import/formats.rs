@@ -1,6 +1,5 @@
 use super::*;
 use serde_json::Value;
-use serde_json::value::RawValue;
 
 // Typed fast path for plain login records (in generic arrays and unencrypted
 // Bitwarden JSON). It decodes a record straight into secret-owning strings
@@ -697,8 +696,8 @@ fn totp(item: &mut ImportedItem, value: Option<String>, index: usize, losses: &m
 
 /// Third-party JSON (a plain array or an unencrypted Bitwarden export), read
 /// one record at a time. `outline` has already checked the document. Each
-/// record is borrowed from it as raw JSON: plain logins decode with the typed
-/// fast path, anything else as a wiped `Value` for [`external_record`].
+/// record's text is borrowed from it: plain logins decode with the typed fast
+/// path, anything else as a wiped `Value` for [`external_record`].
 pub(super) fn external(
     outline: &json::Outline,
     path: &str,
@@ -715,31 +714,27 @@ pub(super) fn external(
     let mut items = Vec::new();
     let mut losses = ImportLosses::default();
     let mut position = 0;
-    outline.for_each_item(
-        path,
-        &|index, error| format!("invalid JSON in {path:?}: item {index}: {error}"),
-        |record: &RawValue| {
-            position += 1;
-            let item = match simple_record(record.get(), position, bitwarden, &mut losses, path) {
-                Some(item) => item?,
-                None => {
-                    // Cannot fail: the outline accepted this record.
-                    let value: SensitiveJson = serde_json::from_str(record.get())
-                        .map_err(|e| format!("invalid JSON in {path:?}: {e}"))?;
-                    external_record(
-                        &value,
-                        position,
-                        bitwarden,
-                        &outline.folders,
-                        &mut losses,
-                        path,
-                    )?
-                }
-            };
-            items.extend(item);
-            Ok(())
-        },
-    )?;
+    outline.for_each_record(path, |record| {
+        position += 1;
+        let item = match simple_record(record, position, bitwarden, &mut losses, path) {
+            Some(item) => item?,
+            None => {
+                // Cannot fail: the outline accepted this record.
+                let value: SensitiveJson = serde_json::from_str(record)
+                    .map_err(|e| format!("invalid JSON in {path:?}: {e}"))?;
+                external_record(
+                    &value,
+                    position,
+                    bitwarden,
+                    &outline.folders,
+                    &mut losses,
+                    path,
+                )?
+            }
+        };
+        items.extend(item);
+        Ok(())
+    })?;
     if items.is_empty() && losses.unsupported == 0 {
         return Err(format!("no supported entries were found in {path:?}"));
     }
@@ -1573,6 +1568,42 @@ mod tests {
         assert_eq!(losses.unsupported, 150);
         assert_eq!(losses.count, 150);
         assert_eq!(losses.messages.len(), 100);
+    }
+
+    #[test]
+    fn serde_json_marker_names_are_ordinary_properties() {
+        // serde_json's private marker names are only property names here: the
+        // record imports and its extra data keeps the object as written.
+        let marker = json!({ "$serde_json::private::RawValue": "1" });
+        let number = json!({ "$serde_json::private::Number": "1" });
+        for (document, expected) in [
+            (
+                r#"[{"name":"A","password":"p","extra":{"$serde_json::private::RawValue":"1"}}]"#,
+                json!({ "extra": marker }),
+            ),
+            (
+                r#"{"items":[{"type":1,"name":"A","login":{"password":"p"},"extra":{"$serde_json::private::RawValue":"1"}}]}"#,
+                json!({ "extra": marker }),
+            ),
+            (
+                r#"[{"$serde_json::private::RawValue":"1","name":"A","password":"p"}]"#,
+                marker.clone(),
+            ),
+            (
+                r#"[{"name":"A","password":"p","extra":{"$serde_json::private::Number":"1"}}]"#,
+                json!({ "extra": number }),
+            ),
+        ] {
+            let (items, _) = import_json_with_losses(document, "t.json").expect(document);
+            assert_eq!(items[0].entry.password.expose(), "p", "{document}");
+            let extra = items[0]
+                .custom_fields
+                .iter()
+                .find(|field| field.name == "imported extra data")
+                .expect(document);
+            let data: Value = serde_json::from_str(extra.value.expose()).unwrap();
+            assert_eq!(data, expected, "{document}");
+        }
     }
 
     #[test]

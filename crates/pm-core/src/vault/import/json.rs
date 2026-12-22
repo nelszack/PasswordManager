@@ -8,7 +8,8 @@
 //!    portable format and version, Bitwarden's encryption flags and folders.
 //! 2. [`Outline::for_each_item`] streams the items again, decoding each record
 //!    straight into the caller's type and handing it over to convert before the
-//!    next is read.
+//!    next is read. [`Outline::for_each_record`] instead hands over each
+//!    record's text, found by walking the accepted text's structure.
 //!
 //! Every limit is checked in pass 1, before pass 2 allocates anything, so a
 //! small file (a million `{}`, a deep nest, one huge string) cannot demand
@@ -772,6 +773,150 @@ impl<'a> Outline<'a> {
                 .unwrap_or_else(|| format!("invalid JSON in {path:?}: {error}"))
         })
     }
+
+    /// Pass 2 for records converted from their text: hand `each` the text of
+    /// every item in turn (the root array's elements, or the root object's
+    /// `items`) before the next is read. It walks the accepted text by its
+    /// structure rather than through serde_json's `RawValue`, whose crate
+    /// feature would change how every `Value` in the build reads an object
+    /// keyed by its private marker, and would refuse records that hold one.
+    pub(super) fn for_each_record(
+        &self,
+        path: &str,
+        mut each: impl FnMut(&'a str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let invalid = || format!("invalid JSON in {path:?}");
+        let text = |start, end| self.contents.get(start..end).ok_or_else(invalid);
+        let mut scan = Scan {
+            text: self.contents.as_bytes(),
+            at: 0,
+        };
+        scan.space();
+        if scan.eat(b'{') {
+            // Pass 1 rejected repeated properties, so `items` occurs once.
+            loop {
+                scan.space();
+                if scan.peek() != Some(b'"') {
+                    return Ok(());
+                }
+                let start = scan.at;
+                scan.string().ok_or_else(invalid)?;
+                let name = text(start, scan.at)?;
+                let is_items = IsItems
+                    .deserialize(&mut serde_json::Deserializer::from_str(name))
+                    .map_err(|_| invalid())?;
+                scan.space();
+                if !scan.eat(b':') {
+                    return Err(invalid());
+                }
+                scan.space();
+                if is_items {
+                    break;
+                }
+                scan.value().ok_or_else(invalid)?;
+                scan.space();
+                if !scan.eat(b',') {
+                    return Ok(());
+                }
+            }
+        }
+        if !scan.eat(b'[') {
+            return Err(invalid());
+        }
+        scan.space();
+        if scan.eat(b']') {
+            return Ok(());
+        }
+        loop {
+            scan.space();
+            let start = scan.at;
+            scan.value().ok_or_else(invalid)?;
+            each(text(start, scan.at)?)?;
+            scan.space();
+            if scan.eat(b']') {
+                return Ok(());
+            }
+            if !scan.eat(b',') {
+                return Err(invalid());
+            }
+        }
+    }
+}
+
+/// A cursor over text that pass 1 accepted as JSON. Each step still returns
+/// `None` on anything malformed instead of assuming it cannot happen.
+struct Scan<'t> {
+    text: &'t [u8],
+    at: usize,
+}
+
+impl Scan<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.text.get(self.at).copied()
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        let hit = self.peek() == Some(byte);
+        self.at += usize::from(hit);
+        hit
+    }
+
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    /// Step past one string, from its opening quote.
+    fn string(&mut self) -> Option<()> {
+        self.at += 1;
+        loop {
+            self.at += memchr::memchr2(b'"', b'\\', self.text.get(self.at..)?)?;
+            if self.text[self.at] == b'"' {
+                self.at += 1;
+                return Some(());
+            }
+            // A backslash and the byte it escapes (`\"`, `\\`, `\u`…).
+            self.at += 2;
+        }
+    }
+
+    /// Step past one value. Brackets inside strings are skipped with them.
+    fn value(&mut self) -> Option<()> {
+        match self.peek()? {
+            b'"' => self.string(),
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                loop {
+                    match self.peek()? {
+                        b'"' => {
+                            self.string()?;
+                            continue;
+                        }
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                self.at += 1;
+                                return Some(());
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.at += 1;
+                }
+            }
+            _ => {
+                let rest = self.text.get(self.at..)?;
+                let len = rest
+                    .iter()
+                    .position(|b| matches!(b, b',' | b']' | b'}' | b' ' | b'\t' | b'\n' | b'\r'))
+                    .unwrap_or(rest.len());
+                self.at += len;
+                (len > 0).then_some(())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1021,5 +1166,109 @@ mod tests {
             .for_each_item("t.json", &describe, |_: Record| Ok(()))
             .unwrap_err();
         assert!(error.starts_with("item 2: invalid type"), "{error}");
+    }
+
+    /// The records `for_each_record` finds, each checked to be trimmed text.
+    fn records(document: &str) -> Vec<Value> {
+        let mut found = Vec::new();
+        super::outline(document, "t.json")
+            .unwrap()
+            .for_each_record("t.json", |record| {
+                assert_eq!(record, record.trim(), "{document}");
+                found.push(serde_json::from_str(record).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        found
+    }
+
+    /// What serde reads as the items of `document`.
+    fn serde_items(document: &str) -> Vec<Value> {
+        let root: Value = serde_json::from_str(document).unwrap();
+        let items = root.get("items").unwrap_or(&root);
+        items.as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn records_are_found_by_structure_exactly_as_serde_reads_them() {
+        for document in [
+            "[]",
+            " [ ] ",
+            r#"{"items":[]}"#,
+            r#"{"folders":[],"items":[1]}"#,
+            r#"[{"a":"]}\"[{","b":[1,{"c":"\\"}],"d":-1.5e3},"x\\\"y",true,null,0,{},[[]]]"#,
+            r#"{"meta":{"items":[9]},"it\u0065ms":[{"name":"q"}],"after":"]"}"#,
+            "\n\t{ \"items\" :\r\n [ {\"k\" : [ ] } , \"s\" , 12 ]\n}\n",
+            r#"[{"$serde_json::private::RawValue":"1"},{"$serde_json::private::Number":"1"}]"#,
+        ] {
+            assert_eq!(records(document), serde_items(document), "{document}");
+        }
+
+        // Generated documents: strings full of quotes, escapes and brackets,
+        // nested containers, compact and pretty layouts.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        fn value(next: &mut dyn FnMut(u64) -> u64, depth: u32) -> Value {
+            const PIECES: [&str; 12] = [
+                "\"", "\\", "[", "]", "{", "}", ",", ":", "a", "é", " ", "\u{1}",
+            ];
+            match next(if depth > 3 { 5 } else { 7 }) {
+                0 => Value::Null,
+                1 => Value::Bool(next(2) == 0),
+                2 => serde_json::json!(next(1000) as i64 - 500),
+                3 | 4 => Value::String(
+                    (0..next(8))
+                        .map(|_| PIECES[next(PIECES.len() as u64) as usize])
+                        .collect(),
+                ),
+                5 => Value::Array((0..next(4)).map(|_| value(next, depth + 1)).collect()),
+                _ => Value::Object(
+                    (0..next(4))
+                        .map(|n| {
+                            (
+                                format!("{n}{}", PIECES[next(8) as usize]),
+                                value(next, depth + 1),
+                            )
+                        })
+                        .collect(),
+                ),
+            }
+        }
+        for case in 0..2_000 {
+            let items: Vec<Value> = (0..next(5)).map(|_| value(&mut next, 0)).collect();
+            let root = if case % 2 == 0 {
+                Value::Array(items)
+            } else {
+                serde_json::json!({ "before": value(&mut next, 1), "items": items, "after": "]" })
+            };
+            let document = if next(2) == 0 {
+                root.to_string()
+            } else {
+                serde_json::to_string_pretty(&root).unwrap()
+            };
+            assert_eq!(records(&document), serde_items(&document), "{document}");
+        }
+    }
+
+    #[test]
+    fn records_stream_one_at_a_time_and_an_error_stops_the_read() {
+        let outline = super::outline(r#"[1, 2, 3]"#, "t.json").unwrap();
+        let mut seen = Vec::new();
+        let error = outline
+            .for_each_record("t.json", |record| {
+                seen.push(record);
+                if record == "2" {
+                    Err("stop".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert_eq!((error.as_str(), seen), ("stop", vec!["1", "2"]));
     }
 }

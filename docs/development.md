@@ -1027,9 +1027,11 @@ encryption flags and folders), keeping at most 16 MiB of that metadata. A
 second pass reads only the text the first pass accepted, so every value it can
 build is within those budgets and it repeats none of the checks. It streams the
 items one at a time and converts each before reading the next: portable items
-decode straight into their typed form; a third-party record is borrowed as raw
-JSON, then decoded typed when it is a plain login (the shape most exports
-use) and otherwise into a `Value` that is wiped on drop; portable attachments are counted against the per-vault
+decode straight into their typed form; a third-party record's text is found by
+walking the accepted text's structure (not serde_json's `RawValue`, whose feature
+changes how every `Value` reads an object keyed by its marker), then decoded
+typed when it is a plain login (the shape most exports use) and otherwise into a
+`Value` that is wiped on drop; portable attachments are counted against the per-vault
 attachment budget before each is decoded. Tests compare the streamed result
 with whole-document conversion of the same records, and check that each
 budget accepts an import exactly at its limit and rejects one past it.
