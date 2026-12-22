@@ -1268,14 +1268,21 @@ JSON imports never build a tree of the whole document
 without building anything: at most 100,000 items (each counted before it is
 read), 32 nesting levels, 16,384 JSON values per item, strings no longer than a
 maximum-size attachment in base64, at most 256 root properties, and no
-repeated property at any level (each object keeps only hashes of its names). It
-also collects the root facts conversion needs wherever they appear (portable
-format and version, Bitwarden encryption flags and folders), keeping at most 16
-MiB of that metadata. A second pass
-streams the items one at a time into a bounded `Value` that is wiped on drop,
-and converts each before reading the next; portable attachments are counted
-against the per-vault attachment budget before each is decoded. Tests compare
-the streamed result with whole-document conversion of the same records.
+repeated property at any level (an object compares its first 32 names
+directly, then keeps only hashes of them). It also collects the root facts
+conversion needs wherever they appear (portable format and version, Bitwarden
+encryption flags and folders), keeping at most 16 MiB of that metadata. A
+second pass reads only the text the first pass accepted, so every value it can
+build is within those budgets and it repeats none of the checks. It streams the
+items one at a time and converts each before reading the next: portable items
+decode straight into their typed form; a third-party record's text is found by
+walking the accepted text's structure (not serde_json's `RawValue`, whose feature
+changes how every `Value` reads an object keyed by its marker), then decoded
+typed when it is a plain login (the shape most exports use) and otherwise into a
+`Value` that is wiped on drop; portable attachments are counted against the per-vault
+attachment budget before each is decoded. Tests compare the streamed result
+with whole-document conversion of the same records, and check that each
+budget accepts an import exactly at its limit and rejects one past it.
 
 The desktop list requests its first page (200 items with the global tag facets)
 and shows it at once, then reads the whole list in one background request that
