@@ -318,7 +318,7 @@ The manifest payload is a named MessagePack map: format, schema, vault ID,
 epoch, generation, checkpoint length and digest, base sequence/revision,
 committed sequence/position/digest, revision, next item ID, the portable
 item count and byte total, the attachment byte total, the **storage history**
-(below), and the **frame tail**: committed frames after the
+and the **synced marker** (below), and the **frame tail**: committed frames after the
 log's committed length, in the same encoding and chain (at most 16 KiB). It
 must satisfy `sequence − base_sequence ≤ 256` and
 `revision − base_revision ≥ sequence − base_sequence` (every frame advances
@@ -419,7 +419,21 @@ refuses a state replay would reject (a lowered next item ID, an item ID at or
 above it, attachments over the vault limit), so it can never make the vault
 unopenable. Like the size accounting, the attachment total is kept in the
 manifest and adjusted by the changed items only; replay checks it against the
-items it loads. `Vault::sync_path` names only where the snapshot, checkpoint and
+items it loads.
+
+The **synced marker** in the manifest is the storage history of the newest
+state a sync base was sealed for; the sealed base records the same history.
+Before a base is written, `Vault::mark_synced` sets the marker with one
+manifest write that adds no frame and leaves the state and its history alone,
+or, for applied cloud deltas, the apply commit sets it. It is set only for the
+current state or one of the session's own earlier commits (an edit made during
+the upload), so the current state descends from it. Ordinary commits and
+compaction carry it. A delta is derived only while the marker equals the
+base's history: revision counters alone cannot tell a restored older layout
+that was edited since from one that went on from the base (a different edit
+to an item can repeat its synchronized revision, and a delta would leave it
+out). A restored layout carries an older marker and uploads a full snapshot,
+which the conflict path checks like any other. `Vault::sync_path` names only where the snapshot, checkpoint and
 sync base are kept, and `Vault::committed_file` the manifest, whose stamp a
 watcher compares to notice commits.
 

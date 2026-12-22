@@ -845,3 +845,37 @@ fn a_commit_visits_only_the_items_it_changes() {
     );
     assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
 }
+
+/// The synced marker names a state only on this session's own line of
+/// commits (the current state or one it later committed on top of, as when
+/// an edit lands during an upload), costs one manifest write that leaves the
+/// state and history alone, and survives compaction and reopening. Another
+/// session, or a history it never committed, cannot set it.
+#[test]
+fn the_synced_marker_names_only_this_sessions_line_of_commits() {
+    let (directory, mut vault, mut credentials) = stored(5);
+    let first = vault.sync_history().unwrap();
+    assert_eq!(manifest(directory.path()).synced, [0; 32]);
+    rename(&mut vault, &mut credentials, 3, "Three");
+    rename(&mut vault, &mut credentials, 4, "Four");
+    let current = manifest(directory.path());
+    assert!(vault.mark_synced(first).unwrap());
+    let marked = manifest(directory.path());
+    assert_eq!(marked.synced, first);
+    assert_eq!(
+        (marked.history, marked.sequence, marked.revision),
+        (current.history, current.sequence, current.revision)
+    );
+    assert!(!vault.mark_synced([9; 32]).unwrap());
+    vault.compact_storage(&mut credentials).unwrap();
+    assert_eq!(manifest(directory.path()).synced, first);
+    assert_eq!(manifest(directory.path()).history, current.history);
+    let reopened = reopen(directory.path()).unwrap();
+    assert_eq!(reopened.data, vault.data);
+    assert!(!reopened.mark_synced(first).unwrap(), "not its own line");
+    assert!(reopened.mark_synced(current.history).unwrap());
+    assert!(
+        vault.mark_synced(current.history).is_err(),
+        "a stale session"
+    );
+}

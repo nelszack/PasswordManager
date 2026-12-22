@@ -98,6 +98,10 @@ pub(crate) struct SyncBase {
     digest: String,
     /// Authenticated: the sealing key is derived from it and the data key.
     key_block: [u8; 32],
+    /// The local storage history of the synchronized state. A delta is
+    /// derived only while the manifest's synced marker names it, that is,
+    /// while the local state descends from this one.
+    history: [u8; 32],
     state: BaseState,
 }
 
@@ -247,6 +251,7 @@ impl SyncBase {
         let mut plain = Zeroizing::new(Vec::with_capacity(200 + state.items.len() * 4));
         plain.extend_from_slice(&version);
         plain.extend_from_slice(&digest);
+        plain.extend_from_slice(&self.history);
         plain.extend_from_slice(&state.position.anchor);
         plain.extend_from_slice(&state.position.last);
         plain.extend_from_slice(&state.position.seq.to_be_bytes());
@@ -284,6 +289,7 @@ impl SyncBase {
         let mut bytes = &plain[..];
         let version = hex::encode(take::<16>(&mut bytes)?);
         let digest = hex::encode(take::<32>(&mut bytes)?);
+        let history = take::<32>(&mut bytes)?;
         let anchor = take::<32>(&mut bytes)?;
         let last = take::<32>(&mut bytes)?;
         let seq = u32::from_be_bytes(take(&mut bytes)?);
@@ -302,6 +308,7 @@ impl SyncBase {
             version,
             digest,
             key_block,
+            history,
             state: BaseState {
                 position: Position {
                     anchor,
@@ -536,20 +543,22 @@ impl Vault {
         Position::anchor(digest, len).map(|position| BaseState::of(&self.data, position))
     }
 
-    /// Seals `state` as the base of checkpoint `(version, digest)`, at which
-    /// the cloud held the key block with digest `key_block`.
+    /// Seals `state`, whose local storage history is `history`, as the base
+    /// of checkpoint `(version, digest)`, at which the cloud held the key
+    /// block with digest `key_block`.
     pub(crate) fn seal_sync_base(
         &self,
         credentials: &VaultCredentials,
         version: &str,
         digest: &str,
-        state: BaseState,
+        (state, history): (BaseState, [u8; 32]),
         key_block: [u8; 32],
     ) -> Result<Vec<u8>, String> {
         SyncBase {
             version: version.to_owned(),
             digest: digest.to_owned(),
             key_block,
+            history,
             state,
         }
         .seal(credentials, &self.data.vault_id)
@@ -571,8 +580,12 @@ impl Vault {
     /// The delta record that uploads this (committed, changed) state, and
     /// the base it leaves. `base_file` is the sealed sync base and
     /// `checkpoint` the binding's version and digest. A delta is derived only
-    /// from a base that belongs to the checkpoint and only while the chain
-    /// stays short; otherwise the state travels as a full snapshot.
+    /// from a base that belongs to the checkpoint, only while the local state
+    /// descends from the base's (the manifest's synced marker names the
+    /// base's history: item revisions alone cannot tell a restored older
+    /// layout, edited since, from one that went on from the base), and only
+    /// while the chain stays short; otherwise the state travels as a full
+    /// snapshot.
     pub(crate) fn prepare_sync_upload(
         &self,
         credentials: &VaultCredentials,
@@ -582,6 +595,7 @@ impl Vault {
         self.checkpoint_base(credentials, base_file, checkpoint)
             .filter(|base| {
                 Some(base.key_block) == current_key_block(credentials)
+                    && Some(base.history) == self.store.synced()
                     && base.state.revision < self.data.revision
                     && base.state.next_item_id <= self.data.next_item_id
             })
@@ -660,6 +674,7 @@ impl Vault {
             .checkpoint_base(credentials, base_file, checkpoint)
             .filter(|base| {
                 Some(base.key_block) == current_key_block(credentials)
+                    && Some(base.history) == self.store.history()
                     && base.state.revision == self.data.revision
                     && base.state.next_item_id == self.data.next_item_id
             });

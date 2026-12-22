@@ -511,6 +511,22 @@ impl VaultStore {
     pub(super) fn key_digest(&self) -> Option<[u8; 32]> {
         self.log().ok()?.key_digest()
     }
+    /// The storage history of the commit this session last observed.
+    pub(super) fn history(&self) -> Option<[u8; 32]> {
+        self.log().ok()?.history()
+    }
+    /// The manifest's synced marker ([`log::LogStore::synced`]).
+    pub(super) fn synced(&self) -> Option<[u8; 32]> {
+        self.log().ok()?.synced()
+    }
+    /// See [`log::LogStore::mark_synced`].
+    pub(super) fn mark_synced(
+        &self,
+        data: &VaultData,
+        history: [u8; 32],
+    ) -> Result<bool, VaultError> {
+        self.log()?.mark_synced(data, history)
+    }
     /// The session's key block digest and the storage history of the
     /// commit it last observed ([`log::LogStore::history`]).
     pub(super) fn sync_identity(&self) -> (Option<[u8; 32]>, Option<[u8; 32]>) {

@@ -78,6 +78,12 @@ struct Manifest {
     /// restoring an older copy of the layout. Sync uses it to tell states
     /// apart ([`LogStore::history`]).
     history: [u8; 32],
+    /// The history of the newest state a sync base was sealed for on this
+    /// line of commits ([`LogStore::mark_synced`]; zero for none). Ordinary
+    /// commits carry it, so it equals the base's history only while the
+    /// state descends from that base. A restored older layout carries an
+    /// older value, and sync then never derives a delta from the newer base.
+    synced: [u8; 32],
     /// Committed frames after `position`, carried in the manifest itself
     /// (same `len ‖ sealed` encoding and chain as the log file).
     #[serde(with = "tail_bytes")]
@@ -118,6 +124,7 @@ struct Commit {
     sequence: u64,
     digest: [u8; 32],
     history: [u8; 32],
+    synced: [u8; 32],
 }
 
 impl Manifest {
@@ -128,6 +135,7 @@ impl Manifest {
             sequence: self.sequence,
             digest: self.digest,
             history: self.history,
+            synced: self.synced,
         }
     }
     fn validate(&self) -> Result<(), VaultError> {
@@ -732,6 +740,34 @@ fn load(
 struct State {
     credentials: VaultCredentials,
     commit: Commit,
+    /// The storage histories of the last [`LINEAGE`] commits this session
+    /// observed, oldest first, ending with `commit`'s. The session commits on
+    /// top of exactly the commit it last observed, so these are ancestors of
+    /// the current state ([`LogStore::mark_synced`]).
+    lineage: std::collections::VecDeque<[u8; 32]>,
+}
+
+/// How many of its own commits a session remembers as ancestors.
+const LINEAGE: usize = 256;
+
+impl State {
+    fn new(credentials: VaultCredentials, commit: Commit) -> Self {
+        Self {
+            credentials,
+            commit,
+            lineage: std::collections::VecDeque::from([commit.history]),
+        }
+    }
+    /// Adopts `commit` as the session's latest.
+    fn observe(&mut self, commit: Commit) {
+        self.commit = commit;
+        if self.lineage.back() != Some(&commit.history) {
+            if self.lineage.len() == LINEAGE {
+                self.lineage.pop_front();
+            }
+            self.lineage.push_back(commit.history);
+        }
+    }
 }
 
 /// A vault saved in transaction storage. Owned by its `Vault`, so cached
@@ -750,6 +786,7 @@ impl Clone for LogStore {
             state: Mutex::new(State {
                 credentials: state.credentials.clone(),
                 commit: state.commit,
+                lineage: state.lineage.clone(),
             }),
         }
     }
@@ -793,10 +830,7 @@ impl LogStore {
         Self {
             directory: directory.to_owned(),
             filename: filename.to_owned(),
-            state: Mutex::new(State {
-                credentials,
-                commit,
-            }),
+            state: Mutex::new(State::new(credentials, commit)),
         }
     }
     fn paths(&self) -> Paths {
@@ -1020,13 +1054,18 @@ impl LogStore {
         if !matches!(change, Change::Compact) {
             next.history = next_history(&old.history, &next);
         }
+        // Applied cloud changes are the state the sync base is sealed for
+        // next, so they mark it at no extra write.
+        if matches!(change, Change::Apply(..)) {
+            next.synced = next.history;
+        }
         if let Some(bytes) = snapshot {
             install_snapshot_cache(&paths, &next, &candidate, bytes)?;
         }
         let result = commit_manifest(&paths, &next, &candidate, false);
         if result.as_ref().map_or_else(VaultError::committed, |_| true) {
             state.credentials = candidate.clone();
-            state.commit = next.commit();
+            state.observe(next.commit());
             *credentials = candidate;
         }
         // After a rotation this also removes every object under the old data key.
@@ -1040,6 +1079,47 @@ impl LogStore {
     /// authenticated): see [`Manifest::history`].
     pub(super) fn history(&self) -> Option<[u8; 32]> {
         Some(self.state().ok()?.commit.history)
+    }
+
+    /// The history of the newest state a sync base was sealed for, as the
+    /// commit this session last observed records it ([`Manifest::synced`]).
+    pub(super) fn synced(&self) -> Option<[u8; 32]> {
+        Some(self.state().ok()?.commit.synced)
+    }
+
+    /// Records that a sync base is sealed for the state with this `history`:
+    /// one manifest write without a frame, which leaves the state and its
+    /// history as they are. Only if the vault is that state or one of this
+    /// session's own later commits (an edit made during the upload), so the
+    /// current state descends from it. Returns whether the manifest records it.
+    pub(super) fn mark_synced(
+        &self,
+        data: &VaultData,
+        history: [u8; 32],
+    ) -> Result<bool, VaultError> {
+        run_blocking_io(|| {
+            let paths = self.paths();
+            paths.check_root()?;
+            let _lock = lock(&paths)?;
+            let mut state = self.state()?;
+            if !state.credentials.cached() {
+                return Err(VaultError::Locked);
+            }
+            let manifest = self.current(&paths, &state, data)?;
+            if !state.lineage.contains(&history) {
+                return Ok(false);
+            }
+            if manifest.synced == history {
+                return Ok(true);
+            }
+            let mut next = manifest;
+            next.synced = history;
+            let result = commit_manifest(&paths, &next, &state.credentials, false);
+            if result.as_ref().map_or_else(VaultError::committed, |_| true) {
+                state.observe(next.commit());
+            }
+            result.map(|()| true)
+        })
     }
 
     /// The digest of the session's key block.
@@ -1439,6 +1519,7 @@ fn create_layout(
         item_bytes: all.bytes,
         attachment_bytes: all.attachments,
         history: [0; 32],
+        synced: [0; 32],
         tail: Vec::new(),
     };
     validate_encrypted_size(

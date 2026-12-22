@@ -34,6 +34,9 @@ pub struct Snapshot {
     pub cached: Option<(String, usize)>,
     /// Digest of the session's key block.
     pub key: Option<[u8; 32]>,
+    /// The storage history of this state, which a sync base sealed for it
+    /// records.
+    pub history: Option<[u8; 32]>,
     pub state: Option<Binding>,
 }
 
@@ -50,6 +53,7 @@ impl Snapshot {
             token: sync.token,
             cached: sync.cached,
             key: sync.key,
+            history: sync.history,
             state,
         })
     }
@@ -536,7 +540,14 @@ async fn sync_snapshot<H: SyncHost>(
         // the recovery copy, which the notice on this reply already lists.
         state.digest = Some(vault.sync_token());
         if let Some(adopted) = session_key(key) {
-            write_base(vault, key, &path, &state, applied.base, adopted);
+            write_base(
+                vault,
+                key,
+                &path,
+                &state,
+                (applied.base, vault.sync_history()),
+                adopted,
+            );
         }
         save_binding(&path, &state)?;
         if let Some(unconfirmed) = applied.unconfirmed {
@@ -563,24 +574,31 @@ async fn sync_snapshot<H: SyncHost>(
     applied.map_err(|message| stuck(Some(&version), message))
 }
 
-/// Seals `base` as the sync base of checkpoint `state`, at which the cloud
-/// holds the key block with digest `cloud_key`. Best effort: a missing base
-/// only costs a full transfer (it has no say in which credentials a merge
-/// keeps). Written before the checkpoint, so a base never names a checkpoint
-/// that was not saved after it.
+/// Seals `base` (the local state with storage history `history`) as the
+/// sync base of checkpoint `state`, at which the cloud holds the key block
+/// with digest `cloud_key`. Storage first records that history as synced
+/// ([`Vault::mark_synced`]), so deltas are derived from the base only while
+/// the vault descends from it. Best effort: a missing base only costs a full
+/// transfer (it has no say in which credentials a merge keeps). Written
+/// before the checkpoint, so a base never names a checkpoint that was not
+/// saved after it.
 fn write_base(
     vault: &Vault,
     credentials: &VaultCredentials,
     path: &Path,
     state: &Binding,
-    base: BaseState,
+    (base, history): (BaseState, Option<[u8; 32]>),
     cloud_key: [u8; 32],
 ) {
-    if let (Some(version), Some(digest)) = (&state.version, &state.digest)
-        && let Ok(sealed) = vault.seal_sync_base(credentials, version, digest, base, cloud_key)
+    if let (Some(version), Some(digest), Some(history)) = (&state.version, &state.digest, history)
+        && vault.mark_synced(history).unwrap_or(false)
+        && let Ok(sealed) =
+            vault.seal_sync_base(credentials, version, digest, (base, history), cloud_key)
+        && crate::file::write_private(&base_path(path), &sealed, true).is_ok()
     {
-        let _ = crate::file::write_private(&base_path(path), &sealed, true);
+        return;
     }
+    let _ = std::fs::remove_file(base_path(path));
 }
 
 /// The session's key block digest, which a download or apply just adopted.
@@ -634,6 +652,7 @@ async fn seal<H: SyncHost>(
     uploaded_key: Option<[u8; 32]>,
 ) -> Result<(), String> {
     let (path, saved, token) = (snap.path.clone(), state.clone(), snap.token.clone());
+    let history = snap.history;
     let written = with_unlocked(host, snap.session.clone(), move |vault, credentials| {
         let Some(uploaded) = uploaded_key else {
             let _ = std::fs::remove_file(base_path(&path));
@@ -650,7 +669,7 @@ async fn seal<H: SyncHost>(
             })
             .flatten();
         match base {
-            Some(base) => write_base(vault, credentials, &path, &saved, base, uploaded),
+            Some(base) => write_base(vault, credentials, &path, &saved, (base, history), uploaded),
             None => {
                 let _ = std::fs::remove_file(base_path(&path));
             }
@@ -735,7 +754,14 @@ async fn apply_deltas<H: SyncHost>(
         next.version = Some(remote.version);
         next.digest = Some(applied.digest);
         if let Some(adopted) = session_key(key) {
-            write_base(vault, key, &path, &next, applied.base, adopted);
+            write_base(
+                vault,
+                key,
+                &path,
+                &next,
+                (applied.base, vault.sync_history()),
+                adopted,
+            );
         }
         save_binding(&path, &next)?;
         if let Some(unconfirmed) = applied.unconfirmed {

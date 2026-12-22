@@ -373,6 +373,103 @@ async fn a_restored_and_edited_layout_is_never_taken_for_the_synchronized_one() 
     );
 }
 
+/// A new device that installs the cloud's anchor and applies its chain:
+/// exactly what another device receives.
+async fn fresh_device(host: &Host) -> (tempfile::TempDir, Host) {
+    let id = hex::encode(host.vault.lock().unwrap().0.vault_id());
+    let download = engine::download(host, &id, false).await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let filename = download.install(directory.path()).unwrap();
+    let mut credentials = host.vault.lock().unwrap().1.clone();
+    let (_, vault) =
+        persistence::lookup_vault_in(directory.path(), &mut credentials, Some(&filename))
+            .unwrap()
+            .unwrap();
+    let device = Host {
+        url: host.url.clone(),
+        vault: Mutex::new((vault, credentials)),
+    };
+    engine::sync(&device, None, Bind::Existing).await.unwrap();
+    (directory, device)
+}
+
+/// A restored older layout, kept with the newer checkpoint and sync base,
+/// never derives a delta from that base, whatever its counters say: (1)
+/// back up, (2) edit item 5 and sync it as a delta, (3) restore the
+/// backup, (4) edit item 5 differently and then item 6, or only item 6, or
+/// nothing. Item 5's revision then equals the synchronized one, so a delta
+/// from the base would leave out the different item 5. The restored state
+/// goes up as a full snapshot instead, a new device receives exactly it,
+/// and deltas resume from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_layout_never_derives_a_delta_from_a_newer_base() {
+    for case in ["item 5 then item 6", "only item 6", "no edit"] {
+        let (a_dir, a, remote) = connected(20).await;
+        let saved = tempfile::tempdir().unwrap();
+        for name in ["a.enc", "a.enc.storage"] {
+            copy_tree(&a_dir.path().join(name), &saved.path().join(name));
+        }
+        rename(&a, 5, "Synchronized edit");
+        requests(&remote);
+        engine::sync(&a, None, Bind::Existing).await.unwrap();
+        assert_eq!(
+            requests(&remote),
+            [format!("PUT delta if-match {}", tag(1))],
+            "{case}"
+        );
+
+        let restored = restore(a_dir.path(), saved.path(), &a);
+        match case {
+            "item 5 then item 6" => {
+                rename(&restored, 5, "Different edit");
+                rename(&restored, 6, "Second edit");
+                assert!(data(&restored).revision > data(&a).revision);
+            }
+            "only item 6" => rename(&restored, 6, "Only edit"),
+            _ => {}
+        }
+        let expected = data(&restored);
+        assert_eq!(
+            engine::sync(&restored, None, Bind::Existing).await.unwrap(),
+            "Uploaded encrypted vault changes",
+            "{case}"
+        );
+        assert_eq!(
+            requests(&remote),
+            [format!("PUT if-match {}", tag(2))],
+            "{case}: a full snapshot"
+        );
+        let (_c_dir, c) = fresh_device(&a).await;
+        assert_eq!(data(&c), expected, "{case}: what another device receives");
+        assert_eq!(
+            data(&c).items[&ItemId(5)].entry.name,
+            if case == "item 5 then item 6" {
+                "Different edit"
+            } else {
+                "Item 5"
+            },
+            "{case}"
+        );
+
+        requests(&remote);
+        assert_eq!(
+            engine::sync(&restored, None, Bind::Existing).await.unwrap(),
+            "Vault is up to date",
+            "{case}"
+        );
+        rename(&restored, 7, "Next edit");
+        requests(&remote);
+        engine::sync(&restored, None, Bind::Existing).await.unwrap();
+        assert_eq!(
+            requests(&remote),
+            [format!("PUT delta if-match {}", tag(3))],
+            "{case}: deltas resume"
+        );
+        engine::sync(&c, None, Bind::Existing).await.unwrap();
+        assert_eq!(data(&c), data(&restored), "{case}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_device_installs_the_anchor_and_applies_the_chain() {
     let (_a_dir, a, remote) = connected(50).await;
@@ -712,12 +809,23 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
     let state = vault.sync_base_at_anchor(&digest, 4096).unwrap();
     let version = "12".repeat(16);
     let own = crate::encryption::key_block(&credentials).unwrap().digest();
+    let history = vault.sync_history().unwrap();
+    assert!(vault.mark_synced(history).unwrap());
     let sealed = vault
-        .seal_sync_base(&credentials, &version, &digest, state.clone(), own)
+        .seal_sync_base(
+            &credentials,
+            &version,
+            &digest,
+            (state.clone(), history),
+            own,
+        )
         .unwrap();
     assert!(sealed.len() < 1000 * 4 + 300, "{} bytes", sealed.len());
     let opened = SyncBase::open(&credentials, &vault.data.vault_id, &sealed).unwrap();
-    assert_eq!(opened.state, state);
+    assert_eq!(
+        (opened.state.clone(), opened.history),
+        (state.clone(), history)
+    );
     assert_eq!(
         (opened.version.as_str(), opened.digest.as_str()),
         (version.as_str(), digest.as_str())
@@ -736,7 +844,23 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
     // A base synchronized under another key block (the cloud's, before a
     // local credential change) never yields a delta.
     let earlier = vault
-        .seal_sync_base(&credentials, &version, &digest, state.clone(), [7; 32])
+        .seal_sync_base(
+            &credentials,
+            &version,
+            &digest,
+            (state.clone(), history),
+            [7; 32],
+        )
+        .unwrap();
+    // Nor does a base for a state this one does not descend from.
+    let elsewhere = vault
+        .seal_sync_base(
+            &credentials,
+            &version,
+            &digest,
+            (state.clone(), [9; 32]),
+            own,
+        )
         .unwrap();
     // A base for another checkpoint is never used for a delta.
     let mut changed = vault;
@@ -758,6 +882,12 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
         outgoing.is_none(),
         "another key block needs a full snapshot"
     );
+    let outgoing = changed.prepare_sync_upload(
+        &key,
+        Some(&elsewhere),
+        (Some(version.as_str()), Some(digest.as_str())),
+    );
+    assert!(outgoing.is_none(), "another history needs a full snapshot");
     let outgoing = changed.prepare_sync_upload(
         &key,
         Some(&sealed),

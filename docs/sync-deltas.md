@@ -29,7 +29,11 @@ credential change or data-key rotation the base names another key block than
 the session's (and a rotation's base no longer opens), so it yields no delta. Any state that was not produced
 by those paths since the base (a resolved conflict, a restored file, an
 external replacement) no longer matches the binding the base names, and the
-client uploads a full snapshot instead.
+client uploads a full snapshot instead. The base also records the local
+storage history of its state, and a delta is derived only while the
+manifest's synced marker names it, that is, while the local state descends
+from the base's (storage-log.md, *Cloud and session lifetime*): a restored
+older layout can repeat item revisions with other contents.
 
 Every local vault is transaction storage ([storage-log.md](storage-log.md));
 the anchor is its materialized portable snapshot. The `.sync.json` checkpoint

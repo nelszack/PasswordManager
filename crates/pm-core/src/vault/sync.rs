@@ -90,6 +90,8 @@ pub(crate) struct SyncState {
     pub cached: Option<(String, usize)>,
     /// Digest of the session's key block.
     pub key: Option<[u8; 32]>,
+    /// The storage history of the committed state.
+    pub history: Option<[u8; 32]>,
 }
 
 impl Vault {
@@ -118,6 +120,19 @@ impl Vault {
             .snapshot_bytes(&self.data)
             .map_err(|error| error.to_string())
     }
+    /// The storage history of the committed state, which a sync base
+    /// records ([`Vault::mark_synced`]).
+    pub(crate) fn sync_history(&self) -> Option<[u8; 32]> {
+        self.store.history()
+    }
+    /// Records in storage that a sync base is being sealed for the state
+    /// with `history`, if the vault is still exactly that state, so later
+    /// deltas are derived from it only while the vault descends from it.
+    pub(crate) fn mark_synced(&self, history: [u8; 32]) -> Result<bool, String> {
+        self.store
+            .mark_synced(&self.data, history)
+            .map_err(|error| error.to_string())
+    }
     /// The [`Vault::state_token`] of the committed state.
     pub(crate) fn sync_token(&self) -> String {
         self.state_token()
@@ -132,6 +147,7 @@ impl Vault {
             .map_err(|error| error.to_string())?;
         Ok(SyncState {
             token: self.state_token(),
+            history: self.store.history(),
             cached: cached
                 .and_then(|(digest, len)| Some((hex::encode(digest), len.try_into().ok()?))),
             key,
