@@ -12,15 +12,6 @@ import (
 	"time"
 )
 
-// skipDurability makes commits skip fsync, so tests that build chains of
-// thousands of records stay fast. What a commit writes is unchanged.
-func skipDurability(t testing.TB) {
-	file, dir := syncFile, syncDirectory
-	syncFile = func(*os.File) error { return nil }
-	syncDirectory = func(string) error { return nil }
-	t.Cleanup(func() { syncFile, syncDirectory = file, dir })
-}
-
 // longChain commits an anchor big enough for n deltas and n deltas on it,
 // returning the head after each record (anchor first).
 func longChain(t testing.TB, s *server, token, id string, n int) []string {
@@ -60,7 +51,6 @@ func (w *fdRecorder) Write(p []byte) (int, error) {
 // survives a restart's verification and is removed by the next snapshot. A
 // download holds a few descriptors whatever the chain's length.
 func TestAChainOfMaxChainDeltas(t *testing.T) {
-	skipDurability(t)
 	s, _, token := fixture(t)
 	id := strings.Repeat("c", 32)
 	heads := longChain(t, s, token, id, maxChain)
@@ -98,7 +88,6 @@ func TestAChainOfMaxChainDeltas(t *testing.T) {
 // A download in progress keeps its chain: a snapshot committed meanwhile
 // defers removing the superseded deltas until the download ends.
 func TestADownloadKeepsItsChainThroughACompaction(t *testing.T) {
-	skipDurability(t)
 	s, _, token := fixture(t)
 	id := strings.Repeat("d", 32)
 	heads := longChain(t, s, token, id, 40)

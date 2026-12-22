@@ -160,8 +160,22 @@ func TestDownloadSurvivesPruningWithoutBlockingAnotherCommit(t *testing.T) {
 	}
 }
 
+// skipDurability makes the flushes of commits return at once. Every flush
+// is still called in its place (tests count them and inject their
+// failures); only the wait for the device goes, so no test depends on how
+// fast the disk flushes. Benchmarks keep real flushes unless they ask.
+func skipDurability(t testing.TB) {
+	file, dir := syncFile, syncDirectory
+	syncFile = func(*os.File) error { return nil }
+	syncDirectory = func(string) error { return nil }
+	t.Cleanup(func() { syncFile, syncDirectory = file, dir })
+}
+
 func fixture(t testing.TB) (*server, *httptest.Server, string) {
 	t.Helper()
+	if _, benchmark := t.(*testing.B); !benchmark {
+		skipDurability(t)
+	}
 	root := t.TempDir()
 	for _, d := range []string{"devices", "vaults"} {
 		if e := os.Mkdir(filepath.Join(root, d), 0700); e != nil {

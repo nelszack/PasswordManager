@@ -66,7 +66,6 @@ func waitsOf(s *server, device string) int {
 // read deadline would have cancelled it), and the reply gets an ordinary
 // write deadline again.
 func TestAWaitOutlivesTheOrdinaryRequestDeadline(t *testing.T) {
-	skipDurability(t) // Commits must take far less than the 300 ms deadline.
 	saved := requestTimeout
 	requestTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { requestTimeout = saved })
