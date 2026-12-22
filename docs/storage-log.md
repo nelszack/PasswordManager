@@ -422,8 +422,8 @@ manifest and adjusted by the changed items only; replay checks it against the
 items it loads.
 
 The **synced marker** in the manifest is the storage history of the newest
-state a sync base was sealed for; the sealed base records the same history.
-Before a base is written, `Vault::mark_synced` sets the marker with one
+synchronized state; the checkpoint and the sealed base record the same
+history. Before either is written, `Vault::mark_synced` sets the marker with one
 manifest write that adds no frame and leaves the state and its history alone,
 or, for applied cloud deltas, the apply commit sets it. It is set only for the
 current state or one of the session's own earlier commits (an edit made during
@@ -432,8 +432,10 @@ compaction carry it. A delta is derived only while the marker equals the
 base's history: revision counters alone cannot tell a restored older layout
 that was edited since from one that went on from the base (a different edit
 to an item can repeat its synchronized revision, and a delta would leave it
-out). A restored layout carries an older marker and uploads a full snapshot,
-which the conflict path checks like any other. `Vault::sync_path` names only where the snapshot, checkpoint and
+out). The checkpoint records the marked history too, so a restored layout,
+whose older marker names another history, never replaces the cloud copy:
+unedited, it downloads it; edited, it reports a conflict whose resolution
+keeps both sides (sync-deltas.md). `Vault::sync_path` names only where the snapshot, checkpoint and
 sync base are kept, and `Vault::committed_file` the manifest, whose stamp a
 watcher compares to notice commits.
 

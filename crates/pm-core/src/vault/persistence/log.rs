@@ -78,11 +78,12 @@ struct Manifest {
     /// restoring an older copy of the layout. Sync uses it to tell states
     /// apart ([`LogStore::history`]).
     history: [u8; 32],
-    /// The history of the newest state a sync base was sealed for on this
-    /// line of commits ([`LogStore::mark_synced`]; zero for none). Ordinary
-    /// commits carry it, so it equals the base's history only while the
-    /// state descends from that base. A restored older layout carries an
-    /// older value, and sync then never derives a delta from the newer base.
+    /// The history of the newest synchronized state on this line of
+    /// commits ([`LogStore::mark_synced`]; zero for none). Ordinary commits
+    /// carry it, so it equals the history the checkpoint and sync base
+    /// record only while the state descends from theirs. A restored older
+    /// layout carries an older value, and sync then never takes it for a
+    /// successor of the newer checkpoint.
     synced: [u8; 32],
     /// Committed frames after `position`, carried in the manifest itself
     /// (same `len ‖ sealed` encoding and chain as the log file).
@@ -1081,14 +1082,14 @@ impl LogStore {
         Some(self.state().ok()?.commit.history)
     }
 
-    /// The history of the newest state a sync base was sealed for, as the
-    /// commit this session last observed records it ([`Manifest::synced`]).
+    /// The history of the newest synchronized state, as the commit this
+    /// session last observed records it ([`Manifest::synced`]).
     pub(super) fn synced(&self) -> Option<[u8; 32]> {
         Some(self.state().ok()?.commit.synced)
     }
 
-    /// Records that a sync base is sealed for the state with this `history`:
-    /// one manifest write without a frame, which leaves the state and its
+    /// Records that the state with this `history` is synchronized: one
+    /// manifest write without a frame, which leaves the state and its
     /// history as they are. Only if the vault is that state or one of this
     /// session's own later commits (an edit made during the upload), so the
     /// current state descends from it. Returns whether the manifest records it.

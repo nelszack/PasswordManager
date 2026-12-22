@@ -35,6 +35,18 @@ manifest's synced marker names it, that is, while the local state descends
 from the base's (storage-log.md, *Cloud and session lifetime*): a restored
 older layout can repeat item revisions with other contents.
 
+The checkpoint names the same history once storage recorded it as synced,
+so this holds without a base too. A changed vault whose marker names another
+history did not go on from the checkpoint: it is a restored older layout.
+Unchanged since that older synchronized state, it holds nothing the cloud
+lacks and downloads the full cloud copy like an unchanged vault. Edited
+since, it uploads nothing. The full cloud copy is compared with it as with a
+concurrent edit, which reports a conflict; resolving it keeps both sides as
+`recovery-local-` and `recovery-cloud-` copies. A checkpoint saved without a
+history (after a resolution, or once the session ended during the upload) is
+not compared. A crash between the marker and the checkpoint can report a
+conflict that holds nothing new, but it never loses a state.
+
 Every local vault is transaction storage ([storage-log.md](storage-log.md));
 the anchor is its materialized portable snapshot. The `.sync.json` checkpoint
 records the local state it synchronized as a **state token** (the summary

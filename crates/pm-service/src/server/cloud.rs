@@ -620,6 +620,7 @@ mod tests {
             vault_id: "b".repeat(32),
             version: None,
             digest: None,
+            history: None,
             enabled: true,
         };
         let synced = |notice: Option<&str>| {
@@ -699,6 +700,7 @@ mod tests {
                 vault_id: "b".repeat(32),
                 version: None,
                 digest: None,
+                history: None,
                 enabled: false,
             },
         )
@@ -744,6 +746,7 @@ mod tests {
             vault_id: "b".repeat(32),
             version: Some("c".repeat(32)),
             digest: Some("d".repeat(64)),
+            history: None,
             enabled: true,
         };
         let synced = |local| engine::Synced {

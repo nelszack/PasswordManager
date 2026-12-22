@@ -331,48 +331,6 @@ fn restore(directory: &std::path::Path, saved: &std::path::Path, a: &Host) -> Ho
     }
 }
 
-/// Restoring an older copy of the layout and editing it can reproduce every
-/// counter of the synchronized state (revision, item revisions, next item
-/// ID, key block) with other contents. The authenticated storage history
-/// still tells the two apart, so the edit is uploaded instead of reported
-/// as up to date. A restored copy left unedited is not in sync either.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_restored_and_edited_layout_is_never_taken_for_the_synchronized_one() {
-    let (a_dir, a, remote) = connected(20).await;
-    let saved = tempfile::tempdir().unwrap();
-    for name in ["a.enc", "a.enc.storage"] {
-        copy_tree(&a_dir.path().join(name), &saved.path().join(name));
-    }
-    rename(&a, 5, "Synchronized edit");
-    engine::sync(&a, None, Bind::Existing).await.unwrap();
-    let synchronized = data(&a);
-    requests(&remote);
-
-    let restored = restore(a_dir.path(), saved.path(), &a);
-    rename(&restored, 5, "Edit after the restore");
-    let edited = data(&restored);
-    assert_eq!(
-        (edited.revision, edited.items[&ItemId(5)].revision),
-        (
-            synchronized.revision,
-            synchronized.items[&ItemId(5)].revision
-        ),
-        "the counters repeat"
-    );
-    assert_ne!(edited, synchronized);
-    let message = engine::sync(&restored, None, Bind::Existing).await.unwrap();
-    assert_eq!(message, "Uploaded encrypted vault changes");
-    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
-    let (_b_dir, b) = second_device(&restored, &a.url);
-    assert_eq!(data(&b), edited);
-
-    let rewound = restore(a_dir.path(), saved.path(), &a);
-    assert_ne!(
-        engine::sync(&rewound, None, Bind::Existing).await.unwrap(),
-        "Vault is up to date"
-    );
-}
-
 /// A new device that installs the cloud's anchor and applies its chain:
 /// exactly what another device receives.
 async fn fresh_device(host: &Host) -> (tempfile::TempDir, Host) {
@@ -393,17 +351,45 @@ async fn fresh_device(host: &Host) -> (tempfile::TempDir, Host) {
     (directory, device)
 }
 
+/// The vault in the encrypted file `copy` (a recovery copy) beside `host`,
+/// opened with `host`'s credentials.
+fn copy_data(host: &Host, copy: &std::path::Path) -> VaultData {
+    let mut credentials = host.vault.lock().unwrap().1.clone();
+    let name = copy.file_name().unwrap().to_str().unwrap();
+    let (_, vault) = persistence::lookup_vault_in(&host.directory(), &mut credentials, Some(name))
+        .unwrap()
+        .unwrap();
+    vault.data.clone()
+}
+
+/// The recovery copies `pm sync recovery-copies` lists for `host`.
+fn listed_copies(host: &Host) -> Vec<String> {
+    let directory = host.directory();
+    let guard = host.vault.lock().unwrap();
+    crate::vault::recovery_copies(&directory, &guard.0).unwrap()
+}
+
 /// A restored older layout, kept with the newer checkpoint and sync base,
-/// never derives a delta from that base, whatever its counters say: (1)
-/// back up, (2) edit item 5 and sync it as a delta, (3) restore the
-/// backup, (4) edit item 5 differently and then item 6, or only item 6, or
-/// nothing. Item 5's revision then equals the synchronized one, so a delta
-/// from the base would leave out the different item 5. The restored state
-/// goes up as a full snapshot instead, a new device receives exactly it,
-/// and deltas resume from there.
+/// never replaces the cloud copy unseen, whatever its counters say: (1)
+/// back up, (2) edit item 5 and sync it, (3) restore the backup, (4) edit
+/// item 5 differently, item 5 differently and then item 6, or only item 6
+/// (also without a sync base, which a delta would need). Editing only item 5 even repeats every counter of the synchronized state
+/// (revision, item revisions, next item ID, key block). Storage still
+/// records the backup's synchronized state, not the checkpoint's, so the
+/// sync uploads nothing and reports a conflict. Its resolution keeps both
+/// sides in recovery copies that `pm sync recovery-copies` lists, and a new
+/// device receives the resolved state. A restored copy left unedited holds
+/// nothing the cloud lacks: it takes the cloud copy without a recovery copy.
+/// Deltas resume either way.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restored_layout_never_derives_a_delta_from_a_newer_base() {
-    for case in ["item 5 then item 6", "only item 6", "no edit"] {
+async fn a_restored_layout_never_replaces_the_cloud_copy_unseen() {
+    for case in [
+        "only item 5",
+        "item 5 then item 6",
+        "only item 6",
+        "only item 6, no sync base",
+        "no edit",
+    ] {
         let (a_dir, a, remote) = connected(20).await;
         let saved = tempfile::tempdir().unwrap();
         for name in ["a.enc", "a.enc.storage"] {
@@ -417,52 +403,116 @@ async fn a_restored_layout_never_derives_a_delta_from_a_newer_base() {
             [format!("PUT delta if-match {}", tag(1))],
             "{case}"
         );
+        let synchronized = data(&a);
 
         let restored = restore(a_dir.path(), saved.path(), &a);
         match case {
+            "only item 5" => rename(&restored, 5, "Edit after the restore"),
             "item 5 then item 6" => {
                 rename(&restored, 5, "Different edit");
                 rename(&restored, 6, "Second edit");
-                assert!(data(&restored).revision > data(&a).revision);
+                assert!(data(&restored).revision > synchronized.revision);
             }
             "only item 6" => rename(&restored, 6, "Only edit"),
+            "only item 6, no sync base" => {
+                // The checkpoint's own history tells, as after a full upload
+                // that kept no base.
+                std::fs::remove_file(crate::cloud::base_path(&path(&restored))).unwrap();
+                rename(&restored, 6, "Only edit");
+            }
             _ => {}
         }
-        let expected = data(&restored);
-        assert_eq!(
-            engine::sync(&restored, None, Bind::Existing).await.unwrap(),
-            "Uploaded encrypted vault changes",
-            "{case}"
-        );
-        assert_eq!(
-            requests(&remote),
-            [format!("PUT if-match {}", tag(2))],
-            "{case}: a full snapshot"
-        );
-        let (_c_dir, c) = fresh_device(&a).await;
-        assert_eq!(data(&c), expected, "{case}: what another device receives");
-        assert_eq!(
-            data(&c).items[&ItemId(5)].entry.name,
-            if case == "item 5 then item 6" {
-                "Different edit"
-            } else {
-                "Item 5"
-            },
-            "{case}"
-        );
+        let edited = data(&restored);
+        if case == "only item 5" {
+            assert_eq!(
+                (edited.revision, edited.items[&ItemId(5)].revision),
+                (
+                    synchronized.revision,
+                    synchronized.items[&ItemId(5)].revision
+                ),
+                "the counters repeat"
+            );
+            assert_ne!(edited, synchronized);
+        }
 
-        requests(&remote);
+        if case == "no edit" {
+            assert_eq!(
+                engine::sync(&restored, None, Bind::Existing).await.unwrap(),
+                "Downloaded and applied cloud changes"
+            );
+            assert_eq!(requests(&remote), ["GET"], "the full cloud copy");
+            assert_eq!(
+                data(&restored).items[&ItemId(5)].entry.name,
+                "Synchronized edit"
+            );
+            assert_eq!(listed_copies(&restored), Vec::<String>::new());
+        } else {
+            let error = engine::sync_checked(&restored, None, Bind::Existing)
+                .await
+                .unwrap_err();
+            assert!(
+                error.message.contains("conflict"),
+                "{case}: {}",
+                error.message
+            );
+            assert_eq!(requests(&remote), ["GET"], "{case}: nothing uploaded");
+            assert_eq!(data(&restored), edited, "{case}: nothing replaced");
+            let (_c_dir, c) = fresh_device(&a).await;
+            assert_eq!(
+                data(&c).items[&ItemId(5)].entry.name,
+                "Synchronized edit",
+                "{case}: the cloud keeps the synchronized edit"
+            );
+
+            let [local_copy, cloud_copy] = resolve(&restored).await;
+            let names =
+                |copy: &std::path::Path| copy.file_name().unwrap().to_str().unwrap().to_owned();
+            let mut listed = listed_copies(&restored);
+            listed.sort();
+            let mut expected = vec![names(&local_copy), names(&cloud_copy)];
+            expected.sort();
+            assert_eq!(listed, expected, "{case}: both copies are listed");
+            assert_eq!(
+                copy_data(&restored, &cloud_copy).items[&ItemId(5)]
+                    .entry
+                    .name,
+                "Synchronized edit",
+                "{case}: the displaced cloud state"
+            );
+            let local = copy_data(&restored, &local_copy);
+            for id in [5, 6] {
+                assert_eq!(
+                    local.items[&ItemId(id)].entry.name,
+                    edited.items[&ItemId(id)].entry.name,
+                    "{case}: the restored edits"
+                );
+            }
+            // Every reviewed choice took the cloud's side.
+            assert_eq!(
+                data(&restored).items[&ItemId(5)].entry.name,
+                "Synchronized edit",
+                "{case}"
+            );
+            let (_d_dir, d) = fresh_device(&a).await;
+            assert_eq!(
+                data(&d),
+                data(&restored),
+                "{case}: what another device receives"
+            );
+            remove_copies(&[local_copy, cloud_copy]);
+        }
+
         assert_eq!(
             engine::sync(&restored, None, Bind::Existing).await.unwrap(),
             "Vault is up to date",
             "{case}"
         );
+        let (_c_dir, c) = fresh_device(&a).await;
         rename(&restored, 7, "Next edit");
         requests(&remote);
         engine::sync(&restored, None, Bind::Existing).await.unwrap();
-        assert_eq!(
-            requests(&remote),
-            [format!("PUT delta if-match {}", tag(3))],
+        assert!(
+            requests(&remote)[0].starts_with("PUT delta if-match"),
             "{case}: deltas resume"
         );
         engine::sync(&c, None, Bind::Existing).await.unwrap();

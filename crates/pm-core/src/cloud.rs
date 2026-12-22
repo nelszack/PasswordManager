@@ -142,6 +142,11 @@ pub struct Binding {
     pub vault_id: String,
     pub version: Option<String>,
     pub digest: Option<String>,
+    /// Hex storage history of the synchronized state, set once storage
+    /// recorded that state as synced (`Vault::mark_synced`).
+    /// A later sync takes the local vault for a successor of it only while
+    /// storage still names this history (docs/sync-deltas.md).
+    pub history: Option<String>,
     pub enabled: bool,
 }
 pub fn valid_id(id: &str) -> bool {
@@ -670,6 +675,7 @@ pub(crate) fn install_copy(
             // must compare on re-enabling sync rather than claim to be current.
             digest: version.as_ref().map(|_| digest(bytes)),
             version,
+            history: None,
             enabled: !independent_copy,
         },
     )?;
@@ -799,6 +805,7 @@ mod tests {
             vault_id: hex::encode([1; 16]),
             version: None,
             digest: None,
+            history: None,
             enabled: true,
         };
         save_binding(&path, &state).unwrap();

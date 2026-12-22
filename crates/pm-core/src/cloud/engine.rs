@@ -37,6 +37,9 @@ pub struct Snapshot {
     /// The storage history of this state, which a sync base sealed for it
     /// records.
     pub history: Option<[u8; 32]>,
+    /// The history storage last recorded as synchronized: the checkpoint's
+    /// ([`Binding::history`]) while the vault descends from it.
+    pub synced: Option<[u8; 32]>,
     pub state: Option<Binding>,
 }
 
@@ -54,6 +57,7 @@ impl Snapshot {
             cached: sync.cached,
             key: sync.key,
             history: sync.history,
+            synced: sync.synced,
             state,
         })
     }
@@ -111,6 +115,7 @@ fn new_binding(server_url: &str, vault_id: &str, enabled: bool) -> Binding {
         vault_id: vault_id.to_owned(),
         version: None,
         digest: None,
+        history: None,
         enabled,
     }
 }
@@ -143,6 +148,44 @@ enum Comparison {
     Same,
     Conflict,
     Download,
+}
+
+/// How a changed local state stands to the one its checkpoint synchronized
+/// ([`Binding::history`]), by the history storage records as synchronized
+/// ([`Snapshot::synced`]). A restored backup carries the marker it was
+/// backed up with, so it never passes for a successor of a newer checkpoint.
+#[derive(Debug, PartialEq, Eq)]
+enum Lineage {
+    /// The local state went on from the checkpoint's, or the checkpoint
+    /// names no history (it never was synchronized, or a resolution or a
+    /// checkpoint saved after the session ended reset it).
+    Descends,
+    /// An earlier synchronized state, unchanged since: everything in it
+    /// reached the cloud, so the cloud copy replaces it like an unchanged
+    /// vault's.
+    Behind,
+    /// Changed since an earlier synchronized state: the cloud copy may hold
+    /// changes this state never saw, so the two are compared like
+    /// concurrent edits, never replaced unseen.
+    Diverged,
+}
+
+/// The storage history checkpoint `state` names ([`Binding::history`]).
+fn recorded(state: &Binding) -> Option<[u8; 32]> {
+    hex::decode(state.history.as_deref()?).ok()?.try_into().ok()
+}
+
+fn lineage(snap: &Snapshot, state: &Binding) -> Lineage {
+    match (recorded(state), snap.synced) {
+        (Some(recorded), Some(synced)) if recorded != synced => {
+            if snap.history == Some(synced) {
+                Lineage::Behind
+            } else {
+                Lineage::Diverged
+            }
+        }
+        _ => Lineage::Descends,
+    }
 }
 
 fn compare_snapshot(local_changed: bool, same_contents: bool) -> Comparison {
@@ -372,6 +415,14 @@ async fn sync_snapshot<H: SyncHost>(
     // What the checkpoint records once this state is synchronized.
     let local_digest = snap.token.clone();
     let local_changed = !snap.names(state.digest.as_deref());
+    let lineage = if local_changed {
+        lineage(&snap, &state)
+    } else {
+        Lineage::Descends
+    };
+    // An unchanged earlier state takes the full cloud copy, as an unchanged
+    // vault takes the records after its version.
+    let local_changed = local_changed && lineage != Lineage::Behind;
     let in_place = |message: &str, binding: &Binding| Synced {
         message: message.to_owned(),
         notice: None,
@@ -387,16 +438,20 @@ async fn sync_snapshot<H: SyncHost>(
         notice: None,
     };
     let fetched = if local_changed {
-        let mut stale = false;
-        if let (Some((delta, after)), Some(base)) = (
-            prepare(host, &snap, checkpoint.clone(), &state).await?,
-            state.version.clone(),
-        ) {
+        // A diverged state uploads nothing: comparing it with the cloud copy
+        // finds the conflict, whose resolution keeps both in recovery copies.
+        let mut stale = lineage == Lineage::Diverged;
+        if !stale
+            && let (Some((delta, after)), Some(base)) = (
+                prepare(host, &snap, checkpoint.clone(), &state).await?,
+                state.version.clone(),
+            )
+        {
             match client.try_upload_delta(&snap.id, &base, delta).await? {
                 DeltaUploaded::Committed(version) => {
                     state.version = Some(version);
                     state.digest = Some(local_digest.clone());
-                    commit(host, &snap, &state, Some(after), snap.key).await?;
+                    commit(host, &snap, &mut state, Some(after), snap.key).await?;
                     return Ok(in_place("Uploaded encrypted vault changes", &state));
                 }
                 DeltaUploaded::Stale => stale = true,
@@ -425,7 +480,7 @@ async fn sync_snapshot<H: SyncHost>(
                     Uploaded::Committed(version) => {
                         state.version = Some(version);
                         state.digest = Some(local_digest.clone());
-                        commit(host, &snap, &state, full, uploaded_key).await?;
+                        commit(host, &snap, &mut state, full, uploaded_key).await?;
                         return Ok(in_place("Uploaded encrypted vault changes", &state));
                     }
                     // The cloud changed or vanished: compare before declaring a conflict.
@@ -433,6 +488,8 @@ async fn sync_snapshot<H: SyncHost>(
                 }
             }
         }
+        client.fetch(&snap.id, None).await?
+    } else if lineage == Lineage::Behind {
         client.fetch(&snap.id, None).await?
     } else {
         client.fetch(&snap.id, state.version.as_deref()).await?
@@ -481,7 +538,7 @@ async fn sync_snapshot<H: SyncHost>(
             state.version = Some(version);
             state.digest = Some(local_digest.clone());
             let anchor = (remote_digest, bytes.len());
-            commit_at(host, &snap, &state, anchor).await?;
+            commit_at(host, &snap, &mut state, anchor).await?;
             return Ok(in_place(UP_TO_DATE, &state));
         }
         Comparison::Conflict => return Err(stuck(Some(&version), CONFLICT.into())),
@@ -539,15 +596,9 @@ async fn sync_snapshot<H: SyncHost>(
         // From here on the cloud copy is active. Every later failure keeps
         // the recovery copy, which the notice on this reply already lists.
         state.digest = Some(vault.sync_token());
+        mark_synced(vault, &mut state, vault.sync_history());
         if let Some(adopted) = session_key(key) {
-            write_base(
-                vault,
-                key,
-                &path,
-                &state,
-                (applied.base, vault.sync_history()),
-                adopted,
-            );
+            write_base(vault, key, &path, &state, applied.base, adopted);
         }
         save_binding(&path, &state)?;
         if let Some(unconfirmed) = applied.unconfirmed {
@@ -574,24 +625,34 @@ async fn sync_snapshot<H: SyncHost>(
     applied.map_err(|message| stuck(Some(&version), message))
 }
 
-/// Seals `base` (the local state with storage history `history`) as the
-/// sync base of checkpoint `state`, at which the cloud holds the key block
-/// with digest `cloud_key`. Storage first records that history as synced
-/// ([`Vault::mark_synced`]), so deltas are derived from the base only while
-/// the vault descends from it. Best effort: a missing base only costs a full
-/// transfer (it has no say in which credentials a merge keeps). Written
-/// before the checkpoint, so a base never names a checkpoint that was not
-/// saved after it.
+/// Records in storage that the state with storage `history` is synchronized
+/// ([`Vault::mark_synced`]) and, once it does, names that history in
+/// checkpoint `state`, which is saved after it. A later sync then takes the
+/// vault for a successor of the checkpoint only while storage still records
+/// that history ([`Lineage`]); a checkpoint without one is never compared.
+fn mark_synced(vault: &Vault, state: &mut Binding, history: Option<[u8; 32]>) {
+    state.history = history
+        .filter(|history| vault.mark_synced(*history).unwrap_or(false))
+        .map(hex::encode);
+}
+
+/// Seals `base` as the sync base of checkpoint `state`, at which the cloud
+/// holds the key block with digest `cloud_key`. Only for a checkpoint whose
+/// history storage records as synced ([`mark_synced`]), so deltas are
+/// derived from the base only while the vault descends from it. Best effort:
+/// a missing base only costs a full transfer (it has no say in which
+/// credentials a merge keeps). Written before the checkpoint, so a base
+/// never names a checkpoint that was not saved after it.
 fn write_base(
     vault: &Vault,
     credentials: &VaultCredentials,
     path: &Path,
     state: &Binding,
-    (base, history): (BaseState, Option<[u8; 32]>),
+    base: BaseState,
     cloud_key: [u8; 32],
 ) {
-    if let (Some(version), Some(digest), Some(history)) = (&state.version, &state.digest, history)
-        && vault.mark_synced(history).unwrap_or(false)
+    if let (Some(version), Some(digest), Some(history)) =
+        (&state.version, &state.digest, recorded(state))
         && let Ok(sealed) =
             vault.seal_sync_base(credentials, version, digest, (base, history), cloud_key)
         && crate::file::write_private(&base_path(path), &sealed, true).is_ok()
@@ -608,7 +669,9 @@ fn session_key(credentials: &VaultCredentials) -> Option<[u8; 32]> {
 
 /// Saves checkpoint `state` after a sync that left the state `snap` names
 /// synchronized, with `base` as its sync base (`None` removes the base, so
-/// the next upload is a full snapshot).
+/// the next upload is a full snapshot). `state` becomes the saved
+/// checkpoint, which names the state's history if storage recorded it
+/// ([`mark_synced`]).
 ///
 /// `uploaded_key` names the key block of the synchronized state, and the
 /// base records it. A rewrap or rotation that finished during the transfer
@@ -618,7 +681,7 @@ fn session_key(credentials: &VaultCredentials) -> Option<[u8; 32]> {
 async fn commit<H: SyncHost>(
     host: &H,
     snap: &Snapshot,
-    state: &Binding,
+    state: &mut Binding,
     base: Option<BaseState>,
     uploaded_key: Option<[u8; 32]>,
 ) -> Result<(), String> {
@@ -631,7 +694,7 @@ async fn commit<H: SyncHost>(
 async fn commit_at<H: SyncHost>(
     host: &H,
     snap: &Snapshot,
-    state: &Binding,
+    state: &mut Binding,
     anchor: (String, usize),
 ) -> Result<(), String> {
     seal(host, snap, state, Base::Anchor(anchor), snap.key).await
@@ -647,16 +710,18 @@ enum Base {
 async fn seal<H: SyncHost>(
     host: &H,
     snap: &Snapshot,
-    state: &Binding,
+    state: &mut Binding,
     base: Base,
     uploaded_key: Option<[u8; 32]>,
 ) -> Result<(), String> {
-    let (path, saved, token) = (snap.path.clone(), state.clone(), snap.token.clone());
+    let (path, mut saved, token) = (snap.path.clone(), state.clone(), snap.token.clone());
     let history = snap.history;
     let written = with_unlocked(host, snap.session.clone(), move |vault, credentials| {
+        // Also with another key block: the state reached the cloud.
+        mark_synced(vault, &mut saved, history);
         let Some(uploaded) = uploaded_key else {
             let _ = std::fs::remove_file(base_path(&path));
-            return save_binding(&path, &saved);
+            return save_binding(&path, &saved).map(|()| saved);
         };
         let base = (session_key(credentials) == Some(uploaded))
             .then(|| match base {
@@ -669,16 +734,26 @@ async fn seal<H: SyncHost>(
             })
             .flatten();
         match base {
-            Some(base) => write_base(vault, credentials, &path, &saved, (base, history), uploaded),
+            Some(base) => write_base(vault, credentials, &path, &saved, base, uploaded),
             None => {
                 let _ = std::fs::remove_file(base_path(&path));
             }
         }
-        save_binding(&path, &saved)
+        save_binding(&path, &saved).map(|()| saved)
     })
     .await;
-    // The upload committed: the checkpoint is saved even if the session ended.
-    written.or_else(|_| save_binding(&snap.path, state))
+    match written {
+        Ok(saved) => {
+            *state = saved;
+            Ok(())
+        }
+        // The upload committed: the checkpoint is saved even if the session
+        // ended, without a history storage may not have recorded.
+        Err(_) => {
+            state.history = None;
+            save_binding(&snap.path, state)
+        }
+    }
 }
 
 /// Under the vault owner: the delta to upload for the state `snap` names,
@@ -753,15 +828,9 @@ async fn apply_deltas<H: SyncHost>(
         };
         next.version = Some(remote.version);
         next.digest = Some(applied.digest);
+        mark_synced(vault, &mut next, vault.sync_history());
         if let Some(adopted) = session_key(key) {
-            write_base(
-                vault,
-                key,
-                &path,
-                &next,
-                (applied.base, vault.sync_history()),
-                adopted,
-            );
+            write_base(vault, key, &path, &next, applied.base, adopted);
         }
         save_binding(&path, &next)?;
         if let Some(unconfirmed) = applied.unconfirmed {
@@ -1022,6 +1091,9 @@ pub async fn resolve<H: SyncHost>(
         // after review will cause normal sync to preserve both versions.
         state.version = Some(version);
         state.digest = Some(remote_digest);
+        // The merged state descends from both: the next upload replaces
+        // the cloud copy reviewed here, if that is still the cloud's.
+        state.history = None;
         save_binding(&snap.path, &state).map_err(|error| {
             format!("Resolution saved, but its sync checkpoint was not: {error}. {copies}")
         })?;

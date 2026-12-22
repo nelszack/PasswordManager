@@ -92,6 +92,9 @@ pub(crate) struct SyncState {
     pub key: Option<[u8; 32]>,
     /// The storage history of the committed state.
     pub history: Option<[u8; 32]>,
+    /// The history storage last recorded as synchronized
+    /// ([`Vault::mark_synced`]).
+    pub synced: Option<[u8; 32]>,
 }
 
 impl Vault {
@@ -125,9 +128,11 @@ impl Vault {
     pub(crate) fn sync_history(&self) -> Option<[u8; 32]> {
         self.store.history()
     }
-    /// Records in storage that a sync base is being sealed for the state
-    /// with `history`, if the vault is still exactly that state, so later
-    /// deltas are derived from it only while the vault descends from it.
+    /// Records in storage that the state with `history` is synchronized,
+    /// if the vault is that state or one of this session's later commits.
+    /// The checkpoint names that history only once this returns `true`, and
+    /// a later sync, like a delta from the sync base, takes the vault for a
+    /// successor of the checkpoint only while storage still records it.
     pub(crate) fn mark_synced(&self, history: [u8; 32]) -> Result<bool, String> {
         self.store
             .mark_synced(&self.data, history)
@@ -148,6 +153,7 @@ impl Vault {
         Ok(SyncState {
             token: self.state_token(),
             history: self.store.history(),
+            synced: self.store.synced(),
             cached: cached
                 .and_then(|(digest, len)| Some((hex::encode(digest), len.try_into().ok()?))),
             key,
