@@ -1,7 +1,9 @@
 use super::*;
 use crate::cloud::engine::SyncHost as _;
 use crate::cloud::engine::{self, Bind};
-use crate::vault::sync::engine_tests::{Host, Remote, before_next_session, requests, serve, tag};
+use crate::vault::sync::engine_tests::{
+    Host, Remote, before_next_session, encrypt, publish, requests, serve, tag,
+};
 use std::sync::{Arc, Mutex};
 
 fn entries(count: usize) -> Vec<VaultEntry> {
@@ -3140,4 +3142,50 @@ async fn a_late_creation_is_adopted_by_the_reconciliation_after_a_rotation() {
     assert_eq!(installed(&remote), Some(own_write_key(&a)));
     assert_eq!(cloud_block(&remote), block(&a));
     assert_eq!(pending(&a), 0);
+}
+
+/// The cloud vault a device synchronized with disappears (a server that lost
+/// the vault's head answers 404). Unchanged or edited, the device creates
+/// nothing in the cloud, keeps its vault file and checkpoint as they are and
+/// is stuck on the missing copy. A different vault uploaded later under the
+/// same ID is never applied or overwritten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vanished_cloud_vault_keeps_the_local_copy_and_binds_to_nothing_else() {
+    let (_dir, a, remote) = connected(3).await;
+    let checkpoint = crate::cloud::binding(&path(&a)).unwrap();
+    let foreign = encrypt(&data(&a), &crate::encryption::synthetic_session(7, true));
+    for edited in [false, true] {
+        if edited {
+            rename(&a, 2, "Edited offline");
+        }
+        let local = (data(&a), std::fs::read(path(&a)).unwrap());
+        *remote.lock().unwrap() = Remote::default();
+        let error = engine::sync_checked(&a, None, Bind::Existing)
+            .await
+            .unwrap_err();
+        assert!(
+            error.message.contains("Cloud vault is missing"),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.stuck.map(|stuck| stuck.remote), Some(None));
+        let sent = requests(&remote);
+        assert!(
+            !sent.iter().any(|r| r.contains("if-none-match *")),
+            "{sent:?}"
+        );
+        assert_eq!(remote.lock().unwrap().version, 0, "created in the cloud");
+
+        // Another vault now holds the ID: it is neither applied nor replaced.
+        let version = publish(&remote, foreign.clone());
+        assert!(
+            engine::sync_checked(&a, None, Bind::Existing)
+                .await
+                .is_err()
+        );
+        requests(&remote);
+        assert_eq!(remote.lock().unwrap().head(), Some(version));
+        assert_eq!((data(&a), std::fs::read(path(&a)).unwrap()), local);
+        assert_eq!(crate::cloud::binding(&path(&a)).unwrap(), checkpoint);
+    }
 }
