@@ -420,8 +420,10 @@ other processes. Commands start a sync at once.
 latest edit:
 
 - The first edit after a quiet period (no sync in the last 250 ms) starts a
-  sync at once. On loopback an edit then reaches another device in about
-  10 ms instead of 260 ms, which was almost all a fixed 250 ms pause.
+  sync at once, without the fixed 250 ms pause every edit used to wait.
+  Two CLI devices on one machine, synchronized through a local server, saw
+  an edit about 280 ms sooner (median 1,058 ms to 779 ms with every file
+  on a disk that flushes slowly; the rest is flush time).
 - An edit within 250 ms of the end of a sync waits until 250 ms after that
   end. Every edit made meanwhile goes into the same upload, because a sync
   reads the state it uploads when it starts. A burst of edits therefore
