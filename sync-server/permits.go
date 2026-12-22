@@ -28,7 +28,9 @@ import (
 // (under permitsMu, so one permit never starts two creations); after the
 // commit publishes it is removed, and after a failed commit released. A
 // claimed permit never authorizes another creation. On startup a claimed
-// permit whose vault exists is removed (used) and any other is released.
+// permit whose vault's head verifies is removed (used), one whose vault has
+// no head is released, and one whose vault was rejected stays claimed until
+// a start can tell (recoverPermits).
 type permit struct {
 	// Vault limits the permit to one vault ID; empty for any new vault.
 	Vault   string    `json:"vault,omitempty"`
@@ -170,10 +172,22 @@ func removePermit(root, device string) error {
 	return syncDirectory(filepath.Join(root, "permits"))
 }
 
+// permitFate is what startup does with a permit a stopped creation claimed.
+type permitFate int
+
+const (
+	// permitUsed: the vault's head was read and verified; the permit goes.
+	permitUsed permitFate = iota
+	// permitReleased: the vault has no head; the creation can be retried.
+	permitReleased
+	// permitUndecided: the vault was rejected; the claim stays for the
+	// next start.
+	permitUndecided
+)
+
 // recoverPermits settles the permits claimed by creations a stop
-// interrupted: used if the vault exists (has a committed head), released
-// otherwise. Run before serving.
-func recoverPermits(root string, exists func(id string) bool) error {
+// interrupted, as fate says for each vault. Run before serving.
+func recoverPermits(root string, fate func(id string) permitFate) error {
 	entries, err := os.ReadDir(filepath.Join(root, "permits"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -190,9 +204,10 @@ func recoverPermits(root string, exists func(id string) bool) error {
 		if err != nil || p.Claimed == "" {
 			continue
 		}
-		if exists(p.Claimed) {
+		switch fate(p.Claimed) {
+		case permitUsed:
 			err = removePermit(root, device)
-		} else {
+		case permitReleased:
 			err = unclaimPermit(root, device, p.Claimed)
 		}
 		if err != nil {

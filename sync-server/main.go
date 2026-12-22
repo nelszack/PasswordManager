@@ -167,7 +167,19 @@ func newServer(root string, l limits) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = recoverPermits(root, func(id string) bool { return vaults[id] != nil }); err != nil {
+	if err = recoverPermits(root, func(id string) permitFate {
+		switch state, indexed := vaults[id]; {
+		case servable(state):
+			return permitUsed
+		case indexed:
+			// Rejected (damaged or unreadable): whether its creation
+			// committed is decided at a start that verifies it.
+			return permitUndecided
+		default:
+			// No head (headless or absent): the creation never published.
+			return permitReleased
+		}
+	}); err != nil {
 		return nil, err
 	}
 	s := &server{
@@ -383,10 +395,11 @@ func atomicWrite(path string, data []byte) error {
 }
 
 // removeAbandoned deletes what interrupted commits and superseded chains
-// leave inside vault directories. It decides from what loadStorage read of
-// each directory, once (so startup hashes each chain once, and a read that
-// fails keeps the vault whole and counted), and returns the headless
-// vaults. In a vault whose chain verified, staging files from atomicWrite,
+// leave inside vault directories. It classifies each directory and removes
+// its staging files from the listing loadStorage read (so startup hashes
+// each chain once, and a listing that fails keeps the vault whole and
+// counted); pruning deltas and collecting blobs list it again, and remove
+// nothing they cannot read. It returns the headless vaults. In a vault whose chain verified, staging files from atomicWrite,
 // every chain but the current one (nothing reads one yet) and expired
 // blobs are removed. A vault that failed verification is left exactly as it
 // is, for its repair: nothing in it can be trusted to say what is

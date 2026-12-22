@@ -166,7 +166,9 @@ A creation durably marks the permit as claimed for its vault before the commit
 starts, so one permit never creates two vaults, even at the same time. After
 the commit publishes, the permit is removed; if the commit fails, the claim is
 released. If the server stops in between, startup removes a claimed permit
-whose vault exists and releases any other. A permit that could not be removed
+whose vault's head verifies and releases one whose vault has no head. A
+permit claimed for a vault that fails verification or cannot be read stays
+claimed until a start can tell. A permit that could not be removed
 is logged and stays claimed (unusable) until the next start.
 Writes to an existing vault need no permit: its write key authorizes them.
 

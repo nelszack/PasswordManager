@@ -215,3 +215,59 @@ func TestAVaultDirectoryThatCannotBeListedStaysWholeAndCounted(t *testing.T) {
 		t.Fatalf("first upload into the headless vault: %d %s", w.Code, w.Body)
 	}
 }
+
+// A creation stopped after its snapshot, then a start that cannot list the
+// vault: the claimed permit stays claimed, neither used nor released. The
+// next clean start finds the vault headless and releases it, the first
+// upload succeeds with it, and once used it never creates another vault.
+func TestAPermitClaimedForAnUnreadableVaultWaitsForAStartThatCanTell(t *testing.T) {
+	s, _, owner := fixture(t)
+	s.openCreation = false
+	device := deviceID(owner)
+	id, another := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	dir := filepath.Join(s.root, "vaults", id)
+	if err := grantPermit(s.root, device, "", time.Hour, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.claimPermit(device, id); err != nil {
+		t.Fatal(err)
+	}
+	// The stopped creation left its snapshot but no head.
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, strings.Repeat("c", 64)+".vault"), []byte("first"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	claimed := func() string {
+		t.Helper()
+		p, err := readPermit(s.root, device)
+		if err != nil {
+			t.Fatalf("permit: %v", err)
+		}
+		return p.Claimed
+	}
+	open, list := openFile, readDir
+	failReads(t, func(path string) bool { return path == dir }, "readdir")
+	restart(t, s)
+	openFile, readDir = open, list
+	if got := claimed(); got != id {
+		t.Fatalf("claim after a start that could not list the vault: %q", got)
+	}
+	clean := restart(t, s)
+	clean.openCreation = false
+	if got := claimed(); got != "" {
+		t.Fatalf("claim after a clean start: %q", got)
+	}
+	if w := localPut(clean, owner, id, "*", "created"); w.Code != 200 {
+		t.Fatalf("first upload: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(permitPath(s.root, device)); !os.IsNotExist(err) {
+		t.Fatalf("permit not used: %v", err)
+	}
+	again := restart(t, clean)
+	again.openCreation = false
+	if w := localPut(again, owner, another, "*", "second"); w.Code != 403 {
+		t.Fatalf("a used permit created another vault: %d", w.Code)
+	}
+}

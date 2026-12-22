@@ -109,9 +109,9 @@ func onlySnapshots(files []os.DirEntry) bool {
 	return true
 }
 
-// loadStorage reads every vault directory under root/vaults once: it
-// verifies each vault into the index and returns each listing it read, for
-// the startup cleanup to decide from. A directory that cannot be listed is
+// loadStorage lists every vault directory under root/vaults: it verifies
+// each vault into the index and returns each listing, for the startup
+// cleanup to classify it from. A directory that cannot be listed is
 // a rejected vault: kept, counted and not served.
 func loadStorage(root string) (index map[string]*vaultState, listings map[string][]os.DirEntry, err error) {
 	entries, err := readDir(filepath.Join(root, "vaults"))
