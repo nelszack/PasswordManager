@@ -878,15 +878,25 @@ pub(super) fn open_vault_contents(
     let data = decode_document(&plaintext)?;
     drop(plaintext);
     crate::cloud::verify_identity(&path, data.vault_id).map_err(VaultError::Validation)?;
+    // A download: its checkpoint names exactly these bytes at a cloud
+    // version. The layout starts synchronized, and the checkpoint then
+    // names its history, so the first edit may replace that version.
+    let synchronized = crate::cloud::names_download(&path, contents);
     let (store, result) = log::create(
         directory,
         filename,
         &data,
         candidate,
-        log::Origin::Snapshot(contents),
+        log::Origin::Snapshot {
+            bytes: contents,
+            synchronized,
+        },
     );
     match (store, result) {
         (Some(store), Ok(()) | Err(VaultError::Durability(_))) => {
+            if synchronized && let Some(history) = store.history() {
+                crate::cloud::record_download_history(&path, contents, history);
+            }
             Ok(Vault::stored(data, store, filename))
         }
         // Another process converted it first: open what it stored.

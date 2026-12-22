@@ -36,16 +36,43 @@ from the base's (storage-log.md, *Cloud and session lifetime*): a restored
 older layout can repeat item revisions with other contents.
 
 The checkpoint names the same history once storage recorded it as synced,
-so this holds without a base too. A changed vault whose marker names another
-history did not go on from the checkpoint: it is a restored older layout.
-Unchanged since that older synchronized state, it holds nothing the cloud
-lacks and downloads the full cloud copy like an unchanged vault. Edited
-since, it uploads nothing. The full cloud copy is compared with it as with a
-concurrent edit, which reports a conflict; resolving it keeps both sides as
-`recovery-local-` and `recovery-cloud-` copies. A checkpoint saved without a
-history (after a resolution, or once the session ended during the upload) is
-not compared. A crash between the marker and the checkpoint can report a
-conflict that holds nothing new, but it never loses a state.
+so this holds without a base too, and a changed vault uploads (a delta or a
+full snapshot that may replace the cloud copy) only with proof that it
+descends from the checkpoint's state:
+
+- storage still records the checkpoint's history as synced (the vault went
+  on from it), or
+- the vault is exactly the state whose history the checkpoint names: a
+  conflict resolution records its merge this way, without marking it
+  synced, so its follow-up upload may replace the reviewed version but a
+  later edit or a restored layout may not, or
+- the checkpoint names no cloud version, so the upload can only create the
+  cloud vault.
+
+Anything else uploads nothing and downloads the full cloud copy instead:
+
+- A restored older layout, unchanged since that older synchronized state
+  (storage's marker is its own history), holds nothing the cloud lacks and
+  takes the cloud copy like an unchanged vault.
+- Any other state (a restored layout edited since, a backup that already
+  held unsynchronized edits, or a checkpoint whose history is missing,
+  null or malformed) is compared with the cloud copy as with a concurrent
+  edit. A cloud copy byte-for-byte equal to the vault's cached snapshot is
+  recorded as synchronized; otherwise it reports a conflict, whose
+  resolution keeps both sides as `recovery-local-` and `recovery-cloud-`
+  copies.
+
+The checkpoint is plain JSON and not authenticated. Damaging or removing its
+history therefore cannot cause a replacement, only a comparison, and a
+needless conflict at worst. Histories are recorded wherever the state is
+known to be the cloud's: after every upload, download or applied delta that
+storage could mark; when a download converts to transaction storage on its
+first unlock (the checkpoint names exactly the downloaded bytes, so the new
+layout is marked synced from its first commit and the checkpoint then names
+its history); and when an unchanged vault finds the cloud still at its
+version. A checkpoint left without one (the session ended before the
+upload's checkpoint was saved, or storage could not mark it) compares on the
+next changed sync. So does a crash between the marker and the checkpoint.
 
 Every local vault is transaction storage ([storage-log.md](storage-log.md));
 the anchor is its materialized portable snapshot. The `.sync.json` checkpoint

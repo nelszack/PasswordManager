@@ -1428,7 +1428,10 @@ pub(super) enum Origin<'a> {
     /// A portable snapshot already at that name (a cloud download, picked
     /// file or recovery copy) whose decrypted contents are the state to
     /// store. Its bytes stay the sync snapshot, so a cloud binding stays current.
-    Snapshot(&'a [u8]),
+    /// `synchronized` when its checkpoint names exactly these bytes at a
+    /// cloud version (a download): the new layout is then marked synced
+    /// ([`Manifest::synced`]) from its first commit.
+    Snapshot { bytes: &'a [u8], synchronized: bool },
 }
 
 /// Store `data` as a new transaction-storage layout under session
@@ -1490,7 +1493,10 @@ fn create_layout(
     store: &mut Option<LogStore>,
 ) -> Result<(), VaultError> {
     let _lock = lock(paths)?;
-    if let Origin::Snapshot(original) = origin {
+    if let Origin::Snapshot {
+        bytes: original, ..
+    } = origin
+    {
         // Under the lock: another process may have converted it meanwhile.
         let current = crate::file::read_bounded_file(&paths.manifest, MAX_VAULT_BYTES)
             .map_err(io("read vault"))?;
@@ -1539,7 +1545,14 @@ fn create_layout(
         credentials,
     )?;
     manifest.history = next_history(&[0; 32], &manifest);
-    if let Origin::Snapshot(original) = origin {
+    if let Origin::Snapshot {
+        bytes: original,
+        synchronized,
+    } = origin
+    {
+        if *synchronized {
+            manifest.synced = manifest.history;
+        }
         install_snapshot_cache(paths, &manifest, credentials, original)?;
     }
     let result = commit_manifest(paths, &manifest, credentials, matches!(origin, Origin::New));

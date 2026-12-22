@@ -520,6 +520,262 @@ async fn a_restored_layout_never_replaces_the_cloud_copy_unseen() {
     }
 }
 
+/// Rewrites the `history` of `host`'s checkpoint file: `None` removes the
+/// field, `Some(value)` stores that JSON value.
+fn damage_history(host: &Host, value: Option<serde_json::Value>) {
+    let file = crate::cloud::binding_path(&path(host));
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let fields = json.as_object_mut().unwrap();
+    match value {
+        Some(value) => fields.insert("history".into(), value),
+        None => fields.remove("history"),
+    };
+    std::fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+}
+
+/// The checkpoint's recorded history, and storage's synced marker and
+/// history, of `host`.
+fn histories(host: &Host) -> (Option<String>, Option<String>, Option<String>) {
+    let binding = crate::cloud::binding(&path(host)).unwrap().unwrap();
+    let guard = host.vault.lock().unwrap();
+    let synced = guard.0.sync_state().unwrap().synced;
+    (
+        binding.history,
+        synced.map(hex::encode),
+        guard.0.sync_history().map(hex::encode),
+    )
+}
+
+/// Copies `host`'s layout, as a file backup does (manifest and storage).
+fn back_up(directory: &std::path::Path) -> tempfile::TempDir {
+    let saved = tempfile::tempdir().unwrap();
+    for name in ["a.enc", "a.enc.storage"] {
+        copy_tree(&directory.join(name), &saved.path().join(name));
+    }
+    saved
+}
+
+/// Syncs `restored`, which must report a conflict after one full download
+/// and no upload, resolves it, and checks that the cloud recovery copy keeps
+/// item 5 as `cloud_item_5` and that both copies are listed.
+async fn conflicts_and_keeps_the_cloud(
+    restored: &Host,
+    remote: &Mutex<Remote>,
+    cloud_item_5: &str,
+    case: &str,
+) -> [std::path::PathBuf; 2] {
+    requests(remote);
+    let error = engine::sync_checked(restored, None, Bind::Existing)
+        .await
+        .unwrap_err();
+    assert!(
+        error.message.contains("conflict"),
+        "{case}: {}",
+        error.message
+    );
+    assert_eq!(requests(remote), ["GET"], "{case}: nothing uploaded");
+    let [local_copy, cloud_copy] = resolve(restored).await;
+    assert_eq!(
+        copy_data(restored, &cloud_copy).items[&ItemId(5)]
+            .entry
+            .name,
+        cloud_item_5,
+        "{case}: the cloud state is kept"
+    );
+    let mut listed = listed_copies(restored);
+    listed.sort();
+    let mut expected = [&local_copy, &cloud_copy]
+        .map(|copy| copy.file_name().unwrap().to_str().unwrap().to_owned())
+        .to_vec();
+    expected.sort();
+    assert_eq!(listed, expected, "{case}");
+    [local_copy, cloud_copy]
+}
+
+/// A full upload may replace the cloud copy only with proof that the local
+/// state descends from the checkpoint's. A checkpoint without a well-formed
+/// history (as saved when the session ended before its upload could be
+/// recorded, a damaged value, or a missing field) proves nothing: (1) back
+/// up, (2) edit item 5 and sync, (3) lose the checkpoint's history, (4)
+/// restore the backup and edit item 6. The sync uploads nothing and
+/// reports a conflict, whose resolution keeps the cloud's item 5.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_without_proof_of_descent_never_replaces_the_cloud_copy() {
+    for (case, value) in [
+        ("no history", Some(serde_json::Value::Null)),
+        ("malformed history", Some(serde_json::json!("zz"))),
+        ("a history of another length", Some(serde_json::json!("ab"))),
+        ("missing field", None),
+    ] {
+        let (a_dir, a, remote) = connected(20).await;
+        let saved = back_up(a_dir.path());
+        rename(&a, 5, "Synchronized edit");
+        engine::sync(&a, None, Bind::Existing).await.unwrap();
+        damage_history(&a, value);
+
+        let restored = restore(a_dir.path(), saved.path(), &a);
+        rename(&restored, 6, "Only edit");
+        let copies =
+            conflicts_and_keeps_the_cloud(&restored, &remote, "Synchronized edit", case).await;
+        assert_eq!(
+            copy_data(&restored, &copies[0]).items[&ItemId(6)]
+                .entry
+                .name,
+            "Only edit",
+            "{case}: the restored edit is kept"
+        );
+        remove_copies(&copies);
+        let (_c_dir, c) = fresh_device(&a).await;
+        assert_eq!(data(&c), data(&restored), "{case}");
+    }
+}
+
+/// An unchanged vault found to be the cloud's version records its history
+/// when the checkpoint lacks it, so its next edit uploads as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unchanged_sync_records_a_missing_checkpoint_history() {
+    let (_a_dir, a, remote) = connected(20).await;
+    let recorded = histories(&a);
+    assert!(recorded.0.is_some());
+    assert_eq!(recorded.0, recorded.1);
+    damage_history(&a, Some(serde_json::Value::Null));
+    requests(&remote);
+    assert_eq!(
+        engine::sync(&a, None, Bind::Existing).await.unwrap(),
+        "Vault is up to date"
+    );
+    assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(1))]);
+    assert_eq!(histories(&a), recorded, "repaired");
+    rename(&a, 5, "Next edit");
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(1))]
+    );
+}
+
+/// A download converts to a layout that storage marks synced, and its
+/// checkpoint names that history in the same step: an edit before its first
+/// sync uploads, and a restored older copy of it conflicts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_downloaded_copy_records_its_history_when_it_converts() {
+    let (_a_dir, a, remote) = connected(20).await;
+    let id = hex::encode(a.vault.lock().unwrap().0.vault_id());
+    let download = engine::download(&a, &id, false).await.unwrap();
+    let c_dir = tempfile::tempdir().unwrap();
+    let filename = download.install(c_dir.path()).unwrap();
+    assert_eq!(
+        crate::cloud::binding(&c_dir.path().join(&filename))
+            .unwrap()
+            .unwrap()
+            .history,
+        None,
+        "not converted yet"
+    );
+    std::fs::rename(c_dir.path().join(&filename), c_dir.path().join("a.enc")).unwrap();
+    std::fs::rename(
+        crate::cloud::binding_path(&c_dir.path().join(&filename)),
+        crate::cloud::binding_path(&c_dir.path().join("a.enc")),
+    )
+    .unwrap();
+    let mut credentials = a.vault.lock().unwrap().1.clone();
+    let (_, vault) = persistence::lookup_vault_in(c_dir.path(), &mut credentials, Some("a.enc"))
+        .unwrap()
+        .unwrap();
+    let c = Host {
+        url: a.url.clone(),
+        vault: Mutex::new((vault, credentials)),
+    };
+    let (recorded, synced, history) = histories(&c);
+    assert!(recorded.is_some(), "recorded on conversion");
+    assert_eq!((&recorded, &synced), (&history, &history));
+
+    let saved = back_up(c_dir.path());
+    rename(&c, 5, "Edit before the first sync");
+    requests(&remote);
+    assert_eq!(
+        engine::sync(&c, None, Bind::Existing).await.unwrap(),
+        "Uploaded encrypted vault changes"
+    );
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(1))]);
+
+    let restored = restore(c_dir.path(), saved.path(), &c);
+    rename(&restored, 6, "Edit after the restore");
+    remove_copies(
+        &conflicts_and_keeps_the_cloud(
+            &restored,
+            &remote,
+            "Edit before the first sync",
+            "downloaded",
+        )
+        .await,
+    );
+}
+
+/// A resolution's merge has not reached the cloud: its checkpoint names the
+/// merge's history without storage marking it synced. Exactly that state
+/// may replace the reviewed version after a failed follow-up upload, but a
+/// restored older layout still conflicts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolution_authorizes_only_its_own_merge() {
+    for restore_first in [false, true] {
+        let (a_dir, a, remote) = connected(20).await;
+        let saved = back_up(a_dir.path());
+        let (_b_dir, b) = second_device(&a, &a.url);
+        rename(&b, 5, "From B");
+        engine::sync(&b, None, Bind::Existing).await.unwrap();
+        rename(&a, 5, "From A");
+        let (resolved, copies) = resolve_with(&a, || remote.lock().unwrap().fail_uploads = 1).await;
+        assert!(!resolved.synced, "the follow-up upload failed");
+        remove_copies(&copies);
+        let (recorded, synced, history) = histories(&a);
+        assert_eq!(recorded, history, "the merge is authorized");
+        assert_ne!(synced, history, "but not marked synced");
+        if restore_first {
+            let restored = restore(a_dir.path(), saved.path(), &a);
+            rename(&restored, 6, "Edit after the restore");
+            remove_copies(
+                &conflicts_and_keeps_the_cloud(&restored, &remote, "From B", "after a resolution")
+                    .await,
+            );
+        } else {
+            requests(&remote);
+            assert_eq!(
+                engine::sync(&a, None, Bind::Existing).await.unwrap(),
+                "Uploaded encrypted vault changes"
+            );
+            assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
+            let (recorded, synced, history) = histories(&a);
+            assert_eq!((&recorded, &synced), (&history, &history));
+        }
+    }
+}
+
+/// A backup that already held unsynchronized edits is not an earlier
+/// synchronized state: restored unedited, it conflicts instead of taking
+/// the cloud copy, and the resolution keeps both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_backup_with_unsynchronized_edits_conflicts() {
+    let (a_dir, a, remote) = connected(20).await;
+    rename(&a, 3, "Unsynchronized at the backup");
+    let saved = back_up(a_dir.path());
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    rename(&a, 5, "Later edit");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+
+    let restored = restore(a_dir.path(), saved.path(), &a);
+    let copies = conflicts_and_keeps_the_cloud(&restored, &remote, "Later edit", "unsynced").await;
+    assert_eq!(
+        copy_data(&restored, &copies[0]).items[&ItemId(3)]
+            .entry
+            .name,
+        "Unsynchronized at the backup"
+    );
+    remove_copies(&copies);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_device_installs_the_anchor_and_applies_the_chain() {
     let (_a_dir, a, remote) = connected(50).await;

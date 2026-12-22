@@ -154,11 +154,14 @@ enum Comparison {
 /// ([`Binding::history`]), by the history storage records as synchronized
 /// ([`Snapshot::synced`]). A restored backup carries the marker it was
 /// backed up with, so it never passes for a successor of a newer checkpoint.
+/// Only [`Lineage::Descends`] may replace the cloud copy: everything else
+/// compares with it first.
 #[derive(Debug, PartialEq, Eq)]
 enum Lineage {
-    /// The local state went on from the checkpoint's, or the checkpoint
-    /// names no history (it never was synchronized, or a resolution or a
-    /// checkpoint saved after the session ended reset it).
+    /// Proven: storage still records the checkpoint's history as synced (the
+    /// state went on from it), the state is exactly the one the checkpoint
+    /// names (a resolution's merge), or the checkpoint names no cloud
+    /// version, so an upload can only create the cloud vault.
     Descends,
     /// An earlier synchronized state, unchanged since: everything in it
     /// reached the cloud, so the cloud copy replaces it like an unchanged
@@ -168,6 +171,10 @@ enum Lineage {
     /// changes this state never saw, so the two are compared like
     /// concurrent edits, never replaced unseen.
     Diverged,
+    /// The checkpoint names a cloud version but no well-formed history (the
+    /// session ended before it could be recorded, storage could not mark
+    /// it, or the file was damaged): compared like [`Lineage::Diverged`].
+    Unknown,
 }
 
 /// The storage history checkpoint `state` names ([`Binding::history`]).
@@ -176,15 +183,18 @@ fn recorded(state: &Binding) -> Option<[u8; 32]> {
 }
 
 fn lineage(snap: &Snapshot, state: &Binding) -> Lineage {
-    match (recorded(state), snap.synced) {
-        (Some(recorded), Some(synced)) if recorded != synced => {
-            if snap.history == Some(synced) {
-                Lineage::Behind
-            } else {
-                Lineage::Diverged
-            }
-        }
-        _ => Lineage::Descends,
+    if state.version.is_none() {
+        return Lineage::Descends;
+    }
+    let Some(recorded) = recorded(state) else {
+        return Lineage::Unknown;
+    };
+    if [snap.synced, snap.history].contains(&Some(recorded)) {
+        Lineage::Descends
+    } else if snap.synced.is_some() && snap.synced == snap.history {
+        Lineage::Behind
+    } else {
+        Lineage::Diverged
     }
 }
 
@@ -438,9 +448,10 @@ async fn sync_snapshot<H: SyncHost>(
         notice: None,
     };
     let fetched = if local_changed {
-        // A diverged state uploads nothing: comparing it with the cloud copy
-        // finds the conflict, whose resolution keeps both in recovery copies.
-        let mut stale = lineage == Lineage::Diverged;
+        // Without proof that it descends from the checkpoint, the state
+        // uploads nothing: comparing it with the cloud copy finds it equal or
+        // reports the conflict, whose resolution keeps both in recovery copies.
+        let mut stale = matches!(lineage, Lineage::Diverged | Lineage::Unknown);
         if !stale
             && let (Some((delta, after)), Some(base)) = (
                 prepare(host, &snap, checkpoint.clone(), &state).await?,
@@ -495,7 +506,14 @@ async fn sync_snapshot<H: SyncHost>(
         client.fetch(&snap.id, state.version.as_deref()).await?
     };
     let mut remote = match fetched {
-        Fetched::NotModified => return Ok(in_place(UP_TO_DATE, &state)),
+        Fetched::NotModified => {
+            // The unchanged state is the cloud's version: record it as
+            // synchronized if the checkpoint does not say so yet.
+            if recorded(&state) != snap.history || snap.synced != snap.history {
+                repair(host, &snap, &mut state, checkpoint).await;
+            }
+            return Ok(in_place(UP_TO_DATE, &state));
+        }
         Fetched::Missing if state.version.is_none() && !local_changed => {
             return Ok(in_place(UP_TO_DATE, &state));
         }
@@ -634,6 +652,32 @@ fn mark_synced(vault: &Vault, state: &mut Binding, history: Option<[u8; 32]>) {
     state.history = history
         .filter(|history| vault.mark_synced(*history).unwrap_or(false))
         .map(hex::encode);
+}
+
+/// Under the vault owner: records the state `snap` names, unchanged and
+/// found to be the cloud's version of checkpoint `state`, as synchronized,
+/// and saves the checkpoint with its history. Best effort: without it the
+/// next changed sync compares first.
+async fn repair<H: SyncHost>(
+    host: &H,
+    snap: &Snapshot,
+    state: &mut Binding,
+    checkpoint: Option<Binding>,
+) {
+    let (path, token, history) = (snap.path.clone(), snap.token.clone(), snap.history);
+    let mut next = state.clone();
+    let repaired = with_unlocked(host, snap.session.clone(), move |vault, _| {
+        unchanged_from(vault, &path, &token, checkpoint.as_ref())?;
+        mark_synced(vault, &mut next, history);
+        if next.history.is_none() {
+            return Err("not recorded".into());
+        }
+        save_binding(&path, &next).map(|()| next)
+    })
+    .await;
+    if let Ok(repaired) = repaired {
+        *state = repaired;
+    }
 }
 
 /// Seals `base` as the sync base of checkpoint `state`, at which the cloud
@@ -1091,9 +1135,11 @@ pub async fn resolve<H: SyncHost>(
         // after review will cause normal sync to preserve both versions.
         state.version = Some(version);
         state.digest = Some(remote_digest);
-        // The merged state descends from both: the next upload replaces
-        // the cloud copy reviewed here, if that is still the cloud's.
-        state.history = None;
+        // The merged state descends from both, but has not reached the
+        // cloud: the checkpoint names its history without marking it synced,
+        // so exactly this state may replace the reviewed version (the
+        // follow-up upload), while any later edit compares first.
+        state.history = vault.sync_history().map(hex::encode);
         save_binding(&snap.path, &state).map_err(|error| {
             format!("Resolution saved, but its sync checkpoint was not: {error}. {copies}")
         })?;
