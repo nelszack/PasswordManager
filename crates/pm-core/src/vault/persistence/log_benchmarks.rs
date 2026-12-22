@@ -96,6 +96,24 @@ fn storage_benchmarks() {
                 || (),
                 |_| open(directory.path()),
             );
+            // A durable import of 1,000 new logins (left for the next audit
+            // to score).
+            let imported: String = std::iter::once("name,url,username,password\n".to_owned())
+                .chain((1..=1000).map(|n| {
+                    format!("Imported {n},https://imported-{n}.example.invalid,someone,import-secret-{n}\n")
+                }))
+                .collect();
+            config.measure(
+                "storage",
+                &name("import_durable"),
+                size,
+                || stored(&plain),
+                |(_, value, key)| {
+                    value
+                        .import_contents(&imported, ConflictPolicy::Skip, false, None, 10, key)
+                        .unwrap()
+                },
+            );
             // A single edit that changes the password, which is scored as
             // it is written.
             config.measure(
