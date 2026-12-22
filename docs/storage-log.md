@@ -412,23 +412,34 @@ backup or export, and is never sent anywhere.
 - **Versioned.** Every chunk's associated data names the estimator version
   (`ESTIMATOR` in `vault/strength.rs`, pinned by a test to the zxcvbn release in
   `Cargo.lock`) with the vault ID and storage epoch. A chunk for another
-  estimator or epoch (after a data-key rotation) does not authenticate, so its
-  scores are ignored and recomputed.
-- **Format.** `PMSCORE1`, then chunks: a big-endian `u32` length and one sealed
-  object whose plaintext is a run of 17-byte entries (fingerprint, score).
-  Reading stops at the first chunk that does not authenticate (a torn append,
-  another estimator or epoch) and the next batch rewrites the file. A score
-  above 4 is treated as absent; nothing in the file can make the vault
-  unopenable. A file over 4 MiB is ignored.
-- **Written.** A single add or edit scores its new password right after it
-  commits, on a background thread so the commit never waits for zxcvbn, and
-  appends one chunk. Batches (imports, multi-item updates)
-  and passwords from other devices are scored by the next audit or weak list
-  off the vault queue, which appends what it scored in one chunk per batch.
+  estimator or epoch does not authenticate, so its scores are ignored and
+  recomputed. A data-key rotation's collection removes a file of another
+  epoch, like the superseded generations; if it was interrupted, the next
+  compaction's collection does.
+- **Format.** `PMSCORE1` and the 16-byte storage epoch, then chunks: a
+  big-endian `u32` length and one sealed object whose plaintext is a run of
+  17-byte entries (fingerprint, score). Reading stops at the first chunk that
+  does not authenticate (a torn append, another estimator or epoch) and the
+  next batch rewrites the file. A score above 4 is treated as absent; nothing
+  in the file can make the vault unopenable. A file over 4 MiB is ignored, and
+  no write makes one: a rewrite keeps at most as many entries as fit
+  (246,719), and an append that would pass the limit rewrites instead.
+- **Written only by an audit or a weak list**, off the vault queue, with what
+  it scored in one chunk per batch. Commits score nothing: a password written
+  by an add, edit or import, or applied from another device, is scored by the
+  next audit or weak list (or by `pm add`'s strength check, in memory only).
   Appends are not synchronized: a lost one only costs a rescore. An audit that
-  scores every password (the first after an unlock) rewrites the file
-  atomically to exactly the vault's passwords once it holds more than twice
-  as many entries plus 256, dropping scores of passwords no longer present.
+  scores every password it covers (the first after an unlock) rewrites the
+  file atomically to the vault's passwords, those of every item of any kind
+  and in the trash, once it holds more than twice as many entries plus 256,
+  dropping scores of passwords no longer present.
+- **Bound to the session.** A write happens only under the layout's writer
+  lock, while the session that read the scores is still unlocked (a lock or
+  sign-out waits for a write in progress and refuses later ones) and while the
+  manifest still exists under the key block that session opened it with. A
+  lock, sign-out, deletion, rotation or credential change between scoring and
+  writing, here or in another process, leaves the file as it was. A write never
+  creates the storage directory.
 
 ## Cloud and session lifetime
 
@@ -554,9 +565,12 @@ checkpoint and log bytes identical; tampering, truncation, reordering,
 cross-vault files; torn tails; stale sessions, replayed manifests and the
 writer lock; snapshot equality with the portable format, cache stability and
 forgery; backup/restore; deletion; size limits; kept strength scores changing
-no size or manifest), `strength_tests.rs` (scores recalled after an unlock,
-kept at write time and per batch, bound to the password across every path,
-other estimators, epochs, damage and out-of-range scores ignored, pruning),
+no size or manifest; a rotation collecting scores of the old epoch),
+`strength_tests.rs` (scores recalled after an unlock, kept per batch and never
+at write time, bound to the password across every path, other estimators,
+epochs, damage and out-of-range scores ignored, pruning that keeps every item
+kind and the trash, the size limit, and a lock, sign-out, deletion or rotation
+between scoring and writing),
 `sync.rs` and
 `sync_delta_tests.rs` (the engine over transaction storage; a credential change
 travelling as one full snapshot that the other device adopts, then deltas

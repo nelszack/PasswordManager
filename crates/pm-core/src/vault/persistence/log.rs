@@ -18,7 +18,7 @@ use std::{
     fs::OpenOptions,
     io::{Seek, SeekFrom},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 /// Layout format; bumped for any incompatible change to files or framing.
@@ -501,12 +501,20 @@ impl Paths {
 /// The layout's writer lock. The lock file is never replaced or removed while
 /// the layout exists, so every process contends on the same file.
 fn lock(paths: &Paths) -> Result<fs::File, VaultError> {
+    lock_layout(paths, true)
+}
+/// [`lock`], creating the lock file only with `create`.
+fn lock_layout(paths: &Paths, create: bool) -> Result<fs::File, VaultError> {
     let path = paths.root.join("lock");
     if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_file()) {
         return Err(invalid("transaction storage lock must be a regular file"));
     }
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -788,6 +796,10 @@ pub struct LogStore {
     directory: PathBuf,
     filename: String,
     state: Mutex<State>,
+    /// Whether this session is still unlocked, shared with its pending
+    /// strength-score writes ([`ScoreGuard`]). Cleared by a lock or when the
+    /// session ends; a score write holds it, so none lands after either.
+    unlocked: Arc<Mutex<bool>>,
 }
 impl Clone for LogStore {
     fn clone(&self) -> Self {
@@ -800,7 +812,13 @@ impl Clone for LogStore {
                 commit: state.commit,
                 lineage: state.lineage.clone(),
             }),
+            unlocked: Arc::new(Mutex::new(state.credentials.cached())),
         }
+    }
+}
+impl Drop for LogStore {
+    fn drop(&mut self) {
+        *self.unlocked.lock().unwrap_or_else(PoisonError::into_inner) = false;
     }
 }
 impl PartialEq for LogStore {
@@ -843,6 +861,7 @@ impl LogStore {
             directory: directory.to_owned(),
             filename: filename.to_owned(),
             state: Mutex::new(State::new(credentials, commit)),
+            unlocked: Arc::new(Mutex::new(true)),
         }
     }
     fn paths(&self) -> Paths {
@@ -855,6 +874,8 @@ impl LogStore {
         self.directory.join(&self.filename)
     }
     pub(super) fn wipe(&self) {
+        // Waits for a score write in progress, so none follows the lock.
+        *self.unlocked.lock().unwrap_or_else(PoisonError::into_inner) = false;
         if let Ok(mut state) = self.state.lock() {
             state.credentials = VaultCredentials::Locked;
         }
@@ -1210,20 +1231,30 @@ impl LogStore {
 
     /// The password-strength score file under this session's keys for the
     /// storage epoch it last observed, or `None` while locked. Scores are
-    /// derived data outside every commit: no lock, manifest or frame.
+    /// derived data outside every commit (no manifest or frame); they are
+    /// written only through a [`ScoreGuard`].
     pub(super) fn strength_file(
         &self,
         vault_id: [u8; 16],
     ) -> Option<crate::vault::strength::StrengthFile> {
         let state = self.state.lock().ok()?;
+        let key_block = crate::encryption::key_block(&state.credentials)?.digest();
         let mut context = [0u8; 32];
         context[..16].copy_from_slice(&vault_id);
         context[16..].copy_from_slice(&state.commit.epoch);
         let key = subkey(&state.credentials, Purpose::StorageStrength, &context).ok()?;
+        let guard = ScoreGuard {
+            directory: self.directory.clone(),
+            filename: self.filename.clone(),
+            unlocked: self.unlocked.clone(),
+            key_block,
+        };
         Some(crate::vault::strength::StrengthFile::new(
             self.paths().strength(),
             key,
             &context,
+            state.commit.epoch,
+            guard,
         ))
     }
 
@@ -1399,21 +1430,26 @@ fn read_ciphertext(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Best-effort removal of superseded generations and interrupted temporary
-/// files, after the new manifest is durable. Interruption only retains
-/// encrypted files; the next compaction retries.
+/// Best-effort removal of superseded generations, a strength-score file of
+/// another epoch (sealed under a data key that was rotated away) and
+/// interrupted temporary files, after the new manifest is durable.
+/// Interruption only retains encrypted files; the next compaction retries.
 fn collect(paths: &Paths, manifest: &Manifest) {
     let keep = [paths.checkpoint(manifest), paths.log(manifest)];
     let Ok(entries) = fs::read_dir(&paths.root) else {
         return;
     };
+    let strength = paths.strength();
     let mut removed = false;
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let stale =
-            name.ends_with(".checkpoint") || name.ends_with(".log") || name.starts_with(".tmp");
+        let stale = name.ends_with(".checkpoint")
+            || name.ends_with(".log")
+            || name.starts_with(".tmp")
+            || (path == strength
+                && !crate::vault::strength::StrengthFile::of_epoch(&path, &manifest.epoch));
         if stale && !keep.contains(&path) && entry.file_type().is_ok_and(|t| t.is_file()) {
             removed |= step().is_ok() && fs::remove_file(&path).is_ok();
         }
@@ -1607,6 +1643,42 @@ fn create_layout(
         collect(paths, &manifest);
     }
     result
+}
+
+/// What a strength-score write (vault/strength.rs) must find to proceed:
+/// the layout's writer lock, the session that read the scores still
+/// unlocked, and the manifest still present under the key block that
+/// session opened it with. A lock, sign-out, deletion, rotation or
+/// credential change, here or in another process, therefore leaves the
+/// score file as it was. Nothing is created but the score file itself.
+#[derive(Clone)]
+pub(in crate::vault) struct ScoreGuard {
+    directory: PathBuf,
+    filename: String,
+    unlocked: Arc<Mutex<bool>>,
+    key_block: [u8; 32],
+}
+impl ScoreGuard {
+    /// Run `write` if the layout is still the session's; returns whether it
+    /// ran and succeeded.
+    pub(in crate::vault) fn write(&self, write: impl FnOnce() -> bool) -> bool {
+        run_blocking_io(|| {
+            let paths = Paths::new(&self.directory, &self.filename);
+            if paths.check_root().is_err() {
+                return false;
+            }
+            let Ok(_lock) = lock_layout(&paths, false) else {
+                return false;
+            };
+            // Held through the write: a lock or sign-out waits for it.
+            let unlocked = self.unlocked.lock().unwrap_or_else(PoisonError::into_inner);
+            let current = crate::file::read_bounded_file(&paths.manifest, MAX_MANIFEST_BYTES)
+                .ok()
+                .and_then(|bytes| crate::encryption::file_key_block(&bytes))
+                .is_some_and(|block| block.digest() == self.key_block);
+            *unlocked && current && write()
+        })
+    }
 }
 
 /// Remove a deleted vault's storage directory and snapshot cache. Both are

@@ -50,19 +50,13 @@ impl Vault {
             .ok_or_else(|| VaultError::Conflict("vault revision exhausted".into()))?;
         // A strength score belongs to exactly one password: an item keeps its
         // cache only while the password is unchanged.
-        let mut rescored = Vec::new();
         for (id, item) in &mut staged.data.items {
             let old = self.data.items.get(id);
             match old {
                 Some(old) if old.entry.password == item.entry.password => {
                     item.strength = old.strength.clone();
                 }
-                _ => {
-                    item.strength = CachedStrength::default();
-                    if item.active() && !item.entry.password.is_empty() {
-                        rescored.push(*id);
-                    }
-                }
+                _ => item.strength = CachedStrength::default(),
             }
             if let Some(old) = old
                 && old.entry.url == item.entry.url
@@ -83,16 +77,6 @@ impl Vault {
             .as_ref()
             .map_or_else(|error| error.committed(), |_| true)
         {
-            // A single add or edit is scored as it is written (off the
-            // vault queue), so a later audit or weak list, in this session or
-            // the next, needs no zxcvbn run for it. Batches (imports) are left
-            // to the audit.
-            if let [id] = rescored[..]
-                && let Some(file) = self.store.strength_file(self.data.vault_id)
-                && let Some(item) = staged.data.items.get(&id)
-            {
-                file.score_later(item.entry.password.clone(), item.strength.clone());
-            }
             let mut ids = std::collections::BTreeSet::new();
             for id in selected.iter().chain(staged.data.items.keys()) {
                 ids.insert(*id);

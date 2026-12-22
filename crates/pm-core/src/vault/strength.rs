@@ -19,32 +19,56 @@ pub(super) const ESTIMATOR: u16 = 1;
 #[cfg(test)]
 pub(super) const ESTIMATOR_RELEASE: &str = "3.1.2";
 const MAGIC: &[u8; 8] = b"PMSCORE1";
+/// `MAGIC` and the storage epoch the file is sealed for.
+const HEADER: usize = MAGIC.len() + 16;
 const FINGERPRINT_KEY: &str = "password-manager 2026-12 vault v3 strength fingerprint v1";
 /// A keyed fingerprint and the score byte.
 const ENTRY: usize = FINGERPRINT + 1;
 const FINGERPRINT: usize = 16;
-/// A larger file is ignored and rewritten.
+/// A chunk's length prefix, nonce and tag.
+const CHUNK_OVERHEAD: usize = 4 + 24 + 16;
+/// A larger file is ignored; no write makes one.
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 /// Rewrites are skipped while the file holds at most this many entries more
 /// than the vault has scored passwords.
 const SLACK: usize = 256;
 
-type Fingerprint = [u8; FINGERPRINT];
+pub(in crate::vault) type Fingerprint = [u8; FINGERPRINT];
+type Entry = (Fingerprint, zxcvbn::Score);
+
+/// The size limit reads and writes share ([`MAX_FILE`]; smaller in tests).
+fn max_file() -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = MAX_FILE_FOR_TEST.get() {
+        return limit;
+    }
+    MAX_FILE
+}
+/// The most entries a file of one chunk holds within [`max_file`].
+fn capacity() -> usize {
+    (max_file() as usize).saturating_sub(HEADER + CHUNK_OVERHEAD) / ENTRY
+}
 
 /// The strength-score file of one layout, under the session's subkey for the
 /// layout's storage epoch. A new epoch (a rotated data key) makes every older
-/// chunk fail to open, so the file is rewritten for the new key.
+/// chunk fail to open, so the file is rewritten for the new key, and the
+/// rotation's collection removes it ([`StrengthFile::of_epoch`]).
 ///
-/// The file is `PMSCORE1` followed by chunks, each a big-endian `u32` length
-/// and one sealed object whose plaintext is a run of 17-byte entries
-/// (fingerprint, score). Reading stops at the first chunk that does not
-/// authenticate (a torn append, another estimator or epoch); the next batch
-/// then rewrites the file. A score above 4 is treated as absent.
+/// The file is `PMSCORE1` and the epoch, followed by chunks, each a
+/// big-endian `u32` length and one sealed object whose plaintext is a run of
+/// 17-byte entries (fingerprint, score). Reading stops at the first chunk that
+/// does not authenticate (a torn append, another estimator or epoch); the next
+/// batch then rewrites the file. A score above 4 is treated as absent.
+///
+/// Only an audit or a weak-password list writes it, off the vault queue and
+/// through the session's [`ScoreGuard`](persistence::ScoreGuard).
 pub(in crate::vault) struct StrengthFile {
     path: PathBuf,
     seal: Zeroizing<[u8; 32]>,
     fingerprint: Zeroizing<[u8; 32]>,
     aad: Vec<u8>,
+    epoch: [u8; 16],
+    guard: persistence::ScoreGuard,
 }
 
 /// What the file holds: its scores, how many entries, and whether a chunk
@@ -56,8 +80,22 @@ struct Known {
     appendable: bool,
 }
 
+/// What a batch keeps.
+enum Keep {
+    /// New scores, as one more chunk.
+    Append(Vec<Entry>),
+    /// Exactly these scores, replacing the file.
+    Replace(Vec<Entry>),
+}
+
 impl StrengthFile {
-    pub(in crate::vault) fn new(path: PathBuf, key: Zeroizing<[u8; 32]>, context: &[u8]) -> Self {
+    pub(in crate::vault) fn new(
+        path: PathBuf,
+        key: Zeroizing<[u8; 32]>,
+        context: &[u8],
+        epoch: [u8; 16],
+        guard: persistence::ScoreGuard,
+    ) -> Self {
         let fingerprint = Zeroizing::new(blake3::derive_key(FINGERPRINT_KEY, &key[..]));
         let mut aad = Vec::with_capacity(12 + context.len());
         aad.extend_from_slice(b"PMSCORE\0");
@@ -68,10 +106,20 @@ impl StrengthFile {
             seal: key,
             fingerprint,
             aad,
+            epoch,
+            guard,
         }
     }
 
-    fn fingerprint(&self, password: &SecretString) -> Fingerprint {
+    /// Whether the file at `path` starts as one written for `epoch` does.
+    pub(in crate::vault) fn of_epoch(path: &Path, epoch: &[u8; 16]) -> bool {
+        let mut header = [0; HEADER];
+        fs::File::open(path)
+            .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header))
+            .is_ok_and(|()| header[..MAGIC.len()] == *MAGIC && header[MAGIC.len()..] == *epoch)
+    }
+
+    pub(in crate::vault) fn fingerprint(&self, password: &SecretString) -> Fingerprint {
         let hash = blake3::keyed_hash(&self.fingerprint, password.expose().as_bytes());
         let mut fingerprint = [0; FINGERPRINT];
         fingerprint.copy_from_slice(&hash.as_bytes()[..FINGERPRINT]);
@@ -79,11 +127,14 @@ impl StrengthFile {
     }
 
     fn read(&self) -> Known {
-        let Ok(bytes) = run_blocking_io(|| crate::file::read_bounded_file(&self.path, MAX_FILE))
+        let Ok(bytes) = run_blocking_io(|| crate::file::read_bounded_file(&self.path, max_file()))
         else {
             return Known::default();
         };
-        let Some(mut rest) = bytes.strip_prefix(MAGIC.as_slice()) else {
+        let Some(mut rest) = bytes
+            .strip_prefix(MAGIC.as_slice())
+            .and_then(|rest| rest.strip_prefix(self.epoch.as_slice()))
+        else {
             return Known::default();
         };
         let mut known = Known {
@@ -115,7 +166,7 @@ impl StrengthFile {
         known
     }
 
-    fn chunk(&self, entries: &[(Fingerprint, zxcvbn::Score)]) -> Option<Vec<u8>> {
+    fn chunk(&self, entries: &[Entry]) -> Option<Vec<u8>> {
         let mut plain = Zeroizing::new(Vec::with_capacity(entries.len() * ENTRY));
         for (fingerprint, score) in entries {
             plain.extend_from_slice(fingerprint);
@@ -128,75 +179,85 @@ impl StrengthFile {
         Some(chunk)
     }
 
-    /// Append one chunk to an existing file. Unsynchronized: a lost or torn
+    /// Append one chunk to the existing file, unless the file would then
+    /// pass the size limit (`Ok(false)`). Unsynchronized: a lost or torn
     /// append only costs a rescore.
-    fn append(&self, entries: &[(Fingerprint, zxcvbn::Score)]) -> bool {
-        let Some(chunk) = self.chunk(entries) else {
-            return false;
-        };
-        run_blocking_io(|| {
-            fs::OpenOptions::new()
-                .append(true)
-                .open(&self.path)
-                .and_then(|mut file| {
-                    if file.metadata()?.len() > MAX_FILE {
-                        return Err(std::io::Error::other("strength file too large"));
-                    }
-                    file.write_all(&chunk)
-                })
-                .is_ok()
-        })
+    fn append(&self, entries: &[Entry]) -> std::io::Result<bool> {
+        let chunk = self
+            .chunk(entries)
+            .ok_or_else(|| std::io::Error::other("seal strength scores"))?;
+        let mut file = fs::OpenOptions::new().append(true).open(&self.path)?;
+        if file.metadata()?.len() + chunk.len() as u64 > max_file() {
+            return Ok(false);
+        }
+        file.write_all(&chunk)?;
+        Ok(true)
     }
 
-    /// Replace the file with exactly `entries`.
-    fn rewrite(&self, entries: &[(Fingerprint, zxcvbn::Score)]) -> bool {
+    /// Replace the file with `entries`, as many as fit the size limit, in
+    /// order. Never creates the storage directory.
+    fn rewrite(&self, entries: &[Entry]) -> bool {
+        let entries = &entries[..entries.len().min(capacity())];
         let Some(chunk) = self.chunk(entries) else {
             return false;
         };
-        let mut bytes = Vec::with_capacity(MAGIC.len() + chunk.len());
+        let mut bytes = Vec::with_capacity(HEADER + chunk.len());
         bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&self.epoch);
         bytes.extend_from_slice(&chunk);
-        run_blocking_io(|| crate::file::write_private(&self.path, &bytes, true).is_ok())
-    }
-
-    /// Score one password just written and keep the score, on the scoring
-    /// worker so the commit does not wait for zxcvbn (whose cost grows with
-    /// the password's length). The item shares `cache`, so a reader that
-    /// needs the score meanwhile waits for, or computes, the same value.
-    /// Tests score inline unless [`score_on_worker`] was called.
-    pub(in crate::vault) fn score_later(self, password: SecretString, cache: CachedStrength) {
-        let work = move || {
-            let score = *cache
-                .0
-                .get_or_init(|| zxcvbn::zxcvbn(password.expose(), &[]).score());
-            self.record(&password, score);
+        let Some(parent) = self.path.parent() else {
+            return false;
         };
-        #[cfg(test)]
-        if INLINE.get() {
-            return work();
-        }
-        worker::submit(Box::new(work));
+        tempfile::NamedTempFile::new_in(parent)
+            .and_then(|mut file| {
+                crate::file::set_private_perms(file.path())?;
+                file.write_all(&bytes)?;
+                file.persist(&self.path).map_err(|e| e.error)
+            })
+            .is_ok()
     }
 
-    /// Keep one score computed at write time.
-    pub(in crate::vault) fn record(&self, password: &SecretString, score: zxcvbn::Score) {
-        let entry = [(self.fingerprint(password), score)];
-        if !self.append(&entry) && !self.path.exists() {
-            self.rewrite(&entry);
+    /// Keep a batch's scores, if the session's guard still allows it.
+    /// `known` is what the file held: an append that would pass the size
+    /// limit rewrites it with the new scores first.
+    fn keep(&self, keep: Keep, known: HashMap<Fingerprint, zxcvbn::Score>) -> bool {
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_WRITE.take() {
+            hook();
         }
+        self.guard.write(|| match keep {
+            Keep::Replace(entries) => self.rewrite(&entries),
+            Keep::Append(fresh) => match self.append(&fresh) {
+                Ok(true) => true,
+                Ok(false) => {
+                    let new: HashSet<_> =
+                        fresh.iter().map(|(fingerprint, _)| *fingerprint).collect();
+                    let mut all = fresh;
+                    all.extend(
+                        known
+                            .into_iter()
+                            .filter(|(fingerprint, _)| !new.contains(fingerprint)),
+                    );
+                    self.rewrite(&all)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.rewrite(&fresh),
+                Err(_) => false,
+            },
+        })
     }
 
     /// Fill the `cold` caches: from the file where it knows the password,
     /// by scoring the rest (see [`audit::score_passwords`]), then keep what was
-    /// scored in one write. `complete` says the batch holds every password
-    /// the file should know (an audit with no score in memory yet), so it may
-    /// rewrite the file to drop scores of passwords no longer in the vault.
-    /// Returns how many passwords were scored.
+    /// scored in one write. With `live`, the batch is an audit that scored
+    /// every audited password, and `live` names every other item's password
+    /// (any kind, trash included) with its score if one is cached: the file
+    /// may then be rewritten to drop scores of passwords no longer in the
+    /// vault. Returns how many passwords were scored.
     pub(in crate::vault) fn fill(
         &self,
         cold: &[(&SecretString, &CachedStrength)],
         cancelled: impl Fn() -> bool,
-        complete: bool,
+        live: Option<&[(Fingerprint, Option<zxcvbn::Score>)]>,
     ) -> Result<usize, &'static str> {
         let known = self.read();
         let fingerprints: Vec<Fingerprint> = cold
@@ -220,66 +281,47 @@ impl StrengthFile {
             .collect();
         fresh.sort_unstable_by_key(|(fingerprint, _)| *fingerprint);
         fresh.dedup_by_key(|(fingerprint, _)| *fingerprint);
-        let rewrite = |entries: Vec<(Fingerprint, zxcvbn::Score)>| self.rewrite(&entries);
-        if complete {
-            let mut live: Vec<_> = fingerprints
+        let scored = fresh.len();
+        let keep = if let Some(others) = live {
+            let mut live: HashMap<Fingerprint, zxcvbn::Score> = fingerprints
                 .iter()
                 .zip(cold)
                 .filter_map(|(fingerprint, (_, cache))| Some((*fingerprint, *cache.0.get()?)))
                 .collect();
-            live.sort_unstable_by_key(|(fingerprint, _)| *fingerprint);
-            live.dedup_by_key(|(fingerprint, _)| *fingerprint);
-            if !known.appendable || known.entries + fresh.len() > 2 * live.len() + SLACK {
-                rewrite(live);
-                return Ok(fresh.len());
+            for (fingerprint, score) in others {
+                if let Some(score) = score.or_else(|| known.scores.get(fingerprint).copied()) {
+                    live.entry(*fingerprint).or_insert(score);
+                }
             }
+            (!known.appendable || known.entries + fresh.len() > 2 * live.len() + SLACK)
+                .then(|| Keep::Replace(live.into_iter().collect()))
         } else if !known.appendable {
-            let mut all: HashMap<_, _> = known.scores;
+            let mut all = known.scores.clone();
             all.extend(fresh.iter().copied());
-            rewrite(all.into_iter().collect());
-            return Ok(fresh.len());
+            Some(Keep::Replace(all.into_iter().collect()))
+        } else {
+            None
+        };
+        match keep {
+            Some(keep) => {
+                self.keep(keep, known.scores);
+            }
+            None if !fresh.is_empty() => {
+                self.keep(Keep::Append(fresh), known.scores);
+            }
+            None => {}
         }
-        if !fresh.is_empty() {
-            self.append(&fresh);
-        }
-        Ok(fresh.len())
+        Ok(scored)
     }
 }
 
 #[cfg(test)]
 thread_local! {
-    static INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-/// Score writes on this thread on the worker, as outside tests (benchmarks).
-#[cfg(test)]
-pub(in crate::vault) fn score_on_worker() {
-    INLINE.set(false);
-}
-
-/// One long-lived thread for write-time scores, started by the first.
-mod worker {
-    use std::sync::{Mutex, OnceLock, mpsc};
-
-    type Job = Box<dyn FnOnce() + Send>;
-
-    /// Queue `job`. If the worker cannot run, the score is left for the
-    /// next audit, which computes and keeps it.
-    pub(super) fn submit(job: Job) {
-        static QUEUE: OnceLock<Option<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
-        let queue = QUEUE.get_or_init(|| {
-            let (sender, jobs) = mpsc::channel::<Job>();
-            std::thread::Builder::new()
-                .name("strength-scores".into())
-                .spawn(move || jobs.into_iter().for_each(|job| job()))
-                .ok()
-                .map(|_| Mutex::new(sender))
-        });
-        if let Some(queue) = queue
-            && let Ok(sender) = queue.lock()
-        {
-            let _ = sender.send(job);
-        }
-    }
+    /// Runs once on this thread right before the next score write.
+    pub(in crate::vault) static BEFORE_WRITE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    /// A smaller size limit for this thread's score files.
+    static MAX_FILE_FOR_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -297,6 +339,8 @@ impl StrengthFile {
             seal: self.seal.clone(),
             fingerprint: self.fingerprint.clone(),
             aad,
+            epoch: self.epoch,
+            guard: self.guard.clone(),
         }
     }
     pub(in crate::vault) fn path(&self) -> &Path {

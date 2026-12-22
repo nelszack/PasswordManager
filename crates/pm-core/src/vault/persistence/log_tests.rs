@@ -111,7 +111,7 @@ fn generation_files(directory: &Path) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(paths(directory).root)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".checkpoint") || n.ends_with(".log"))
+        .filter(|n| n.ends_with(".checkpoint") || n.ends_with(".log") || n == "strength")
         .collect();
     names.sort();
     names
@@ -326,6 +326,10 @@ fn rotation_rewrites_every_generation_under_a_new_data_key_and_epoch() {
     let password = PasswordType::Password(NEW_PASSWORD.into());
     vault.rekey(&mut credentials, password.clone()).unwrap();
     let old_session = credentials.clone();
+    // Strength scores kept under the old data key.
+    vault.audit_snapshot(&AuditOptions::default());
+    let strength = paths(directory.path()).strength();
+    let old_scores = fs::read(&strength).unwrap();
     let before = (
         read_manifest(&paths(directory.path()), &mut password.clone().into()).unwrap(),
         generation_files(directory.path()),
@@ -347,6 +351,7 @@ fn rotation_rewrites_every_generation_under_a_new_data_key_and_epoch() {
             .all(|n| !before.1.contains(n)),
         "every object under the old data key is gone"
     );
+    assert!(before.1.contains(&"strength".to_owned()) && !strength.exists());
     assert_eq!(
         open_with(directory.path(), password.clone().into())
             .unwrap()
@@ -360,9 +365,22 @@ fn rotation_rewrites_every_generation_under_a_new_data_key_and_epoch() {
     assert!(decrypt_file(&mut stale, &snapshot).is_err());
     rename(&mut vault, &mut credentials, 3, "After rotation");
     assert_eq!(
-        open_with(directory.path(), password.into()).unwrap().data,
+        open_with(directory.path(), password.clone().into())
+            .unwrap()
+            .data,
         vault.data
     );
+    // A rotation interrupted before its collection leaves the old scores;
+    // the next compaction's collection removes them, and keeps scores
+    // sealed for the current epoch.
+    fs::write(&strength, &old_scores).unwrap();
+    vault.compact_storage(&mut credentials).unwrap();
+    assert!(!strength.exists());
+    let reopened = open_with(directory.path(), password.into()).unwrap();
+    reopened.audit_snapshot(&AuditOptions::default());
+    let current = fs::read(&strength).unwrap();
+    vault.compact_storage(&mut credentials).unwrap();
+    assert_eq!(fs::read(&strength).unwrap(), current);
 }
 
 #[test]

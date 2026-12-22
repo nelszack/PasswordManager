@@ -391,8 +391,10 @@ fn item_command(
         } => {
             let pass = Zeroizing::new(info.entry.copy.then(|| info.entry.password.clone()));
             let name = info.entry.name.clone();
-            // The new item takes the next ID. Its password was scored as it
-            // was written, so the score costs nothing more here.
+            // The new item takes the next ID. Only when asked, its password
+            // is scored here, after the commit: one zxcvbn run on the vault
+            // queue. Deferred work off the queue answers a conflict once
+            // the session changes, which would misreport a committed add.
             let scored =
                 (check_strength && info.kind == ItemKind::Login && !info.entry.password.is_empty())
                     .then(|| vault.next_entry_id().ok())

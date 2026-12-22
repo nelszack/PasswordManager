@@ -50,9 +50,6 @@ fn open(directory: &Path) -> Vault {
 #[ignore = "opt-in storage workload; see docs/development.md#performance-benchmarks"]
 fn storage_benchmarks() {
     let config = Config::read();
-    // Time commits as they run outside tests: written passwords are scored
-    // on the scoring thread.
-    crate::vault::strength::score_on_worker();
     for &size in &config.sizes {
         let plain = fixture(size, 0);
         let heavy = fixture(size, 20);
@@ -117,8 +114,8 @@ fn storage_benchmarks() {
                         .unwrap()
                 },
             );
-            // A single edit that changes the password, which is scored as
-            // it is written.
+            // A single edit that changes the password: no score is computed
+            // or kept at write time.
             config.measure(
                 "storage",
                 &name("password_mutation_durable"),

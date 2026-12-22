@@ -1296,8 +1296,7 @@ cargo test --locked --release -p pm-core --lib \
 `storage_benchmarks` (`crates/pm-core/src/vault/persistence/log_benchmarks.rs`, suite
 `storage`) runs transaction storage (`log_*`) on the core fixture: durable
 single and two-item mutations, the same mutation in an attachment-heavy vault
-(20 × 1 MiB), a durable import of 1,000 logins, a password edit (scored as it
-is written), post-KDF unlock
+(20 × 1 MiB), a durable import of 1,000 logins, a password edit, post-KDF unlock
 (cached session key, so no Argon2), the first audit after an unlock with the
 scores an earlier session kept (docs/storage-log.md, *Strength scores*), unlock with a
 maximal 1024-frame log (the most an unlock replays), explicit compaction, a

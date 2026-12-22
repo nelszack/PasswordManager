@@ -2,6 +2,7 @@ use super::*;
 
 mod log;
 pub use log::LogStore;
+pub(super) use log::ScoreGuard;
 /// Storage fault injection for hosts' tests (mobile).
 #[cfg(test)]
 pub(super) use log::{spill_frames, with_storage_fault, with_trace};

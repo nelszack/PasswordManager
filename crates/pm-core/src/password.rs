@@ -181,8 +181,8 @@ pub fn rating(score: Score) -> (u8, &'static str) {
 }
 
 /// Build zxcvbn's dictionaries (about 15 ms, once per process) on a
-/// background thread, so the first password a request scores (a single add
-/// or edit is scored as it is saved) does not wait for them.
+/// background thread, so the first password a request scores (`pm add`'s
+/// strength check, an audit) does not wait for them.
 pub fn warm_estimator() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {

@@ -61,6 +61,16 @@ fn weak_list(vault: &Vault) -> usize {
     }
     SCORED.take()
 }
+/// `count` entries for passwords no vault holds.
+fn synthetic(count: usize) -> Vec<(Fingerprint, zxcvbn::Score)> {
+    (0..count as u32)
+        .map(|n| {
+            let mut fingerprint = [0xa5; FINGERPRINT];
+            fingerprint[..4].copy_from_slice(&n.to_be_bytes());
+            (fingerprint, zxcvbn::Score::Three)
+        })
+        .collect()
+}
 fn set_password(vault: &mut Vault, credentials: &mut VaultCredentials, id: usize, password: &str) {
     assert!(
         vault
@@ -85,7 +95,7 @@ fn an_audit_after_an_unlock_recalls_scores_instead_of_rescoring() {
     let kept = file(&vault);
     assert_eq!(kept.entries(), (4, true));
     let len = fs::metadata(kept.path()).unwrap().len() as usize;
-    assert_eq!(len, MAGIC.len() + 4 + 24 + 4 * ENTRY + 16, "one chunk");
+    assert_eq!(len, HEADER + CHUNK_OVERHEAD + 4 * ENTRY, "one chunk");
     drop(vault);
 
     let vault = reopen(directory.path());
@@ -96,8 +106,9 @@ fn an_audit_after_an_unlock_recalls_scores_instead_of_rescoring() {
 }
 
 #[test]
-fn single_adds_and_edits_are_scored_as_they_are_written_and_batches_by_the_audit() {
+fn writes_score_nothing_and_the_next_audit_keeps_what_it_scored() {
     let (directory, mut vault, mut credentials) = stored();
+    SCORED.set(0);
     vault
         .add_typed_entry(
             TypedEntry {
@@ -119,12 +130,7 @@ fn single_adds_and_edits_are_scored_as_they_are_written_and_batches_by_the_audit
         )
         .unwrap();
     set_password(&mut vault, &mut credentials, 4, "abc123");
-    assert_eq!(
-        file(&vault).lookup(&["qwerty123", "abc123", STRONG]),
-        [Some(0), Some(0), None]
-    );
-    // A batch (two passwords in one transaction, like an import) is left
-    // for the next audit, which keeps its scores without a commit.
+    // A batch (two passwords in one transaction) and an import.
     let batch = [(1, "Batch-Harbor-Violet-3071"), (2, "1234")]
         .into_iter()
         .map(|(id, password)| {
@@ -139,8 +145,7 @@ fn single_adds_and_edits_are_scored_as_they_are_written_and_batches_by_the_audit
     let report = vault
         .import_contents(
             "name,url,username,password\n\
-             Imported,https://imported.example,someone,iloveyou\n\
-             Also imported,https://also.example,someone,sunshine\n",
+             Imported,https://imported.example,someone,iloveyou\n",
             ConflictPolicy::Skip,
             false,
             None,
@@ -148,19 +153,18 @@ fn single_adds_and_edits_are_scored_as_they_are_written_and_batches_by_the_audit
             &mut credentials,
         )
         .unwrap();
-    assert_eq!(report.added, 2);
-    assert_eq!(
-        file(&vault).lookup(&["Batch-Harbor-Violet-3071", "1234", "iloveyou", "sunshine"]),
-        [None; 4]
-    );
+    assert_eq!(report.added, 1);
+    assert_eq!(SCORED.take(), 0, "no write scores a password");
+    assert!(!file(&vault).path().exists(), "nor keeps a score");
     drop(vault);
     let vault = reopen(directory.path());
-    // Weak: 2 (1234), 3 (password1), 4 (abc123), 6 (qwerty123) and the imports.
+    // Weak: 2 (1234), 3 (password1), 4 (abc123), 6 (qwerty123), 7 (iloveyou).
     let (weak, scored) = audit(&vault);
-    assert_eq!(weak, [2, 3, 4, 6, 7, 8]);
+    assert_eq!(weak, [2, 3, 4, 6, 7]);
+    assert_eq!(scored, 7, "every password, once");
     assert_eq!(
-        scored, 6,
-        "everything not written singly (items 1 and 3 share one)"
+        file(&vault).lookup(&["qwerty123", "abc123", "1234", "iloveyou"]),
+        [Some(0); 4]
     );
     assert_eq!(audit(&reopen(directory.path())).1, 0);
 }
@@ -312,15 +316,9 @@ fn an_audit_of_every_password_prunes_scores_of_removed_ones() {
     // Scores of many earlier passwords, as edits leave them, and the
     // current password of item 2.
     let kept = file(&vault);
-    let earlier: Vec<_> = (0..=(2 * 4 + SLACK) as u16)
-        .map(|n| {
-            let mut fingerprint = [0; FINGERPRINT];
-            fingerprint[..2].copy_from_slice(&n.to_be_bytes());
-            (fingerprint, zxcvbn::Score::Three)
-        })
-        .collect();
+    let mut earlier = synthetic(2 * 4 + SLACK + 1);
+    earlier.push((kept.fingerprint(&"letmein".into()), zxcvbn::Score::Zero));
     assert!(kept.rewrite(&earlier));
-    kept.record(&"letmein".into(), zxcvbn::Score::Zero);
     let (entries, appendable) = kept.entries();
     assert!(appendable && entries > 2 * 4 + SLACK, "{entries}");
     drop(vault);
@@ -332,35 +330,161 @@ fn an_audit_of_every_password_prunes_scores_of_removed_ones() {
 }
 
 #[test]
-fn the_scoring_worker_runs_submitted_jobs_in_order() {
-    let (sender, received) = std::sync::mpsc::channel();
-    for n in 0..3 {
-        let sender = sender.clone();
-        worker::submit(Box::new(move || sender.send(n).unwrap()));
+fn a_prune_keeps_the_scores_of_every_item_kind_and_the_trash() {
+    // One login the audit covers, 300 software licenses it does not (the
+    // weak list does), and a login that ends up in the trash.
+    let mut entries = vec![entry(1, "password1"), entry(2, "letmein")];
+    entries.extend((3..303).map(|id| entry(id, &format!("License-Key-{id}-Copper"))));
+    let mut vault = Vault::from_entries(entries, None);
+    for id in 3..303 {
+        vault.data.items.get_mut(&ItemId(id)).unwrap().metadata.kind = ItemKind::SoftwareLicense;
     }
-    let order: Vec<_> = (0..3)
-        .map(|_| {
-            received
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .unwrap()
-        })
+    let (directory, mut vault, mut credentials) = persist_fixture(vault, "vault.enc");
+    // Enough scores of earlier passwords that the next audit prunes.
+    let kept = file(&vault);
+    assert!(kept.rewrite(&synthetic(2 * 302 + SLACK)));
+    assert_eq!(weak_list(&vault), 302);
+    assert!(vault.delete_entry(Target::Id(2), &mut credentials).unwrap());
+    drop(vault);
+    let vault = reopen(directory.path());
+    assert_eq!(audit(&vault), (vec![1], 0));
+    assert_eq!(
+        kept.entries(),
+        (302, true),
+        "only, but every, live password"
+    );
+    assert!(
+        kept.lookup(&["letmein", "License-Key-3-Copper"])
+            .iter()
+            .all(Option::is_some),
+        "the trashed login's too"
+    );
+    assert_eq!(weak_list(&reopen(directory.path())), 0);
+}
+
+/// A cold audit of `vault` during which `land` runs after every password
+/// was scored and before the scores are written; the session `land`
+/// returns (if any) lives on until the audit ends. Returns the weak items.
+fn audit_while(vault: Vault, land: impl FnOnce(Vault) -> Option<Vault> + 'static) -> Vec<usize> {
+    let pending = vault.prepare_audit(&AuditOptions::default());
+    let vault = std::rc::Rc::new(std::cell::Cell::new(Some(vault)));
+    let landed = vault.clone();
+    let after = std::rc::Rc::new(std::cell::Cell::new(None));
+    let kept = after.clone();
+    BEFORE_WRITE.set(Some(Box::new(move || {
+        kept.set(Some(land(landed.take().unwrap())));
+    })));
+    SCORED.set(0);
+    let snapshot = pending.finish(|| false).unwrap();
+    assert!(after.take().is_some(), "landed before the write");
+    assert_eq!(SCORED.take(), 4, "every password was scored");
+    let mut weak: Vec<_> = snapshot
+        .findings(None, None)
+        .weak
+        .iter()
+        .map(|label| label.id)
         .collect();
-    assert_eq!(order, [0, 1, 2]);
+    weak.sort_unstable();
+    weak
 }
 
 #[test]
-fn a_written_password_is_scored_on_the_worker_and_shared_with_the_item() {
-    score_on_worker();
-    let (_directory, mut vault, mut credentials) = stored();
-    set_password(&mut vault, &mut credentials, 4, "abc123");
+fn a_lock_or_sign_out_before_the_write_keeps_nothing() {
+    let (directory, vault, _) = stored();
+    let path = file(&vault).path().to_owned();
+    let lock = |mut vault: Vault| {
+        vault.zeroize();
+        Some(vault)
+    };
+    assert_eq!(audit_while(vault, lock), [1, 2, 3]);
+    assert!(!path.exists(), "nothing written after a lock");
+    let vault = reopen(directory.path());
+    assert_eq!(audit_while(vault, |_| None), [1, 2, 3]);
+    assert!(!path.exists(), "nothing written after the session ended");
+    // Unchanged, the same audit keeps its scores.
+    let vault = reopen(directory.path());
+    assert_eq!(audit_while(vault, Some), [1, 2, 3]);
+    assert_eq!(audit(&reopen(directory.path())).1, 0);
+}
+
+#[test]
+fn a_deletion_before_the_write_creates_nothing() {
+    // The manifest is removed first, the storage directory after it.
+    let (directory, vault, _) = stored();
+    let path = file(&vault).path().to_owned();
+    let root = path.parent().unwrap().to_owned();
+    let removed = directory.path().join("vault.enc");
+    assert_eq!(
+        audit_while(vault, move |vault| {
+            fs::remove_file(&removed).unwrap();
+            Some(vault)
+        }),
+        [1, 2, 3]
+    );
+    assert!(
+        root.is_dir() && !path.exists(),
+        "no score for a deleted vault"
+    );
+    let (directory, vault, _) = stored();
+    let path = file(&vault).path().to_owned();
+    let root = path.parent().unwrap().to_owned();
+    let deleted = directory.path().to_owned();
+    assert_eq!(
+        audit_while(vault, move |vault| {
+            fs::remove_file(deleted.join("vault.enc")).unwrap();
+            persistence::remove_transaction_storage(&deleted, "vault.enc").unwrap();
+            Some(vault)
+        }),
+        [1, 2, 3]
+    );
+    assert!(!root.exists(), "the storage directory stays deleted");
+}
+
+#[test]
+fn a_rotation_before_the_write_keeps_nothing_under_the_old_key() {
+    let (directory, mut vault, mut credentials) = stored();
+    let password = PasswordType::Password(STRONG.into());
+    vault.rekey(&mut credentials, password.clone()).unwrap();
+    let path = file(&vault).path().to_owned();
+    assert_eq!(
+        audit_while(vault, move |mut vault| {
+            vault.rotate_data_key(&mut credentials, &password).unwrap();
+            // The session goes on under the new key.
+            Some(vault)
+        }),
+        [1, 2, 3]
+    );
+    assert!(!path.exists(), "nothing sealed under the rotated-away key");
+    let mut session = PasswordType::Password(STRONG.into()).into();
+    let (_, vault) =
+        persistence::lookup_vault_in(directory.path(), &mut session, Some("vault.enc"))
+            .unwrap()
+            .unwrap();
+    assert_eq!(audit(&vault), (vec![1, 2, 3], 4));
+    assert_eq!(file(&vault).entries(), (4, true));
+}
+
+#[test]
+fn no_write_makes_a_file_larger_than_a_read_accepts() {
+    let size = |entries: usize| (HEADER + CHUNK_OVERHEAD + entries * ENTRY) as u64;
+    // One chunk of `capacity()` entries fits the limit; one more would not.
+    assert!(size(capacity()) <= MAX_FILE && size(capacity() + 1) > MAX_FILE);
+    assert!(capacity() < 246_721, "{}", capacity());
+    // The same rule under a limit small enough to reach.
+    MAX_FILE_FOR_TEST.set(Some(size(10)));
+    let (_directory, vault, _) = stored();
     let kept = file(&vault);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while kept.lookup(&["abc123"]) != [Some(0)] {
-        assert!(std::time::Instant::now() < deadline, "never kept");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    // The worker filled the item's own cache: reading it scores nothing.
-    SCORED.set(0);
-    assert_eq!(vault.password_score(4), Some(0));
-    assert_eq!(SCORED.get(), 0);
+    assert!(kept.rewrite(&synthetic(11)));
+    assert_eq!(fs::metadata(kept.path()).unwrap().len(), size(10));
+    assert_eq!(kept.entries(), (10, true), "capped, and still read");
+    // An append that would pass the limit rewrites the file instead: the
+    // new scores first, then as many known ones as fit.
+    assert_eq!(audit(&vault), (vec![1, 2, 3], 4));
+    assert_eq!(kept.entries(), (10, true));
+    assert!(
+        kept.lookup(&["password1", "letmein", STRONG, OTHER_STRONG])
+            .iter()
+            .all(Option::is_some)
+    );
+    MAX_FILE_FOR_TEST.set(None);
 }

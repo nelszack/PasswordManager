@@ -362,7 +362,7 @@ impl Vault {
                 },
                 cold: Vec::new(),
                 file: None,
-                complete: false,
+                live: None,
             };
         }
         if !cache.initialized {
@@ -458,19 +458,39 @@ impl Vault {
             expires,
             value: value.clone(),
         });
+        let file = (!cold.is_empty())
+            .then(|| self.store.strength_file(self.data.vault_id))
+            .flatten()
+            .map(Box::new);
         // Every audited password is cold right after an unlock, so the score
-        // file may then be pruned to exactly these passwords.
-        let complete = cold.len() == entries.len();
+        // file may then be pruned to the vault's passwords: these and those
+        // of every other item, of any kind and in the trash, which the weak
+        // list scores too. Only fingerprints are taken from the others.
+        let live = file
+            .as_ref()
+            .filter(|_| cold.len() == entries.len())
+            .map(|file| {
+                self.data
+                    .items
+                    .values()
+                    .filter(|item| !(item.active() && audited(item)))
+                    .filter(|item| !item.entry.password.is_empty())
+                    .map(|item| {
+                        (
+                            file.fingerprint(&item.entry.password),
+                            item.strength.0.get().copied(),
+                        )
+                    })
+                    .collect()
+            });
         PendingAudit {
             revision: self.vault_revision(),
             snapshot: AuditSnapshot {
                 entries,
                 cached: Some(value),
             },
-            file: (!cold.is_empty())
-                .then(|| self.store.strength_file(self.data.vault_id))
-                .flatten(),
-            complete,
+            file,
+            live,
             cold,
         }
     }
@@ -490,7 +510,7 @@ impl Vault {
             .map(|item| (item.entry.password.clone(), item.strength.clone()))
             .collect();
         (!cold.is_empty()).then(|| PendingScores {
-            file: self.store.strength_file(self.data.vault_id),
+            file: self.store.strength_file(self.data.vault_id).map(Box::new),
             cold,
         })
     }
@@ -502,9 +522,10 @@ pub struct PendingAudit {
     snapshot: AuditSnapshot,
     cold: Vec<(usize, SecretString, CachedStrength)>,
     /// Where scores are recalled from and kept.
-    file: Option<strength::StrengthFile>,
-    /// `cold` is every audited password.
-    complete: bool,
+    file: Option<Box<strength::StrengthFile>>,
+    /// When `cold` is every audited password: every other item's password
+    /// fingerprint and cached score, so the file may be pruned.
+    live: Option<Vec<(strength::Fingerprint, Option<zxcvbn::Score>)>>,
 }
 impl PendingAudit {
     pub(crate) fn finish(
@@ -517,7 +538,9 @@ impl PendingAudit {
             .map(|(_, password, cache)| (password, cache))
             .collect();
         match &self.file {
-            Some(file) => file.fill(&scored, cancelled, self.complete).map(drop)?,
+            Some(file) => file
+                .fill(&scored, cancelled, self.live.as_deref())
+                .map(drop)?,
             None => score_passwords(&scored, cancelled)?,
         }
         let scores: HashMap<_, _> = self
@@ -545,7 +568,7 @@ impl PendingAudit {
 /// queue (or recalled from the score file) and kept for later sessions.
 pub struct PendingScores {
     cold: Vec<(SecretString, CachedStrength)>,
-    file: Option<strength::StrengthFile>,
+    file: Option<Box<strength::StrengthFile>>,
 }
 impl PendingScores {
     pub(crate) fn finish(self, cancelled: impl Fn() -> bool) -> Result<(), &'static str> {
@@ -555,7 +578,7 @@ impl PendingScores {
             .map(|(password, cache)| (password, cache))
             .collect();
         match &self.file {
-            Some(file) => file.fill(&scored, cancelled, false).map(drop),
+            Some(file) => file.fill(&scored, cancelled, None).map(drop),
             None => score_passwords(&scored, cancelled),
         }
     }
