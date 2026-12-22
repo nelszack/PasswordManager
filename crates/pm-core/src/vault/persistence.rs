@@ -5,7 +5,7 @@ pub use log::LogStore;
 pub(super) use log::ScoreGuard;
 /// Storage fault injection for hosts' tests (mobile).
 #[cfg(test)]
-pub(super) use log::{spill_frames, with_storage_fault, with_trace};
+pub(super) use log::{compact_frames, spill_frames, with_storage_fault, with_trace};
 
 /// New saves always use schema 3. Schema 2 remains readable for existing
 /// vaults, encrypted backups, and synced snapshots.

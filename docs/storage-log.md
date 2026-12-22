@@ -322,7 +322,7 @@ committed sequence/position/digest, revision, next item ID, the portable
 item count and byte total, the attachment byte total, the **storage history**
 and the **synced marker** (below), and the **frame tail**: committed frames after the
 log's committed length, in the same encoding and chain (at most 16 KiB). It
-must satisfy `sequence − base_sequence ≤ 256` and
+must satisfy `sequence − base_sequence ≤ 1024` and
 `revision − base_revision ≥ sequence − base_sequence` (every frame advances
 the revision: a local transaction by exactly one, applied cloud changes to the
 sender's revision, which may be further ahead). Replay requires each frame to
@@ -384,7 +384,11 @@ The frame bound trades unlock time against rewriting: every compaction
 rewrites the whole vault, while an unlock replays at most 1024 frames
 (the `log_unlock_decode_full_log` storage benchmark). A compaction changes the
 generation but keeps the storage history, and with it the synced marker and the
-sync base, so cloud deltas continue across it.
+sync base, so cloud deltas continue across it. That includes the edit that
+itself triggers an automatic compaction: it is written into the new checkpoint
+rather than as a frame, but deltas are derived from item revisions against the
+sync base, not from frames, so it and the edits after it still upload as
+deltas (`an_edit_that_triggers_the_automatic_compaction_still_uploads_a_delta`).
 
 Unlinking removes old secrets from the active layout but is not secure erasure
 on SSDs, copy-on-write filesystems, snapshots or backups. Password history and
@@ -575,7 +579,8 @@ between scoring and writing),
 `sync_delta_tests.rs` (the engine over transaction storage; a credential change
 travelling as one full snapshot that the other device adopts, then deltas
 again; a rotation elsewhere refused without credentials; kept scores never
-uploading and applied passwords rescored). Benchmarks:
+uploading and applied passwords rescored and kept; an edit that triggers the
+automatic compaction still uploading a delta). Benchmarks:
 `storage_benchmarks` (docs/development.md).
 
 ## Android

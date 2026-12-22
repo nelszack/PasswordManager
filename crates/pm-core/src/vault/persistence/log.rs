@@ -385,6 +385,7 @@ thread_local! {
     static LOCK_WAIT: std::cell::Cell<u32> = const { std::cell::Cell::new(200) };
     static TAIL_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_TAIL_BYTES) };
     static COMPACT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(MIN_COMPACT_BYTES) };
+    static COMPACT_FRAMES: std::cell::Cell<u64> = const { std::cell::Cell::new(COMPACT_RECORDS) };
     /// Removal and directory-sync events, while a test records them.
     static TRACE: std::cell::RefCell<Option<Vec<&'static str>>> =
         const { std::cell::RefCell::new(None) };
@@ -414,6 +415,11 @@ pub(in crate::vault) fn spill_frames(limit: usize) {
 #[cfg(test)]
 pub(in crate::vault) fn compact_bytes_floor(floor: u64) {
     COMPACT_BYTES.set(floor);
+}
+/// Tests that reach the frame bound with a few commits lower it.
+#[cfg(test)]
+pub(in crate::vault) fn compact_frames(limit: u64) {
+    COMPACT_FRAMES.set(limit);
 }
 /// One injectable physical boundary: a fault behaves like a full disk or I/O error.
 fn step() -> Result<(), VaultError> {
@@ -1010,9 +1016,13 @@ impl LogStore {
         let floor = COMPACT_BYTES.get();
         #[cfg(not(test))]
         let floor = MIN_COMPACT_BYTES;
+        #[cfg(test)]
+        let frames = COMPACT_FRAMES.get();
+        #[cfg(not(test))]
+        let frames = COMPACT_RECORDS;
         let compact = full
             || !same_key
-            || old.sequence - old.base_sequence >= COMPACT_RECORDS
+            || old.sequence - old.base_sequence >= frames
             || old.position + old.tail.len() as u64 >= floor.max(old.checkpoint_bytes / 4);
         let snapshot = match change {
             Change::Replace(_, snapshot) => snapshot,

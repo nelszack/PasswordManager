@@ -778,7 +778,8 @@ async fn a_restored_backup_with_unsynchronized_edits_conflicts() {
 
 /// A compaction starts a new storage generation but keeps the storage
 /// history the sync base is bound to: the next edit still travels as a
-/// delta, and another device applies it.
+/// delta, and another device applies it. (An automatic compaction, done by
+/// the edit itself: the next test.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_compaction_keeps_the_sync_delta_base() {
     let (_a_dir, a, remote) = connected(20).await;
@@ -804,23 +805,82 @@ async fn a_compaction_keeps_the_sync_delta_base() {
     assert_eq!(data(&b), data(&a));
 }
 
-/// Kept strength scores are derived data: the audit that keeps them makes
-/// no commit, so nothing uploads and the other device sees no change. A
-/// password changed elsewhere and applied here is scored afresh.
+/// The edit that itself reaches the frame bound is written into the new
+/// checkpoint rather than as a frame. Deltas are derived from item
+/// revisions against the sync base, and the base stays bound to the storage
+/// history, which compaction keeps: that edit and the ones after it still
+/// upload as deltas, and the other device applies each.
 #[tokio::test(flavor = "multi_thread")]
-async fn kept_strength_scores_never_sync_and_applied_passwords_are_rescored() {
-    let (_a_dir, a, remote) = connected(20).await;
+async fn an_edit_that_triggers_the_automatic_compaction_still_uploads_a_delta() {
+    // Enough items that ten deltas stay within the chain's size budget.
+    let (a_dir, a, remote) = connected(300).await;
     let (_b_dir, b) = second_device(&a, &a.url);
     engine::sync(&b, None, Bind::Existing).await.unwrap();
-    let weak = |host: &Host| -> Vec<usize> {
-        let guard = host.vault.lock().unwrap();
-        let report = guard
-            .0
+    let generation = || {
+        let names = std::fs::read_dir(a_dir.path().join("a.enc.storage")).unwrap();
+        let mut checkpoints: Vec<_> = names
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".checkpoint"))
+            .collect();
+        assert_eq!(checkpoints.len(), 1);
+        checkpoints.pop().unwrap()
+    };
+    persistence::compact_frames(4);
+    let mut compacted = Vec::new();
+    for edit in 1..=10 {
+        let before = generation();
+        rename(&a, 1 + edit % 5, &format!("Edit {edit}"));
+        if generation() != before {
+            compacted.push(edit);
+        }
+        requests(&remote);
+        engine::sync(&a, None, Bind::Existing).await.unwrap();
+        let sent = requests(&remote);
+        let uploads: Vec<_> = sent.iter().filter(|r| r.starts_with("PUT")).collect();
+        assert_eq!(uploads.len(), 1, "{sent:?}");
+        assert!(
+            uploads[0].starts_with("PUT delta "),
+            "edit {edit}: {sent:?}"
+        );
+        engine::sync(&b, None, Bind::Existing).await.unwrap();
+        assert_eq!(data(&b), data(&a));
+    }
+    persistence::compact_frames(1024);
+    assert_eq!(compacted, [5, 10], "each fifth edit compacts");
+}
+
+/// Kept strength scores are derived data: the audit that keeps them makes
+/// no commit, so nothing uploads and the other device sees no change. A
+/// password changed elsewhere and applied here is scored afresh, and that
+/// score is kept for the next unlock.
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_strength_scores_never_sync_and_applied_passwords_are_rescored() {
+    let (a_dir, a, remote) = connected(20).await;
+    let (_b_dir, b) = second_device(&a, &a.url);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    // The weak items an audit reports, and how many passwords it scored.
+    let audit = |vault: &Vault| -> (Vec<usize>, usize) {
+        crate::vault::audit::SCORED.set(0);
+        let report = vault
             .audit_snapshot(&AuditOptions::default())
             .findings(None, None);
-        report.weak.iter().map(|label| label.id).collect()
+        let mut weak: Vec<_> = report.weak.iter().map(|label| label.id).collect();
+        weak.sort_unstable();
+        (weak, crate::vault::audit::SCORED.take())
     };
-    assert!(weak(&a).contains(&3) && weak(&b).contains(&3));
+    let weak = |host: &Host| audit(&host.vault.lock().unwrap().0);
+    // An unlock of `a` from its own storage.
+    let reopened = || {
+        let mut credentials = a.vault.lock().unwrap().1.clone();
+        persistence::lookup_vault_in(a_dir.path(), &mut credentials, Some("a.enc"))
+            .unwrap()
+            .unwrap()
+            .1
+    };
+    let (found, scored) = weak(&a);
+    assert!(found.contains(&3) && scored > 0);
+    assert!(weak(&b).0.contains(&3));
+    assert_eq!(audit(&reopened()), (found.clone(), 0), "kept and recalled");
     let before = (histories(&a), data(&a));
     requests(&remote);
     engine::sync(&a, None, Bind::Existing).await.unwrap();
@@ -852,8 +912,11 @@ async fn kept_strength_scores_never_sync_and_applied_passwords_are_rescored() {
     engine::sync(&b, None, Bind::Existing).await.unwrap();
     engine::sync(&a, None, Bind::Existing).await.unwrap();
     assert_eq!(data(&a), data(&b));
-    assert!(!weak(&a).contains(&3), "the applied password is scored");
-    assert!(weak(&a).contains(&4));
+    let (applied, scored) = weak(&a);
+    assert!(!applied.contains(&3), "the applied password is scored");
+    assert!(applied.contains(&4));
+    assert_eq!(scored, 1, "only the applied password");
+    assert_eq!(audit(&reopened()), (applied, 0), "its score is kept too");
 }
 
 #[tokio::test(flavor = "multi_thread")]
