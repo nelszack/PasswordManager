@@ -96,6 +96,31 @@ fn storage_benchmarks() {
                 || (),
                 |_| open(directory.path()),
             );
+            // A single edit that changes the password, which is scored as
+            // it is written.
+            config.measure(
+                "storage",
+                &name("password_mutation_durable"),
+                size,
+                || stored(&plain),
+                |(_, value, key)| {
+                    let mut update = change(1);
+                    update.entry.password = Some("Changed-Synthetic-Lantern-4410".into());
+                    value
+                        .update_typed_entry_with_limit(update, key, 10)
+                        .unwrap()
+                },
+            );
+            // The first audit after an unlock, once an earlier session's
+            // audit has run: every score is cold in memory.
+            black_box(open(directory.path()).audit_snapshot(&AuditOptions::default()));
+            config.measure(
+                "storage",
+                &name("audit_after_unlock"),
+                size,
+                || open(directory.path()),
+                |value| black_box(value.audit_snapshot(&AuditOptions::default())),
+            );
             let (heavy_directory, _, _) = stored(&heavy);
             config.measure(
                 "storage",

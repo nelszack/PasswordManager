@@ -33,6 +33,7 @@ key file ──BLAKE3(keyfile) ‖ salt───┘                    │
 | `snapshot` | — | the payload of a portable snapshot (header is AAD) |
 | `storage manifest` | — | the payload of the local manifest |
 | `storage checkpoint`, `storage transaction`, `storage snapshot cache` | vault ID ‖ storage epoch | storage objects (below) |
+| `storage strength` | vault ID ‖ storage epoch | kept password-strength scores ([below](#strength-scores)) |
 | `sync delta` | vault ID | cloud delta records ([sync-deltas.md](sync-deltas.md)) |
 | `sync base` | vault ID ‖ BLAKE3(key block) | this device's sealed sync base |
 | `passkey pin` | vault ID | this device's passkey PIN record |
@@ -289,6 +290,7 @@ setting and no migration command any more.
   <generation>.checkpoint  immutable sealed record of every item
   <generation>.log         length-prefixed sealed frames; only the committed prefix counts
   snapshot-cache           sealed digest binding <stem>.snapshot to one commit
+  strength                 sealed password-strength scores (derived data, below)
 ```
 
 Only `<name>.enc` is listed as a vault. `<stem>.snapshot` sits beside it so the
@@ -380,13 +382,52 @@ interruption only retains encrypted files).
 
 The frame bound trades unlock time against rewriting: every compaction
 rewrites the whole vault, while an unlock replays at most 1024 frames
-(the `log_unlock_decode_full_log` storage benchmark). A compaction changes the generation but keeps the storage
-history, and with it the synced marker and the sync base, so cloud deltas
-continue across it.
+(the `log_unlock_decode_full_log` storage benchmark). A compaction changes the
+generation but keeps the storage history, and with it the synced marker and the
+sync base, so cloud deltas continue across it.
 
 Unlinking removes old secrets from the active layout but is not secure erasure
 on SSDs, copy-on-write filesystems, snapshots or backups. Password history and
 trash kept by the application remain current data.
+
+## Strength scores
+
+Password-strength scores (zxcvbn) decide the audit's and the weak list's
+*weak* findings. Scoring is most of an audit's cost (about 1.2 s for 10,000
+items), and in-memory scores end with the session, so `strength` keeps them
+between sessions. It is derived data: it is outside every commit, digest,
+revision, size (`item_bytes`, the portable length) and sync state, so writing it
+never changes the vault, never uploads and never makes two devices differ. The
+file stays inside the storage directory, never enters a portable snapshot,
+backup or export, and is never sent anywhere.
+
+- **Bound to the exact password.** Each entry is a 16-byte keyed fingerprint
+  of the password (BLAKE3 keyed by `derive_key("password-manager 2026-12 vault
+  v3 strength fingerprint v1", subkey)`) and its score, never an item ID. A
+  score is only ever used for the password it was computed from, whatever
+  path changed the item (edit, history restore, merge, applied cloud change,
+  import, trash restore). In memory, an item keeps its cached score only while
+  a transaction leaves its password unchanged; merges and applied changes
+  score afresh.
+- **Versioned.** Every chunk's associated data names the estimator version
+  (`ESTIMATOR` in `vault/strength.rs`, pinned by a test to the zxcvbn release in
+  `Cargo.lock`) with the vault ID and storage epoch. A chunk for another
+  estimator or epoch (after a data-key rotation) does not authenticate, so its
+  scores are ignored and recomputed.
+- **Format.** `PMSCORE1`, then chunks: a big-endian `u32` length and one sealed
+  object whose plaintext is a run of 17-byte entries (fingerprint, score).
+  Reading stops at the first chunk that does not authenticate (a torn append,
+  another estimator or epoch) and the next batch rewrites the file. A score
+  above 4 is treated as absent; nothing in the file can make the vault
+  unopenable. A file over 4 MiB is ignored.
+- **Written.** A single add or edit scores its new password on the vault queue
+  as it commits and appends one chunk. Batches (imports, multi-item updates)
+  and passwords from other devices are scored by the next audit or weak list
+  off the vault queue, which appends what it scored in one chunk per batch.
+  Appends are not synchronized: a lost one only costs a rescore. An audit that
+  scores every password (the first after an unlock) rewrites the file
+  atomically to exactly the vault's passwords once it holds more than twice
+  as many entries plus 256, dropping scores of passwords no longer present.
 
 ## Cloud and session lifetime
 
@@ -511,10 +552,15 @@ with exactly one credential and the session keeps working; a rewrap leaving
 checkpoint and log bytes identical; tampering, truncation, reordering,
 cross-vault files; torn tails; stale sessions, replayed manifests and the
 writer lock; snapshot equality with the portable format, cache stability and
-forgery; backup/restore; deletion; size limits), `sync.rs` and
+forgery; backup/restore; deletion; size limits; kept strength scores changing
+no size or manifest), `strength_tests.rs` (scores recalled after an unlock,
+kept at write time and per batch, bound to the password across every path,
+other estimators, epochs, damage and out-of-range scores ignored, pruning),
+`sync.rs` and
 `sync_delta_tests.rs` (the engine over transaction storage; a credential change
 travelling as one full snapshot that the other device adopts, then deltas
-again; a rotation elsewhere refused without credentials). Benchmarks:
+again; a rotation elsewhere refused without credentials; kept scores never
+uploading and applied passwords rescored). Benchmarks:
 `storage_benchmarks` (docs/development.md).
 
 ## Android

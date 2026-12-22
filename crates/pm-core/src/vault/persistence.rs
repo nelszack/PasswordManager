@@ -389,6 +389,13 @@ pub(super) fn decode_sync_record(
     log::decode_record(plain, vault_id)
 }
 impl VaultStore {
+    /// Where scores computed for this vault's passwords are kept, if anywhere.
+    pub(super) fn strength_file(&self, vault_id: [u8; 16]) -> Option<strength::StrengthFile> {
+        match self {
+            Self::Log(store) => store.strength_file(vault_id),
+            Self::Memory | Self::Detached => None,
+        }
+    }
     pub(super) fn commit_overlay(
         &self,
         live: &VaultData,

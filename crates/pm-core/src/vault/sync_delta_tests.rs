@@ -804,6 +804,58 @@ async fn a_compaction_keeps_the_sync_delta_base() {
     assert_eq!(data(&b), data(&a));
 }
 
+/// Kept strength scores are derived data: the audit that keeps them makes
+/// no commit, so nothing uploads and the other device sees no change. A
+/// password changed elsewhere and applied here is scored afresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_strength_scores_never_sync_and_applied_passwords_are_rescored() {
+    let (_a_dir, a, remote) = connected(20).await;
+    let (_b_dir, b) = second_device(&a, &a.url);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    let weak = |host: &Host| -> Vec<usize> {
+        let guard = host.vault.lock().unwrap();
+        let report = guard
+            .0
+            .audit_snapshot(&AuditOptions::default())
+            .findings(None, None);
+        report.weak.iter().map(|label| label.id).collect()
+    };
+    assert!(weak(&a).contains(&3) && weak(&b).contains(&3));
+    let before = (histories(&a), data(&a));
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    let sent = requests(&remote);
+    assert!(
+        sent.iter().all(|request| !request.starts_with("PUT")),
+        "{sent:?}"
+    );
+    assert_eq!((histories(&a), data(&a)), before);
+
+    {
+        let mut guard = b.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        assert!(
+            vault
+                .update_entry_with_limit(
+                    crate::types::EntryUpdate {
+                        target: Target::Id(3),
+                        update: crate::types::EntryChanges::default(),
+                        password: Some("Cedar-Lantern-Quartz-9274!".into()),
+                    },
+                    credentials,
+                    0,
+                )
+                .unwrap()
+        );
+    }
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&a), data(&b));
+    assert!(!weak(&a).contains(&3), "the applied password is scored");
+    assert!(weak(&a).contains(&4));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_device_installs_the_anchor_and_applies_the_chain() {
     let (_a_dir, a, remote) = connected(50).await;

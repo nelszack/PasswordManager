@@ -361,6 +361,8 @@ impl Vault {
                     cached: Some(slot.value.clone()),
                 },
                 cold: Vec::new(),
+                file: None,
+                complete: false,
             };
         }
         if !cache.initialized {
@@ -456,12 +458,19 @@ impl Vault {
             expires,
             value: value.clone(),
         });
+        // Every audited password is cold right after an unlock, so the score
+        // file may then be pruned to exactly these passwords.
+        let complete = cold.len() == entries.len();
         PendingAudit {
             revision: self.vault_revision(),
             snapshot: AuditSnapshot {
                 entries,
                 cached: Some(value),
             },
+            file: (!cold.is_empty())
+                .then(|| self.store.strength_file(self.data.vault_id))
+                .flatten(),
+            complete,
             cold,
         }
     }
@@ -476,7 +485,10 @@ impl Vault {
             .filter(|item| !item.entry.password.is_empty() && item.strength.0.get().is_none())
             .map(|item| (item.entry.password.clone(), item.strength.clone()))
             .collect();
-        (!cold.is_empty()).then_some(PendingScores(cold))
+        (!cold.is_empty()).then(|| PendingScores {
+            file: self.store.strength_file(self.data.vault_id),
+            cold,
+        })
     }
 }
 
@@ -485,6 +497,10 @@ pub struct PendingAudit {
     pub(crate) revision: u64,
     snapshot: AuditSnapshot,
     cold: Vec<(usize, SecretString, CachedStrength)>,
+    /// Where scores are recalled from and kept.
+    file: Option<strength::StrengthFile>,
+    /// `cold` is every audited password.
+    complete: bool,
 }
 impl PendingAudit {
     pub(crate) fn finish(
@@ -496,7 +512,10 @@ impl PendingAudit {
             .iter()
             .map(|(_, password, cache)| (password, cache))
             .collect();
-        score_passwords(&scored, cancelled)?;
+        match &self.file {
+            Some(file) => file.fill(&scored, cancelled, self.complete).map(drop)?,
+            None => score_passwords(&scored, cancelled)?,
+        }
         let scores: HashMap<_, _> = self
             .cold
             .drain(..)
@@ -518,23 +537,36 @@ impl PendingAudit {
     }
 }
 
-/// Cold strength scores for a weak-password list, computed outside the vault queue.
-pub struct PendingScores(Vec<(SecretString, CachedStrength)>);
+/// Cold strength scores for a weak-password list, computed outside the vault
+/// queue (or recalled from the score file) and kept for later sessions.
+pub struct PendingScores {
+    cold: Vec<(SecretString, CachedStrength)>,
+    file: Option<strength::StrengthFile>,
+}
 impl PendingScores {
     pub(crate) fn finish(self, cancelled: impl Fn() -> bool) -> Result<(), &'static str> {
         let scored: Vec<_> = self
-            .0
+            .cold
             .iter()
             .map(|(password, cache)| (password, cache))
             .collect();
-        score_passwords(&scored, cancelled)
+        match &self.file {
+            Some(file) => file.fill(&scored, cancelled, false).map(drop),
+            None => score_passwords(&scored, cancelled),
+        }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Passwords scored by zxcvbn on this thread (helpers count with their caller).
+    pub(super) static SCORED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Score cold passwords on every available core. Reused passwords are scored
 /// once. Only the calling thread polls `cancelled`; helpers stop before their
 /// next password once it reports a change. No password is copied here.
-fn score_passwords(
+pub(super) fn score_passwords(
     cold: &[(&SecretString, &CachedStrength)],
     cancelled: impl Fn() -> bool,
 ) -> Result<(), &'static str> {
@@ -550,6 +582,8 @@ fn score_passwords(
     let groups: Vec<&[usize]> = order
         .chunk_by(|&a, &b| cold[a].0.expose() == cold[b].0.expose())
         .collect();
+    #[cfg(test)]
+    SCORED.set(SCORED.get() + groups.len());
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let work = |poll: &dyn Fn() -> bool| {

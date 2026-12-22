@@ -897,3 +897,41 @@ fn the_synced_marker_names_only_this_sessions_line_of_commits() {
         "a stale session"
     );
 }
+
+/// A strength score is derived data: scoring and keeping it changes no item
+/// size, portable length or manifest, so the exact size accounting holds
+/// and the next commit sees the same `before` as without it.
+#[test]
+fn a_kept_strength_score_changes_no_size_or_manifest() {
+    let (directory, mut vault, mut credentials) = stored(5);
+    let lengths = |vault: &Vault| -> Vec<u64> {
+        vault
+            .data
+            .items
+            .iter()
+            .map(|(id, item)| item_len(*id, item).unwrap())
+            .collect()
+    };
+    let (before, portable_before, manifest_before) = (
+        lengths(&vault),
+        portable(&vault),
+        manifest(directory.path()),
+    );
+    let hint = encoded_size_hint(&vault.data);
+    let audit = vault.audit_snapshot(&AuditOptions::default());
+    assert_eq!(audit.findings(None, None).total, 4, "the active items");
+    assert!(
+        vault
+            .active_items()
+            .all(|item| item.strength.0.get().is_some())
+    );
+    assert_eq!(lengths(&vault), before);
+    assert_eq!(portable(&vault), portable_before);
+    assert_eq!(encoded_size_hint(&vault.data), hint);
+    assert_eq!(manifest(directory.path()), manifest_before);
+    rename(&mut vault, &mut credentials, 3, "After the audit");
+    let after = manifest(directory.path());
+    assert_eq!(after.portable_len(), portable(&vault));
+    assert_eq!(after.item_bytes, lengths(&vault).iter().sum::<u64>());
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+}

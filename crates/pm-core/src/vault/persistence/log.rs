@@ -485,6 +485,9 @@ impl Paths {
     fn snapshot_cache(&self) -> PathBuf {
         self.root.join("snapshot-cache")
     }
+    fn strength(&self) -> PathBuf {
+        self.root.join("strength")
+    }
     fn check_root(&self) -> Result<(), VaultError> {
         let metadata = fs::symlink_metadata(&self.root).map_err(io("open storage directory"))?;
         if metadata.file_type().is_dir() {
@@ -1203,6 +1206,25 @@ impl LogStore {
             install_snapshot_cache(&paths, &manifest, &state.credentials, &bytes)?;
             Ok(bytes)
         })
+    }
+
+    /// The password-strength score file under this session's keys for the
+    /// storage epoch it last observed, or `None` while locked. Scores are
+    /// derived data outside every commit: no lock, manifest or frame.
+    pub(super) fn strength_file(
+        &self,
+        vault_id: [u8; 16],
+    ) -> Option<crate::vault::strength::StrengthFile> {
+        let state = self.state.lock().ok()?;
+        let mut context = [0u8; 32];
+        context[..16].copy_from_slice(&vault_id);
+        context[16..].copy_from_slice(&state.commit.epoch);
+        let key = subkey(&state.credentials, Purpose::StorageStrength, &context).ok()?;
+        Some(crate::vault::strength::StrengthFile::new(
+            self.paths().strength(),
+            key,
+            &context,
+        ))
     }
 
     /// Bytes on disk, to size a writability probe.

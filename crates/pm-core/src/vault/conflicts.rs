@@ -453,6 +453,31 @@ mod tests {
             .collect()
     }
     #[test]
+    fn a_merge_never_keeps_a_score_for_another_password() {
+        let (local, remote) = pair();
+        let score = |vault: &Vault| vault.data.items[&ItemId(1)].password_score();
+        let (local_score, remote_score) = (score(&local), score(&remote));
+        for side in [Side::Local, Side::Remote] {
+            let merged = merge(
+                &local.data,
+                &remote.data,
+                &choices(&local.data, &remote.data, side),
+            )
+            .unwrap();
+            let item = &merged.items[&ItemId(1)];
+            assert!(
+                item.strength.0.get().is_none(),
+                "merged items are scored afresh"
+            );
+            let expected = if side == Side::Local {
+                local_score
+            } else {
+                remote_score
+            };
+            assert_eq!(item.password_score(), expected);
+        }
+    }
+    #[test]
     fn mixed_choices_preserve_selected_fields_and_redact_secrets() {
         let (local, remote) = pair();
         let serialized = serde_json::to_string(&compare(&local.data, &remote.data)).unwrap();
