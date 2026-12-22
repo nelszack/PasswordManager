@@ -10,6 +10,29 @@ use serde_json::value::RawValue;
 // (`None`), so `external_record` remains the single definition of the
 // semantics.
 // `deny_unknown_fields` is essential: the fast path must never discard extras.
+// So is [`Object`]: derived struct decoding also accepts an array of field
+// values by position, which the reference decoder treats as unknown data.
+
+/// Decodes `T` from a JSON object only. Any other shape (an array above all)
+/// is an error, which makes the fast path decline.
+struct Object<T>(T);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = T;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer
+            .deserialize_map(ObjectVisitor(std::marker::PhantomData))
+            .map(Object)
+    }
+}
 
 /// Accepts only `null`, so a present-but-empty property cannot hide data.
 #[derive(Default)]
@@ -47,7 +70,7 @@ struct SimpleLogin {
     username: Option<SecretString>,
     password: Option<SecretString>,
     totp: Option<SecretString>,
-    uris: Option<Vec<SimpleUri>>,
+    uris: Option<Vec<Object<SimpleUri>>>,
     #[serde(rename = "passwordRevisionDate")]
     password_revision_date: Option<SecretString>,
     #[serde(default, rename = "fido2Credentials")]
@@ -109,7 +132,7 @@ struct SimpleItem {
     creation_date: Option<SecretString>,
     #[serde(rename = "revisionDate")]
     revision_date: Option<SecretString>,
-    login: Option<SimpleLogin>,
+    login: Option<Object<SimpleLogin>>,
     additional_urls: Option<Vec<SecretString>>,
     totp: Option<SecretString>,
     password_changed: Option<SecretString>,
@@ -123,19 +146,19 @@ struct SimpleItem {
     _organization: Null,
     #[serde(default, rename = "collectionIds")]
     _collections: Empty,
-    #[serde(default)]
+    #[serde(default, rename = "attachments")]
     _attachments: Empty,
     #[serde(default, rename = "passwordHistory")]
     _history: Null,
     #[serde(default, rename = "password_history")]
     _history_records: Null,
-    #[serde(default)]
+    #[serde(default, rename = "fields")]
     _fields: Null,
     #[serde(default, rename = "custom_fields")]
     _custom_fields: Null,
-    #[serde(default)]
+    #[serde(default, rename = "card")]
     _card: Null,
-    #[serde(default)]
+    #[serde(default, rename = "identity")]
     _identity: Null,
     #[serde(default, rename = "sshKey")]
     _ssh_key: Null,
@@ -160,7 +183,7 @@ fn simple_record(
     losses: &mut ImportLosses,
     path: &str,
 ) -> Option<Result<Option<ImportedItem>, String>> {
-    let value = serde_json::from_str::<SimpleItem>(record).ok()?;
+    let Object(value) = serde_json::from_str::<Object<SimpleItem>>(record).ok()?;
     let typed = value.item_type.is_some() || value.kind.is_some();
     if bitwarden {
         // Bitwarden reads only the numeric `type`; 1 is a login.
@@ -190,12 +213,12 @@ fn simple_login(
     losses: &mut ImportLosses,
     path: &str,
 ) -> Result<ImportedItem, String> {
-    let login = value.login.unwrap_or_default();
+    let login = value.login.map(|Object(login)| login).unwrap_or_default();
     let mut urls = Vec::new();
     if let Some(url) = simple_text(value.url, value.website) {
         urls.push(url);
     }
-    for uri in login.uris.into_iter().flatten() {
+    for Object(uri) in login.uris.into_iter().flatten() {
         if let Some(url) = simple_text(uri.uri, None) {
             urls.push(url);
         }
@@ -1369,6 +1392,11 @@ mod streaming_tests {
         r#"{"name": "Unknown null", "password": "p", "extra": null}"#,
         r#"{"name": "Unknown", "password": "p", "extra": 1}"#,
         r#"{"name": "Card null", "password": "p", "card": null, "secureNote": null}"#,
+        r#"{"name": "Null sections", "password": "p", "attachments": null, "fields": null, "identity": null}"#,
+        r#"{"name": "Underscored", "password": "p", "_attachments": [], "_fields": null, "_card": null}"#,
+        r#"{"name": "Positional login", "password": "outer", "login": ["alice", "inner", null, null, null]}"#,
+        r#"{"name": "Positional uri", "password": "p", "login": {"uris": [["https://x.example", null]]}}"#,
+        r#"["Positional record", "p"]"#,
         r#""just a string""#,
     ];
 
@@ -1529,6 +1557,296 @@ mod streaming_tests {
             simple_record(&bench, 1, true, &mut losses, "t"),
             Some(Ok(Some(_)))
         ));
+    }
+
+    /// Convert `record` both ways. `None` when the fast path declined (and
+    /// then it must have recorded nothing); otherwise both projections.
+    fn both_ways(record: &Value, bitwarden: bool) -> Option<(Value, Value)> {
+        let mut fast = ImportLosses::default();
+        let Some(result) = simple_record(&record.to_string(), 1, bitwarden, &mut fast, "t.json")
+        else {
+            assert!(
+                fast.count == 0 && fast.unsupported == 0 && fast.source_positions.is_empty(),
+                "{record}"
+            );
+            return None;
+        };
+        let mut losses = ImportLosses::default();
+        let reference =
+            external_record(record, 1, bitwarden, &HashMap::new(), &mut losses, "t.json");
+        let projected = |result: Result<Option<ImportedItem>, String>, losses| {
+            project(result.map(|item| (item.into_iter().collect(), losses)))
+        };
+        Some((projected(result, fast), projected(reference, losses)))
+    }
+
+    #[test]
+    fn the_fast_path_takes_only_objects_and_exact_property_names() {
+        let record = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        // Arrays decode by position into derived structs: decline them at
+        // every level, so the reference keeps them as extra data.
+        for text in [
+            r#"{"name": "A", "password": "outer", "login": ["alice", "inner", null, null, null]}"#,
+            r#"{"name": "A", "password": "p", "login": {"uris": [["https://x.example", null]]}}"#,
+        ] {
+            assert!(both_ways(&record(text), false).is_none(), "{text}");
+        }
+        // A whole record by position: type, kind, id, name, title, username,
+        // password, then the other fields up to `reprompt`.
+        for (kind, bitwarden) in [(r#""login""#, false), ("1", true)] {
+            let mut fields = vec!["null"; 22];
+            (fields[0], fields[3], fields[6]) = (kind, r#""A""#, r#""p""#);
+            let text = format!("[{}]", fields.join(","));
+            assert!(both_ways(&record(&text), bitwarden).is_none(), "{text}");
+        }
+        let (items, _) = import_json_with_losses(
+            r#"[{"name": "A", "password": "outer", "login": ["alice", "inner", null, null, null]}]"#,
+            "t.json",
+        )
+        .unwrap();
+        assert_eq!(items[0].entry.password.expose(), "outer");
+        assert!(
+            items[0]
+                .custom_fields
+                .iter()
+                .any(|field| field.name == "imported extra data"
+                    && field.value.expose().contains("inner"))
+        );
+        // The JSON names are recognised; the Rust field names are not.
+        for name in ["attachments", "fields", "card", "identity"] {
+            let plain = record(&format!(
+                r#"{{"name": "A", "password": "p", "{name}": null}}"#
+            ));
+            let (fast, reference) = both_ways(&plain, false).expect(name);
+            assert_eq!(fast, reference, "{name}");
+            let underscored = record(&format!(
+                r#"{{"name": "A", "password": "p", "_{name}": []}}"#
+            ));
+            assert!(both_ways(&underscored, false).is_none(), "_{name}");
+            let (items, losses) =
+                import_json_with_losses(&format!("[{underscored}]"), "t.json").unwrap();
+            assert!(losses.count > 0, "_{name}");
+            assert!(
+                items[0]
+                    .custom_fields
+                    .iter()
+                    .any(|field| field.value.expose().contains(&format!("_{name}"))),
+                "_{name}"
+            );
+        }
+    }
+
+    /// A small deterministic generator (xorshift), so failures reproduce.
+    struct Shapes(u64);
+    impl Shapes {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % bound as u64) as usize
+        }
+        fn pick(&mut self, choices: &[&str]) -> Value {
+            serde_json::from_str(choices[self.below(choices.len())]).unwrap()
+        }
+        fn text(&mut self) -> Value {
+            self.pick(&[
+                "null",
+                r#""""#,
+                r#"" ""#,
+                r#""Account""#,
+                r#"" padded ""#,
+                r#""p""#,
+                r#""2024-01-01T00:00:00Z""#,
+                r#""yesterday""#,
+                r#""otpauth://totp/x?secret=JBSWY3DPEHPK3PXP""#,
+                r#""https://example.com""#,
+            ])
+        }
+        /// Field values by position, as a derived struct would read them:
+        /// mostly `null`, which any optional field accepts, and now and then
+        /// a login type, which the item's first field (`type`) needs.
+        fn positional(&mut self, length: usize) -> Value {
+            Value::Array(
+                (0..length)
+                    .map(|_| match self.below(10) {
+                        0..6 => Value::Null,
+                        6 => self.pick(&["1", r#""login""#]),
+                        _ => self.text(),
+                    })
+                    .collect(),
+            )
+        }
+        /// Any JSON value, of any shape.
+        fn any(&mut self, depth: usize) -> Value {
+            match self.below(if depth == 0 { 7 } else { 10 }) {
+                6 => {
+                    let length = self.below(9);
+                    self.positional(length)
+                }
+                0 => self.text(),
+                1 => self.pick(&["true", "false", "0", "1", "2", "-1", "1.5"]),
+                2 => self.pick(&["[]", "{}", "[null]", r#"["login"]"#]),
+                3..6 => self.pick(&["null", r#""p""#, "1"]),
+                7 | 8 => Value::Array((0..self.below(4)).map(|_| self.any(depth - 1)).collect()),
+                _ => {
+                    let keys = ["uri", "username", "password", "name", "x", "_policy"];
+                    Value::Object(
+                        (0..self.below(3))
+                            .map(|_| {
+                                let key = keys[self.below(keys.len())].to_owned();
+                                (key, self.any(depth - 1))
+                            })
+                            .collect(),
+                    )
+                }
+            }
+        }
+        /// Usually the shape the fast path models for `key`; sometimes any.
+        fn field(&mut self, key: &str) -> Value {
+            if self.below(8) == 0 {
+                return self.any(2);
+            }
+            match key {
+                "type" | "kind" => {
+                    self.pick(&["1", "2", r#""login""#, r#""secure-note""#, "null", r#""1""#])
+                }
+                "favorite" => self.pick(&["true", "false", "null"]),
+                "reprompt" => self.pick(&["0", "1", "null"]),
+                "additional_urls" | "tags" => {
+                    Value::Array((0..self.below(3)).map(|_| self.text()).collect())
+                }
+                "collectionIds" | "attachments" | "fido2Credentials" => self.pick(&["[]", "null"]),
+                "id" => self.any(1),
+                "login" => self.record(LOGIN, 5),
+                "uris" => Value::Array((0..self.below(3)).map(|_| self.record(URI, 1)).collect()),
+                key if NULL_ONLY.contains(&key) => Value::Null,
+                _ => self.text(),
+            }
+        }
+        /// An object with some of `keys`, now and then an unmodelled one, and
+        /// now and then not an object at all: in particular an array of
+        /// `by_position` or a few more values, enough to fill the fast-path
+        /// struct's fields by position.
+        fn record(&mut self, keys: &[&str], by_position: usize) -> Value {
+            match self.below(16) {
+                0 => return self.any(2),
+                1 | 2 => {
+                    let length = by_position + self.below(3);
+                    return self.positional(length);
+                }
+                _ => {}
+            }
+            let mut object = serde_json::Map::new();
+            for key in keys {
+                if self.below(3) == 0 {
+                    let value = self.field(key);
+                    object.insert((*key).into(), value);
+                }
+            }
+            if self.below(6) == 0 {
+                let extra = [
+                    "_attachments",
+                    "_fields",
+                    "_card",
+                    "_identity",
+                    "_id",
+                    "extra",
+                    "uri",
+                    "login",
+                    "passwordRevisionDate",
+                    "_policy",
+                    "uris",
+                ];
+                let key = extra[self.below(extra.len())].to_owned();
+                let value = self.any(2);
+                object.insert(key, value);
+            }
+            Value::Object(object)
+        }
+    }
+    const ITEM: &[&str] = &[
+        "type",
+        "kind",
+        "id",
+        "name",
+        "title",
+        "username",
+        "password",
+        "url",
+        "website",
+        "notes",
+        "note",
+        "created",
+        "modified",
+        "creationDate",
+        "revisionDate",
+        "login",
+        "additional_urls",
+        "totp",
+        "password_changed",
+        "tags",
+        "favorite",
+        "reprompt",
+        "folderId",
+        "organizationId",
+        "collectionIds",
+        "attachments",
+        "passwordHistory",
+        "password_history",
+        "fields",
+        "custom_fields",
+        "card",
+        "identity",
+        "sshKey",
+        "secureNote",
+    ];
+    const LOGIN: &[&str] = &[
+        "username",
+        "password",
+        "totp",
+        "uris",
+        "passwordRevisionDate",
+        "fido2Credentials",
+    ];
+    const URI: &[&str] = &["uri", "match"];
+    /// Properties the fast path accepts only as `null`.
+    const NULL_ONLY: &[&str] = &[
+        "folderId",
+        "organizationId",
+        "passwordHistory",
+        "password_history",
+        "fields",
+        "custom_fields",
+        "card",
+        "identity",
+        "sshKey",
+        "secureNote",
+        "match",
+    ];
+
+    /// Records generated around the shapes the fast path models, with
+    /// properties of the wrong shape (arrays, objects, numbers), positional
+    /// arrays at every level, near-miss and unknown names: whatever the fast
+    /// path accepts must convert exactly as the reference converts it.
+    #[test]
+    fn generated_records_convert_alike_on_both_paths() {
+        let mut shapes = Shapes(0x9E37_79B9_7F4A_7C15);
+        let (mut accepted, mut declined) = (0, 0);
+        for case in 0..20_000 {
+            let record = shapes.record(ITEM, 22);
+            match both_ways(&record, case % 2 == 0) {
+                Some((fast, reference)) => {
+                    accepted += 1;
+                    assert_eq!(fast, reference, "{record}");
+                }
+                None => declined += 1,
+            }
+        }
+        // Both paths are exercised, not just the fallback.
+        assert!(
+            accepted > 2_000 && declined > 2_000,
+            "{accepted} {declined}"
+        );
     }
 
     #[test]
