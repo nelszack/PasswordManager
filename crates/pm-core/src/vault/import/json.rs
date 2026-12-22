@@ -105,22 +105,35 @@ impl Limits {
     }
 }
 
-/// Objects up to this many properties compare their names directly.
-const FEW_NAMES: usize = 16;
+/// Objects up to this many properties compare their names directly. Real
+/// records stay below it: a portable item has 18 properties.
+const FEW_NAMES: usize = 32;
 
 /// The property names of one object, to find a repeat. Names that borrow the
 /// document (any without escapes) are compared as they are while the object
-/// is small; past that, or once a name needs unescaping, every name is kept
-/// as a randomly keyed hash.
+/// is small, each only after a cheap [`fingerprint`] matches; past that, or
+/// once a name needs unescaping, every name is kept as a randomly keyed hash.
 struct Names<'de> {
+    fingerprints: [u64; FEW_NAMES],
     few: [&'de str; FEW_NAMES],
     len: usize,
     hashes: Option<HashSet<u64>>,
 }
 
+/// A name's length and first bytes: names that differ in either never need
+/// comparing in full.
+fn fingerprint(name: &str) -> u64 {
+    let bytes = name.as_bytes();
+    let mut prefix = [0; 8];
+    let shown = bytes.len().min(7);
+    prefix[..shown].copy_from_slice(&bytes[..shown]);
+    u64::from_le_bytes(prefix) ^ ((bytes.len() as u64) << 56)
+}
+
 impl<'de> Names<'de> {
     fn new() -> Self {
         Self {
+            fingerprints: [0; FEW_NAMES],
             few: [""; FEW_NAMES],
             len: 0,
             hashes: None,
@@ -133,9 +146,15 @@ impl<'de> Names<'de> {
     /// Record a name borrowed from the document; `false` if it repeats one.
     fn insert_borrowed(&mut self, name: &'de str, keys: &RandomState) -> bool {
         if self.hashes.is_none() && self.len < FEW_NAMES {
-            if self.few[..self.len].contains(&name) {
+            let print = fingerprint(name);
+            if self.fingerprints[..self.len]
+                .iter()
+                .zip(&self.few)
+                .any(|(&other, &earlier)| other == print && earlier == name)
+            {
                 return false;
             }
+            self.fingerprints[self.len] = print;
             self.few[self.len] = name;
             self.len += 1;
             return true;

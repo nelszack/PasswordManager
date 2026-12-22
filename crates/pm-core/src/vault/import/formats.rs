@@ -1516,6 +1516,19 @@ mod streaming_tests {
         assert!(accepted >= 25, "{accepted}");
         let mut losses = ImportLosses::default();
         assert!(simple_record(ITEMS[15], 1, true, &mut losses, "t").is_some());
+        // The core benchmark's Bitwarden login.
+        let bench = serde_json::to_string(&json!({
+            "type": 1, "name": "Synthetic account 1",
+            "creationDate": "2026-01-01T00:00:00Z", "revisionDate": "2026-01-01T00:00:00Z",
+            "login": { "username": "person-1@example.invalid",
+                "password": "  exact synthetic-password-1 \n",
+                "uris": [{ "uri": "https://example.invalid" }] }
+        }))
+        .unwrap();
+        assert!(matches!(
+            simple_record(&bench, 1, true, &mut losses, "t"),
+            Some(Ok(Some(_)))
+        ));
     }
 
     #[test]
