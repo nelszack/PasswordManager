@@ -201,6 +201,15 @@ pub struct Binding {
     pub vault_id: String,
     pub version: Option<String>,
     pub digest: Option<String>,
+    /// Hex storage history of the synchronized state, set once storage
+    /// recorded that state as synced (`Vault::mark_synced`), or of the state
+    /// a conflict resolution merged onto `version`. A changed vault may
+    /// replace the cloud copy only while storage still names this history as
+    /// synced, or while it is exactly that state. Without a well-formed
+    /// history it compares with the cloud copy instead (docs/sync-deltas.md).
+    /// The checkpoint is not authenticated: damage to it can only cause a
+    /// comparison, never a replacement.
+    pub history: Option<String>,
     pub enabled: bool,
     /// The ID of the write key the server confirmed it holds
     /// (`PM-Write-Key-Id`), which the next upload presents.
@@ -219,10 +228,15 @@ pub struct Binding {
 pub struct PendingUpload {
     /// The version (SHA-256) of the record sent.
     pub version: String,
-    /// The local file digest the record carries the state of.
+    /// The state token of the local state the record carries.
     pub digest: String,
     /// The ID of the write key the upload installs if it committed.
     pub write_key: String,
+    /// The storage history of that state: adopting the upload records it
+    /// as synchronized only if storage proves it an ancestor of the vault
+    /// ([`Binding::history`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<String>,
 }
 
 /// At most this many pending uploads are remembered; at the bound the next
@@ -333,6 +347,28 @@ pub(crate) fn verify_identity(vault: &Path, id: [u8; 16]) -> Result<(), String> 
         return Err("Downloaded vault identity does not match its sync binding".into());
     }
     Ok(())
+}
+/// Whether `vault`'s checkpoint names exactly `bytes` at a cloud version, as
+/// [`install_download`] writes it: the portable snapshot at that name is
+/// then a cloud state, unchanged since it was downloaded.
+pub(crate) fn names_download(vault: &Path, bytes: &[u8]) -> bool {
+    binding(vault).ok().flatten().is_some_and(|state| {
+        state.version.is_some() && state.digest.as_deref() == Some(version(bytes).as_str())
+    })
+}
+/// Records `history`, the storage history of the layout a download (`bytes`)
+/// converted to, which storage already marks as synced, in the checkpoint
+/// that still names that download ([`Binding::history`]). Best effort: a
+/// checkpoint without a history only makes the next changed sync compare
+/// before it uploads.
+pub(crate) fn record_download_history(vault: &Path, bytes: &[u8], history: [u8; 32]) {
+    if let Ok(Some(mut state)) = binding(vault)
+        && state.version.is_some()
+        && state.digest.as_deref() == Some(version(bytes).as_str())
+    {
+        state.history = Some(hex::encode(history));
+        let _ = save_binding(vault, &state);
+    }
 }
 fn valid_device_token(token: &str) -> bool {
     token.len() == 64
@@ -875,10 +911,13 @@ pub(crate) fn install_copy(
             vault_id: id.into(),
             // A local recovery snapshot has no shared remote baseline. It
             // must compare on re-enabling sync rather than claim to be current.
-            digest: version.as_ref().map(|_| digest(bytes)),
+            // A download names its bytes by their content version, which the
+            // snapshot cache installed from them then records too.
+            digest: version.as_ref().map(|_| self::version(bytes)),
             write_key: None,
             pending: Vec::new(),
             version,
+            history: None,
             enabled: !independent_copy,
         },
     )?;
@@ -1022,6 +1061,7 @@ mod tests {
             vault_id: hex::encode([1; 16]),
             version: None,
             digest: None,
+            history: None,
             enabled: true,
             write_key: None,
             pending: Vec::new(),

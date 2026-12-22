@@ -218,10 +218,16 @@ A receiver accepts a record only if:
 Each device keeps an encrypted **sync base** next to the vault
 (`<stem>.sync-base`) for the checkpoint `(version, digest)` it last
 synchronized. It records the chain position (anchor, last version, sequence,
-accumulated delta bytes and anchor size), the revision, the next item ID and
+accumulated delta bytes and anchor size), the revision, the next item ID,
 the **commit point** of that state in the local transaction log (storage
-epoch, generation, sequence). It holds no item list, so its size (under 400
-bytes) does not grow with the vault.
+epoch, generation, sequence) and that state's authenticated **storage
+history** ([storage-log.md](storage-log.md), *Cloud and session lifetime*).
+It holds no item list, so its size (under 450 bytes) does not grow with the
+vault. A delta is derived only while the manifest's synced marker names the
+base's history, that is, while the local state descends from the base's: a
+restored older layout can repeat item revisions and log positions with other
+contents. A delta is applied only onto exactly the base's state (the storage
+history is the base's).
 
 To upload, the client reads the log frames committed after the base's commit
 point (`LogStore::changed_since`). Every item those transactions touched
@@ -253,6 +259,62 @@ keeps: the key block's authenticated credential generation decides that
   credentials keeps its checkpoint but no base, so the next upload is a full
   snapshot with the new key block.
 - A lost or stale base only costs a full upload or download.
+
+## Lineage: when a vault may replace the cloud copy
+
+The `.sync.json` checkpoint records the local state it synchronized as a
+**state token** (the delta summary, the key block and the authenticated
+storage history of the commit; storage-log.md, *Cloud and session
+lifetime*), or, after a download, as the version of the snapshot the
+download installed, which the authenticated snapshot cache also records.
+Telling whether the vault changed therefore reads no vault data and never
+hashes the snapshot: an unchanged vault or a delta upload never builds the
+portable snapshot. It is materialized (and hashed once, for its version)
+only for a full upload, a conflict resolution, a recovery copy or a mobile
+snapshot.
+
+The checkpoint also names the storage history of the synchronized state
+(`history`) once storage recorded it as synced. A changed vault uploads (a
+delta, or a full snapshot that may replace the cloud copy) only with proof
+that it descends from the checkpoint's state:
+
+- storage still records the checkpoint's history as synced (the vault went
+  on from it), or
+- the vault is exactly the state whose history the checkpoint names: a
+  conflict resolution records its merge this way, without marking it
+  synced, so its follow-up upload may replace the reviewed version but a
+  later edit or a restored layout may not, or
+- the checkpoint names no cloud version, so the upload can only create the
+  cloud vault (`If-None-Match: *`).
+
+Every full snapshot that may replace the cloud copy is conditional on the
+checkpoint's version (`If-Match`). Anything else uploads nothing and
+downloads the full cloud copy instead (a fence, *Lost replies*):
+
+- A restored older layout, unchanged since that older synchronized state
+  (storage's marker is its own history), holds nothing the cloud lacks and
+  takes the cloud copy like an unchanged vault.
+- Any other state (a restored layout edited since, a backup that already
+  held unsynchronized edits, or a checkpoint whose history is missing, null
+  or malformed) is compared with the cloud copy as with a concurrent edit.
+  A cloud head that is one of this device's pending uploads is adopted as
+  usual. A cloud copy byte-for-byte equal to the vault's cached snapshot is
+  recorded as synchronized; otherwise it reports a conflict, whose
+  resolution keeps both sides as `recovery-local-` and `recovery-cloud-`
+  copies.
+
+The checkpoint is plain JSON and not authenticated. Damaging or removing its
+history therefore cannot cause a replacement, only a comparison, and a
+needless conflict at worst. Histories are recorded wherever the state is
+known to be the cloud's: after every upload, download or applied delta that
+storage could mark; when a download converts to transaction storage on its
+first unlock (the checkpoint names exactly the downloaded bytes, so the new
+layout is marked synced from its first commit and the checkpoint then names
+its history); and when an unchanged vault finds the cloud still at its
+version (`304`). A checkpoint left without one (the session ended before
+the upload's checkpoint was saved, or storage could not mark it) compares on
+the next changed sync. So does a crash between the marker and the
+checkpoint.
 
 ## Attachment blobs
 
@@ -414,6 +476,10 @@ Threat model: a malicious or compromised sync server, a network attacker
   holds, and the first full snapshot after a rotation replaces it.
 - **Divergence.** The summary check means a receiver never accepts a state
   that differs, in items or item revisions, from the sender's.
+- **Restored layouts.** A vault restored from a backup, or a checkpoint
+  damaged or removed, never replaces the cloud copy unseen: without proof of
+  descent (*Lineage*) the client compares instead of uploading, and every
+  replacing upload is conditional on the version the checkpoint names.
 - **Limitations.** Padding hides sizes only to within a bucket, and the
   number and timing of records stay visible. A server can withhold records,
   which is equivalent to claiming nothing changed. A server restored from a

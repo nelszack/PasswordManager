@@ -275,7 +275,7 @@ fn rekey_rewraps_the_data_key_without_rewriting_any_data() {
         .iter()
         .map(|name| fs::read(paths(directory.path()).root.join(name)).unwrap())
         .collect();
-    let snapshot = fs::read(vault.sync_path().unwrap()).unwrap();
+    let snapshot = vault.sync_snapshot().unwrap();
     vault
         .rekey(
             &mut credentials,
@@ -308,7 +308,7 @@ fn rekey_rewraps_the_data_key_without_rewriting_any_data() {
         );
     }
     // The next sync snapshot carries the new key block for other devices.
-    let next = fs::read(vault.sync_path().unwrap()).unwrap();
+    let next = vault.sync_snapshot().unwrap();
     assert_ne!(next, snapshot);
     assert!(decrypt_file(&mut new_key(), &next).is_ok());
     assert!(decrypt_file(&mut key(42), &next).is_ok(), "same data key");
@@ -356,7 +356,7 @@ fn rotation_rewrites_every_generation_under_a_new_data_key_and_epoch() {
     // The old data key opens neither the layout nor new snapshots.
     let mut stale = old_session;
     assert!(read_manifest(&paths(directory.path()), &mut stale).is_err());
-    let snapshot = fs::read(vault.sync_path().unwrap()).unwrap();
+    let snapshot = vault.sync_snapshot().unwrap();
     assert!(decrypt_file(&mut stale, &snapshot).is_err());
     rename(&mut vault, &mut credentials, 3, "After rotation");
     assert_eq!(
@@ -645,7 +645,7 @@ fn every_storage_fault_boundary_leaves_one_complete_old_or_new_state() {
 #[test]
 fn cloud_snapshots_are_portable_stable_and_invalidated_before_commits() {
     let (directory, mut vault, mut credentials) = stored(6);
-    vault.sync_path().unwrap();
+    vault.sync_snapshot().unwrap();
     rename(&mut vault, &mut credentials, 3, "Local");
     let snapshot = paths(directory.path()).snapshot;
     assert_eq!(
@@ -653,23 +653,19 @@ fn cloud_snapshots_are_portable_stable_and_invalidated_before_commits() {
         0,
         "invalidated by the commit"
     );
-    let first = fs::read(vault.sync_path().unwrap()).unwrap();
+    let first = vault.sync_snapshot().unwrap();
     let decoded = decode_document(&decrypt_file(&mut key(42), &first).unwrap()).unwrap();
     assert_eq!(
         decoded, vault.data,
         "materialization equals the portable format"
     );
-    assert_eq!(
-        fs::read(vault.sync_path().unwrap()).unwrap(),
-        first,
-        "stable bytes"
-    );
+    assert_eq!(vault.sync_snapshot().unwrap(), first, "stable bytes");
     // The cache survives a restart: no spurious re-encryption for sync.
     let reopened = reopen(directory.path()).unwrap();
-    assert_eq!(fs::read(reopened.sync_path().unwrap()).unwrap(), first);
+    assert_eq!(reopened.sync_snapshot().unwrap(), first);
     // A forged cache record is not trusted.
     fs::write(paths(directory.path()).snapshot_cache(), [0; 72]).unwrap();
-    let regenerated = fs::read(vault.sync_path().unwrap()).unwrap();
+    let regenerated = vault.sync_snapshot().unwrap();
     assert_ne!(regenerated, first);
     assert_eq!(
         decode_document(&decrypt_file(&mut key(42), &regenerated).unwrap()).unwrap(),
@@ -687,7 +683,7 @@ fn cloud_snapshots_are_portable_stable_and_invalidated_before_commits() {
     .unwrap();
     vault.apply_cloud(&mut credentials, &bytes).unwrap();
     assert_eq!(vault.data, remote);
-    assert_eq!(fs::read(vault.sync_path().unwrap()).unwrap(), bytes);
+    assert_eq!(vault.sync_snapshot().unwrap(), bytes);
     assert_eq!(reopen(directory.path()).unwrap().data, remote);
     let mut older = remote.clone();
     older.revision -= 1;
@@ -700,7 +696,7 @@ fn cloud_snapshots_are_portable_stable_and_invalidated_before_commits() {
     assert_eq!(reopen(directory.path()).unwrap().data, remote);
     // Locking wipes the cached credentials: nothing can be materialized.
     vault.zeroize();
-    assert!(vault.sync_path().is_err());
+    assert!(vault.sync_snapshot().is_err());
 }
 
 #[test]
@@ -760,7 +756,7 @@ fn deleting_a_vault_removes_its_whole_layout() {
     let mut vault = created.unwrap();
     add(&mut vault, &mut credentials, "Doomed");
     add(&mut vault, &mut credentials, "Doomed too");
-    vault.sync_path().unwrap();
+    vault.sync_snapshot().unwrap();
     let paths = Paths::new(&data_dir(), &filename);
     assert!(paths.root.is_dir() && paths.snapshot.is_file());
     drop(vault);
@@ -860,7 +856,7 @@ proptest! {
         }
         prop_assert_eq!(&reopen(directory.path()).unwrap().data, &vault.data);
         prop_assert_eq!(manifest(directory.path()).portable_len(), portable(&vault));
-        let snapshot = fs::read(vault.sync_path().unwrap()).unwrap();
+        let snapshot = vault.sync_snapshot().unwrap();
         prop_assert_eq!(&decode_document(&decrypt_file(&mut key(42), &snapshot).unwrap()).unwrap(), &vault.data);
     }
 }
@@ -871,7 +867,7 @@ proptest! {
 #[test]
 fn a_pre_v2_snapshot_cache_is_regenerated() {
     let (directory, vault, credentials) = stored(6);
-    vault.sync_path().unwrap();
+    vault.sync_snapshot().unwrap();
     let paths = paths(directory.path());
     let manifest = manifest(directory.path());
     // Exactly what a #105-era release wrote: the snapshot, and a record
@@ -891,14 +887,20 @@ fn a_pre_v2_snapshot_cache_is_regenerated() {
     )
     .unwrap();
     fs::write(paths.snapshot_cache(), record).unwrap();
-    let regenerated = fs::read(vault.sync_path().unwrap()).unwrap();
+    assert_eq!(vault.sync_state().unwrap().cached, None, "never trusted");
+    let regenerated = vault.sync_snapshot().unwrap();
     assert_ne!(regenerated, old);
     assert_eq!(
         decode_document(&decrypt_file(&mut key(42), &regenerated).unwrap()).unwrap(),
         vault.data
     );
-    // And the regenerated cache is trusted from then on.
-    assert_eq!(fs::read(vault.sync_path().unwrap()).unwrap(), regenerated);
+    // And the regenerated cache is trusted from then on, named by its
+    // cloud version.
+    assert_eq!(vault.sync_snapshot().unwrap(), regenerated);
+    assert_eq!(
+        vault.sync_state().unwrap().cached,
+        Some((crate::cloud::version(&regenerated), regenerated.len()))
+    );
 }
 
 fn unlocked(directory: &Path, credential: &PasswordType) -> (Vault, VaultCredentials) {
@@ -996,4 +998,75 @@ fn serde_bytes_of(bytes: &[u8]) -> impl serde::Serialize + '_ {
         }
     }
     Raw(bytes)
+}
+
+/// A commit accounts only for the items it changes: the manifest keeps the
+/// vault's totals (sizes, attachment bytes), so an edit in a large vault
+/// never visits the others, and reopening checks the totals it kept.
+#[test]
+fn a_commit_visits_only_the_items_it_changes() {
+    use crate::vault::attachments::ATTACHMENT_SCANS;
+    let (directory, mut vault, mut credentials) = stored(300);
+    let scans = || ATTACHMENT_SCANS.get();
+    let before = scans();
+    rename(&mut vault, &mut credentials, 7, "Edited");
+    assert!(scans() - before <= 2, "{} items visited", scans() - before);
+    let attached = vault.total_attachment_bytes() as u64;
+    assert_eq!(manifest(directory.path()).attachment_bytes, attached);
+    let before = scans();
+    vault
+        .add_attachment(
+            &Target::Id(3),
+            "kept.bin",
+            Zeroizing::new(vec![5; 4096]),
+            &mut credentials,
+        )
+        .unwrap();
+    assert_eq!(manifest(directory.path()).attachment_bytes, attached + 4096);
+    // Adding an attachment checks the vault's own total (`attachments.rs`);
+    // the commit adds the two versions of item 3.
+    assert!(scans() - before <= 300 + 2, "{}", scans() - before);
+    let before = scans();
+    rename(&mut vault, &mut credentials, 3, "Still attached");
+    assert!(scans() - before <= 2, "{} items visited", scans() - before);
+    assert!(vault.delete_entry(Target::Id(3), &mut credentials).unwrap());
+    assert_eq!(
+        manifest(directory.path()).attachment_bytes,
+        vault.total_attachment_bytes() as u64
+    );
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+}
+
+/// The synced marker names a state only on this session's own line of
+/// commits (the current state or one it later committed on top of, as when
+/// an edit lands during an upload), costs one manifest write that leaves the
+/// state and history alone, and survives compaction and reopening. Another
+/// session, or a history it never committed, cannot set it.
+#[test]
+fn the_synced_marker_names_only_this_sessions_line_of_commits() {
+    let (directory, mut vault, mut credentials) = stored(5);
+    let first = vault.sync_history().unwrap();
+    assert_eq!(manifest(directory.path()).synced, [0; 32]);
+    rename(&mut vault, &mut credentials, 3, "Three");
+    rename(&mut vault, &mut credentials, 4, "Four");
+    let current = manifest(directory.path());
+    assert!(vault.mark_synced(first).unwrap());
+    let marked = manifest(directory.path());
+    assert_eq!(marked.synced, first);
+    assert_eq!(
+        (marked.history, marked.sequence, marked.revision),
+        (current.history, current.sequence, current.revision)
+    );
+    assert!(!vault.mark_synced([9; 32]).unwrap());
+    vault.compact_storage(&mut credentials).unwrap();
+    assert_eq!(manifest(directory.path()).synced, first);
+    assert_eq!(manifest(directory.path()).history, current.history);
+    let reopened = reopen(directory.path()).unwrap();
+    assert_eq!(reopened.data, vault.data);
+    assert!(!reopened.mark_synced(first).unwrap(), "not its own line");
+    assert!(reopened.mark_synced(current.history).unwrap());
+    assert!(
+        vault.mark_synced(current.history).is_err(),
+        "a stale session"
+    );
 }

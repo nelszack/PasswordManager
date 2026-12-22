@@ -3,7 +3,8 @@
 //! rotation, and the portable formats that still carry content inline.
 use super::*;
 use crate::vault::persistence::{
-    BLOB_OVERHEAD, bytes_written, fail_next_sync_of, take_durability_events, with_storage_fault,
+    BLOB_OVERHEAD, bytes_written, fail_next_sync_of, take_durability_events, take_reference_scans,
+    with_storage_fault,
 };
 use crate::vault::test::{key, persist_fixture};
 
@@ -262,7 +263,7 @@ fn tampered_missing_swapped_truncated_and_foreign_blobs_fail_clearly() {
                 .to_string();
             assert!(error.contains(expected), "{case}: {error}");
             assert!(
-                opened.sync_path().is_err(),
+                opened.sync_snapshot().is_err(),
                 "{case}: no snapshot omits content"
             );
             assert!(opened.attachment_data(&Target::Id(2), "b.bin").is_ok());
@@ -351,6 +352,113 @@ fn blobs_are_shared_by_equal_content_and_collected_once_unreferenced() {
         reopen(directory.path())
             .unwrap()
             .attachment_data(&Target::Id(3), "own.bin")
+            .is_ok()
+    );
+}
+
+/// The checkpoint's name, which changes with every compaction.
+fn checkpoint(directory: &Path) -> String {
+    fs::read_dir(directory.join("vault.enc.storage"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|name| name.ends_with(".checkpoint"))
+        .unwrap()
+}
+
+/// What a commit may release is decided from the items it changed: edits
+/// next to attachments, or to items without any, never scan the vault, even
+/// across a compaction. Only a released reference does, and a blob another
+/// item still references survives it.
+#[test]
+fn only_a_commit_that_releases_a_reference_scans_for_garbage() {
+    let (directory, mut vault, mut credentials) = stored(&["One", "Two", "Three"]);
+    let shared = content(12, 3000);
+    attach(&mut vault, &mut credentials, 1, "a.bin", &shared);
+    attach(&mut vault, &mut credentials, 2, "b.bin", &shared);
+    assert_eq!(blob_files(directory.path()).len(), 1, "one shared blob");
+    // An explicit compaction sweeps once; the session then knows blobs/ clean.
+    vault.compact_storage(&mut credentials).unwrap();
+    take_reference_scans();
+
+    let generation = checkpoint(directory.path());
+    for round in 0..300 {
+        change_password(
+            &mut vault,
+            &mut credentials,
+            1 + round % 3,
+            &format!("synthetic-{round}"),
+        );
+    }
+    assert_ne!(checkpoint(directory.path()), generation, "a compaction ran");
+    assert_eq!(take_reference_scans(), 0, "no commit scanned the vault");
+
+    // Trashing keeps the attachment: nothing is released.
+    assert!(vault.delete_entry(Target::Id(1), &mut credentials).unwrap());
+    assert_eq!(take_reference_scans(), 0);
+    // Purging item 1 releases its reference; item 2 still holds the blob.
+    vault.purge_trash(Some(1), &mut credentials).unwrap();
+    assert_eq!(take_reference_scans(), 1);
+    assert_eq!(blob_files(directory.path()).len(), 1, "item 2 keeps it");
+    assert_eq!(
+        *reopen(directory.path())
+            .unwrap()
+            .attachment_data(&Target::Id(2), "b.bin")
+            .unwrap(),
+        *shared
+    );
+    // The last reference goes: the blob goes with it.
+    vault
+        .remove_attachment(&Target::Id(2), "b.bin", &mut credentials)
+        .unwrap();
+    assert_eq!(take_reference_scans(), 1);
+    assert!(blob_files(directory.path()).is_empty());
+}
+
+/// A failed commit can leave a published blob nothing references. The
+/// session remembers it, so the next compaction collects it even though
+/// that commit released nothing itself.
+#[test]
+fn a_compaction_after_a_failed_commit_collects_its_leftovers() {
+    let (directory, mut vault, mut credentials) = stored(&["One", "Two"]);
+    attach(
+        &mut vault,
+        &mut credentials,
+        2,
+        "kept.bin",
+        &content(13, 1000),
+    );
+    vault.compact_storage(&mut credentials).unwrap();
+    fail_next_sync_of(&blob_dir(directory.path()));
+    vault
+        .add_attachment(
+            &Target::Id(1),
+            "lost.bin",
+            content(14, 1000),
+            &mut credentials,
+        )
+        .unwrap_err();
+    assert_eq!(
+        blob_files(directory.path()).len(),
+        2,
+        "an unreferenced blob"
+    );
+    take_reference_scans();
+    let generation = checkpoint(directory.path());
+    for round in 0..300 {
+        change_password(
+            &mut vault,
+            &mut credentials,
+            1,
+            &format!("synthetic-{round}"),
+        );
+    }
+    assert_ne!(checkpoint(directory.path()), generation, "a compaction ran");
+    assert_eq!(take_reference_scans(), 1, "only that compaction scanned");
+    assert_eq!(blob_files(directory.path()).len(), 1);
+    assert!(
+        reopen(directory.path())
+            .unwrap()
+            .attachment_data(&Target::Id(2), "kept.bin")
             .is_ok()
     );
 }
@@ -615,7 +723,7 @@ fn backups_exports_and_snapshots_carry_content_and_restore_as_blobs() {
     assert_eq!(blob_files(target_dir.path()).len(), 1);
     // The sync snapshot is a portable file with the content inline; a
     // portable snapshot at a vault name converts to blobs.
-    let snapshot = fs::read(vault.sync_path().unwrap()).unwrap();
+    let snapshot = vault.sync_snapshot().unwrap();
     let plain = decrypt_file(&mut credentials.clone(), &snapshot).unwrap();
     let decoded = persistence::decode_document(&plain).unwrap();
     assert_eq!(decoded, vault.data, "inline content equals its blob");
@@ -674,7 +782,7 @@ fn sealed_blobs_move_between_devices_of_a_vault_unchanged() {
     let device = tempfile::tempdir().unwrap();
     fs::write(
         device.path().join("vault.enc"),
-        fs::read(vault.sync_path().unwrap()).unwrap(),
+        vault.sync_snapshot().unwrap(),
     )
     .unwrap();
     let other = reopen(device.path()).unwrap();

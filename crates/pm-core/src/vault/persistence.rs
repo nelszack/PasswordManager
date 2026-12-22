@@ -10,8 +10,8 @@ pub(crate) use log::blobs::{BlobDir, BlobId, BlobRef, Staging};
 /// Storage fault injection for hosts' tests (mobile).
 #[cfg(test)]
 pub(super) use log::{
-    bytes_written, fail_next_sync_of, spill_frames, take_durability_events, with_storage_fault,
-    with_trace,
+    bytes_written, fail_next_sync_of, snapshot_work, spill_frames, take_durability_events,
+    take_reference_scans, with_storage_fault, with_trace,
 };
 
 /// New saves always use schema 3. Schema 2 remains readable for existing
@@ -793,13 +793,80 @@ impl VaultStore {
             _ => Err(VaultError::Persistence("vault has no durable store".into())),
         }
     }
-    pub(super) fn snapshot_path(&self, data: &VaultData) -> Result<std::path::PathBuf, VaultError> {
+    /// Applies cloud changes as one transaction: `staged` items replace the
+    /// `selected` ones, and the revision moves to `staged`'s.
+    pub(super) fn apply(
+        &self,
+        live: &VaultData,
+        staged: &VaultData,
+        selected: &HashSet<ItemId>,
+        credentials: &mut VaultCredentials,
+    ) -> Result<(), VaultError> {
         match self {
-            Self::Log(store) => store.snapshot_path(data),
+            Self::Log(store) => store.commit(
+                live,
+                log::Change::Apply(staged, selected),
+                credentials,
+                active_vault_limit(),
+            ),
+            _ => Err(VaultError::Persistence("vault has no durable store".into())),
+        }
+    }
+    fn log(&self) -> Result<&log::LogStore, VaultError> {
+        match self {
+            Self::Log(store) => Ok(store),
             _ => Err(VaultError::Persistence(
                 "Only saved vaults can synchronize".into(),
             )),
         }
+    }
+    /// The digest of the session's key block, if this store has one.
+    pub(super) fn key_digest(&self) -> Option<[u8; 32]> {
+        self.log().ok()?.key_digest()
+    }
+    /// The storage history of the commit this session last observed.
+    pub(super) fn history(&self) -> Option<[u8; 32]> {
+        self.log().ok()?.history()
+    }
+    /// The manifest's synced marker ([`log::LogStore::synced`]).
+    pub(super) fn synced(&self) -> Option<[u8; 32]> {
+        self.log().ok()?.synced()
+    }
+    /// See [`log::LogStore::mark_synced`].
+    pub(super) fn mark_synced(
+        &self,
+        data: &VaultData,
+        history: [u8; 32],
+    ) -> Result<bool, VaultError> {
+        self.log()?.mark_synced(data, history)
+    }
+    /// The session's key block digest and the storage history of the
+    /// commit it last observed ([`log::LogStore::history`]).
+    pub(super) fn sync_identity(&self) -> (Option<[u8; 32]>, Option<[u8; 32]>) {
+        match self.log() {
+            Ok(store) => (store.key_digest(), store.history()),
+            Err(_) => (None, None),
+        }
+    }
+    /// Where the vault's portable snapshot is cached (see
+    /// [`log::LogStore::snapshot_file`]).
+    pub(super) fn snapshot_file(&self) -> Result<std::path::PathBuf, VaultError> {
+        Ok(self.log()?.snapshot_file())
+    }
+    pub(super) fn manifest_file(&self) -> Result<std::path::PathBuf, VaultError> {
+        Ok(self.log()?.manifest_file())
+    }
+    pub(super) fn cached_snapshot(
+        &self,
+        data: &VaultData,
+    ) -> Result<Option<([u8; 32], u64)>, VaultError> {
+        self.log()?.cached_snapshot(data)
+    }
+    pub(super) fn snapshot_bytes(
+        &self,
+        data: &VaultData,
+    ) -> Result<(Vec<u8>, [u8; 32]), VaultError> {
+        self.log()?.snapshot_bytes(data)
     }
     pub(super) fn wipe(&self) {
         if let Self::Log(store) = self {
@@ -1200,15 +1267,25 @@ pub(super) fn open_vault_contents(
     let mut data = decode_document(&plaintext)?;
     drop(plaintext);
     crate::cloud::verify_identity(&path, data.vault_id).map_err(VaultError::Validation)?;
+    // A download: its checkpoint names exactly these bytes at a cloud
+    // version. The layout starts synchronized, and the checkpoint then
+    // names its history, so the first edit may replace that version.
+    let synchronized = crate::cloud::names_download(&path, contents);
     let (store, result) = log::create(
         directory,
         filename,
         &mut data,
         candidate,
-        log::Origin::Snapshot(contents),
+        log::Origin::Snapshot {
+            bytes: contents,
+            synchronized,
+        },
     );
     match (store, result) {
         (Some(store), Ok(()) | Err(VaultError::Durability(_))) => {
+            if synchronized && let Some(history) = store.history() {
+                crate::cloud::record_download_history(&path, contents, history);
+            }
             Ok(Vault::stored(data, store, filename))
         }
         // Another process converted it first: open what it stored.
@@ -1904,7 +1981,7 @@ mod tests {
         // never counts against it), whatever the storage layout.
         let portable = crate::encryption::decrypt_file(
             &mut credentials.clone(),
-            &fs::read(vault.sync_path().unwrap()).unwrap(),
+            &vault.sync_snapshot().unwrap(),
         )
         .unwrap()
         .len()
@@ -2010,7 +2087,7 @@ mod tests {
     fn key_file_lookup_without_selection_skips_other_vaults_and_reports_the_real_problem() {
         let (directory, mut vault, mut credentials) = stored();
         // A portable vault under another key (the fixture's synthetic one).
-        let other_key = fs::read(vault.sync_path().unwrap()).unwrap();
+        let other_key = vault.sync_snapshot().unwrap();
         let key_path = directory.path().join("vault.key").display().to_string();
         vault
             .rekey(&mut credentials, PasswordType::Key(key_path.clone()))
@@ -2044,7 +2121,7 @@ mod tests {
     fn selected_lookup_checks_structure_authentication_and_independent_document_schema() {
         let (directory, vault, _) = stored();
         // Portable copies: each converts to its own layout when it opens.
-        let valid = fs::read(vault.sync_path().unwrap()).unwrap();
+        let valid = vault.sync_snapshot().unwrap();
         fs::write(directory.path().join("broken.enc"), b"broken").unwrap();
         assert!(
             lookup_vault_in(directory.path(), &mut session(42), None).is_err(),

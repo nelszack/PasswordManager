@@ -319,6 +319,18 @@ fn background_syncs_finish_their_upload_after_the_app_locks() {
     peer.call(&mut api, "sync_enabled", json!({"enabled":true}))
         .unwrap();
     save(&mut api, "Second", "bob", "secret", "https://example.org").unwrap();
+    // Without a sync base the upload is a full snapshot, built before its
+    // request is sent (this peer refuses deltas, and a snapshot built only
+    // after such a refusal needs the session the lock below ends).
+    for entry in std::fs::read_dir(directory.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "sync-base")
+        {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
     let uploads = peer.requests.load(Ordering::SeqCst);
     let held = peer.state.lock().unwrap();
     let api = &api;

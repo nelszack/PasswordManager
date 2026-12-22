@@ -21,6 +21,7 @@ const BASE_MAGIC: &[u8; 4] = b"PMSB";
 /// the header lists the referenced blobs, and the plaintext is padded.
 const FORMAT: u8 = 3;
 const SUMMARY_KEY: &str = "password-manager 2026-12 sync state summary v1";
+const TOKEN_KEY: &str = "password-manager 2026-12 local sync state token v1";
 /// Fixed part of the cleartext delta header (all of it AEAD associated
 /// data): magic, format, three reserved bytes, vault ID, sequence, anchor
 /// and previous-record versions, and the number of blob IDs that follow.
@@ -93,41 +94,12 @@ pub(crate) struct BaseState {
 
 impl BaseState {
     fn of(vault: &Vault, position: Position) -> Self {
-        FullBase::of(vault).at_position(position)
-    }
-}
-
-/// The [`BaseState`] a full snapshot upload of the local file leaves, before
-/// that snapshot's version is known: [`FullBase::at`] anchors it there. The
-/// version (a SHA-256 of the whole file) is computed only by an upload that
-/// sends the snapshot.
-#[derive(Clone, Debug)]
-pub(crate) struct FullBase {
-    revision: u64,
-    next_item_id: u64,
-    commit: Option<CommitPoint>,
-}
-
-impl FullBase {
-    fn of(vault: &Vault) -> Self {
         Self {
+            position,
             revision: vault.data.revision,
             next_item_id: vault.data.next_item_id,
             commit: vault.store.commit_point(),
         }
-    }
-    fn at_position(self, position: Position) -> BaseState {
-        BaseState {
-            position,
-            revision: self.revision,
-            next_item_id: self.next_item_id,
-            commit: self.commit,
-        }
-    }
-    /// The base once the snapshot with this hex version and size is the
-    /// cloud's.
-    pub(crate) fn at(self, version: &str, len: usize) -> Option<BaseState> {
-        Position::anchor(version, len).map(|position| self.at_position(position))
     }
 }
 
@@ -145,6 +117,10 @@ pub(crate) struct SyncBase {
     digest: String,
     /// Authenticated: the sealing key is derived from it and the data key.
     key_block: [u8; 32],
+    /// The local storage history of the synchronized state. A delta is
+    /// derived only while the manifest's synced marker names it, that is,
+    /// while the local state descends from this one.
+    history: [u8; 32],
     state: BaseState,
 }
 
@@ -359,6 +335,7 @@ impl SyncBase {
         let mut plain = Zeroizing::new(Vec::with_capacity(256));
         plain.extend_from_slice(&version);
         plain.extend_from_slice(&digest);
+        plain.extend_from_slice(&self.history);
         plain.extend_from_slice(&state.position.anchor);
         plain.extend_from_slice(&state.position.last);
         plain.extend_from_slice(&state.position.seq.to_be_bytes());
@@ -398,6 +375,7 @@ impl SyncBase {
         let mut bytes = &plain[..];
         let version = hex::encode(take::<32>(&mut bytes)?);
         let digest = hex::encode(take::<32>(&mut bytes)?);
+        let history = take::<32>(&mut bytes)?;
         let anchor = take::<32>(&mut bytes)?;
         let last = take::<32>(&mut bytes)?;
         let seq = u32::from_be_bytes(take(&mut bytes)?);
@@ -419,6 +397,7 @@ impl SyncBase {
             version,
             digest,
             key_block,
+            history,
             state: BaseState {
                 position: Position {
                     anchor,
@@ -485,9 +464,6 @@ pub(crate) enum ChainError {
     /// spliced chain, an unknown base, or another key): download the full
     /// chain instead.
     Gap,
-    /// No sealed base is usable, so they can only follow the local snapshot
-    /// itself: apply again with its version.
-    Unanchored,
     /// The data cannot be applied; nothing changed.
     Rejected(String),
 }
@@ -656,8 +632,6 @@ pub(crate) struct OutgoingDelta {
 pub(crate) struct Outgoing {
     /// A delta record, unless a full snapshot is needed.
     pub delta: Option<OutgoingDelta>,
-    /// The base a full snapshot upload of the local file leaves.
-    pub full: Option<FullBase>,
     pub write: Option<WriteKeys>,
 }
 
@@ -665,7 +639,8 @@ pub(crate) struct Outgoing {
 /// replacement committed (it is then active), even if its durability could
 /// not be confirmed: an `Err` from an apply always means nothing was replaced.
 pub(crate) struct Applied {
-    /// Digest of the local encrypted snapshot now on disk.
+    /// What the sync checkpoint records for the local state now committed:
+    /// its [`Vault::state_token`].
     pub digest: String,
     pub base: BaseState,
     /// Why the committed replacement may not survive a crash (a directory
@@ -684,26 +659,54 @@ pub(super) fn commit_status(result: Result<(), VaultError>) -> Result<Option<Str
 }
 
 impl Vault {
+    /// Identifies this committed state for cloud sync's change detection:
+    /// BLAKE3 (its own context) over the [`summary`] of the vault identity,
+    /// revision, next item ID and every item's revision, the session's key
+    /// block digest, and the storage history of the commit (authenticated in
+    /// the manifest, advanced by every commit). Counters alone could repeat
+    /// for different contents, for example after restoring an older copy of
+    /// the layout and editing it; the history never does. Cheap: no snapshot
+    /// is read or materialized, and nothing beyond the summary is hashed.
+    pub(crate) fn state_token(&self) -> String {
+        let (key_block, history) = self.store.sync_identity();
+        let summary = summary(
+            &self.data.vault_id,
+            self.data.revision,
+            self.data.next_item_id,
+            self.data
+                .items
+                .iter()
+                .map(|(id, item)| (id.0, item.revision)),
+        );
+        let mut hasher = blake3::Hasher::new_derive_key(TOKEN_KEY);
+        hasher.update(&summary);
+        hasher.update(key_block.as_ref().unwrap_or(&[0; 32]));
+        hasher.update(history.as_ref().unwrap_or(&[0; 32]));
+        hasher.finalize().to_hex().to_string()
+    }
+
     /// The sync base to keep for this state if a sync leaves it synchronized
     /// at the full snapshot with this version and size.
     pub(crate) fn sync_base_at_anchor(&self, version: &str, len: usize) -> Option<BaseState> {
         Position::anchor(version, len).map(|position| BaseState::of(self, position))
     }
 
-    /// Seals `state` as the base of checkpoint `(version, digest)`, at which
-    /// the cloud held the key block with digest `key_block`.
+    /// Seals `state`, whose local storage history is `history`, as the base
+    /// of checkpoint `(version, digest)`, at which the cloud held the key
+    /// block with digest `key_block`.
     pub(crate) fn seal_sync_base(
         &self,
         credentials: &VaultCredentials,
         version: &str,
         digest: &str,
-        state: BaseState,
+        (state, history): (BaseState, [u8; 32]),
         key_block: [u8; 32],
     ) -> Result<Vec<u8>, String> {
         SyncBase {
             version: version.to_owned(),
             digest: digest.to_owned(),
             key_block,
+            history,
             state,
         }
         .seal(credentials, &self.data.vault_id)
@@ -735,28 +738,33 @@ impl Vault {
         self.store.confirm_write_key(id);
     }
 
-    /// Prepares the upload of this (committed, changed) state. `base_file`
-    /// is the sealed sync base, `checkpoint` the binding's version and
-    /// digest. A delta is built from the transactions committed since the
-    /// base, and only while the chain stays short; a full upload anchors
-    /// `full` at the local snapshot's version.
+    /// The upload of this (committed, changed) state: the delta record and
+    /// the base it leaves, and the write keys either it or a full snapshot
+    /// needs. `base_file` is the sealed sync base and `checkpoint` the
+    /// binding's version and digest. A delta is built from the transactions
+    /// committed since the base, only from a base that belongs to the
+    /// checkpoint, only while the local state descends from the base's (the
+    /// manifest's synced marker names the base's history: commit points
+    /// alone cannot tell a restored older layout, edited since, from one
+    /// that went on from the base), and only while the chain stays short;
+    /// otherwise the state travels as a full snapshot.
     pub(crate) fn prepare_sync_upload(
         &self,
         credentials: &VaultCredentials,
         base_file: Option<&[u8]>,
         checkpoint: (Option<&str>, Option<&str>),
     ) -> Outgoing {
-        let full = Some(FullBase::of(self));
         let write = self.sync_write_keys(credentials);
         let delta = self
             .checkpoint_base(credentials, base_file, checkpoint)
             .filter(|base| {
                 Some(base.key_block) == current_key_block(credentials)
+                    && Some(base.history) == self.store.synced()
                     && base.state.revision < self.data.revision
                     && base.state.next_item_id <= self.data.next_item_id
             })
             .and_then(|base| self.encode_delta(credentials, base.state).ok().flatten());
-        Outgoing { delta, full, write }
+        Outgoing { delta, write }
     }
 
     /// The delta from `base` to this state: every item a transaction
@@ -871,19 +879,19 @@ impl Vault {
     }
 
     /// Applies delta `records` that follow this device's synchronized state:
-    /// the sealed `base_file` for `checkpoint`, or the local snapshot itself
-    /// (version and size `local`) when the records start at it. Without a
-    /// usable base and the local version (which costs a hash of the whole
-    /// file, so callers pass it only when asked) the answer is
-    /// [`ChainError::Unanchored`]. `blobs` are the sealed blobs they need that
-    /// this device lacked. The caller has checked that the local snapshot is
-    /// unchanged since that checkpoint.
+    /// the sealed `base_file` for `checkpoint`, or, without a usable base,
+    /// the full cloud snapshot with version and size `anchor` when the
+    /// records start at it (the cached portable snapshot of this state, whose
+    /// authenticated cache record names its version: nothing is read or
+    /// hashed). `blobs` are the sealed blobs they need that this device
+    /// lacked. The caller has checked that the vault and its checkpoint are
+    /// unchanged since the sync read them.
     pub(crate) fn apply_cloud_deltas(
         &mut self,
         credentials: &mut VaultCredentials,
         base_file: Option<&[u8]>,
         checkpoint: (Option<&str>, Option<&str>),
-        local: (Option<&str>, usize),
+        anchor: Option<(&str, usize)>,
         records: &[Vec<u8>],
         blobs: &[(BlobId, Vec<u8>)],
     ) -> Result<Applied, ChainError> {
@@ -891,59 +899,37 @@ impl Vault {
             .checkpoint_base(credentials, base_file, checkpoint)
             .filter(|base| {
                 Some(base.key_block) == current_key_block(credentials)
+                    && Some(base.history) == self.store.history()
                     && base.state.revision == self.data.revision
                     && base.state.next_item_id == self.data.next_item_id
             });
         let position = match base {
             Some(base) => base.state.position,
-            None => {
-                let version = local.0.ok_or(ChainError::Unanchored)?;
-                Position::anchor(version, local.1).ok_or(ChainError::Gap)?
-            }
+            None => anchor
+                .and_then(|(digest, len)| Position::anchor(digest, len))
+                .ok_or(ChainError::Gap)?,
         };
         self.import_blobs(blobs)?;
         let blob_dir = self.store.blob_dir(credentials)?;
         let (mut overlay, position, revision, next_item_id) =
             fold(&self.data, credentials, &blob_dir, position, records)?;
+        // One storage transaction, like a local edit: only the changed items
+        // are written, and the commit is atomic (nothing is replaced unless
+        // the manifest naming it is). The portable snapshot is materialized
+        // only if a later sync needs it.
         let selected = overlay.selected();
         let mut staged = empty(self.data.vault_id, revision, next_item_id);
         staged.items = std::mem::take(&mut overlay.items);
-        let encoded = persistence::encode_document(&self.data, Some((&staged, &selected)));
-        overlay.items = std::mem::take(&mut staged.items);
-        let mut plaintext = encoded?;
-        persistence::validate_encrypted_size(
-            plaintext.len(),
-            0,
-            persistence::active_vault_limit(),
-            "vault",
-        )?;
         let mut candidate = credentials.clone();
-        let bytes = try_encrypt_file_in_place(&mut candidate, std::mem::take(&mut *plaintext))
-            .map_err(|e| ChainError::Rejected(e.to_string()))?;
-        let digest = crate::cloud::digest(&bytes);
-        let staging = self.store.adopt(overlay.items.values_mut(), &candidate)?;
-        let result = match &self.store {
-            VaultStore::Log(_) => {
-                // Transaction storage replaces its committed state and caches
-                // these bytes as its snapshot (docs/storage-log.md).
-                let mut full = empty(self.data.vault_id, revision, next_item_id);
-                full.items = self
-                    .data
-                    .items
-                    .iter()
-                    .filter(|(id, _)| !selected.contains(id))
-                    .map(|(id, item)| (*id, item.clone()))
-                    .collect();
-                full.items
-                    .extend(overlay.items.iter().map(|(id, item)| (*id, item.clone())));
-                self.store
-                    .replace(&self.data, &full, &bytes, &mut candidate)
-            }
-            _ => Err(VaultError::Persistence(
-                "Only saved vaults can synchronize".into(),
-            )),
-        };
+        // Incoming attachments become pending blobs of this store, published
+        // under the lock before the record that names them; the guard drops
+        // whatever this attempt did not publish.
+        let staging = self.store.adopt(staged.items.values_mut(), &candidate)?;
+        let result = self
+            .store
+            .apply(&self.data, &staged, &selected, &mut candidate);
         drop(staging);
+        overlay.items = std::mem::take(&mut staged.items);
         if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
             let ids = selected.len();
             let changes = (ids <= 256).then(|| {
@@ -964,7 +950,7 @@ impl Vault {
         }
         let unconfirmed = commit_status(result)?;
         Ok(Applied {
-            digest,
+            digest: self.state_token(),
             base: BaseState::of(self, position),
             unconfirmed,
         })
@@ -996,12 +982,10 @@ impl Vault {
         let blob_dir = self.store.blob_dir(&key).map_err(|e| e.to_string())?;
         let (overlay, position, revision, next_item_id) =
             fold(&data, &key, &blob_dir, anchor, records).map_err(|error| match error {
-                ChainError::Gap | ChainError::Unanchored => {
-                    "Cloud changes failed verification (a missing, reordered, \
+                ChainError::Gap => "Cloud changes failed verification (a missing, reordered, \
                                    modified or foreign record, or other credentials); local \
                                    vault preserved"
-                        .to_owned()
-                }
+                    .to_owned(),
                 ChainError::Rejected(message) => message,
             })?;
         adopt(&mut data, overlay, revision, next_item_id);
@@ -1048,7 +1032,7 @@ impl Vault {
                 .sync_base_at_anchor(&crate::cloud::version(snapshot), snapshot.len())
                 .expect("a SHA-256 version");
             return Ok(Applied {
-                digest: crate::cloud::digest(snapshot),
+                digest: self.state_token(),
                 base,
                 unconfirmed,
             });
@@ -1069,7 +1053,7 @@ impl Vault {
         let unconfirmed = commit_status(self.persist_cloud_data(credentials, data, key, &bytes))
             .map_err(|e| e.to_string())?;
         Ok(Applied {
-            digest: crate::cloud::digest(&bytes),
+            digest: self.state_token(),
             base: BaseState::of(self, position),
             unconfirmed,
         })
