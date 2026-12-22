@@ -392,6 +392,24 @@ fn run_transcript(path: &Path) -> (Vec<String>, Option<String>) {
     (failures, blessed)
 }
 
+/// Runs one transcript, again on a new port when another process took its
+/// port between `unused_port` and the server's bind (no transcript expects
+/// that error).
+fn run_transcript_on_a_free_port(path: &Path) -> (Vec<String>, Option<String>) {
+    let mut attempts = 1;
+    loop {
+        let result = run_transcript(path);
+        let taken = result
+            .0
+            .iter()
+            .any(|failure| failure.contains("is already in use by another process"));
+        if !taken || attempts == 3 {
+            return result;
+        }
+        attempts += 1;
+    }
+}
+
 fn indent(lines: &[String]) -> String {
     lines
         .iter()
@@ -420,7 +438,7 @@ fn cli_transcripts() {
             .iter()
             .map(|path| {
                 scope.spawn(move || {
-                    let (failures, blessed) = run_transcript(path);
+                    let (failures, blessed) = run_transcript_on_a_free_port(path);
                     (path.clone(), failures, blessed)
                 })
             })
