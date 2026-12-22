@@ -1,5 +1,280 @@
 use super::*;
 use serde_json::Value;
+use serde_json::value::RawValue;
+
+// Typed fast path for plain login records (in generic arrays and unencrypted
+// Bitwarden JSON). It decodes a record straight into secret-owning strings
+// instead of a `Value` tree. Its accepted subset is deliberately narrow: every
+// property it does not model exactly, any non-null value where the reference
+// decoder would report a loss, and any type mismatch makes it decline
+// (`None`), so `external_record` remains the single definition of the
+// semantics.
+// `deny_unknown_fields` is essential: the fast path must never discard extras.
+
+/// Accepts only `null`, so a present-but-empty property cannot hide data.
+#[derive(Default)]
+struct Null;
+impl<'de> Deserialize<'de> for Null {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Option::<serde::de::IgnoredAny>::deserialize(deserializer)? {
+            None => Ok(Null),
+            Some(_) => Err(serde::de::Error::custom("value needs the full decoder")),
+        }
+    }
+}
+/// Accepts only `null` or `[]`.
+#[derive(Default)]
+struct Empty;
+impl<'de> Deserialize<'de> for Empty {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Option::<Vec<serde::de::IgnoredAny>>::deserialize(deserializer)? {
+            Some(values) if !values.is_empty() => {
+                Err(serde::de::Error::custom("value needs the full decoder"))
+            }
+            _ => Ok(Empty),
+        }
+    }
+}
+/// Distinguishes an explicit `null` (`Some(None)`) from an absent property.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SimpleLogin {
+    username: Option<SecretString>,
+    password: Option<SecretString>,
+    totp: Option<SecretString>,
+    uris: Option<Vec<SimpleUri>>,
+    #[serde(rename = "passwordRevisionDate")]
+    password_revision_date: Option<SecretString>,
+    #[serde(default, rename = "fido2Credentials")]
+    _fido2_credentials: Empty,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimpleUri {
+    uri: Option<SecretString>,
+    #[serde(default, rename = "match")]
+    _policy: Null,
+}
+/// A Bitwarden numeric type or a generic kind name; which one is valid
+/// depends on the export shape and is checked after decoding.
+enum SimpleKind {
+    Number(u64),
+    Name(ItemKind),
+}
+impl<'de> Deserialize<'de> for SimpleKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KindVisitor;
+        impl serde::de::Visitor<'_> for KindVisitor {
+            type Value = SimpleKind;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an item type")
+            }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(SimpleKind::Number(value))
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                ItemKind::deserialize(serde::de::value::StrDeserializer::<E>::new(value))
+                    .map(SimpleKind::Name)
+            }
+        }
+        deserializer.deserialize_any(KindVisitor)
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimpleItem {
+    #[serde(default, rename = "type", deserialize_with = "present")]
+    item_type: Option<Option<SimpleKind>>,
+    #[serde(default, deserialize_with = "present")]
+    kind: Option<Option<SimpleKind>>,
+    // Known to the reference decoder and never used.
+    #[serde(default, rename = "id")]
+    _id: Option<serde::de::IgnoredAny>,
+    name: Option<SecretString>,
+    title: Option<SecretString>,
+    username: Option<SecretString>,
+    password: Option<SecretString>,
+    url: Option<SecretString>,
+    website: Option<SecretString>,
+    notes: Option<SecretString>,
+    note: Option<SecretString>,
+    created: Option<SecretString>,
+    modified: Option<SecretString>,
+    #[serde(rename = "creationDate")]
+    creation_date: Option<SecretString>,
+    #[serde(rename = "revisionDate")]
+    revision_date: Option<SecretString>,
+    login: Option<SimpleLogin>,
+    additional_urls: Option<Vec<SecretString>>,
+    totp: Option<SecretString>,
+    password_changed: Option<SecretString>,
+    tags: Option<Vec<SecretString>>,
+    favorite: Option<bool>,
+    reprompt: Option<u64>,
+    // Properties whose non-null values carry data or report a loss.
+    #[serde(default, rename = "folderId")]
+    _folder: Null,
+    #[serde(default, rename = "organizationId")]
+    _organization: Null,
+    #[serde(default, rename = "collectionIds")]
+    _collections: Empty,
+    #[serde(default)]
+    _attachments: Empty,
+    #[serde(default, rename = "passwordHistory")]
+    _history: Null,
+    #[serde(default, rename = "password_history")]
+    _history_records: Null,
+    #[serde(default)]
+    _fields: Null,
+    #[serde(default, rename = "custom_fields")]
+    _custom_fields: Null,
+    #[serde(default)]
+    _card: Null,
+    #[serde(default)]
+    _identity: Null,
+    #[serde(default, rename = "sshKey")]
+    _ssh_key: Null,
+    #[serde(default, rename = "secureNote")]
+    _secure_note: Null,
+}
+
+fn simple_text(first: Option<SecretString>, second: Option<SecretString>) -> Option<String> {
+    first
+        .or(second)
+        .map(|text| text.expose().trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+/// Convert one plain login record with the typed fast path, or `None` when it
+/// needs [`external_record`]. Results match `external_record` on what it
+/// accepts; nothing is recorded in `losses` before it decides.
+fn simple_record(
+    record: &str,
+    index: usize,
+    bitwarden: bool,
+    losses: &mut ImportLosses,
+    path: &str,
+) -> Option<Result<Option<ImportedItem>, String>> {
+    let value = serde_json::from_str::<SimpleItem>(record).ok()?;
+    let typed = value.item_type.is_some() || value.kind.is_some();
+    if bitwarden {
+        // Bitwarden reads only the numeric `type`; 1 is a login.
+        match &value.item_type {
+            Some(Some(SimpleKind::Number(1))) => {}
+            None | Some(None) => {
+                losses.unsupported += 1;
+                losses.warn(index, "unsupported item type; item was not imported");
+                return Some(Ok(None));
+            }
+            Some(Some(_)) => return None,
+        }
+    } else {
+        match value.item_type.as_ref().or(value.kind.as_ref()) {
+            None | Some(Some(SimpleKind::Name(ItemKind::Login))) => {}
+            Some(_) => return None,
+        }
+    }
+    Some(simple_login(value, index, bitwarden, typed, losses, path).map(Some))
+}
+
+fn simple_login(
+    value: SimpleItem,
+    index: usize,
+    bitwarden: bool,
+    typed: bool,
+    losses: &mut ImportLosses,
+    path: &str,
+) -> Result<ImportedItem, String> {
+    let login = value.login.unwrap_or_default();
+    let mut urls = Vec::new();
+    if let Some(url) = simple_text(value.url, value.website) {
+        urls.push(url);
+    }
+    for uri in login.uris.into_iter().flatten() {
+        if let Some(url) = simple_text(uri.uri, None) {
+            urls.push(url);
+        }
+    }
+    urls.extend(
+        value
+            .additional_urls
+            .into_iter()
+            .flatten()
+            .map(SecretString::expose_owned),
+    );
+    let mut seen = HashSet::new();
+    urls.retain(|url| seen.insert(url.clone()));
+    let name = simple_text(value.name, value.title)
+        .or_else(|| urls.first().cloned())
+        .ok_or_else(|| format!("source item {index} in {path:?} has no name or URL"))?;
+    let password = login
+        .password
+        .or(value.password)
+        .or_else(|| bitwarden.then(SecretString::default))
+        .ok_or_else(|| format!("source item {index} in {path:?} has no password"))?;
+    let mut item = ImportedItem::login(VaultEntry {
+        id: 0,
+        name,
+        password,
+        username: login
+            .username
+            .or(value.username)
+            .map(SecretString::expose_owned),
+        url: urls.first().cloned(),
+        notes: value.notes.or(value.note),
+        created: imported_timestamp(
+            simple_text(value.created, value.creation_date),
+            index,
+            "creation timestamp",
+            losses,
+        ),
+        modified: imported_timestamp(
+            simple_text(value.modified, value.revision_date),
+            index,
+            "modification timestamp",
+            losses,
+        ),
+    });
+    item.kind = ItemKind::Login;
+    item.additional_urls = urls.into_iter().skip(1).collect();
+    item.password_changed = value
+        .password_changed
+        .or(login.password_revision_date)
+        .map(|value| {
+            imported_timestamp(
+                Some(value.expose_owned()),
+                index,
+                "password change timestamp",
+                losses,
+            )
+        });
+    totp(
+        &mut item,
+        login.totp.or(value.totp).map(SecretString::expose_owned),
+        index,
+        losses,
+    );
+    item.favorite = value.favorite == Some(true);
+    for tag in value.tags.into_iter().flatten() {
+        item.add_tag(tag.expose());
+    }
+    if value.reprompt.is_some_and(|reprompt| reprompt != 0) {
+        losses.warn(index, "per-item master-password reprompt policy omitted");
+    }
+    item.portable = bitwarden
+        || typed
+        || !item.additional_urls.is_empty()
+        || !item.custom_fields.is_empty()
+        || item.password_changed.is_some()
+        || item.totp.is_some();
+    losses.source_positions.push(index);
+    Ok(item)
+}
 
 fn raw(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
@@ -47,7 +322,9 @@ fn totp(item: &mut ImportedItem, value: Option<String>, index: usize, losses: &m
 }
 
 /// Third-party JSON (a plain array or an unencrypted Bitwarden export), read
-/// one record at a time. `outline` has already checked the document.
+/// one record at a time. `outline` has already checked the document. Each
+/// record is borrowed from it as raw JSON: plain logins decode with the typed
+/// fast path, anything else as a wiped `Value` for [`external_record`].
 pub(super) fn external(
     outline: &json::Outline,
     path: &str,
@@ -67,16 +344,24 @@ pub(super) fn external(
     outline.for_each_item(
         path,
         &|index, error| format!("invalid JSON in {path:?}: item {index}: {error}"),
-        |record: SensitiveJson| {
+        |record: &RawValue| {
             position += 1;
-            let item = external_record(
-                &record,
-                position,
-                bitwarden,
-                &outline.folders,
-                &mut losses,
-                path,
-            )?;
+            let item = match simple_record(record.get(), position, bitwarden, &mut losses, path) {
+                Some(item) => item?,
+                None => {
+                    // Cannot fail: the outline accepted this record.
+                    let value: SensitiveJson = serde_json::from_str(record.get())
+                        .map_err(|e| format!("invalid JSON in {path:?}: {e}"))?;
+                    external_record(
+                        &value,
+                        position,
+                        bitwarden,
+                        &outline.folders,
+                        &mut losses,
+                        path,
+                    )?
+                }
+            };
             items.extend(item);
             Ok(())
         },
@@ -1181,6 +1466,56 @@ mod streaming_tests {
             );
         }
         assert_eq!(repeated, 3);
+    }
+
+    #[test]
+    fn typed_records_match_the_value_decoder() {
+        let mut accepted = 0;
+        for document in documents() {
+            let Ok(root) = serde_json::from_str::<Value>(&document) else {
+                continue;
+            };
+            let bitwarden = root.get("items").is_some();
+            let Some(records) = root
+                .get("items")
+                .and_then(Value::as_array)
+                .or_else(|| root.as_array())
+            else {
+                continue;
+            };
+            for (position, record) in records.iter().enumerate() {
+                let index = position + 1;
+                let mut fast = ImportLosses::default();
+                let Some(result) =
+                    simple_record(&record.to_string(), index, bitwarden, &mut fast, "t.json")
+                else {
+                    assert_eq!(fast.count, 0, "{record}");
+                    continue;
+                };
+                accepted += 1;
+                let mut losses = ImportLosses::default();
+                let reference = external_record(
+                    record,
+                    index,
+                    bitwarden,
+                    &HashMap::new(),
+                    &mut losses,
+                    "t.json",
+                );
+                let projected = |result: Result<Option<ImportedItem>, String>, losses| {
+                    project(result.map(|item| (item.into_iter().collect(), losses)))
+                };
+                assert_eq!(
+                    projected(result, fast),
+                    projected(reference, losses),
+                    "{record}"
+                );
+            }
+        }
+        // The common shapes, including a real Bitwarden login, use the fast path.
+        assert!(accepted >= 25, "{accepted}");
+        let mut losses = ImportLosses::default();
+        assert!(simple_record(ITEMS[15], 1, true, &mut losses, "t").is_some());
     }
 
     #[test]

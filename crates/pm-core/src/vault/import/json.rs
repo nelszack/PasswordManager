@@ -19,9 +19,7 @@
 //! at every level, in pass 1, rather than silently resolved; each object
 //! remembers its first few property names, then only hashes of them.
 use super::*;
-use serde::de::{
-    self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor,
-};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::cell::{Cell, RefCell};
 use std::hash::{BuildHasher, RandomState};
@@ -153,23 +151,101 @@ impl<'de> Names<'de> {
     }
 }
 
-/// One JSON value within a record, built (`build`) or only checked.
+/// One more nesting level below `depth`, unless that passes [`MAX_DEPTH`].
+fn deeper<E: de::Error>(limits: &Limits, depth: usize) -> Result<usize, E> {
+    if depth >= MAX_DEPTH {
+        return Err(limits.fail(format!("import JSON nests more than {MAX_DEPTH} levels")));
+    }
+    Ok(depth + 1)
+}
+
+/// One JSON value within a record, checked against the budgets and not kept:
+/// how every item is read in pass 1.
+#[derive(Clone, Copy)]
+struct Check<'a> {
+    limits: &'a Limits,
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for Check<'_> {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Check<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        self.limits.value()
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        self.limits.value()
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        self.limits.value()
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        self.limits.value()
+    }
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        self.limits.value()?;
+        self.limits.text(value)
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        self.limits.value()
+    }
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        self.limits.value()
+    }
+    fn visit_some<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        self.deserialize(deserializer)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        self.limits.value()?;
+        let child = Check {
+            depth: deeper(self.limits, self.depth)?,
+            ..self
+        };
+        while seq.next_element_seed(child)?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        self.limits.value()?;
+        let child = Check {
+            depth: deeper(self.limits, self.depth)?,
+            ..self
+        };
+        let mut names = Names::new();
+        while map
+            .next_key_seed(Key {
+                limits: self.limits,
+                build: false,
+                names: &mut names,
+            })?
+            .is_some()
+        {
+            map.next_value_seed(child)?;
+        }
+        Ok(())
+    }
+}
+
+/// One JSON value of the root metadata pass 1 keeps (folders, format,
+/// version…), checked against the budgets and built.
 #[derive(Clone, Copy)]
 struct Node<'a> {
     limits: &'a Limits,
     depth: usize,
-    build: bool,
 }
 
-impl<'a> Node<'a> {
+impl Node<'_> {
     fn child<E: de::Error>(self) -> Result<Self, E> {
-        if self.depth >= MAX_DEPTH {
-            return Err(self
-                .limits
-                .fail(format!("import JSON nests more than {MAX_DEPTH} levels")));
-        }
         Ok(Self {
-            depth: self.depth + 1,
+            depth: deeper(self.limits, self.depth)?,
             ..self
         })
     }
@@ -206,21 +282,13 @@ impl<'de> Visitor<'de> for Node<'_> {
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
         self.limits.value()?;
         self.limits.text(value)?;
-        Ok(if self.build {
-            Value::String(value.to_owned())
-        } else {
-            Value::Null
-        })
+        Ok(Value::String(value.to_owned()))
     }
     fn visit_string<E: de::Error>(self, value: String) -> Result<Value, E> {
         let mut value = Zeroizing::new(value);
         self.limits.value()?;
         self.limits.text(&value)?;
-        Ok(if self.build {
-            Value::String(std::mem::take(&mut *value))
-        } else {
-            Value::Null
-        })
+        Ok(Value::String(std::mem::take(&mut *value)))
     }
     fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
         self.limits.value()?;
@@ -238,9 +306,7 @@ impl<'de> Visitor<'de> for Node<'_> {
         // Wrapped while it fills, so an error part-way still wipes it.
         let mut array = SensitiveJson(Value::Array(Vec::new()));
         while let Some(value) = seq.next_element_seed(child)? {
-            if let Value::Array(values) = &mut array.0
-                && self.build
-            {
+            if let Value::Array(values) = &mut array.0 {
                 values.push(value);
             }
         }
@@ -252,13 +318,12 @@ impl<'de> Visitor<'de> for Node<'_> {
         let mut object = SensitiveJson(Value::Object(Map::new()));
         let mut names = Names::new();
         while let Some(key) = map.next_key_seed(Key {
-            node: self,
+            limits: self.limits,
+            build: true,
             names: &mut names,
         })? {
             let value = map.next_value_seed(child)?;
-            if let Value::Object(values) = &mut object.0
-                && self.build
-            {
+            if let Value::Object(values) = &mut object.0 {
                 values.insert(key, value);
             }
         }
@@ -271,21 +336,21 @@ fn duplicate(key: &str) -> String {
     format!("an import record repeats the JSON property {shown:?}")
 }
 
-/// A property name, checked before it is copied (and only copied when built).
-/// `names` holds the object's earlier names, which is how a repeat is found
-/// whether or not the object is being built.
+/// A property name, checked before it is copied (and only copied when
+/// `build`). `names` holds the object's earlier names, which is how a repeat
+/// is found whether or not the object is being built.
 struct Key<'a, 'n, 'de> {
-    node: Node<'a>,
+    limits: &'a Limits,
+    build: bool,
     names: &'n mut Names<'de>,
 }
 
 impl Key<'_, '_, '_> {
     fn checked<E: de::Error>(&self, key: &str, repeated: bool) -> Result<String, E> {
-        let limits = self.node.limits;
         if repeated {
-            return Err(limits.fail(duplicate(key)));
+            return Err(self.limits.fail(duplicate(key)));
         }
-        Ok(if self.node.build {
+        Ok(if self.build {
             key.to_owned()
         } else {
             String::new()
@@ -293,7 +358,7 @@ impl Key<'_, '_, '_> {
     }
     fn length<E: de::Error>(&self, key: &str) -> Result<(), E> {
         if key.len() > MAX_KEY_BYTES {
-            return Err(self.node.limits.fail(format!(
+            return Err(self.limits.fail(format!(
                 "an import property name exceeds {MAX_KEY_BYTES} bytes"
             )));
         }
@@ -315,13 +380,13 @@ impl<'de> Visitor<'de> for Key<'_, '_, 'de> {
     }
     fn visit_borrowed_str<E: de::Error>(self, key: &'de str) -> Result<String, E> {
         self.length(key)?;
-        let repeated = !self.names.insert_borrowed(key, &self.node.limits.names);
+        let repeated = !self.names.insert_borrowed(key, &self.limits.names);
         self.checked(key, repeated)
     }
     /// A name that needed unescaping, so it lives only for this call.
     fn visit_str<E: de::Error>(self, key: &str) -> Result<String, E> {
         self.length(key)?;
-        let repeated = !self.names.insert_hashed(key, &self.node.limits.names);
+        let repeated = !self.names.insert_hashed(key, &self.limits.names);
         self.checked(key, repeated)
     }
 }
@@ -337,9 +402,12 @@ struct Records<'a, 'f> {
     each: Option<&'f mut dyn FnMut(SensitiveJson) -> Result<(), String>>,
 }
 
-/// One element of a [`Records`] list.
+/// One element of a [`Records`] list: built when `build`, otherwise only
+/// checked (and `null`).
 struct Element<'a> {
-    node: Node<'a>,
+    limits: &'a Limits,
+    depth: usize,
+    build: bool,
     count: &'a Cell<usize>,
 }
 
@@ -348,11 +416,18 @@ impl<'de> DeserializeSeed<'de> for Element<'_> {
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
         let count = self.count.get() + 1;
         if count > MAX_IMPORT_ITEMS {
-            return Err(self.node.limits.fail(too_many_items()));
+            return Err(self.limits.fail(too_many_items()));
         }
         self.count.set(count);
-        self.node.limits.start_record();
-        self.node.deserialize(deserializer)
+        self.limits.start_record();
+        let (limits, depth) = (self.limits, self.depth);
+        if self.build {
+            Node { limits, depth }.deserialize(deserializer)
+        } else {
+            Check { limits, depth }
+                .deserialize(deserializer)
+                .map(|()| Value::Null)
+        }
     }
 }
 
@@ -365,12 +440,11 @@ impl<'de> DeserializeSeed<'de> for Records<'_, '_> {
 
 impl Records<'_, '_> {
     /// A value that is not a list: one record.
-    fn single(&self) -> Node<'_> {
+    fn single(&self) -> Check<'_> {
         self.limits.start_record();
-        Node {
+        Check {
             limits: self.limits,
             depth: self.depth.saturating_sub(1),
-            build: false,
         }
     }
 }
@@ -384,11 +458,9 @@ impl<'de> Visitor<'de> for Records<'_, '_> {
         self.is_array.set(true);
         let count = Cell::new(0);
         let element = || Element {
-            node: Node {
-                limits: self.limits,
-                depth: self.depth,
-                build: self.build,
-            },
+            limits: self.limits,
+            depth: self.depth,
+            build: self.build,
             count: &count,
         };
         while let Some(record) = seq.next_element_seed(element())? {
@@ -400,22 +472,22 @@ impl<'de> Visitor<'de> for Records<'_, '_> {
         Ok(())
     }
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
-        self.single().visit_map(map).map(drop)
+        self.single().visit_map(map)
     }
     fn visit_bool<E: de::Error>(self, value: bool) -> Result<(), E> {
-        self.single().visit_bool(value).map(drop)
+        self.single().visit_bool(value)
     }
     fn visit_i64<E: de::Error>(self, value: i64) -> Result<(), E> {
-        self.single().visit_i64(value).map(drop)
+        self.single().visit_i64(value)
     }
     fn visit_u64<E: de::Error>(self, value: u64) -> Result<(), E> {
-        self.single().visit_u64(value).map(drop)
+        self.single().visit_u64(value)
     }
     fn visit_f64<E: de::Error>(self, value: f64) -> Result<(), E> {
-        self.single().visit_f64(value).map(drop)
+        self.single().visit_f64(value)
     }
     fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
-        self.single().visit_str(value).map(drop)
+        self.single().visit_str(value)
     }
     fn visit_unit<E: de::Error>(self) -> Result<(), E> {
         Ok(())
@@ -465,15 +537,12 @@ impl<'de> Visitor<'de> for OutlineVisitor<'_, '_> {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let limits = self.limits;
-        let root = Node {
-            limits,
-            depth: 0,
-            build: true,
-        };
+        let root = Node { limits, depth: 0 };
         // Names are copied one at a time to be matched; none is kept.
         let mut names = Names::new();
         while let Some(key) = map.next_key_seed(Key {
-            node: root,
+            limits,
+            build: true,
             names: &mut names,
         })? {
             if names.count() > MAX_ROOT_PROPERTIES {
@@ -614,14 +683,14 @@ impl<'de> Visitor<'de> for IsItems {
     }
 }
 
-impl<'de, T: DeserializeOwned> DeserializeSeed<'de> for ItemsVisitor<'_, T> {
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for ItemsVisitor<'_, T> {
     type Value = ();
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         deserializer.deserialize_seq(self)
     }
 }
 
-impl<'de, T: DeserializeOwned> Visitor<'de> for ItemsVisitor<'_, T> {
+impl<'de, T: Deserialize<'de>> Visitor<'de> for ItemsVisitor<'_, T> {
     type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("an import document")
@@ -656,13 +725,13 @@ impl<'de, T: DeserializeOwned> Visitor<'de> for ItemsVisitor<'_, T> {
     }
 }
 
-impl Outline<'_> {
+impl<'a> Outline<'a> {
     /// Pass 2: stream the items (the root array, or the root object's
     /// `items`), decoding one record at a time straight into `T` and handing
     /// it to `each` before the next is read. A record that does not decode is
     /// reported by `describe` (with its 1-based position); an error from
     /// `each` stops the read and is returned as is.
-    pub(super) fn for_each_item<T: DeserializeOwned>(
+    pub(super) fn for_each_item<T: Deserialize<'a>>(
         &self,
         path: &str,
         describe: &dyn Fn(usize, &str) -> String,
