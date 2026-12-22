@@ -50,6 +50,9 @@ fn open(directory: &Path) -> Vault {
 #[ignore = "opt-in storage workload; see docs/development.md#performance-benchmarks"]
 fn storage_benchmarks() {
     let config = Config::read();
+    // Time commits as they run outside tests: written passwords are scored
+    // on the scoring thread.
+    crate::vault::strength::score_on_worker();
     for &size in &config.sizes {
         let plain = fixture(size, 0);
         let heavy = fixture(size, 20);

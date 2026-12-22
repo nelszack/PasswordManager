@@ -163,7 +163,7 @@ impl StrengthFile {
     /// worker so the commit does not wait for zxcvbn (whose cost grows with
     /// the password's length). The item shares `cache`, so a reader that
     /// needs the score meanwhile waits for, or computes, the same value.
-    /// Tests score inline.
+    /// Tests score inline unless [`score_on_worker`] was called.
     pub(in crate::vault) fn score_later(self, password: SecretString, cache: CachedStrength) {
         let work = move || {
             let score = *cache
@@ -171,11 +171,11 @@ impl StrengthFile {
                 .get_or_init(|| zxcvbn::zxcvbn(password.expose(), &[]).score());
             self.record(&password, score);
         };
-        if cfg!(test) {
-            work();
-        } else {
-            worker::submit(Box::new(work));
+        #[cfg(test)]
+        if INLINE.get() {
+            return work();
         }
+        worker::submit(Box::new(work));
     }
 
     /// Keep one score computed at write time.
@@ -244,6 +244,16 @@ impl StrengthFile {
         }
         Ok(fresh.len())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+/// Score writes on this thread on the worker, as outside tests (benchmarks).
+#[cfg(test)]
+pub(in crate::vault) fn score_on_worker() {
+    INLINE.set(false);
 }
 
 /// One long-lived thread for write-time scores, started by the first.

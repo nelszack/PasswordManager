@@ -347,3 +347,20 @@ fn the_scoring_worker_runs_submitted_jobs_in_order() {
         .collect();
     assert_eq!(order, [0, 1, 2]);
 }
+
+#[test]
+fn a_written_password_is_scored_on_the_worker_and_shared_with_the_item() {
+    score_on_worker();
+    let (_directory, mut vault, mut credentials) = stored();
+    set_password(&mut vault, &mut credentials, 4, "abc123");
+    let kept = file(&vault);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while kept.lookup(&["abc123"]) != [Some(0)] {
+        assert!(std::time::Instant::now() < deadline, "never kept");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // The worker filled the item's own cache: reading it scores nothing.
+    SCORED.set(0);
+    assert_eq!(vault.password_score(4), Some(0));
+    assert_eq!(SCORED.get(), 0);
+}
