@@ -514,7 +514,8 @@ the chain is bounded by it and runs rarely:
   superseded chain remove every superseded chain no download reads, and
   startup, where nothing reads, removes every chain but the current one
   once that chain has verified (the same pass, so each chain is hashed
-  once). A vault that fails verification keeps every file. Pruning decides
+  once). A vault that fails verification keeps every file, and so does a
+  vault directory without a head (docs/cloud-sync-admin.md). Pruning decides
   by the verified chain in memory: no record it names and no blob it
   declares is removed, whatever the file says now.
 - Every delta is a file: a vault holds at most 2,048 delta files in its

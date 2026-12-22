@@ -181,14 +181,26 @@ func (s *server) readersHoldSpace() bool {
 	return false
 }
 
+// vaultCount counts the vaults that exist, are being created or are
+// headless. The caller holds s.mu.
+func (s *server) vaultCount() int {
+	n := len(s.vaults)
+	for id := range s.headless {
+		if _, ok := s.vaults[id]; !ok {
+			n++
+		}
+	}
+	return n
+}
+
 // claimVault counts a vault that is about to get its first head against the
-// vault limit. The caller holds the vault lock; unclaimVault undoes a claim
-// whose commit never published a head.
+// vault limit (a headless one already counts). The caller holds the vault
+// lock; unclaimVault undoes a claim whose commit never published a head.
 func (s *server) claimVault(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.vaults[id]; !ok {
-		if len(s.vaults) >= s.limits.maxVaults {
+		if !s.headless[id] && s.vaultCount() >= s.limits.maxVaults {
 			return false
 		}
 		s.vaults[id] = nil
@@ -196,17 +208,24 @@ func (s *server) claimVault(id string) bool {
 	return true
 }
 
+// unclaimVault ends a claim. A failed first commit may leave its snapshot:
+// the directory is then headless, as after a restart.
 func (s *server) unclaimVault(id string) {
+	leftover := len(snapshotFiles(filepath.Join(s.root, "vaults", id))) > 0
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if state, ok := s.vaults[id]; ok && state == nil {
 		delete(s.vaults, id)
+		if leftover {
+			s.headless[id] = true
+		}
 	}
 }
 
 // roomForVault is the early, unlocked form of claimVault's check.
-func (s *server) roomForVault() bool {
+func (s *server) roomForVault(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.vaults) < s.limits.maxVaults
+	_, exists := s.vaults[id]
+	return exists || s.headless[id] || s.vaultCount() < s.limits.maxVaults
 }

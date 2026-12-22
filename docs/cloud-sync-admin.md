@@ -350,10 +350,31 @@ under `vaults/` only while the server is stopped. A vault that fails
 verification is logged at startup and is neither served nor overwritten
 (listing vaults fails) until it is repaired. Nothing of such a vault is
 deleted, not by startup cleanup, retention or freeing space: its files stay
-exactly as they are for the repair. A vault directory whose `head` is
-missing counts as damaged when it still holds a delta or a blob; one that
-holds only snapshots is an interrupted first upload, never acknowledged, and
-startup removes it. Administrators can recover
+exactly as they are for the repair.
+
+A vault directory without a `head` keeps every file too, since its head
+may have been lost after uploads were acknowledged; startup logs "vault ID
+has no head" for it. Only a directory that holds nothing but staging files
+(`.pending-*`) is removed. If it holds a delta or a blob, it is treated like
+a vault that fails verification. If it holds only snapshots, the vault is
+absent to devices (`404`, not listed) but still counts against
+`--max-vaults`, and freeing space never removes its snapshots. A device
+that synchronized such a vault reports "Cloud vault is missing; local vault
+preserved" and uploads nothing.
+
+To recover a vault without a head that holds only snapshots, issue a
+creation permit for the owner's device and vault
+(`pm-sync --data <data> --allow-create DEVICE_ID --vault VAULT_ID`). On that
+device, delete `<vault>.sync.json` and `<vault>.sync-base` next to the vault
+and run `pm sync enable`. That first upload continues the existing
+directory: once its head is durable, the staging files go, and the old
+snapshots count as previous snapshots for `--keep`, the newest kept first.
+The other devices then sync as after any full snapshot from another device:
+they compare it with their copy, and a conflict keeps both copies. For a vault with a lost head that still holds
+deltas or blobs, stop the server, copy out what you need (see below) and
+move the directory aside before the same steps.
+
+Administrators can recover
 retained snapshots from the filesystem; there is no network history or
 restore API yet. A retained `VERSION.vault` is a complete encrypted vault:
 copy it out and open it with its password or external key. A commit is

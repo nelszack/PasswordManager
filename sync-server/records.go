@@ -65,6 +65,13 @@ const (
 	deltaSealBytes = 40
 )
 
+// openFile and readDir are os.Open and os.ReadDir for the reads that
+// startup verification and cleanup make; tests inject I/O errors.
+var (
+	openFile = os.Open
+	readDir  = os.ReadDir
+)
+
 // recordName is a record's file name.
 func recordName(version string, delta bool) string {
 	if delta {
@@ -138,7 +145,7 @@ func readRecord(dir, name string) (snapshot, error) {
 	if !validID(version, 32) || (kind != "vault" && kind != "delta") {
 		return snapshot{}, errors.New("invalid record name")
 	}
-	f, err := os.Open(filepath.Join(dir, name))
+	f, err := openFile(filepath.Join(dir, name))
 	if err != nil {
 		return snapshot{}, fmt.Errorf("invalid record: %v", err)
 	}
@@ -180,7 +187,7 @@ type head struct {
 }
 
 func readHead(dir string) (head, error) {
-	f, err := os.Open(filepath.Join(dir, "head"))
+	f, err := openFile(filepath.Join(dir, "head"))
 	if err != nil {
 		return head{}, err // Missing (os.ErrNotExist): no committed state.
 	}

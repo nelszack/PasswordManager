@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -28,7 +30,8 @@ func startupCleanup(root string) error {
 	if err != nil {
 		return err
 	}
-	return removeAbandoned(root, index)
+	_, err = removeAbandoned(root, index)
+	return err
 }
 
 // dirState describes every file under dir: mode, size, modification time
@@ -144,14 +147,55 @@ func TestStartupCleansAVaultWhoseChainVerifies(t *testing.T) {
 	}
 }
 
+// failReads makes the startup reads (openFile, readDir) of the paths match
+// accepts fail for the rest of the test: "open" fails opening a file with
+// EIO, "read" opens a directory in its place so reading it fails, and "all"
+// fails both opening and listing. It returns how many reads failed so far.
+func failReads(t *testing.T, match func(path string) bool, how string) (failed func() int) {
+	t.Helper()
+	var mu sync.Mutex
+	n := 0
+	hit := func() {
+		mu.Lock()
+		n++
+		mu.Unlock()
+	}
+	open, list := openFile, readDir
+	t.Cleanup(func() { openFile, readDir = open, list })
+	openFile = func(path string) (*os.File, error) {
+		switch {
+		case !match(path):
+		case how == "read":
+			hit()
+			return open(filepath.Dir(path))
+		default:
+			hit()
+			return nil, &fs.PathError{Op: "open", Path: path, Err: syscall.EIO}
+		}
+		return open(path)
+	}
+	readDir = func(path string) ([]os.DirEntry, error) {
+		if how == "all" && match(path) {
+			hit()
+			return nil, &fs.PathError{Op: "readdirent", Path: path, Err: syscall.EIO}
+		}
+		return list(path)
+	}
+	return func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return n
+	}
+}
+
 // A vault whose current chain does not verify is kept byte for byte: by
 // startup, by every request it refuses, and by reclaiming space for another
 // vault. Nothing of it can be trusted to say which records are superseded.
 func TestStartupKeepsEveryFileOfAVaultThatFailsVerification(t *testing.T) {
 	type damage struct {
 		apply func(t *testing.T, dir string, current []string)
-		// lock makes a file unreadable until the returned func runs.
-		lock func(t *testing.T, dir string, current []string) (unlock func())
+		// fail makes reads of the paths it matches fail (failReads).
+		fail func(dir string, current []string) (match func(path string) bool, how string)
 	}
 	last := func(current []string) string { return current[len(current)-1] }
 	flip := func(pick func([]string) string, offset int64) func(*testing.T, string, []string) {
@@ -171,23 +215,14 @@ func TestStartupKeepsEveryFileOfAVaultThatFailsVerification(t *testing.T) {
 			}
 		}
 	}
-	unreadable := func(pick func(dir string, current []string) string) func(*testing.T, string, []string) func() {
-		return func(t *testing.T, dir string, current []string) func() {
+	at := func(pick func(dir string, current []string) string, how string) func(string, []string) (func(string) bool, string) {
+		return func(dir string, current []string) (func(string) bool, string) {
 			path := pick(dir, current)
-			info, err := os.Stat(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chmod(path, 0); err != nil {
-				t.Fatal(err)
-			}
-			return func() {
-				if err := os.Chmod(path, info.Mode().Perm()); err != nil {
-					t.Fatal(err)
-				}
-			}
+			return func(p string) bool { return p == path }, how
 		}
 	}
+	delta := func(dir string, c []string) string { return filepath.Join(dir, c[2]) }
+	headFile := func(dir string, _ []string) string { return filepath.Join(dir, "head") }
 	cases := map[string]damage{
 		"head delta anchor": {apply: flip(last, 28)},
 		"head delta prev":   {apply: flip(last, 60)},
@@ -200,15 +235,16 @@ func TestStartupKeepsEveryFileOfAVaultThatFailsVerification(t *testing.T) {
 		"head unknown":      {apply: rewriteHead(func(b []byte) []byte { return bytes.Replace(b, []byte(headMagic), []byte("pm-sync head v9"), 1) })},
 		"head missing":      {apply: func(t *testing.T, dir string, _ []string) { os.Remove(filepath.Join(dir, "head")) }},
 		"middle delta gone": {apply: func(t *testing.T, dir string, c []string) { os.Remove(filepath.Join(dir, c[1])) }},
-		"unreadable delta":  {lock: unreadable(func(dir string, c []string) string { return filepath.Join(dir, c[2]) })},
-		"unreadable head":   {lock: unreadable(func(dir string, _ []string) string { return filepath.Join(dir, "head") })},
-		"unreadable vault":  {lock: unreadable(func(dir string, _ []string) string { return dir })},
+		"delta open error":  {fail: at(delta, "open")},
+		"delta read error":  {fail: at(delta, "read")},
+		"head open error":   {fail: at(headFile, "open")},
+		"head read error":   {fail: at(headFile, "read")},
+		"vault directory unreadable": {fail: func(dir string, _ []string) (func(string) bool, string) {
+			return func(p string) bool { return p == dir || filepath.Dir(p) == dir }, "all"
+		}},
 	}
 	for name, d := range cases {
 		t.Run(name, func(t *testing.T) {
-			if d.lock != nil && os.Geteuid() == 0 {
-				t.Skip("permissions do not stop root")
-			}
 			s, _, token := fixture(t)
 			id, other := strings.Repeat("e", 32), strings.Repeat("d", 32)
 			dir, current := startupFixture(t, s, token, id)
@@ -223,24 +259,21 @@ func TestStartupKeepsEveryFileOfAVaultThatFailsVerification(t *testing.T) {
 				d.apply(t, dir, current)
 			}
 			want := dirState(t, dir)
-			unlock := func() {}
-			lock := func() {
-				if d.lock != nil {
-					unlock = d.lock(t, dir, current)
-				}
+			failed := func() int { return 1 }
+			if d.fail != nil {
+				match, how := d.fail(dir, current)
+				failed = failReads(t, match, how)
 			}
 			check := func(step string) {
 				t.Helper()
-				unlock()
-				unlock = func() {}
 				if got := dirState(t, dir); !maps.Equal(got, want) {
 					t.Fatalf("%s changed the damaged vault:\nwant %v\ngot  %v", step, want, got)
 				}
-				lock()
 			}
-			t.Cleanup(func() { unlock() })
-			lock()
 			restarted := startup(t, s)
+			if failed() == 0 {
+				t.Fatal("no read failed")
+			}
 			check("startup")
 			if state := restarted.state(id); state == nil || state.err == nil {
 				t.Fatalf("damaged vault served: %+v", state)
@@ -280,7 +313,6 @@ func TestStartupKeepsEveryFileOfAVaultThatFailsVerification(t *testing.T) {
 				t.Fatalf("reclaim did not run: other vault keeps %v", got)
 			}
 			check("reclaim")
-			unlock()
 		})
 	}
 }

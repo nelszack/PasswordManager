@@ -67,14 +67,15 @@ func (v *vaultState) advance(next snapshot, key [32]byte) *vaultState {
 }
 
 // loadVault verifies a vault's head and whole chain. It returns nil for a
-// directory without a head that holds only what an abandoned first commit
-// leaves (abandoned); any other failure, a missing head beside a delta or a
-// blob included, rejects the vault.
+// directory without a head that holds only snapshots and staging files
+// (onlySnapshots): a vault that does not exist yet, or whose head was lost.
+// Any other failure, a missing head beside a delta or a blob included,
+// rejects the vault.
 func loadVault(dir, id string) *vaultState {
 	h, err := readHead(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		var first bool
-		if first, err = abandoned(dir); first {
+		var absent bool
+		if absent, err = onlySnapshots(dir); absent {
 			return nil
 		}
 		if err == nil {
@@ -94,14 +95,14 @@ func loadVault(dir, id string) *vaultState {
 	return &vaultState{err: err}
 }
 
-// abandoned reports whether a vault directory without a head holds only
-// what an interrupted first commit leaves: staging files and snapshots
-// (each attempt writes its own, and none was acknowledged, since the head
-// is flushed before any acknowledgement). A delta or a blob needs a
-// committed vault, so either means its head was lost. (A vault of
-// snapshots alone whose head was lost looks the same as an abandoned one.)
-func abandoned(dir string) (bool, error) {
-	files, err := os.ReadDir(dir)
+// onlySnapshots reports whether a vault directory without a head holds
+// only snapshots and staging files. Such a directory is left by an
+// interrupted first commit, or by a lost head after acknowledged uploads:
+// a first upload continues it and keeps its snapshots as history. A delta
+// or a blob there carries edits that a new snapshot would supersede, so
+// such a vault is rejected instead, for its repair.
+func onlySnapshots(dir string) (bool, error) {
+	files, err := readDir(dir)
 	if err != nil {
 		return false, err
 	}
@@ -116,7 +117,7 @@ func abandoned(dir string) (bool, error) {
 
 // loadIndex reads every vault under root/vaults.
 func loadIndex(root string) (map[string]*vaultState, error) {
-	entries, err := os.ReadDir(filepath.Join(root, "vaults"))
+	entries, err := readDir(filepath.Join(root, "vaults"))
 	if err != nil {
 		return nil, err
 	}
@@ -149,6 +150,7 @@ func (s *server) state(id string) *vaultState {
 func (s *server) publish(id string, state *vaultState) {
 	s.mu.Lock()
 	s.vaults[id] = state
+	delete(s.headless, id)
 	if changed := s.watchers[id]; changed != nil {
 		close(changed)
 		delete(s.watchers, id)

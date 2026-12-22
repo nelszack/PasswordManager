@@ -780,6 +780,8 @@ func TestACommitSlowerThanTheRequestDeadlineKeepsItsReply(t *testing.T) {
 	checkStorage(t, s)
 }
 
+// Startup removes staging files, and a vault directory holding nothing
+// else; a directory with a snapshot but no head stays (headless_test.go).
 func TestStartupRemovesAbandonedFirstCommitsAndStagingFiles(t *testing.T) {
 	s, h, token := fixture(t)
 	committed := strings.Repeat("a", 32)
@@ -787,12 +789,16 @@ func TestStartupRemovesAbandonedFirstCommitsAndStagingFiles(t *testing.T) {
 	if res.StatusCode != 200 {
 		t.Fatal(res.Status)
 	}
-	headless := filepath.Join(s.root, "vaults", strings.Repeat("b", 32))
-	if err := os.MkdirAll(headless, 0700); err != nil {
-		t.Fatal(err)
+	staged := filepath.Join(s.root, "vaults", strings.Repeat("b", 32))
+	empty := filepath.Join(s.root, "vaults", strings.Repeat("c", 32))
+	orphan := filepath.Join(s.root, "vaults", strings.Repeat("d", 32), "orphan.vault")
+	for _, dir := range []string{staged, empty, filepath.Dir(orphan)} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	stale := filepath.Join(s.root, "vaults", committed, ".pending-123")
-	for _, file := range []string{filepath.Join(headless, "orphan.vault"), stale} {
+	for _, file := range []string{filepath.Join(staged, ".pending-456"), stale, orphan} {
 		if err := os.WriteFile(file, []byte("abandoned"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -800,11 +806,13 @@ func TestStartupRemovesAbandonedFirstCommitsAndStagingFiles(t *testing.T) {
 	if err := startupCleanup(s.root); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(headless); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("headless vault kept: %v", err)
+	for _, gone := range []string{staged, empty, stale} {
+		if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s kept: %v", gone, err)
+		}
 	}
-	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("staging file kept: %v", err)
+	if _, err := os.Stat(orphan); err != nil {
+		t.Fatalf("snapshot of a headless vault removed: %v", err)
 	}
 	if got := request(t, h, token, "GET", "/v1/vaults/"+committed, "", ""); got.StatusCode != 200 {
 		t.Fatal("committed vault removed")
