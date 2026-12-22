@@ -387,8 +387,24 @@ downloading them again.
 The sync loop makes no request of its own while healthy. It retries a failed
 sync with exponential backoff (30 s up to 15 min) and a stuck one in full
 every 30 minutes. A network-free local check every 25 s catches edits by
-other processes. Edits made through the service and commands start a sync
-at once.
+other processes. Commands start a sync at once.
+
+**Local edits** are paced from the end of the last sync, not from the
+latest edit:
+
+- The first edit after a quiet period (no sync in the last 250 ms) starts a
+  sync at once. On loopback an edit then reaches another device in about
+  10 ms instead of 260 ms, which was almost all a fixed 250 ms pause.
+- An edit within 250 ms of the end of a sync waits until 250 ms after that
+  end. Every edit made meanwhile goes into the same upload, because a sync
+  reads the state it uploads when it starts. A burst of edits therefore
+  costs the leading upload plus at most one per 250 ms plus the sync's own
+  time. A steady stream of edits still uploads at that rate, since new edits
+  never move the deadline.
+- An edit made while a sync runs is uploaded by the next sync.
+- After failed syncs the window grows with the backoff (doubling, at most
+  30 s) and resets after a success, so editing never retries a failing sync
+  faster than once per window.
 
 Idle cost per vault: about 2.4 requests per minute (one wait per 25 s),
 compared with about 4.4 before (an events request per 25 s plus the 30 s

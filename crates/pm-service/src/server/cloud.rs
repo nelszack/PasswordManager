@@ -464,6 +464,14 @@ impl Retry {
             }
         }
     }
+    /// How long after the last sync ended a local edit's sync waits: the
+    /// settle window, growing with the backoff after failures (at most
+    /// [`RETRY`]), so editing never retries a failing sync faster.
+    fn local_window(&self) -> Duration {
+        LOCAL_CHANGE_SETTLE
+            .saturating_mul(1 << self.failures.min(8))
+            .min(RETRY)
+    }
     /// The stuck state to verify cheaply instead of syncing again, if any.
     fn stuck(&self, now: std::time::Instant) -> Option<&engine::Stuck> {
         self.stuck
@@ -503,8 +511,27 @@ impl ConfigCache {
     }
 }
 
-/// Wait for a burst of local edits to finish before uploading.
+/// Edits that follow a sync this closely share the next upload.
 const LOCAL_CHANGE_SETTLE: Duration = Duration::from_millis(250);
+
+/// Resolves once a local edit's sync is due: at once for the first edit
+/// after a quiet period, else `window` after the last sync ended
+/// (`last_sync`), so the edits of a burst share one upload. The deadline is
+/// fixed by the last sync, not by the latest edit, so a steady stream of
+/// edits still uploads once per window. Edits made meanwhile are taken in:
+/// the sync reads the state it uploads when it starts.
+async fn edits_due<T: Clone + PartialEq>(
+    revisions: &mut tokio::sync::watch::Receiver<T>,
+    seen: &mut T,
+    last_sync: Option<tokio::time::Instant>,
+    window: Duration,
+) {
+    changed_from(revisions, seen).await;
+    if let Some(last_sync) = last_sync {
+        tokio::time::sleep_until(last_sync + window).await;
+    }
+    seen.clone_from(&revisions.borrow_and_update());
+}
 
 /// Resolve once the watched value differs from `seen` (recording it), or
 /// never if the worker has stopped publishing.
@@ -574,6 +601,8 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
         )));
         let mut last_probe = None;
         let mut last_sync = std::time::Instant::now();
+        // When the last sync ended, for pacing local edits (none yet).
+        let mut last_sync_end = None;
         let mut retry = Retry::default();
         let mut config_cache = ConfigCache::default();
         let mut paths = SessionPath::default();
@@ -592,11 +621,12 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
                     _ = tokio::time::sleep_until(next_check) => {}
                     _ = wake.notified() => {}
                     _ = KICK.notified() => {}
-                    _ = changed_from(&mut revisions, &mut seen_revision) => {
-                        // Coalesce a burst of edits into one upload.
-                        tokio::time::sleep(LOCAL_CHANGE_SETTLE).await;
-                        seen_revision = *revisions.borrow_and_update();
-                    }
+                    _ = edits_due(
+                        &mut revisions,
+                        &mut seen_revision,
+                        last_sync_end,
+                        retry.local_window(),
+                    ) => {}
                     _ = changed_from(&mut sessions, &mut seen_session) => {}
                 }
             }
@@ -619,11 +649,11 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
             // change the watcher reported, or a retry. The local check also
             // covers external writes whose timestamps/size happen to match
             // the previous file, because the revision then moves.
+            // A new local state syncs (paced by `edits_due`); the backoff
+            // after failures is kept until a sync succeeds.
             let local_changed = last_probe.as_ref() != Some(&current);
-            if local_changed {
-                // New local state deserves a prompt attempt and a fresh backoff.
-                retry.failures = 0;
-            } else if prefetched.is_none()
+            if !local_changed
+                && prefetched.is_none()
                 && !retry.due(last_sync.elapsed(), std::time::Instant::now())
             {
                 continue;
@@ -653,6 +683,7 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
                 Err(_) => Some(current),
             };
             last_sync = std::time::Instant::now();
+            last_sync_end = Some(tokio::time::Instant::now());
         }
         drop(watcher);
     })
@@ -966,6 +997,109 @@ mod event_tests {
             .is_err(),
             "a stopped worker must not spin the loop"
         );
+    }
+
+    /// The automatic loop's pacing of local edits against a counted server:
+    /// `edits` are made `gap` apart while the loop uploads, each upload
+    /// taking `upload`. Returns, per upload, when it started (from the first
+    /// edit) and the revision it carried.
+    async fn paced_uploads(
+        edits: Vec<(Duration, u64)>,
+        upload: Duration,
+        retry: &Retry,
+        last_sync_end: Option<tokio::time::Instant>,
+    ) -> Vec<(Duration, u64)> {
+        let (editor, mut revisions) = tokio::sync::watch::channel(0u64);
+        let mut seen = *revisions.borrow_and_update();
+        let last = edits.last().map(|(_, revision)| *revision).unwrap();
+        let start = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            for (at, revision) in edits {
+                tokio::time::sleep_until(start + at).await;
+                editor.send_replace(revision);
+            }
+            // Keep the channel open: a closed one never wakes again.
+            std::future::pending::<()>().await;
+        });
+        let mut last_sync_end = last_sync_end;
+        let mut uploads = Vec::new();
+        while uploads.last().is_none_or(|(_, carried)| *carried != last) {
+            tokio::time::timeout(
+                Duration::from_secs(600),
+                edits_due(&mut revisions, &mut seen, last_sync_end, retry.local_window()),
+            )
+            .await
+            .expect("every edit is uploaded");
+            // A sync reads the state it uploads when it starts.
+            let carried = *revisions.borrow();
+            uploads.push((start.elapsed(), carried));
+            tokio::time::sleep(upload).await;
+            last_sync_end = Some(tokio::time::Instant::now());
+        }
+        uploads
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_edit_uploads_at_once_and_a_burst_shares_uploads() {
+        let healthy = Retry::default();
+        let upload = Duration::from_millis(30);
+        // The first edit after a quiet period uploads at once.
+        let single = paced_uploads(vec![(Duration::ZERO, 1)], upload, &healthy, None).await;
+        assert_eq!(single, [(Duration::ZERO, 1)]);
+        // 50 edits 20 ms apart (one second): the leading upload at once,
+        // then one per settle window, never one per edit; the last is sent.
+        let burst: Vec<_> = (1..=50)
+            .map(|n| (Duration::from_millis(20 * (n - 1)), n))
+            .collect();
+        let uploads = paced_uploads(burst, upload, &healthy, None).await;
+        assert_eq!(uploads[0], (Duration::ZERO, 1));
+        let span = Duration::from_millis(20 * 49);
+        let grouped = span.as_millis() / (LOCAL_CHANGE_SETTLE + upload).as_millis() + 1;
+        assert!(
+            uploads.len() as u128 <= 1 + grouped,
+            "{} uploads for 50 edits: {uploads:?}",
+            uploads.len()
+        );
+        for pair in uploads.windows(2) {
+            assert!(pair[1].0 >= pair[0].0 + upload + LOCAL_CHANGE_SETTLE);
+        }
+        // An edit made while an upload runs goes out after it, one window
+        // after it ended; the upload in flight carried only the first.
+        let slow = Duration::from_millis(400);
+        let during = vec![(Duration::ZERO, 1), (Duration::from_millis(100), 2)];
+        let uploads = paced_uploads(during, slow, &healthy, None).await;
+        assert_eq!(
+            uploads,
+            [(Duration::ZERO, 1), (slow + LOCAL_CHANGE_SETTLE, 2)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn edits_never_retry_a_failing_sync_faster_than_its_backoff() {
+        let mut failing = Retry::default();
+        let error = Err::<(), _>(engine::SyncError::from("Sync request timed out"));
+        for _ in 0..3 {
+            failing.record(&error, std::time::Instant::now());
+        }
+        let window = failing.local_window();
+        assert_eq!(window, LOCAL_CHANGE_SETTLE * 8);
+        // The last attempt just failed: an edit waits out the window.
+        let just_failed = Some(tokio::time::Instant::now());
+        let uploads = paced_uploads(
+            vec![(Duration::from_millis(10), 1)],
+            Duration::from_millis(30),
+            &failing,
+            just_failed,
+        )
+        .await;
+        assert_eq!(uploads, [(window, 1)]);
+        // The window never exceeds the first sync retry.
+        for _ in 0..20 {
+            failing.record(&error, std::time::Instant::now());
+        }
+        assert_eq!(failing.local_window(), RETRY);
+        failing.record(&Ok::<_, engine::SyncError>(()), std::time::Instant::now());
+        assert_eq!(failing.local_window(), LOCAL_CHANGE_SETTLE);
     }
 
     fn bound(server: &str, version: Option<&str>) -> Binding {
