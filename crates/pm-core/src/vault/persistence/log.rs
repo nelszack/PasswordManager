@@ -29,8 +29,10 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// commit costs one fsync; larger tails spill to the log file in one append.
 const MAX_TAIL_BYTES: usize = 16 * 1024;
 /// Compaction bounds the replay work at unlock: at most this many frames, and
-/// a log no larger than a quarter of the checkpoint (or this floor).
-const COMPACT_RECORDS: u64 = 256;
+/// a log no larger than a quarter of the checkpoint (or this floor). Each
+/// compaction rewrites the whole vault, so rarer ones save more writing than
+/// the longer replay costs (docs/storage-log.md, *Compaction and retention*).
+const COMPACT_RECORDS: u64 = 1024;
 const MIN_COMPACT_BYTES: u64 = 256 * 1024;
 /// Nonce and tag of a sealed storage object.
 const SEAL_OVERHEAD: u64 = 40;
@@ -382,6 +384,7 @@ thread_local! {
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LOCK_WAIT: std::cell::Cell<u32> = const { std::cell::Cell::new(200) };
     static TAIL_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_TAIL_BYTES) };
+    static COMPACT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(MIN_COMPACT_BYTES) };
     /// Removal and directory-sync events, while a test records them.
     static TRACE: std::cell::RefCell<Option<Vec<&'static str>>> =
         const { std::cell::RefCell::new(None) };
@@ -406,6 +409,11 @@ pub(in crate::vault) fn with_trace<T>(operation: impl FnOnce() -> T) -> (T, Vec<
 #[cfg(test)]
 pub(in crate::vault) fn spill_frames(limit: usize) {
     TAIL_LIMIT.set(limit);
+}
+/// Tests of the frame bound lift the byte floor that small vaults reach first.
+#[cfg(test)]
+pub(in crate::vault) fn compact_bytes_floor(floor: u64) {
+    COMPACT_BYTES.set(floor);
 }
 /// One injectable physical boundary: a fault behaves like a full disk or I/O error.
 fn step() -> Result<(), VaultError> {
@@ -974,11 +982,14 @@ impl LogStore {
             Change::Compact => true,
         };
         validate_encrypted_size(next.portable_len() as usize, 0, max_bytes, "vault")?;
+        #[cfg(test)]
+        let floor = COMPACT_BYTES.get();
+        #[cfg(not(test))]
+        let floor = MIN_COMPACT_BYTES;
         let compact = full
             || !same_key
             || old.sequence - old.base_sequence >= COMPACT_RECORDS
-            || old.position + old.tail.len() as u64
-                >= MIN_COMPACT_BYTES.max(old.checkpoint_bytes / 4);
+            || old.position + old.tail.len() as u64 >= floor.max(old.checkpoint_bytes / 4);
         let snapshot = match change {
             Change::Replace(_, snapshot) => snapshot,
             _ => None,

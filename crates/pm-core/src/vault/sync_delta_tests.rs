@@ -776,6 +776,34 @@ async fn a_restored_backup_with_unsynchronized_edits_conflicts() {
     remove_copies(&copies);
 }
 
+/// A compaction starts a new storage generation but keeps the storage
+/// history the sync base is bound to: the next edit still travels as a
+/// delta, and another device applies it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_keeps_the_sync_delta_base() {
+    let (_a_dir, a, remote) = connected(20).await;
+    let (_b_dir, b) = second_device(&a, &a.url);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    rename(&a, 1, "Before compaction");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    let before = histories(&a);
+    {
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        vault.compact_storage(credentials).unwrap();
+    }
+    assert_eq!(histories(&a), before, "the history and marker are kept");
+    rename(&a, 2, "After compaction");
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(2))]
+    );
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&b), data(&a));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_device_installs_the_anchor_and_applies_the_chain() {
     let (_a_dir, a, remote) = connected(50).await;

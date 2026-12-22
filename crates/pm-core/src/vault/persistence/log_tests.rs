@@ -211,6 +211,24 @@ fn every_mutation_appends_one_frame_and_replays_exactly() {
 
 #[test]
 fn compaction_bounds_the_log_and_removes_superseded_generations() {
+    // A small vault reaches the byte floor first: it compacts before the
+    // frame bound, once the log holds `MIN_COMPACT_BYTES`.
+    let (directory, mut vault, mut credentials) = stored(3);
+    let mut round = 0;
+    while manifest(directory.path()).base_sequence == 0 {
+        let before = manifest(directory.path());
+        rename(&mut vault, &mut credentials, 3, &format!("Round {round}"));
+        round += 1;
+        if manifest(directory.path()).base_sequence != 0 {
+            let frames = before.sequence - before.base_sequence;
+            assert!(frames < COMPACT_RECORDS, "{frames}");
+            assert!(before.position + before.tail.len() as u64 >= MIN_COMPACT_BYTES);
+        }
+    }
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+
+    // The frame bound, with that floor lifted.
+    compact_bytes_floor(u64::MAX);
     let (directory, mut vault, mut credentials) = stored(3);
     let first = generation_files(directory.path());
     for round in 0..=COMPACT_RECORDS {

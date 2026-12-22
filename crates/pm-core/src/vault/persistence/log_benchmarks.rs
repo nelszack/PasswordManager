@@ -105,7 +105,8 @@ fn storage_benchmarks() {
                 |_| open(heavy_directory.path()),
             );
         }
-        // The replay bound: one frame short of compaction.
+        // The replay bound: a log of `COMPACT_RECORDS` frames, the most any
+        // unlock replays (the next commit compacts).
         let (directory, mut value, mut key) = stored(&plain);
         for round in 0..COMPACT_RECORDS {
             let mut update = change(1 + round as usize % size);
@@ -131,7 +132,7 @@ fn storage_benchmarks() {
         // Amortized: a full compaction cycle of single-item commits.
         config.measure(
             "storage",
-            "log_mutation_cycle_257",
+            "log_mutation_cycle_1025",
             size,
             || stored(&plain),
             |(_, value, key)| {

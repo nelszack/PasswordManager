@@ -367,7 +367,7 @@ log tail.
 
 ## Compaction and retention
 
-A commit compacts instead of appending when the log and tail hold 256 frames or
+A commit compacts instead of appending when the log and tail hold 1024 frames or
 more than `max(256 KiB, checkpoint/4)` bytes, when the data key changes
 (rotation, or a cloud snapshot of a vault rotated elsewhere and unlocked with
 its credentials), for complete replacements (cloud apply, full save) and on
@@ -377,6 +377,12 @@ fsynced) before the manifest commit; until then the old generation stays
 authoritative. After a durable commit, superseded generations and interrupted
 temporary files are unlinked (best effort; retried at the next compaction;
 interruption only retains encrypted files).
+
+The frame bound trades unlock time against rewriting: every compaction
+rewrites the whole vault, while an unlock replays at most 1024 frames
+(the `log_unlock_decode_full_log` storage benchmark). A compaction changes the generation but keeps the storage
+history, and with it the synced marker and the sync base, so cloud deltas
+continue across it.
 
 Unlinking removes old secrets from the active layout but is not secure erasure
 on SSDs, copy-on-write filesystems, snapshots or backups. Password history and
