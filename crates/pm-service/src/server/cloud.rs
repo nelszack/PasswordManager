@@ -534,6 +534,13 @@ impl Retry {
             }
         }
     }
+    /// When the backoff after a failed sync that ended at `last_sync` ends;
+    /// `None` without a failure.
+    fn backoff_end(&self, last_sync: Option<tokio::time::Instant>) -> Option<tokio::time::Instant> {
+        last_sync
+            .filter(|_| self.failures > 0)
+            .map(|end| end + self.delay())
+    }
     /// How long after the last sync ended a local edit's sync waits: the
     /// settle window, growing with the backoff after failures (at most
     /// [`RETRY`]), so editing never retries a failing sync faster.
@@ -590,13 +597,20 @@ const LOCAL_CHANGE_SETTLE: Duration = Duration::from_millis(250);
 /// fixed by the last sync, not by the latest edit, so a steady stream of
 /// edits still uploads once per window. Edits made meanwhile are taken in:
 /// the sync reads the state it uploads when it starts.
+///
+/// Cancel-safe: `seen` moves only when the edit is due, so a select that
+/// another wake wins keeps the edit pending.
 async fn edits_due<T: Clone + PartialEq>(
     revisions: &mut tokio::sync::watch::Receiver<T>,
     seen: &mut T,
     last_sync: Option<tokio::time::Instant>,
     window: Duration,
 ) {
-    changed_from(revisions, seen).await;
+    while *revisions.borrow_and_update() == *seen {
+        if revisions.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
     if let Some(last_sync) = last_sync {
         tokio::time::sleep_until(last_sync + window).await;
     }
@@ -668,94 +682,179 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
             },
             suspend_resumed,
         )));
-        let mut last_probe = None;
-        let mut last_sync = std::time::Instant::now();
-        // When the last sync ended, for pacing local edits (none yet).
-        let mut last_sync_end = None;
-        let mut retry = Retry::default();
-        let mut config_cache = ConfigCache::default();
-        let mut paths = SessionPath::default();
         // Edits, unlocks, and switches made through this server start a check
         // at once; the local recheck catches changes made by other processes.
-        let (mut sessions, mut revisions) = worker.changes();
-        let mut seen_session = sessions.borrow_and_update().clone();
-        let mut seen_revision = *revisions.borrow_and_update();
-        let mut next_check = tokio::time::Instant::now();
-        while !stopping.load(Ordering::Acquire) {
-            if worker.session_id().is_none() {
-                // Nothing can sync while locked: wait for an unlock instead of ticking.
-                changed_from(&mut sessions, &mut seen_session).await;
-            } else {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(next_check) => {}
-                    _ = wake.notified() => {}
-                    _ = KICK.notified() => {}
-                    _ = edits_due(
-                        &mut revisions,
-                        &mut seen_revision,
-                        last_sync_end,
-                        retry.local_window(),
-                    ) => {}
-                    _ = changed_from(&mut sessions, &mut seen_session) => {}
-                }
-            }
-            next_check = tokio::time::Instant::now() + LOCAL_RECHECK;
-            let prefetched = found.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let Some(current) = armed(&worker, &mut config_cache, &mut paths).await else {
-                watch_armed.send_if_modified(|value| value.take().is_some());
-                last_probe = None;
-                continue;
-            };
-            watch_armed.send_if_modified(|value| {
-                if *value == current.binding {
-                    false
-                } else {
-                    value.clone_from(&current.binding);
-                    true
-                }
-            });
-            // A full snapshot is needed only for a local change, a cloud
-            // change the watcher reported, or a retry. The local check also
-            // covers external writes whose timestamps/size happen to match
-            // the previous file, because the revision then moves.
-            // A new local state syncs (paced by `edits_due`); the backoff
-            // after failures is kept until a sync succeeds.
-            let local_changed = last_probe.as_ref() != Some(&current);
-            if !local_changed
-                && prefetched.is_none()
-                && !retry.due(last_sync.elapsed(), std::time::Instant::now())
-            {
-                continue;
-            }
+        let (sessions, revisions) = worker.changes();
+        let wakes = Wakes {
+            watcher: wake,
+            command: &KICK,
+            sessions,
+            revisions,
+            found,
+            armed: watch_armed,
+        };
+        let host = DesktopLoop {
+            worker: &worker,
+            stopping: stopping.clone(),
+            config: ConfigCache::default(),
+            paths: SessionPath::default(),
+        };
+        automatic(host, wakes, &stopping).await;
+        drop(watcher);
+    })
+}
+
+/// What the automatic loop asks of its host: on the desktop the vault
+/// worker, config.toml and the engine; scripted in tests.
+trait LoopHost {
+    type Prefetched: Send;
+    fn unlocked(&self) -> bool;
+    /// The local state to keep synchronized, or `None` while automatic sync
+    /// is off ([`armed`]).
+    fn armed(&mut self) -> impl std::future::Future<Output = Option<Probe>> + Send;
+    fn sync(
+        &mut self,
+        prefetched: Option<Self::Prefetched>,
+    ) -> impl std::future::Future<Output = Result<engine::Synced, engine::SyncError>> + Send;
+}
+
+struct DesktopLoop<'a> {
+    worker: &'a VaultWorker,
+    stopping: Arc<AtomicBool>,
+    config: ConfigCache,
+    paths: SessionPath,
+}
+
+impl LoopHost for DesktopLoop<'_> {
+    type Prefetched = engine::Prefetched;
+    fn unlocked(&self) -> bool {
+        self.worker.session_id().is_some()
+    }
+    fn armed(&mut self) -> impl std::future::Future<Output = Option<Probe>> + Send {
+        armed(self.worker, &mut self.config, &mut self.paths)
+    }
+    fn sync(
+        &mut self,
+        prefetched: Option<engine::Prefetched>,
+    ) -> impl std::future::Future<Output = Result<engine::Synced, engine::SyncError>> + Send {
+        let (worker, stopping) = (self.worker, self.stopping.clone());
+        async move {
             let _guard = SYNC.lock().await;
-            let host = DesktopHost {
-                worker: &worker,
-                stopping: stopping.clone(),
-            };
+            let host = DesktopHost { worker, stopping };
             let result = match prefetched {
                 Some(prefetched) => Box::pin(engine::sync_prefetched(&host, prefetched)).await,
                 None => Box::pin(engine::sync_checked(&host, None, Bind::Existing)).await,
             };
             worker.set_cloud_warning(background_warning(&result)).await;
-            retry.record(&result, std::time::Instant::now());
-            // What the sync itself wrote is not a new local change; anything
-            // edited while it ran still differs from this baseline.
-            last_probe = match &result {
-                Ok(synced) => {
-                    // Wait on the version just synchronized at once.
-                    watch_armed.send_if_modified(|value| {
-                        let next = Some(synced.binding.clone());
-                        (*value != next).then(|| *value = next).is_some()
-                    });
-                    current.after(synced)
-                }
-                Err(_) => Some(current),
-            };
-            last_sync = std::time::Instant::now();
-            last_sync_end = Some(tokio::time::Instant::now());
+            result
         }
-        drop(watcher);
-    })
+    }
+}
+
+/// What wakes the automatic loop.
+struct Wakes<P> {
+    /// The waiting download found a cloud change (in `found`).
+    watcher: Arc<tokio::sync::Notify>,
+    /// A command changed what is kept in sync ([`KICK`]).
+    command: &'static tokio::sync::Notify,
+    sessions: tokio::sync::watch::Receiver<Option<String>>,
+    revisions: tokio::sync::watch::Receiver<Option<u64>>,
+    found: Arc<std::sync::Mutex<Option<P>>>,
+    /// What the waiting download watches: the armed checkpoint.
+    armed: tokio::sync::watch::Sender<Option<Binding>>,
+}
+
+/// The automatic sync loop. A sync starts for a local change (paced by
+/// [`edits_due`]), a cloud change the waiting download reported, or a retry.
+/// After a failure no wake starts one before the backoff ends: the check at
+/// its end finds what changed meanwhile, and a reported cloud change waits
+/// in `found`. A command (it ran its own sync, or changed what is kept in
+/// sync) and an unlock or session switch (another state) are the person's
+/// own actions: they start over without the earlier backoff.
+async fn automatic<H: LoopHost>(
+    mut host: H,
+    mut wakes: Wakes<H::Prefetched>,
+    stopping: &AtomicBool,
+) {
+    let mut last_probe = None;
+    // When the last sync ended (none yet): paces edits and the backoff.
+    let mut last_sync: Option<tokio::time::Instant> = None;
+    let mut retry = Retry::default();
+    let mut seen_session = wakes.sessions.borrow_and_update().clone();
+    let mut seen_revision = *wakes.revisions.borrow_and_update();
+    let mut next_check = tokio::time::Instant::now();
+    while !stopping.load(Ordering::Acquire) {
+        let fresh = if !host.unlocked() {
+            // Nothing can sync while locked: wait for an unlock instead of ticking.
+            changed_from(&mut wakes.sessions, &mut seen_session).await;
+            true
+        } else {
+            tokio::select! {
+                _ = tokio::time::sleep_until(next_check) => false,
+                _ = wakes.watcher.notified() => false,
+                _ = wakes.command.notified() => true,
+                _ = edits_due(
+                    &mut wakes.revisions,
+                    &mut seen_revision,
+                    last_sync,
+                    retry.local_window(),
+                ) => false,
+                _ = changed_from(&mut wakes.sessions, &mut seen_session) => true,
+            }
+        };
+        if fresh {
+            retry = Retry::default();
+        }
+        next_check = tokio::time::Instant::now() + LOCAL_RECHECK;
+        let Some(current) = host.armed().await else {
+            wakes.armed.send_if_modified(|value| value.take().is_some());
+            last_probe = None;
+            continue;
+        };
+        wakes.armed.send_if_modified(|value| {
+            if *value == current.binding {
+                false
+            } else {
+                value.clone_from(&current.binding);
+                true
+            }
+        });
+        if let Some(end) = retry.backoff_end(last_sync)
+            && tokio::time::Instant::now() < end
+        {
+            next_check = end;
+            continue;
+        }
+        let prefetched = wakes.found.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // A full snapshot is needed only for a local change, a cloud
+        // change the watcher reported, or a retry. The local check also
+        // covers external writes whose timestamps/size happen to match
+        // the previous file, because the revision then moves.
+        let local_changed = last_probe.as_ref() != Some(&current);
+        let since_last = last_sync.map_or(Duration::MAX, |end| end.elapsed());
+        if !local_changed
+            && prefetched.is_none()
+            && !retry.due(since_last, std::time::Instant::now())
+        {
+            continue;
+        }
+        let result = host.sync(prefetched).await;
+        retry.record(&result, std::time::Instant::now());
+        // What the sync itself wrote is not a new local change; anything
+        // edited while it ran still differs from this baseline.
+        last_probe = match &result {
+            Ok(synced) => {
+                // Wait on the version just synchronized at once.
+                wakes.armed.send_if_modified(|value| {
+                    let next = Some(synced.binding.clone());
+                    (*value != next).then(|| *value = next).is_some()
+                });
+                current.after(synced)
+            }
+            Err(_) => Some(current),
+        };
+        last_sync = Some(tokio::time::Instant::now());
+    }
 }
 
 /// Prefix of a background sync's error in the cloud warning.
@@ -1421,5 +1520,178 @@ mod event_tests {
         assert_eq!(calls.len(), 3, "{calls:?}");
         assert_eq!(calls[1].0, Duration::from_secs(1) + WATCH_RETRY * 2);
         assert!(calls.iter().all(|(_, requested)| *requested == waits.long));
+    }
+
+    /// The automatic loop with a scripted host: a probe the test edits, and
+    /// syncs that record when they ran and fail while `failing` lasts. A
+    /// failed sync rewrote the checkpoint (its pending upload), which the
+    /// probe sees, as a real one does.
+    struct ScriptedLoop {
+        probe: Arc<std::sync::Mutex<Probe>>,
+        syncs: Arc<std::sync::Mutex<Vec<(Duration, bool)>>>,
+        failing: Arc<std::sync::Mutex<u32>>,
+        start: tokio::time::Instant,
+    }
+
+    impl LoopHost for ScriptedLoop {
+        type Prefetched = ();
+        fn unlocked(&self) -> bool {
+            true
+        }
+        fn armed(&mut self) -> impl std::future::Future<Output = Option<Probe>> + Send {
+            let probe = self.probe.lock().unwrap().clone();
+            async move { Some(probe) }
+        }
+        fn sync(
+            &mut self,
+            prefetched: Option<()>,
+        ) -> impl std::future::Future<Output = Result<engine::Synced, engine::SyncError>> + Send
+        {
+            let mut syncs = self.syncs.lock().unwrap();
+            syncs.push((self.start.elapsed(), prefetched.is_some()));
+            let fail = {
+                let mut failing = self.failing.lock().unwrap();
+                let fail = *failing > 0;
+                *failing = failing.saturating_sub(1);
+                fail
+            };
+            let mut probe = self.probe.lock().unwrap();
+            let binding = probe.binding.as_mut().unwrap();
+            if fail {
+                binding.digest = Some(format!("pending upload {}", syncs.len()));
+            }
+            let binding = binding.clone();
+            async move {
+                if fail {
+                    return Err(engine::SyncError::from("Sync request timed out"));
+                }
+                Ok(engine::Synced {
+                    message: String::new(),
+                    notice: None,
+                    binding,
+                    local: engine::Local::Unchanged,
+                })
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_wake_source_starts_a_sync_inside_the_failure_backoff() {
+        let start = tokio::time::Instant::now();
+        let probe = Arc::new(std::sync::Mutex::new(Probe {
+            session: "one".into(),
+            revision: 1,
+            path: PathBuf::from("vault"),
+            binding: Some(bound("https://one.example", Some("v1"))),
+            configured_server: "https://one.example".into(),
+            file: FileStamp::of(&std::env::current_exe().unwrap()).unwrap(),
+        }));
+        let syncs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let host = ScriptedLoop {
+            probe: probe.clone(),
+            syncs: syncs.clone(),
+            failing: Arc::new(std::sync::Mutex::new(3)),
+            start,
+        };
+        let (session, sessions) = tokio::sync::watch::channel(Some("one".to_owned()));
+        let (editor, revisions) = tokio::sync::watch::channel(Some(1));
+        let watcher = Arc::new(tokio::sync::Notify::new());
+        let command: &'static tokio::sync::Notify = Box::leak(Box::new(tokio::sync::Notify::new()));
+        let found = Arc::new(std::sync::Mutex::new(None));
+        let (armed, _watched) = tokio::sync::watch::channel(None);
+        let wakes = Wakes {
+            watcher: watcher.clone(),
+            command,
+            sessions,
+            revisions,
+            found: found.clone(),
+            armed,
+        };
+        let stopping = Arc::new(AtomicBool::new(false));
+        let running = tokio::spawn({
+            let stopping = stopping.clone();
+            async move { automatic(host, wakes, &stopping).await }
+        });
+        let at = |seconds: u64| tokio::time::sleep_until(start + Duration::from_secs(seconds));
+        let edit = |revision: u64| {
+            probe.lock().unwrap().revision = revision;
+            editor.send_replace(Some(revision));
+        };
+        let report = || {
+            *found.lock().unwrap() = Some(());
+            watcher.notify_one();
+        };
+        let ran = || syncs.lock().unwrap().clone();
+        let secs = Duration::from_secs;
+        // The first check syncs and fails: a minute of backoff.
+        let backoff = {
+            let mut retry = Retry::default();
+            retry.record(
+                &Err::<(), _>(engine::SyncError::from("x")),
+                std::time::Instant::now(),
+            );
+            retry.delay().as_secs()
+        };
+        assert_eq!(backoff, 60);
+        at(1).await;
+        assert_eq!(ran(), [(secs(0), false)]);
+        // An edit, a cloud change and the local rechecks every 25 s all
+        // fall inside it.
+        edit(2);
+        at(5).await;
+        report();
+        at(59).await;
+        assert_eq!(ran(), [(secs(0), false)], "a sync inside the backoff");
+        // At its end one sync takes the reported change; it fails: two
+        // minutes.
+        at(61).await;
+        assert_eq!(ran(), [(secs(0), false), (secs(60), true)]);
+        edit(3);
+        report();
+        at(100).await;
+        assert_eq!(ran().len(), 2, "a sync inside the second backoff");
+        // A command starts over at once (it ran its own sync); this sync
+        // fails as well.
+        command.notify_one();
+        at(101).await;
+        assert_eq!(ran()[2], (secs(100), true));
+        // So does an unlock or a session switch.
+        at(105).await;
+        assert_eq!(ran().len(), 3);
+        session.send_replace(Some("two".to_owned()));
+        at(106).await;
+        assert_eq!(ran()[3], (secs(105), false));
+        stopping.store(true, Ordering::Release);
+        running.abort();
+    }
+
+    /// Another wake that wins the loop's select while an edit waits out its
+    /// pause leaves the edit pending: it is still due at the same deadline.
+    #[tokio::test(start_paused = true)]
+    async fn an_edit_waiting_out_its_pause_survives_a_cancelled_wait() {
+        let (editor, mut revisions) = tokio::sync::watch::channel(1u64);
+        let mut seen = *revisions.borrow_and_update();
+        let last_sync = tokio::time::Instant::now();
+        editor.send_replace(2);
+        tokio::select! {
+            () = edits_due(&mut revisions, &mut seen, Some(last_sync), LOCAL_CHANGE_SETTLE) => {
+                panic!("due before its pause ended")
+            }
+            () = tokio::time::sleep(LOCAL_CHANGE_SETTLE / 2) => {}
+        }
+        assert_eq!(seen, 1, "a cancelled wait took the edit");
+        tokio::time::timeout(
+            LOCAL_CHANGE_SETTLE,
+            edits_due(
+                &mut revisions,
+                &mut seen,
+                Some(last_sync),
+                LOCAL_CHANGE_SETTLE,
+            ),
+        )
+        .await
+        .expect("the edit is still due");
+        assert_eq!(tokio::time::Instant::now(), last_sync + LOCAL_CHANGE_SETTLE);
+        assert_eq!(seen, 2);
     }
 }

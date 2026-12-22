@@ -412,9 +412,14 @@ downloading them again.
   newest version it has seen, so it does not report the same change again.
 
 The sync loop makes no request of its own while healthy. It retries a failed
-sync with exponential backoff (30 s up to 15 min) and a stuck one in full
-every 30 minutes. A network-free local check every 25 s catches edits by
-other processes. Commands start a sync at once.
+sync with exponential backoff (60 s after the first failure, doubling up to
+15 min) and a stuck one in full every 30 minutes. A network-free local check
+every 25 s catches edits by other processes. During a backoff nothing else
+starts a sync either: not an edit, the local check or a cloud change the
+waiting download reports. The check at the end of the backoff finds them,
+and the reported change is applied then. Commands start a sync at once, and
+a command, an unlock or a session switch ends the backoff: they are the
+person's own actions, and a command reports its own failure.
 
 **Local edits** are paced from the end of the last sync, not from the
 latest edit:
