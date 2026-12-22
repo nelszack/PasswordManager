@@ -666,6 +666,7 @@ impl MobileVault {
         crate::file::set_private_dir_perms(&directory)
             .map_err(|_| "Could not protect mobile storage")?;
         let settings = tools::MobileSettings::load(&directory)?;
+        crate::password::warm_estimator();
         Ok(Self {
             state: Arc::new(Mutex::new(MobileState {
                 directory,
@@ -2188,10 +2189,12 @@ fn mobile_command(command: &ServerCommand) -> Result<(), &'static str> {
         | C::Totp(TotpCommand::Set { .. } | TotpCommand::Remove { .. } | TotpCommand::Duo { .. }) => {
             true
         }
+        // The app shows its own strength meter; replies carry no score.
         C::Add {
             entry,
             copy_timeout,
-        } => !entry.entry.copy && *copy_timeout == 0,
+            check_strength,
+        } => !entry.entry.copy && *copy_timeout == 0 && !check_strength,
         C::Delete(target) => !matches!(target, Target::Vault { .. }),
         // Adding and saving use the mobile byte requests instead of paths.
         C::Attachment(crate::types::AttachmentCommand::Remove { .. }) => true,
@@ -2535,6 +2538,7 @@ pub(super) mod test_support {
             ServerCommand::Add {
                 entry,
                 copy_timeout: 0,
+                check_strength: false,
             },
         )
     }
@@ -3136,6 +3140,7 @@ mod tests {
                     favorite: false,
                 },
                 copy_timeout: 0,
+                check_strength: false,
             },
         )
         .unwrap();

@@ -474,6 +474,10 @@ impl Vault {
             cold,
         }
     }
+    /// The strength score of item `id`'s password: cached, or scored now.
+    pub(crate) fn password_score(&self, id: usize) -> Option<u8> {
+        self.item(id).map(|item| u8::from(item.password_score()))
+    }
     /// Cold scores a weak-password list needs, or `None` when all are cached.
     pub(crate) fn prepare_weak_list(&self, filter: &SearchFilter) -> Option<PendingScores> {
         if !filter.list.weak {

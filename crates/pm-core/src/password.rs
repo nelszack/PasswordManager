@@ -180,6 +180,23 @@ pub fn rating(score: Score) -> (u8, &'static str) {
     }
 }
 
+/// Build zxcvbn's dictionaries (about 15 ms, once per process) on a
+/// background thread, so the first password a request scores (a single add
+/// or edit is scored as it is saved) does not wait for them.
+pub fn warm_estimator() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("zxcvbn-warmup".into())
+            .spawn(|| drop(zxcvbn("warm-up synthetic 2026", &[])));
+    });
+}
+
+/// [`rating`] for a score received as a number, if it is one.
+pub fn score_rating(score: u8) -> Option<(u8, &'static str)> {
+    Score::try_from(score).ok().map(rating)
+}
+
 pub fn password_strength_output(pass: &str) -> String {
     strength_report(&zxcvbn(pass, &[]))
 }

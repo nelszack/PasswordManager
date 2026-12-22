@@ -318,6 +318,7 @@ pub async fn server(
         std::process::id().to_string().as_bytes(),
         true,
     )?;
+    crate::password::warm_estimator();
     let address = server_addr(port);
     let listener = TcpListener::bind(address)
         .await

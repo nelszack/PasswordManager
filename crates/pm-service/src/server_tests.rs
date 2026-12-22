@@ -2033,6 +2033,7 @@ async fn storage_commands_reverify_the_person_and_rotate_the_data_key() {
                 favorite: false,
             },
             copy_timeout: 0,
+            check_strength: false,
         },
     )
     .await;

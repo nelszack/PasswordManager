@@ -147,7 +147,7 @@ impl Vault {
             Ok((changed, changed))
         })
     }
-    pub(super) fn next_entry_id(&self) -> Result<usize, VaultError> {
+    pub(crate) fn next_entry_id(&self) -> Result<usize, VaultError> {
         ItemId::try_from(self.data.next_item_id)
             .map_err(|e| VaultError::Validation(e.into()))?
             .public()

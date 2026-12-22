@@ -178,18 +178,33 @@ pub(super) async fn run(
                     ..
                 }
             );
+            // A typed login password is scored by the server as it saves it.
+            let weak_check = match &command {
+                CliCommands::Add {
+                    name,
+                    kind: types::ItemKind::Login,
+                    generate_password: false,
+                    ..
+                } => Some(name.clone()),
+                _ => None,
+            };
             let console = &console.revealing_notes(reveal_notes);
             let command = prepare_command(command, conf, console);
-            if let Err(code) =
-                console.send_command_with_hint(client, command, empty_hint.as_deref())
-            {
-                // A misspelled name: suggest close matches before exiting.
-                if code == 3
-                    && let Some(name) = suggest_for
-                {
-                    suggest_names(client, &name, console);
+            match console.send_command_with_hint(client, command, empty_hint.as_deref()) {
+                Ok(score) => {
+                    if let (Some(name), Some(score)) = (weak_check, score) {
+                        warn_if_weak(&name, score, console);
+                    }
                 }
-                std::process::exit(code);
+                Err(code) => {
+                    // A misspelled name: suggest close matches before exiting.
+                    if code == 3
+                        && let Some(name) = suggest_for
+                    {
+                        suggest_names(client, &name, console);
+                    }
+                    std::process::exit(code);
+                }
             }
             // The server reports the copy's outcome as a notice (see Output).
             let _ = copies;
@@ -404,7 +419,6 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
                 String::new()
             } else if !generate_password {
                 let typed = confirmed_password(console, &secret_label(kind), false);
-                warn_if_weak(kind, &name, &typed, console);
                 warn_if_duplicate(&name, console);
                 typed
             } else {
@@ -431,6 +445,7 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
                     favorite,
                 },
                 copy_timeout: conf.clipboard.timeout,
+                check_strength: kind == types::ItemKind::Login && !generate_password,
             }
         }
 
@@ -765,12 +780,12 @@ fn warn_if_duplicate(name: &str, console: &Output) {
     }
 }
 
-/// Warn about a weak new login password before it is saved.
-fn warn_if_weak(kind: types::ItemKind, name: &str, password: &str, console: &Output) {
-    if kind != types::ItemKind::Login || password.is_empty() {
+/// Warn about a weak new login password, from the score the server computed
+/// as it saved it (so the CLI never builds the zxcvbn dictionaries).
+fn warn_if_weak(name: &str, score: u8, console: &Output) {
+    let Some((score, rating)) = pm_service::password::score_rating(score) else {
         return;
-    }
-    let (score, rating) = pm_service::password::strength_rating(password);
+    };
     if score <= 1 {
         console.print_warning(&format!(
             "this password is weak ({rating}, {score}/4). Replace it with `pm update {:?} --generate`.",
