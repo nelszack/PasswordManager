@@ -174,3 +174,44 @@ func TestHeadlessVaultsCountTowardTheLimitAndAreNeverReclaimed(t *testing.T) {
 	}
 	checkStorage(t, restarted)
 }
+
+// Startup decides from one listing of each vault directory. A directory
+// that cannot be listed keeps every file and counts against the vault
+// limit; once it can be listed again it is the headless vault it was.
+func TestAVaultDirectoryThatCannotBeListedStaysWholeAndCounted(t *testing.T) {
+	s, _, token := fixture(t)
+	s.limits.maxVaults = 1
+	lost, other := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	if w := localPut(s, token, lost, "*", "acknowledged"); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	loseHead(t, s, lost)
+	dir := filepath.Join(s.root, "vaults", lost)
+	if err := os.WriteFile(filepath.Join(dir, ".pending-stale"), []byte("staged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	want := dirState(t, dir)
+	open, list := openFile, readDir
+	failed := failReads(t, func(path string) bool { return path == dir }, "readdir")
+	restarted := restart(t, s)
+	openFile, readDir = open, list
+	if failed() == 0 {
+		t.Fatal("no listing failed")
+	}
+	if got := dirState(t, dir); !maps.Equal(got, want) {
+		t.Fatalf("startup changed an unlisted vault:\nwant %v\ngot  %v", want, got)
+	}
+	if state := restarted.state(lost); state == nil || !strings.HasPrefix(state.err.Error(), "unreadable vault directory") {
+		t.Fatalf("unlisted vault: %+v", state)
+	}
+	if w := localPut(restarted, token, other, "*", "another"); w.Code != 507 {
+		t.Fatalf("a vault past the limit: %d %s", w.Code, w.Body)
+	}
+	again := restart(t, restarted)
+	if w := localPut(again, token, other, "*", "another"); w.Code != 507 {
+		t.Fatalf("a vault past the limit (headless): %d", w.Code)
+	}
+	if w := localPut(again, token, lost, "*", "again"); w.Code != 200 {
+		t.Fatalf("first upload into the headless vault: %d %s", w.Code, w.Body)
+	}
+}

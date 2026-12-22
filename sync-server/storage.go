@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -209,9 +210,11 @@ func (s *server) claimVault(id string) bool {
 }
 
 // unclaimVault ends a claim. A failed first commit may leave its snapshot:
-// the directory is then headless, as after a restart.
+// the directory is then headless, as after a restart (also when it cannot
+// be listed: never a lower count).
 func (s *server) unclaimVault(id string) {
-	leftover := len(snapshotFiles(filepath.Join(s.root, "vaults", id))) > 0
+	files, err := readDir(filepath.Join(s.root, "vaults", id))
+	leftover := (err != nil && !errors.Is(err, os.ErrNotExist)) || len(snapshotFiles(files)) > 0
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if state, ok := s.vaults[id]; ok && state == nil {

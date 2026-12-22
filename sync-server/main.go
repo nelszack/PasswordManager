@@ -159,11 +159,11 @@ type server struct {
 
 // newServer serves the storage under root, reading its vault index.
 func newServer(root string, l limits) (*server, error) {
-	vaults, err := loadIndex(root)
+	vaults, listings, err := loadStorage(root)
 	if err != nil {
 		return nil, err
 	}
-	headless, err := removeAbandoned(root, vaults)
+	headless, err := removeAbandoned(root, vaults, listings)
 	if err != nil {
 		return nil, err
 	}
@@ -383,42 +383,38 @@ func atomicWrite(path string, data []byte) error {
 }
 
 // removeAbandoned deletes what interrupted commits and superseded chains
-// leave inside vault directories, using the verified index (loadIndex, so
-// startup hashes each chain once), and returns the headless vaults. In a
-// vault whose chain verified, staging files from atomicWrite, every chain
-// but the current one (nothing reads one yet) and expired blobs are
-// removed. A vault that failed verification is left exactly as it is, for
-// its repair: nothing in it can be trusted to say what is superseded.
+// leave inside vault directories. It decides from what loadStorage read of
+// each directory, once (so startup hashes each chain once, and a read that
+// fails keeps the vault whole and counted), and returns the headless
+// vaults. In a vault whose chain verified, staging files from atomicWrite,
+// every chain but the current one (nothing reads one yet) and expired
+// blobs are removed. A vault that failed verification is left exactly as it
+// is, for its repair: nothing in it can be trusted to say what is
+// superseded.
 //
 // A directory without a head keeps every file too: its head may have been
 // lost after its upload was acknowledged. If it holds snapshots it is
-// headless (onlySnapshots): absent to clients, so that a first upload continues
-// it, counted against the vault limit and never reclaimed. Only a directory
-// holding nothing but staging files is removed. Run before serving.
-func removeAbandoned(root string, index map[string]*vaultState) (headless map[string]bool, err error) {
+// headless (onlySnapshots): absent to clients, so that a first upload
+// continues it, counted against the vault limit and never reclaimed. Only a
+// directory holding nothing but staging files is removed. Run before
+// serving.
+func removeAbandoned(root string, index map[string]*vaultState, listings map[string][]os.DirEntry) (headless map[string]bool, err error) {
 	vaults := filepath.Join(root, "vaults")
-	entries, err := readDir(vaults)
-	if err != nil {
-		return nil, err
-	}
 	headless = map[string]bool{}
-	for _, e := range entries {
-		if !e.IsDir() || !validID(e.Name(), 16) {
-			continue
-		}
-		dir := filepath.Join(vaults, e.Name())
-		state, indexed := index[e.Name()]
+	for id, files := range listings {
+		dir := filepath.Join(vaults, id)
+		state, indexed := index[id]
 		if indexed && !servable(state) {
 			continue
 		}
 		if !indexed {
-			if n := len(snapshotFiles(dir)); n > 0 {
-				log.Printf("vault %s has no head: its %d snapshot(s) are kept, and it is not served until a device with a creation permit uploads it again", e.Name(), n)
-				headless[e.Name()] = true
+			if n := len(snapshotFiles(files)); n > 0 {
+				log.Printf("vault %s has no head: its %d snapshot(s) are kept, and it is not served until a device with a creation permit uploads it again", id, n)
+				headless[id] = true
 				continue
 			}
 		}
-		if err := removeStaging(dir); err != nil {
+		if err := removeStaging(dir, files); err != nil {
 			return nil, err
 		}
 		if !indexed {
@@ -432,9 +428,8 @@ func removeAbandoned(root string, index map[string]*vaultState) (headless map[st
 	return headless, syncDirectory(vaults)
 }
 
-// snapshotFiles lists the snapshot files in dir.
-func snapshotFiles(dir string) []string {
-	files, _ := readDir(dir)
+// snapshotFiles lists the snapshot files of a directory listing.
+func snapshotFiles(files []os.DirEntry) []string {
 	var names []string
 	for _, f := range files {
 		if strings.HasSuffix(f.Name(), ".vault") {
@@ -444,16 +439,13 @@ func snapshotFiles(dir string) []string {
 	return names
 }
 
-// removeStaging removes the staging files atomicWrite and publishHead leave
-// in a vault directory. The caller holds the vault lock or runs offline.
-func removeStaging(dir string) error {
-	files, err := readDir(dir)
-	if err != nil {
-		return err
-	}
+// removeStaging removes the staging files atomicWrite and publishHead left
+// in a vault directory, listed as files. The caller holds the vault lock
+// or runs offline.
+func removeStaging(dir string, files []os.DirEntry) error {
 	for _, f := range files {
 		if strings.HasPrefix(f.Name(), ".pending-") {
-			if err := os.Remove(filepath.Join(dir, f.Name())); err != nil {
+			if err := os.Remove(filepath.Join(dir, f.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
@@ -1106,7 +1098,9 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	if current == nil {
 		// A headless directory's staging files go once its first head
 		// is durable; its snapshots are history like any (retention above).
-		_ = removeStaging(dir)
+		if files, err := readDir(dir); err == nil {
+			_ = removeStaging(dir, files)
+		}
 		s.usePermit(v.device, id)
 	}
 	s.publish(id, committed)

@@ -2,9 +2,11 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -66,23 +68,19 @@ func (v *vaultState) advance(next snapshot, key [32]byte) *vaultState {
 	return &vaultState{records: append(records, next), used: used, writeKey: key}
 }
 
-// loadVault verifies a vault's head and whole chain. It returns nil for a
-// directory without a head that holds only snapshots and staging files
-// (onlySnapshots): a vault that does not exist yet, or whose head was lost.
-// Any other failure, a missing head beside a delta or a blob included,
-// rejects the vault.
-func loadVault(dir, id string) *vaultState {
-	h, err := readHead(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		var absent bool
-		if absent, err = onlySnapshots(dir); absent {
+// loadVault verifies the vault in dir, whose listing is files. It returns
+// nil for a directory without a head that holds only snapshots and staging
+// files (onlySnapshots): a vault that does not exist yet, or whose head was
+// lost. Any other failure, a missing head beside a delta or a blob
+// included, rejects the vault.
+func loadVault(dir, id string, files []os.DirEntry) *vaultState {
+	if !slices.ContainsFunc(files, func(f os.DirEntry) bool { return f.Name() == "head" }) {
+		if onlySnapshots(files) {
 			return nil
 		}
-		if err == nil {
-			err = errors.New("head is missing but deltas or blobs remain")
-		}
-		return &vaultState{err: err}
+		return &vaultState{err: errors.New("head is missing but deltas or blobs remain")}
 	}
+	h, err := readHead(dir)
 	if err == nil {
 		var top snapshot
 		if top, err = readRecord(dir, h.record); err == nil {
@@ -95,38 +93,45 @@ func loadVault(dir, id string) *vaultState {
 	return &vaultState{err: err}
 }
 
-// onlySnapshots reports whether a vault directory without a head holds
-// only snapshots and staging files. Such a directory is left by an
-// interrupted first commit, or by a lost head after acknowledged uploads:
-// a first upload continues it and keeps its snapshots as history. A delta
-// or a blob there carries edits that a new snapshot would supersede, so
-// such a vault is rejected instead, for its repair.
-func onlySnapshots(dir string) (bool, error) {
-	files, err := readDir(dir)
-	if err != nil {
-		return false, err
-	}
+// onlySnapshots reports whether a vault directory without a head, listed
+// as files, holds only snapshots and staging files. Such a directory is
+// left by an interrupted first commit, or by a lost head after acknowledged
+// uploads: a first upload continues it and keeps its snapshots as history.
+// A delta or a blob there carries edits that a new snapshot would
+// supersede, so such a vault is rejected instead, for its repair.
+func onlySnapshots(files []os.DirEntry) bool {
 	for _, f := range files {
 		name := f.Name()
 		if !strings.HasPrefix(name, ".pending-") && !(strings.HasSuffix(name, ".vault") && f.Type().IsRegular()) {
-			return false, nil
+			return false
 		}
 	}
-	return true, nil
+	return true
 }
 
-// loadIndex reads every vault under root/vaults.
-func loadIndex(root string) (map[string]*vaultState, error) {
+// loadStorage reads every vault directory under root/vaults once: it
+// verifies each vault into the index and returns each listing it read, for
+// the startup cleanup to decide from. A directory that cannot be listed is
+// a rejected vault: kept, counted and not served.
+func loadStorage(root string) (index map[string]*vaultState, listings map[string][]os.DirEntry, err error) {
 	entries, err := readDir(filepath.Join(root, "vaults"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	index := make(map[string]*vaultState, len(entries))
+	index = make(map[string]*vaultState, len(entries))
+	listings = make(map[string][]os.DirEntry, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() || !validID(e.Name(), 16) {
 			continue
 		}
-		state := loadVault(filepath.Join(root, "vaults", e.Name()), e.Name())
+		dir := filepath.Join(root, "vaults", e.Name())
+		var state *vaultState
+		if files, err := readDir(dir); err != nil {
+			state = &vaultState{err: fmt.Errorf("unreadable vault directory: %w", err)}
+		} else {
+			listings[e.Name()] = files
+			state = loadVault(dir, e.Name(), files)
+		}
 		if state == nil {
 			continue
 		}
@@ -135,7 +140,13 @@ func loadIndex(root string) (map[string]*vaultState, error) {
 		}
 		index[e.Name()] = state
 	}
-	return index, nil
+	return index, listings, nil
+}
+
+// loadIndex reads and verifies every vault under root/vaults.
+func loadIndex(root string) (map[string]*vaultState, error) {
+	index, _, err := loadStorage(root)
+	return index, err
 }
 
 // state is a vault's committed state, or nil if it has none yet.

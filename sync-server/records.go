@@ -65,11 +65,25 @@ const (
 	deltaSealBytes = 40
 )
 
+// readFile is what verification and cleanup read of a stored file.
+type readFile interface {
+	io.Reader
+	io.ReaderAt
+	io.Closer
+	Stat() (os.FileInfo, error)
+}
+
 // openFile and readDir are os.Open and os.ReadDir for the reads that
-// startup verification and cleanup make; tests inject I/O errors.
+// startup verification and pruning make; tests inject I/O errors.
 var (
-	openFile = os.Open
-	readDir  = os.ReadDir
+	openFile = func(path string) (readFile, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		return f, nil
+	}
+	readDir = os.ReadDir
 )
 
 // recordName is a record's file name.
@@ -147,7 +161,7 @@ func readRecord(dir, name string) (snapshot, error) {
 	}
 	f, err := openFile(filepath.Join(dir, name))
 	if err != nil {
-		return snapshot{}, fmt.Errorf("invalid record: %v", err)
+		return snapshot{}, fmt.Errorf("invalid record: %w", err)
 	}
 	defer f.Close()
 	info, err := f.Stat()
@@ -163,8 +177,10 @@ func readRecord(dir, name string) (snapshot, error) {
 		return snapshot{}, errors.New("invalid record size")
 	}
 	digest := sha256.New()
-	if n, err := copyCiphertext(digest, f); err != nil || n != rec.Size {
-		return snapshot{}, errors.New("unreadable record")
+	if n, err := copyCiphertext(digest, f); err != nil {
+		return snapshot{}, fmt.Errorf("unreadable record: %w", err)
+	} else if n != rec.Size {
+		return snapshot{}, errors.New("record changed size while read")
 	}
 	if hex.EncodeToString(digest.Sum(nil)) != version {
 		return snapshot{}, errors.New("record does not match its version (torn or modified)")
@@ -189,11 +205,14 @@ type head struct {
 func readHead(dir string) (head, error) {
 	f, err := openFile(filepath.Join(dir, "head"))
 	if err != nil {
-		return head{}, err // Missing (os.ErrNotExist): no committed state.
+		return head{}, fmt.Errorf("unreadable head: %w", err)
 	}
 	defer f.Close()
 	b, err := io.ReadAll(io.LimitReader(f, maxHeadFile+1))
-	if err != nil || len(b) > maxHeadFile {
+	if err != nil {
+		return head{}, fmt.Errorf("unreadable head: %w", err)
+	}
+	if len(b) > maxHeadFile {
 		return head{}, errors.New("invalid head")
 	}
 	lines := strings.Split(string(b), "\n")
@@ -295,40 +314,84 @@ func deltaRefusal(v *vaultState, size int64) string {
 	return ""
 }
 
-// retainedDeltas lists the delta records on disk with their headers.
-// Unreadable ones are returned with an error so callers can drop them.
-func retainedDeltas(dir string) map[string]*deltaHeader {
-	files, _ := os.ReadDir(dir)
-	deltas := map[string]*deltaHeader{}
+// retainedDeltas lists the delta records on disk with their headers (nil
+// for a file that is not a valid delta). A record that cannot be read is
+// left out, and ok is false then or when the directory cannot be listed:
+// callers remove nothing they could not read.
+func retainedDeltas(dir string) (deltas map[string]*deltaHeader, ok bool) {
+	files, err := readDir(dir)
+	if err != nil {
+		return nil, false
+	}
+	deltas, ok = map[string]*deltaHeader{}, true
 	for _, e := range files {
 		if !strings.HasSuffix(e.Name(), ".delta") {
 			continue
 		}
-		deltas[e.Name()] = nil
-		f, err := os.Open(filepath.Join(dir, e.Name()))
-		if err != nil {
-			continue
+		h, err := readDeltaHeader(filepath.Join(dir, e.Name()))
+		switch {
+		case errors.Is(err, errUnreadable):
+			ok = false
+		case err != nil:
+			deltas[e.Name()] = nil
+		default:
+			deltas[e.Name()] = &h
 		}
-		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
-			if h, err := parseDelta(f, info.Size()); err == nil {
-				deltas[e.Name()] = &h
-			}
-		}
-		f.Close()
 	}
-	return deltas
+	return deltas, ok
+}
+
+// errUnreadable marks a file that could not be read, as opposed to one
+// read and found invalid.
+var errUnreadable = errors.New("unreadable")
+
+// readDeltaHeader parses the header of the delta record at path.
+func readDeltaHeader(path string) (deltaHeader, error) {
+	f, err := openFile(path)
+	if err != nil {
+		return deltaHeader{}, fmt.Errorf("%w: %w", errUnreadable, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return deltaHeader{}, fmt.Errorf("%w: %w", errUnreadable, err)
+	}
+	if !info.Mode().IsRegular() {
+		return deltaHeader{}, errors.New("not a file")
+	}
+	r := &failedReads{r: f}
+	h, err := parseDelta(r, info.Size())
+	if r.err != nil {
+		return deltaHeader{}, fmt.Errorf("%w: %w", errUnreadable, r.err)
+	}
+	return h, err
+}
+
+// failedReads records the first read error of r.
+type failedReads struct {
+	r   io.ReaderAt
+	err error
+}
+
+func (f *failedReads) ReadAt(p []byte, off int64) (int, error) {
+	n, err := f.r.ReadAt(p, off)
+	if err != nil && f.err == nil {
+		f.err = err
+	}
+	return n, err
 }
 
 // pruneDeltas removes every delta record of a chain keep refuses, and
-// those whose header cannot be read: deltas of a superseded chain are never
+// those that are not valid deltas: deltas of a superseded chain are never
 // served again once no download reads them, and would keep their blobs
 // stored. A record of current, the verified chain, is never removed,
-// whatever its file now says. The caller holds the vault lock or runs
-// offline.
+// whatever its file now says, and neither is one that cannot be read. The
+// caller holds the vault lock or runs offline.
 func pruneDeltas(dir string, current *vaultState, keep func(anchor string) bool) {
 	removed := false
 	chain := current.names()
-	for name, h := range retainedDeltas(dir) {
+	deltas, _ := retainedDeltas(dir)
+	for name, h := range deltas {
 		if chain[name] || (h != nil && keep(h.anchor)) {
 			continue
 		}

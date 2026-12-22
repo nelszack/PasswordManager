@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -26,11 +27,11 @@ func startup(t *testing.T, s *server) *server {
 
 // startupCleanup runs the startup cleanup alone, on the index a start reads.
 func startupCleanup(root string) error {
-	index, err := loadIndex(root)
+	index, listings, err := loadStorage(root)
 	if err != nil {
 		return err
 	}
-	_, err = removeAbandoned(root, index)
+	_, err = removeAbandoned(root, index, listings)
 	return err
 }
 
@@ -74,7 +75,8 @@ func startupFixture(t *testing.T, s *server, token, id string) (dir string, curr
 	dir = filepath.Join(s.root, "vaults", id)
 	_, head := generation(t, s, token, id, "*", 2, "gen 0000 "+strings.Repeat("x", 2000))
 	superseded := map[string][]byte{}
-	for name := range retainedDeltas(dir) {
+	deltas, _ := retainedDeltas(dir)
+	for name := range deltas {
 		b, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			t.Fatal(err)
@@ -147,37 +149,44 @@ func TestStartupCleansAVaultWhoseChainVerifies(t *testing.T) {
 	}
 }
 
-// failReads makes the startup reads (openFile, readDir) of the paths match
-// accepts fail for the rest of the test: "open" fails opening a file with
-// EIO, "read" opens a directory in its place so reading it fails, and "all"
-// fails both opening and listing. It returns how many reads failed so far.
+// failingFile is a file whose reads fail with EIO.
+type failingFile struct{ readFile }
+
+func (failingFile) Read([]byte) (int, error) {
+	return 0, &fs.PathError{Op: "read", Err: syscall.EIO}
+}
+func (failingFile) ReadAt([]byte, int64) (int, error) {
+	return 0, &fs.PathError{Op: "read", Err: syscall.EIO}
+}
+
+// failReads makes reads of the path match accepts fail with EIO for the
+// rest of the test: opening it ("open"), reading it once opened ("read"),
+// or listing it ("readdir"). It returns how many reads failed so far.
 func failReads(t *testing.T, match func(path string) bool, how string) (failed func() int) {
 	t.Helper()
 	var mu sync.Mutex
 	n := 0
-	hit := func() {
+	hit := func() bool {
 		mu.Lock()
 		n++
 		mu.Unlock()
+		return true
 	}
 	open, list := openFile, readDir
 	t.Cleanup(func() { openFile, readDir = open, list })
-	openFile = func(path string) (*os.File, error) {
-		switch {
-		case !match(path):
-		case how == "read":
-			hit()
-			return open(filepath.Dir(path))
-		default:
-			hit()
+	openFile = func(path string) (readFile, error) {
+		if how == "open" && match(path) && hit() {
 			return nil, &fs.PathError{Op: "open", Path: path, Err: syscall.EIO}
 		}
-		return open(path)
+		f, err := open(path)
+		if err == nil && how == "read" && match(path) && hit() {
+			return failingFile{f}, nil
+		}
+		return f, err
 	}
 	readDir = func(path string) ([]os.DirEntry, error) {
-		if how == "all" && match(path) {
-			hit()
-			return nil, &fs.PathError{Op: "readdirent", Path: path, Err: syscall.EIO}
+		if how == "readdir" && match(path) && hit() {
+			return nil, &fs.PathError{Op: "readdir", Path: path, Err: syscall.EIO}
 		}
 		return list(path)
 	}
@@ -194,8 +203,10 @@ func failReads(t *testing.T, match func(path string) bool, how string) (failed f
 func TestStartupKeepsEveryFileOfAVaultThatFailsVerification(t *testing.T) {
 	type damage struct {
 		apply func(t *testing.T, dir string, current []string)
-		// fail makes reads of the paths it matches fail (failReads).
-		fail func(dir string, current []string) (match func(path string) bool, how string)
+		// fail makes reads of the paths it matches fail (failReads), and
+		// the vault is rejected with an error that starts with reason.
+		fail   func(dir string, current []string) (match func(path string) bool, how string)
+		reason string
 	}
 	last := func(current []string) string { return current[len(current)-1] }
 	flip := func(pick func([]string) string, offset int64) func(*testing.T, string, []string) {
@@ -235,13 +246,14 @@ func TestStartupKeepsEveryFileOfAVaultThatFailsVerification(t *testing.T) {
 		"head unknown":      {apply: rewriteHead(func(b []byte) []byte { return bytes.Replace(b, []byte(headMagic), []byte("pm-sync head v9"), 1) })},
 		"head missing":      {apply: func(t *testing.T, dir string, _ []string) { os.Remove(filepath.Join(dir, "head")) }},
 		"middle delta gone": {apply: func(t *testing.T, dir string, c []string) { os.Remove(filepath.Join(dir, c[1])) }},
-		"delta open error":  {fail: at(delta, "open")},
-		"delta read error":  {fail: at(delta, "read")},
-		"head open error":   {fail: at(headFile, "open")},
-		"head read error":   {fail: at(headFile, "read")},
-		"vault directory unreadable": {fail: func(dir string, _ []string) (func(string) bool, string) {
-			return func(p string) bool { return p == dir || filepath.Dir(p) == dir }, "all"
-		}},
+		"delta open error":  {fail: at(delta, "open"), reason: "invalid record: open"},
+		"delta read error":  {fail: at(delta, "read"), reason: "unreadable record: read"},
+		"head open error":   {fail: at(headFile, "open"), reason: "unreadable head: open"},
+		"head read error":   {fail: at(headFile, "read"), reason: "unreadable head: read"},
+		"vault directory unreadable": {
+			fail:   at(func(dir string, _ []string) string { return dir }, "readdir"),
+			reason: "unreadable vault directory: readdir",
+		},
 	}
 	for name, d := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -275,8 +287,12 @@ func TestStartupKeepsEveryFileOfAVaultThatFailsVerification(t *testing.T) {
 				t.Fatal("no read failed")
 			}
 			check("startup")
-			if state := restarted.state(id); state == nil || state.err == nil {
+			state := restarted.state(id)
+			if state == nil || state.err == nil {
 				t.Fatalf("damaged vault served: %+v", state)
+			}
+			if d.fail != nil && (!strings.HasPrefix(state.err.Error(), d.reason) || !errors.Is(state.err, syscall.EIO)) {
+				t.Fatalf("rejected for %q, want %q and EIO", state.err, d.reason)
 			}
 
 			refused := func(what string, w *httptest.ResponseRecorder) {
@@ -345,7 +361,8 @@ func TestPruningNeverRemovesTheVerifiedChain(t *testing.T) {
 		t.Fatalf("download of the superseded chain: %d parts", len(parts))
 	}
 	var deltas []string
-	for name := range retainedDeltas(dir) {
+	retained, _ := retainedDeltas(dir)
+	for name := range retained {
 		deltas = append(deltas, name)
 	}
 	if want := sorted(unquote(first)+".delta", unquote(second)+".delta"); !slices.Equal(sorted(deltas...), want) {
@@ -353,5 +370,51 @@ func TestPruningNeverRemovesTheVerifiedChain(t *testing.T) {
 	}
 	if got := storedBlobs(dir); !slices.Equal(got, []string{blobID(5)}) {
 		t.Fatalf("blobs after the download: %v", got)
+	}
+}
+
+// Startup removes nothing it could not read: a superseded delta that cannot
+// be opened stays, and so does every blob, since that delta may declare it.
+// The rest of the cleanup still runs, and the next start finishes it.
+func TestStartupRemovesNothingItCouldNotRead(t *testing.T) {
+	s, _, token := fixture(t)
+	id := strings.Repeat("e", 32)
+	dir, current := startupFixture(t, s, token, id)
+	deltas, _ := retainedDeltas(dir)
+	var superseded []string
+	for name := range deltas {
+		if !slices.Contains(current, name) {
+			superseded = append(superseded, name)
+		}
+	}
+	if len(superseded) != 2 {
+		t.Fatalf("fixture: superseded %v", superseded)
+	}
+	unreadable := filepath.Join(dir, superseded[0])
+	open, list := openFile, readDir
+	failed := failReads(t, func(path string) bool { return path == unreadable }, "open")
+	restarted := startup(t, s)
+	openFile, readDir = open, list
+	if failed() == 0 {
+		t.Fatal("no read failed")
+	}
+	if _, err := os.Stat(unreadable); err != nil {
+		t.Fatalf("unreadable delta removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, superseded[1])); err == nil {
+		t.Fatal("readable superseded delta kept")
+	}
+	if got := storedBlobs(dir); len(got) != 1 {
+		t.Fatalf("blobs collected beside an unreadable delta: %v", got)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ".pending-stale")); err == nil {
+		t.Fatal("staging file kept")
+	}
+	restart(t, restarted)
+	if _, err := os.Stat(unreadable); err == nil {
+		t.Fatal("superseded delta kept once readable")
+	}
+	if got := storedBlobs(dir); len(got) != 0 {
+		t.Fatalf("expired blob kept once every delta is readable: %v", got)
 	}
 }

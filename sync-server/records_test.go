@@ -227,8 +227,8 @@ func TestRecordHeadRejectsTearsTamperingAndMissingTargets(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if state := loadVault(dir, id); state == nil || state.err == nil {
-				t.Fatalf("corrupt head treated as valid/absent: %+v", state)
+			if index, err := loadIndex(s.root); err != nil || index[id] == nil || index[id].err == nil {
+				t.Fatalf("corrupt head treated as valid/absent: %v", err)
 			}
 			// Startup cleanup must retain evidence of corruption and all other records.
 			if err := startupCleanup(s.root); err != nil {

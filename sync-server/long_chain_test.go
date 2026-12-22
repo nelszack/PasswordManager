@@ -251,7 +251,8 @@ func generation(t *testing.T, s *server, token, id, base string, n int, body str
 func chainsOnDisk(s *server, id string) []string {
 	var anchors []string
 	seen := map[string]bool{}
-	for _, h := range retainedDeltas(filepath.Join(s.root, "vaults", id)) {
+	deltas, _ := retainedDeltas(filepath.Join(s.root, "vaults", id))
+	for _, h := range deltas {
 		if h != nil && !seen[h.anchor] {
 			seen[h.anchor] = true
 			anchors = append(anchors, `"`+h.anchor+`"`)
@@ -346,7 +347,8 @@ func TestAChainBeingReadMakesAFullDiskAskToRetry(t *testing.T) {
 	finish := gates.start(t, s, token, id, old)
 	generation(t, s, token, id, head, 0, "gen 0001 "+strings.Repeat("x", 4000))
 	var held int64
-	for name := range retainedDeltas(filepath.Join(s.root, "vaults", id)) {
+	deltas, _ := retainedDeltas(filepath.Join(s.root, "vaults", id))
+	for name := range deltas {
 		info, err := os.Stat(filepath.Join(s.root, "vaults", id, name))
 		if err != nil {
 			t.Fatal(err)

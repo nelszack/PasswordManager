@@ -70,16 +70,24 @@ func (s *server) missingBlobs(dir string, ids []string) []string {
 	return missing
 }
 
-// blobBytes is the size of every blob stored in dir.
-func blobBytes(dir string) int64 {
-	entries, _ := os.ReadDir(filepath.Join(dir, "blobs"))
+// blobBytes is the size of every blob stored in dir, or an error if it
+// cannot be counted (never a smaller count).
+func blobBytes(dir string) (int64, error) {
+	entries, err := os.ReadDir(filepath.Join(dir, "blobs"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, err
+	}
 	var total int64
 	for _, e := range entries {
-		if info, err := e.Info(); err == nil && info.Mode().IsRegular() {
+		info, err := e.Info()
+		if err != nil {
+			return 0, err
+		}
+		if info.Mode().IsRegular() {
 			total += info.Size()
 		}
 	}
-	return total
+	return total, nil
 }
 
 func (s *server) putBlob(w http.ResponseWriter, r *http.Request, v *vaultRequest) {
@@ -157,13 +165,22 @@ func (s *server) putBlob(w http.ResponseWriter, r *http.Request, v *vaultRequest
 	if info, err := os.Lstat(target); err == nil {
 		existing = info.Size()
 	}
-	over := func() bool { return blobBytes(filepath.Dir(dir))-existing+size > maxVaultBlobs }
-	if over() {
+	over := func() (bool, error) {
+		stored, err := blobBytes(filepath.Dir(dir))
+		return stored-existing+size > maxVaultBlobs, err
+	}
+	full, err := over()
+	if err == nil && full {
 		collectBlobs(filepath.Dir(dir), time.Now(), current)
-		if over() {
-			http.Error(w, blobQuotaMessage, http.StatusConflict)
-			return
-		}
+		full, err = over()
+	}
+	if err != nil {
+		http.Error(w, "storage unavailable", 500)
+		return
+	}
+	if full {
+		http.Error(w, blobQuotaMessage, http.StatusConflict)
+		return
 	}
 	if err = os.Mkdir(dir, 0700); err == nil {
 		err = syncDirectory(filepath.Dir(dir))
@@ -250,7 +267,11 @@ func collectBlobs(dir string, now time.Time, current *vaultState) {
 			referenced[id] = true
 		}
 	}
-	for _, h := range retainedDeltas(dir) {
+	deltas, ok := retainedDeltas(dir)
+	if !ok {
+		return
+	}
+	for _, h := range deltas {
 		if h == nil {
 			return
 		}
