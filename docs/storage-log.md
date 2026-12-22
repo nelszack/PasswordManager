@@ -316,8 +316,9 @@ large checkpoint twice. It is decrypted in place.
 
 The manifest payload is a named MessagePack map: format, schema, vault ID,
 epoch, generation, checkpoint length and digest, base sequence/revision,
-committed sequence/position/digest, revision, next item ID, and the portable
-item count and byte total, and the **frame tail**: committed frames after the
+committed sequence/position/digest, revision, next item ID, the portable
+item count and byte total, the attachment byte total, the **storage history**
+(below), and the **frame tail**: committed frames after the
 log's committed length, in the same encoding and chain (at most 16 KiB). It
 must satisfy `sequence − base_sequence ≤ 256` and
 `revision − base_revision ≥ sequence − base_sequence` (every frame advances
@@ -386,11 +387,17 @@ trash kept by the application remain current data.
 Sync never needs the portable snapshot to tell whether the vault changed. The
 sync checkpoint records a **state token**: BLAKE3 (`derive_key` "password-manager
 2026-12 local sync state token v1") of the delta summary (vault ID, revision,
-next item ID, every item's ID and revision) and the digest of the session's key
-block. Every commit raises the revision, and a credential change changes the
-key block, so the token changes with every committed change and costs no file
-read. It identifies the state only to this device; nothing about it is trusted
-from the cloud.
+next item ID, every item's ID and revision), the digest of the session's key
+block, and the manifest's storage history. The history is a chain over every
+commit since the layout was created: each commit sets it to BLAKE3
+(`derive_key` "password-manager 2026-12 storage history v1") of the previous
+value, the epoch, generation and sequence, and the new chain digest, which
+covers a freshly sealed frame or checkpoint. Compaction keeps it, since it
+rewrites the same state. Counters alone can repeat with other contents (restore
+an older copy of the layout, then edit it); the history never does, and it is
+authenticated with the manifest. So the token changes with every committed
+change and costs no file read. It identifies the state only to this device;
+nothing about it is trusted from the cloud.
 
 `Vault::sync_snapshot` returns the portable snapshot, which only a full upload,
 a conflict resolution or a recovery copy needs. `<stem>.snapshot` is read once:
@@ -410,7 +417,9 @@ beyond them, and the commit is atomic (until the manifest naming it replaces
 the old one, nothing changed). The frame takes the sender's revision. A commit
 refuses a state replay would reject (a lowered next item ID, an item ID at or
 above it, attachments over the vault limit), so it can never make the vault
-unopenable. `Vault::sync_path` names only where the snapshot, checkpoint and
+unopenable. Like the size accounting, the attachment total is kept in the
+manifest and adjusted by the changed items only; replay checks it against the
+items it loads. `Vault::sync_path` names only where the snapshot, checkpoint and
 sync base are kept, and `Vault::committed_file` the manifest, whose stamp a
 watcher compares to notice commits.
 

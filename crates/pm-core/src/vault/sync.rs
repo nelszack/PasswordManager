@@ -118,10 +118,9 @@ impl Vault {
             .snapshot_bytes(&self.data)
             .map_err(|error| error.to_string())
     }
-    /// The [`Vault::state_token`] of the committed state under the session's
-    /// key block.
+    /// The [`Vault::state_token`] of the committed state.
     pub(crate) fn sync_token(&self) -> String {
-        self.state_token(self.store.key_digest().as_ref())
+        self.state_token()
     }
     /// What cloud sync compares to tell whether this vault changed since
     /// its checkpoint, without reading or materializing the snapshot.
@@ -132,7 +131,7 @@ impl Vault {
             .cached_snapshot(&self.data)
             .map_err(|error| error.to_string())?;
         Ok(SyncState {
-            token: self.state_token(key.as_ref()),
+            token: self.state_token(),
             cached: cached
                 .and_then(|(digest, len)| Some((hex::encode(digest), len.try_into().ok()?))),
             key,

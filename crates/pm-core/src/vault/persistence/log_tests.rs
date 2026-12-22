@@ -808,3 +808,40 @@ proptest! {
         prop_assert_eq!(&decode_document(&decrypt_file(&mut key(42), &snapshot).unwrap()).unwrap(), &vault.data);
     }
 }
+
+/// A commit accounts only for the items it changes: the manifest keeps the
+/// vault's totals (sizes, attachment bytes), so an edit in a large vault
+/// never visits the others, and reopening checks the totals it kept.
+#[test]
+fn a_commit_visits_only_the_items_it_changes() {
+    use crate::vault::attachments::ATTACHMENT_SCANS;
+    let (directory, mut vault, mut credentials) = stored(300);
+    let scans = || ATTACHMENT_SCANS.get();
+    let before = scans();
+    rename(&mut vault, &mut credentials, 7, "Edited");
+    assert!(scans() - before <= 2, "{} items visited", scans() - before);
+    let attached = vault.total_attachment_bytes() as u64;
+    assert_eq!(manifest(directory.path()).attachment_bytes, attached);
+    let before = scans();
+    vault
+        .add_attachment(
+            &Target::Id(3),
+            "kept.bin",
+            Zeroizing::new(vec![5; 4096]),
+            &mut credentials,
+        )
+        .unwrap();
+    assert_eq!(manifest(directory.path()).attachment_bytes, attached + 4096);
+    // Adding an attachment checks the vault's own total (`attachments.rs`);
+    // the commit adds the two versions of item 3.
+    assert!(scans() - before <= 300 + 2, "{}", scans() - before);
+    let before = scans();
+    rename(&mut vault, &mut credentials, 3, "Still attached");
+    assert!(scans() - before <= 2, "{} items visited", scans() - before);
+    assert!(vault.delete_entry(Target::Id(3), &mut credentials).unwrap());
+    assert_eq!(
+        manifest(directory.path()).attachment_bytes,
+        vault.total_attachment_bytes() as u64
+    );
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+}

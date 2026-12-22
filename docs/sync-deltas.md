@@ -34,7 +34,8 @@ client uploads a full snapshot instead.
 Every local vault is transaction storage ([storage-log.md](storage-log.md));
 the anchor is its materialized portable snapshot. The `.sync.json` checkpoint
 records the local state it synchronized as a **state token** (the summary
-below, under the key block; storage-log.md, *Cloud and session lifetime*), or
+below, the key block and the authenticated storage history of the commit;
+storage-log.md, *Cloud and session lifetime*), or
 the digest of the cached snapshot that holds it after a download. Telling
 whether the vault changed therefore reads no vault data, a delta upload
 encodes only the changed items, and an applied delta commits one transaction

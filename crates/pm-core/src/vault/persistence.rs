@@ -511,6 +511,14 @@ impl VaultStore {
     pub(super) fn key_digest(&self) -> Option<[u8; 32]> {
         self.log().ok()?.key_digest()
     }
+    /// The session's key block digest and the storage history of the
+    /// commit it last observed ([`log::LogStore::history`]).
+    pub(super) fn sync_identity(&self) -> (Option<[u8; 32]>, Option<[u8; 32]>) {
+        match self.log() {
+            Ok(store) => (store.key_digest(), store.history()),
+            Err(_) => (None, None),
+        }
+    }
     /// Where the vault's portable snapshot is cached (see
     /// [`log::LogStore::snapshot_file`]).
     pub(super) fn snapshot_file(&self) -> Result<std::path::PathBuf, VaultError> {

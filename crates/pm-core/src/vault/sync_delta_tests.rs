@@ -51,17 +51,19 @@ fn path(host: &Host) -> std::path::PathBuf {
     host.vault.lock().unwrap().0.sync_path().unwrap()
 }
 
-/// A second device: a copy of `host`'s vault file and checkpoint (no sync
-/// base), opened in its own directory.
+/// A second device: a portable copy of `host`'s vault and its checkpoint
+/// (no sync base), opened in its own directory. As a download records it,
+/// the checkpoint names the copy's digest while `host` is synchronized;
+/// otherwise it names `host`'s synchronized state, which the copy is not.
 fn second_device(host: &Host, remote_url: &str) -> (tempfile::TempDir, Host) {
     let directory = tempfile::tempdir().unwrap();
-    let from = path(host);
-    std::fs::write(directory.path().join("device.enc"), snapshot(host)).unwrap();
-    std::fs::copy(
-        from.with_extension("sync.json"),
-        directory.path().join("device.sync.json"),
-    )
-    .unwrap();
+    let bytes = snapshot(host);
+    let mut checkpoint = crate::cloud::binding(&path(host)).unwrap().unwrap();
+    if checkpoint.digest.as_deref() == Some(host.vault.lock().unwrap().0.sync_token().as_str()) {
+        checkpoint.digest = Some(crate::cloud::digest(&bytes));
+    }
+    std::fs::write(directory.path().join("device.enc"), bytes).unwrap();
+    crate::cloud::save_binding(&directory.path().join("device.enc"), &checkpoint).unwrap();
     let mut credentials = host.vault.lock().unwrap().1.clone();
     let (_, vault) =
         persistence::lookup_vault_in(directory.path(), &mut credentials, Some("device.enc"))
@@ -292,6 +294,83 @@ async fn syncs_touch_only_what_changed_and_applied_deltas_are_one_transaction() 
     );
     engine::sync(&a, None, Bind::Existing).await.unwrap();
     assert_eq!(data(&a), data(&b));
+}
+
+/// Copies a file or directory tree.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    if from.is_dir() {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            copy_tree(&entry.path(), &to.join(entry.file_name()));
+        }
+    } else {
+        std::fs::copy(from, to).unwrap();
+    }
+}
+
+/// Replaces device A's layout (manifest and storage, not its sync files)
+/// with `saved` and opens it again, as after restoring a file backup.
+fn restore(directory: &std::path::Path, saved: &std::path::Path, a: &Host) -> Host {
+    for name in ["a.enc", "a.enc.storage"] {
+        let live = directory.join(name);
+        if live.is_dir() {
+            std::fs::remove_dir_all(&live).unwrap();
+        } else {
+            std::fs::remove_file(&live).unwrap();
+        }
+        copy_tree(&saved.join(name), &live);
+    }
+    let mut credentials = a.vault.lock().unwrap().1.clone();
+    let (_, vault) = persistence::lookup_vault_in(directory, &mut credentials, Some("a.enc"))
+        .unwrap()
+        .unwrap();
+    Host {
+        url: a.url.clone(),
+        vault: Mutex::new((vault, credentials)),
+    }
+}
+
+/// Restoring an older copy of the layout and editing it can reproduce every
+/// counter of the synchronized state (revision, item revisions, next item
+/// ID, key block) with other contents. The authenticated storage history
+/// still tells the two apart, so the edit is uploaded instead of reported
+/// as up to date. A restored copy left unedited is not in sync either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_and_edited_layout_is_never_taken_for_the_synchronized_one() {
+    let (a_dir, a, remote) = connected(20).await;
+    let saved = tempfile::tempdir().unwrap();
+    for name in ["a.enc", "a.enc.storage"] {
+        copy_tree(&a_dir.path().join(name), &saved.path().join(name));
+    }
+    rename(&a, 5, "Synchronized edit");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    let synchronized = data(&a);
+    requests(&remote);
+
+    let restored = restore(a_dir.path(), saved.path(), &a);
+    rename(&restored, 5, "Edit after the restore");
+    let edited = data(&restored);
+    assert_eq!(
+        (edited.revision, edited.items[&ItemId(5)].revision),
+        (
+            synchronized.revision,
+            synchronized.items[&ItemId(5)].revision
+        ),
+        "the counters repeat"
+    );
+    assert_ne!(edited, synchronized);
+    let message = engine::sync(&restored, None, Bind::Existing).await.unwrap();
+    assert_eq!(message, "Uploaded encrypted vault changes");
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
+    let (_b_dir, b) = second_device(&restored, &a.url);
+    assert_eq!(data(&b), edited);
+
+    let rewound = restore(a_dir.path(), saved.path(), &a);
+    assert_ne!(
+        engine::sync(&rewound, None, Bind::Existing).await.unwrap(),
+        "Vault is up to date"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -68,6 +68,16 @@ struct Manifest {
     /// size limit is enforced without serializing the whole vault.
     item_count: u64,
     item_bytes: u64,
+    /// Total attachment bytes of every item, kept like the size accounting
+    /// so a commit checks the vault limit without visiting every item.
+    attachment_bytes: u64,
+    /// Identifies the history of committed changes that led here: a chain
+    /// over every commit since the layout was created ([`next_history`]).
+    /// Authenticated with the manifest, kept by compaction, and different
+    /// for any other sequence of commits, such as edits made after
+    /// restoring an older copy of the layout. Sync uses it to tell states
+    /// apart ([`LogStore::history`]).
+    history: [u8; 32],
     /// Committed frames after `position`, carried in the manifest itself
     /// (same `len ‖ sealed` encoding and chain as the log file).
     #[serde(with = "tail_bytes")]
@@ -107,6 +117,7 @@ struct Commit {
     generation: [u8; 16],
     sequence: u64,
     digest: [u8; 32],
+    history: [u8; 32],
 }
 
 impl Manifest {
@@ -116,6 +127,7 @@ impl Manifest {
             generation: self.generation,
             sequence: self.sequence,
             digest: self.digest,
+            history: self.history,
         }
     }
     fn validate(&self) -> Result<(), VaultError> {
@@ -140,6 +152,7 @@ impl Manifest {
             && self.tail.len() <= MAX_TAIL_BYTES
             && (1..=MAX_ITEM_ID + 1).contains(&self.next_item_id)
             && self.item_count < self.next_item_id
+            && self.attachment_bytes <= attachments::MAX_VAULT_ATTACHMENT_BYTES as u64
             && self.portable_len() <= MAX_VAULT_BYTES;
         if valid {
             Ok(())
@@ -293,12 +306,37 @@ fn portable_len(
         .saturating_add(array_header(count))
         .saturating_add(bytes)
 }
-fn sizes<'a>(
-    mut items: impl Iterator<Item = (ItemId, &'a Item)>,
-) -> Result<(u64, u64), VaultError> {
-    items.try_fold((0u64, 0u64), |(count, bytes), (id, item)| {
-        Ok((count + 1, bytes + item_len(id, item)?))
+/// The manifest's accounting of a set of items.
+#[derive(Clone, Copy, Default)]
+struct Sizes {
+    count: u64,
+    /// Portable encoded size.
+    bytes: u64,
+    attachments: u64,
+}
+
+fn sizes<'a>(mut items: impl Iterator<Item = (ItemId, &'a Item)>) -> Result<Sizes, VaultError> {
+    items.try_fold(Sizes::default(), |sizes, (id, item)| {
+        Ok(Sizes {
+            count: sizes.count + 1,
+            bytes: sizes.bytes + item_len(id, item)?,
+            attachments: sizes.attachments + item.attachment_bytes() as u64,
+        })
     })
+}
+
+/// The history after a commit that leaves `manifest` (see
+/// [`Manifest::history`]): BLAKE3 over the previous history and the new
+/// commit point, whose chain digest covers a freshly sealed frame or
+/// checkpoint, so no other commit leads to the same value.
+fn next_history(previous: &[u8; 32], manifest: &Manifest) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key("password-manager 2026-12 storage history v1");
+    hasher.update(previous);
+    hasher.update(&manifest.epoch);
+    hasher.update(&manifest.generation);
+    hasher.update(&manifest.sequence.to_be_bytes());
+    hasher.update(&manifest.digest);
+    *hasher.finalize().as_bytes()
 }
 
 fn invalid(message: impl Into<String>) -> VaultError {
@@ -680,9 +718,9 @@ fn load(
         || data
             .items
             .values()
-            .map(Item::attachment_bytes)
-            .sum::<usize>()
-            > attachments::MAX_VAULT_ATTACHMENT_BYTES
+            .map(|item| item.attachment_bytes() as u64)
+            .sum::<u64>()
+            != manifest.attachment_bytes
     {
         return Err(invalid("transaction log does not match its commit point"));
     }
@@ -844,19 +882,10 @@ impl LogStore {
                     ));
                 }
                 // What replay checks after the last frame ([`load`]), so a
-                // commit never makes the vault unopenable.
+                // commit never makes the vault unopenable. Only the changed
+                // items are visited: live IDs are below the old next item ID.
                 let highest = staged.items.keys().next_back().map_or(0, |id| id.0);
-                let attachments = live
-                    .items
-                    .iter()
-                    .filter(|(id, _)| !selected.contains(id) && !staged.items.contains_key(id))
-                    .chain(&staged.items)
-                    .map(|(_, item)| item.attachment_bytes())
-                    .sum::<usize>();
-                if staged.next_item_id < old.next_item_id
-                    || highest >= staged.next_item_id
-                    || attachments > attachments::MAX_VAULT_ATTACHMENT_BYTES
-                {
+                if staged.next_item_id < old.next_item_id || highest >= staged.next_item_id {
                     return Err(invalid("a transaction must keep the vault consistent"));
                 }
                 // Effective set: live minus selected, plus staged (staged wins).
@@ -868,17 +897,21 @@ impl LogStore {
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .collect();
-                let (old_count, old_bytes) =
-                    sizes(replaced.iter().map(|id| (*id, &live.items[id])))?;
-                let (new_count, new_bytes) = sizes(staged.items.iter().map(|(id, i)| (*id, i)))?;
+                let before = sizes(replaced.iter().map(|id| (*id, &live.items[id])))?;
+                let after = sizes(staged.items.iter().map(|(id, i)| (*id, i)))?;
                 let adjust = |total: u64, old: u64, new: u64| {
                     total
                         .checked_sub(old)
                         .and_then(|rest| rest.checked_add(new))
                         .ok_or_else(|| invalid("transaction storage size accounting is invalid"))
                 };
-                next.item_count = adjust(old.item_count, old_count, new_count)?;
-                next.item_bytes = adjust(old.item_bytes, old_bytes, new_bytes)?;
+                next.item_count = adjust(old.item_count, before.count, after.count)?;
+                next.item_bytes = adjust(old.item_bytes, before.bytes, after.bytes)?;
+                next.attachment_bytes =
+                    adjust(old.attachment_bytes, before.attachments, after.attachments)?;
+                if next.attachment_bytes > attachments::MAX_VAULT_ATTACHMENT_BYTES as u64 {
+                    return Err(invalid("a transaction must keep the vault consistent"));
+                }
                 removed = replaced
                     .into_iter()
                     .filter(|id| !staged.items.contains_key(id))
@@ -893,8 +926,12 @@ impl LogStore {
                         "a replacement cannot move the vault revision backward",
                     ));
                 }
-                (next.item_count, next.item_bytes) =
-                    sizes(data.items.iter().map(|(id, i)| (*id, i)))?;
+                let all = sizes(data.items.iter().map(|(id, i)| (*id, i)))?;
+                if all.attachments > attachments::MAX_VAULT_ATTACHMENT_BYTES as u64 {
+                    return Err(invalid("a replacement must keep the vault consistent"));
+                }
+                (next.item_count, next.item_bytes, next.attachment_bytes) =
+                    (all.count, all.bytes, all.attachments);
                 next.revision = data.revision;
                 next.next_item_id = data.next_item_id;
                 true
@@ -979,6 +1016,10 @@ impl LogStore {
                 next.tail.clear();
             }
         }
+        // Compaction rewrites the same state, so it keeps the history.
+        if !matches!(change, Change::Compact) {
+            next.history = next_history(&old.history, &next);
+        }
         if let Some(bytes) = snapshot {
             install_snapshot_cache(&paths, &next, &candidate, bytes)?;
         }
@@ -993,6 +1034,12 @@ impl LogStore {
             collect(&paths, &next);
         }
         result
+    }
+
+    /// The storage history of the commit this session last observed (and
+    /// authenticated): see [`Manifest::history`].
+    pub(super) fn history(&self) -> Option<[u8; 32]> {
+        Some(self.state().ok()?.commit.history)
     }
 
     /// The digest of the session's key block.
@@ -1372,7 +1419,7 @@ fn create_layout(
             ));
         }
     }
-    let (item_count, item_bytes) = sizes(live.items.iter().map(|(id, i)| (*id, i)))?;
+    let all = sizes(live.items.iter().map(|(id, i)| (*id, i)))?;
     let mut manifest = Manifest {
         format: FORMAT,
         schema: DOCUMENT_VERSION,
@@ -1388,8 +1435,10 @@ fn create_layout(
         digest: [0; 32],
         revision: live.revision,
         next_item_id: live.next_item_id,
-        item_count,
-        item_bytes,
+        item_count: all.count,
+        item_bytes: all.bytes,
+        attachment_bytes: all.attachments,
+        history: [0; 32],
         tail: Vec::new(),
     };
     validate_encrypted_size(
@@ -1407,6 +1456,7 @@ fn create_layout(
         },
         credentials,
     )?;
+    manifest.history = next_history(&[0; 32], &manifest);
     if let Origin::Snapshot(original) = origin {
         install_snapshot_cache(paths, &manifest, credentials, original)?;
     }

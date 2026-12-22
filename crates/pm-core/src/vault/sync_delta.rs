@@ -506,13 +506,14 @@ pub(super) fn commit_status(result: Result<(), VaultError>) -> Result<Option<Str
 impl Vault {
     /// Identifies this committed state for cloud sync's change detection:
     /// BLAKE3 (its own context) over the [`summary`] of the vault identity,
-    /// revision, next item ID and every item's revision, and the session's
-    /// key block digest. Every local commit advances the revision, a cloud
-    /// apply moves it forward to the sender's, and a credential change
-    /// writes a new key block, so a different state always has a different
-    /// token. Cheap: no snapshot is read or materialized. The same summary is
-    /// how a delta record names the sender's state.
-    pub(crate) fn state_token(&self, key_block: Option<&[u8; 32]>) -> String {
+    /// revision, next item ID and every item's revision, the session's key
+    /// block digest, and the storage history of the commit (authenticated in
+    /// the manifest, advanced by every commit). Counters alone could repeat
+    /// for different contents, for example after restoring an older copy of
+    /// the layout and editing it; the history never does. Cheap: no snapshot
+    /// is read or materialized, and nothing beyond the summary is hashed.
+    pub(crate) fn state_token(&self) -> String {
+        let (key_block, history) = self.store.sync_identity();
         let summary = summary(
             &self.data.vault_id,
             self.data.revision,
@@ -524,7 +525,8 @@ impl Vault {
         );
         let mut hasher = blake3::Hasher::new_derive_key(TOKEN_KEY);
         hasher.update(&summary);
-        hasher.update(key_block.unwrap_or(&[0; 32]));
+        hasher.update(key_block.as_ref().unwrap_or(&[0; 32]));
+        hasher.update(history.as_ref().unwrap_or(&[0; 32]));
         hasher.finalize().to_hex().to_string()
     }
 
@@ -701,7 +703,7 @@ impl Vault {
         }
         let unconfirmed = commit_status(result)?;
         Ok(Applied {
-            digest: self.state_token(current_key_block(credentials).as_ref()),
+            digest: self.state_token(),
             base: BaseState::of(&self.data, position),
             unconfirmed,
         })
