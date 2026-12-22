@@ -6,118 +6,387 @@ use serde_json::value::RawValue;
 // Bitwarden JSON). It decodes a record straight into secret-owning strings
 // instead of a `Value` tree. Its accepted subset is deliberately narrow: every
 // property it does not model exactly, any non-null value where the reference
-// decoder would report a loss, and any type mismatch makes it decline
-// (`None`), so `external_record` remains the single definition of the
-// semantics.
-// `deny_unknown_fields` is essential: the fast path must never discard extras.
-// So is [`Object`]: derived struct decoding also accepts an array of field
-// values by position, which the reference decoder treats as unknown data.
+// decoder would report a loss, and any other shape (an array where an object
+// belongs, a number where text belongs…) makes it decline (`None`), so
+// `external_record` remains the single definition of the semantics.
+//
+// Declining must not copy the record. serde's default visitor methods, derived
+// structs (`unknown_field`) and serde_json's typed requests (`deserialize_map`,
+// `deserialize_str`…) all describe the unexpected value or name in their
+// error, which would leave an unwiped copy of a secret in the discarded
+// message. So the decoder is written by hand: every read is a
+// `deserialize_any`, every JSON shape is handled, and every decline is the
+// same constant error ([`declined`]).
 
-/// Decodes `T` from a JSON object only. Any other shape (an array above all)
-/// is an error, which makes the fast path decline.
-struct Object<T>(T);
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
-            type Value = T;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-            }
-        }
-        deserializer
-            .deserialize_map(ObjectVisitor(std::marker::PhantomData))
-            .map(Object)
-    }
+const DECLINED: &str = "record needs the full decoder";
+
+fn declined<E: serde::de::Error>() -> E {
+    E::custom(DECLINED)
 }
 
-/// Accepts only `null`, so a present-but-empty property cannot hide data.
-#[derive(Default)]
-struct Null;
-impl<'de> Deserialize<'de> for Null {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match Option::<serde::de::IgnoredAny>::deserialize(deserializer)? {
-            None => Ok(Null),
-            Some(_) => Err(serde::de::Error::custom("value needs the full decoder")),
-        }
+/// An error type that keeps nothing, for parsing a kind name without
+/// formatting it into a message.
+#[derive(Debug)]
+struct Discarded;
+impl std::fmt::Display for Discarded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(DECLINED)
     }
 }
-/// Accepts only `null` or `[]`.
-#[derive(Default)]
-struct Empty;
-impl<'de> Deserialize<'de> for Empty {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match Option::<Vec<serde::de::IgnoredAny>>::deserialize(deserializer)? {
-            Some(values) if !values.is_empty() => {
-                Err(serde::de::Error::custom("value needs the full decoder"))
+impl std::error::Error for Discarded {}
+impl serde::de::Error for Discarded {
+    fn custom<T: std::fmt::Display>(_: T) -> Self {
+        Discarded
+    }
+}
+
+/// Visitor methods that decline, for each JSON shape a visitor does not
+/// accept (`deserialize_any` reaches only these).
+macro_rules! decline {
+    (unit) => {
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+    };
+    (bool) => {
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+    };
+    (numbers) => {
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+    };
+    (signed) => {
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+    };
+    (str) => {
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+    };
+    (seq) => {
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+            Err(declined())
+        }
+    };
+    (map) => {
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+            Err(declined())
+        }
+    };
+    ($($shape:ident),+) => {
+        $(decline!($shape);)+
+    };
+}
+
+/// A fast-path value: read with `deserialize_any` into `$value`.
+macro_rules! fast_value {
+    ($(#[$meta:meta])* $name:ident -> $value:ty) => {
+        $(#[$meta])*
+        struct $name;
+        impl<'de> serde::de::DeserializeSeed<'de> for $name {
+            type Value = $value;
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<$value, D::Error> {
+                deserializer.deserialize_any(self)
             }
-            _ => Ok(Empty),
         }
+    };
+}
+
+fast_value!(Text -> Option<SecretString>);
+impl<'de> serde::de::Visitor<'de> for Text {
+    type Value = Option<SecretString>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("text or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Some(value.into()))
+    }
+    decline!(bool, numbers, seq, map);
+}
+
+/// The next text element of a list, `None` at its end.
+fn next_text<'de, A: serde::de::SeqAccess<'de>>(
+    seq: &mut A,
+) -> Result<Option<SecretString>, A::Error> {
+    match seq.next_element_seed(Text)? {
+        // A `null` element is something the reference reports differently.
+        Some(None) => Err(declined()),
+        Some(text) => Ok(text),
+        None => Ok(None),
     }
 }
-/// Distinguishes an explicit `null` (`Some(None)`) from an absent property.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(deserializer).map(Some)
+
+fast_value!(Texts -> Option<Vec<SecretString>>);
+impl<'de> serde::de::Visitor<'de> for Texts {
+    type Value = Option<Vec<SecretString>>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a list of text or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut texts = Vec::new();
+        while let Some(text) = next_text(&mut seq)? {
+            texts.push(text);
+        }
+        Ok(Some(texts))
+    }
+    decline!(bool, numbers, str, map);
 }
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct SimpleLogin {
-    username: Option<SecretString>,
-    password: Option<SecretString>,
-    totp: Option<SecretString>,
-    uris: Option<Vec<Object<SimpleUri>>>,
-    #[serde(rename = "passwordRevisionDate")]
-    password_revision_date: Option<SecretString>,
-    #[serde(default, rename = "fido2Credentials")]
-    _fido2_credentials: Empty,
+
+fast_value!(Flag -> Option<bool>);
+impl<'de> serde::de::Visitor<'de> for Flag {
+    type Value = Option<bool>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("true, false or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Some(value))
+    }
+    decline!(numbers, str, seq, map);
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SimpleUri {
-    uri: Option<SecretString>,
-    #[serde(default, rename = "match")]
-    _policy: Null,
+
+fast_value!(Count -> Option<u64>);
+impl<'de> serde::de::Visitor<'de> for Count {
+    type Value = Option<u64>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a whole number or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Some(value))
+    }
+    decline!(bool, signed, str, seq, map);
 }
+
 /// A Bitwarden numeric type or a generic kind name; which one is valid
 /// depends on the export shape and is checked after decoding.
 enum SimpleKind {
     Number(u64),
     Name(ItemKind),
 }
-impl<'de> Deserialize<'de> for SimpleKind {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct KindVisitor;
-        impl serde::de::Visitor<'_> for KindVisitor {
-            type Value = SimpleKind;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an item type")
-            }
-            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(SimpleKind::Number(value))
-            }
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                ItemKind::deserialize(serde::de::value::StrDeserializer::<E>::new(value))
-                    .map(SimpleKind::Name)
-            }
+
+fast_value!(Kind -> Option<SimpleKind>);
+impl<'de> serde::de::Visitor<'de> for Kind {
+    type Value = Option<SimpleKind>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an item type or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Some(SimpleKind::Number(value)))
+    }
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        ItemKind::deserialize(serde::de::value::StrDeserializer::<Discarded>::new(value))
+            .map(|kind| Some(SimpleKind::Name(kind)))
+            .map_err(|Discarded| declined())
+    }
+    decline!(bool, signed, seq, map);
+}
+
+fast_value!(
+    /// Accepts only `null`, so a present-but-empty property cannot hide data.
+    Null -> ()
+);
+impl<'de> serde::de::Visitor<'de> for Null {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    decline!(bool, numbers, str, seq, map);
+}
+
+fast_value!(
+    /// Accepts only `null` or `[]`.
+    Empty -> ()
+);
+impl<'de> serde::de::Visitor<'de> for Empty {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("null or an empty list")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        match seq.next_element::<serde::de::IgnoredAny>()? {
+            Some(_) => Err(declined()),
+            None => Ok(()),
         }
-        deserializer.deserialize_any(KindVisitor)
+    }
+    decline!(bool, numbers, str, map);
+}
+
+/// A property name out of `names`, as its position there, without copying
+/// it; any other name declines.
+struct Property(&'static [&'static str]);
+impl<'de> serde::de::DeserializeSeed<'de> for Property {
+    type Value = usize;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+impl<'de> serde::de::Visitor<'de> for Property {
+    type Value = usize;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a property name")
+    }
+    fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<usize, E> {
+        self.0
+            .iter()
+            .position(|&known| known == name)
+            .ok_or_else(declined)
+    }
+    decline!(unit, bool, numbers, seq, map);
+}
+
+/// Read an object whose property names are `names`, each at most once,
+/// handing every property to `read` with its position in `names`.
+fn properties<'de, A: serde::de::MapAccess<'de>>(
+    map: &mut A,
+    names: &'static [&'static str],
+    mut read: impl FnMut(&mut A, usize) -> Result<(), A::Error>,
+) -> Result<(), A::Error> {
+    let mut seen = 0_u64;
+    while let Some(name) = map.next_key_seed(Property(names))? {
+        // The outline already rejected repeats; stay exact regardless.
+        if seen & (1 << name) != 0 {
+            return Err(declined());
+        }
+        seen |= 1 << name;
+        read(map, name)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SimpleUri {
+    uri: Option<SecretString>,
+}
+
+const URI_PROPERTIES: &[&str] = &["uri", "match"];
+fast_value!(Uri -> SimpleUri);
+impl<'de> serde::de::Visitor<'de> for Uri {
+    type Value = SimpleUri;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a URI object")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<SimpleUri, A::Error> {
+        let mut uri = SimpleUri::default();
+        properties(&mut map, URI_PROPERTIES, |map, name| {
+            match URI_PROPERTIES[name] {
+                "uri" => uri.uri = map.next_value_seed(Text)?,
+                _ => map.next_value_seed(Null)?,
+            }
+            Ok(())
+        })?;
+        Ok(uri)
+    }
+    decline!(unit, bool, numbers, str, seq);
+}
+
+fast_value!(Uris -> Option<Vec<SimpleUri>>);
+impl<'de> serde::de::Visitor<'de> for Uris {
+    type Value = Option<Vec<SimpleUri>>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a list of URI objects or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut uris = Vec::new();
+        while let Some(uri) = seq.next_element_seed(Uri)? {
+            uris.push(uri);
+        }
+        Ok(Some(uris))
+    }
+    decline!(bool, numbers, str, map);
+}
+
+#[derive(Default)]
+struct SimpleLogin {
+    username: Option<SecretString>,
+    password: Option<SecretString>,
+    totp: Option<SecretString>,
+    uris: Option<Vec<SimpleUri>>,
+    password_revision_date: Option<SecretString>,
+}
+
+const LOGIN_PROPERTIES: &[&str] = &[
+    "username",
+    "password",
+    "totp",
+    "uris",
+    "passwordRevisionDate",
+    "fido2Credentials",
+];
+fast_value!(Login -> Option<SimpleLogin>);
+impl<'de> serde::de::Visitor<'de> for Login {
+    type Value = Option<SimpleLogin>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a login object or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut login = SimpleLogin::default();
+        properties(&mut map, LOGIN_PROPERTIES, |map, name| {
+            match LOGIN_PROPERTIES[name] {
+                "username" => login.username = map.next_value_seed(Text)?,
+                "password" => login.password = map.next_value_seed(Text)?,
+                "totp" => login.totp = map.next_value_seed(Text)?,
+                "uris" => login.uris = map.next_value_seed(Uris)?,
+                "passwordRevisionDate" => {
+                    login.password_revision_date = map.next_value_seed(Text)?
+                }
+                _ => map.next_value_seed(Empty)?,
+            }
+            Ok(())
+        })?;
+        Ok(Some(login))
+    }
+    decline!(bool, numbers, str, seq);
+}
+
+/// A plain login record. `item_type` and `kind` are `Some(None)` for an
+/// explicit `null`, `None` when absent.
+#[derive(Default)]
 struct SimpleItem {
-    #[serde(default, rename = "type", deserialize_with = "present")]
     item_type: Option<Option<SimpleKind>>,
-    #[serde(default, deserialize_with = "present")]
     kind: Option<Option<SimpleKind>>,
-    // Known to the reference decoder and never used.
-    #[serde(default, rename = "id")]
-    _id: Option<serde::de::IgnoredAny>,
     name: Option<SecretString>,
     title: Option<SecretString>,
     username: Option<SecretString>,
@@ -128,42 +397,105 @@ struct SimpleItem {
     note: Option<SecretString>,
     created: Option<SecretString>,
     modified: Option<SecretString>,
-    #[serde(rename = "creationDate")]
     creation_date: Option<SecretString>,
-    #[serde(rename = "revisionDate")]
     revision_date: Option<SecretString>,
-    login: Option<Object<SimpleLogin>>,
+    login: Option<SimpleLogin>,
     additional_urls: Option<Vec<SecretString>>,
     totp: Option<SecretString>,
     password_changed: Option<SecretString>,
     tags: Option<Vec<SecretString>>,
     favorite: Option<bool>,
     reprompt: Option<u64>,
-    // Properties whose non-null values carry data or report a loss.
-    #[serde(default, rename = "folderId")]
-    _folder: Null,
-    #[serde(default, rename = "organizationId")]
-    _organization: Null,
-    #[serde(default, rename = "collectionIds")]
-    _collections: Empty,
-    #[serde(default, rename = "attachments")]
-    _attachments: Empty,
-    #[serde(default, rename = "passwordHistory")]
-    _history: Null,
-    #[serde(default, rename = "password_history")]
-    _history_records: Null,
-    #[serde(default, rename = "fields")]
-    _fields: Null,
-    #[serde(default, rename = "custom_fields")]
-    _custom_fields: Null,
-    #[serde(default, rename = "card")]
-    _card: Null,
-    #[serde(default, rename = "identity")]
-    _identity: Null,
-    #[serde(default, rename = "sshKey")]
-    _ssh_key: Null,
-    #[serde(default, rename = "secureNote")]
-    _secure_note: Null,
+}
+
+const ITEM_PROPERTIES: &[&str] = &[
+    "type",
+    "kind",
+    "id",
+    "name",
+    "title",
+    "username",
+    "password",
+    "url",
+    "website",
+    "notes",
+    "note",
+    "created",
+    "modified",
+    "creationDate",
+    "revisionDate",
+    "login",
+    "additional_urls",
+    "totp",
+    "password_changed",
+    "tags",
+    "favorite",
+    "reprompt",
+    // Properties whose non-null (or non-empty) values carry data or report a
+    // loss.
+    "folderId",
+    "organizationId",
+    "collectionIds",
+    "attachments",
+    "passwordHistory",
+    "password_history",
+    "fields",
+    "custom_fields",
+    "card",
+    "identity",
+    "sshKey",
+    "secureNote",
+];
+fast_value!(Item -> SimpleItem);
+impl<'de> serde::de::Visitor<'de> for Item {
+    type Value = SimpleItem;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a login record")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<SimpleItem, A::Error> {
+        let mut item = SimpleItem::default();
+        properties(&mut map, ITEM_PROPERTIES, |map, name| {
+            let text = |map: &mut A| map.next_value_seed(Text);
+            match ITEM_PROPERTIES[name] {
+                "type" => item.item_type = Some(map.next_value_seed(Kind)?),
+                "kind" => item.kind = Some(map.next_value_seed(Kind)?),
+                // Known to the reference decoder and never used.
+                "id" => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                "name" => item.name = text(map)?,
+                "title" => item.title = text(map)?,
+                "username" => item.username = text(map)?,
+                "password" => item.password = text(map)?,
+                "url" => item.url = text(map)?,
+                "website" => item.website = text(map)?,
+                "notes" => item.notes = text(map)?,
+                "note" => item.note = text(map)?,
+                "created" => item.created = text(map)?,
+                "modified" => item.modified = text(map)?,
+                "creationDate" => item.creation_date = text(map)?,
+                "revisionDate" => item.revision_date = text(map)?,
+                "login" => item.login = map.next_value_seed(Login)?,
+                "additional_urls" => item.additional_urls = map.next_value_seed(Texts)?,
+                "totp" => item.totp = text(map)?,
+                "password_changed" => item.password_changed = text(map)?,
+                "tags" => item.tags = map.next_value_seed(Texts)?,
+                "favorite" => item.favorite = map.next_value_seed(Flag)?,
+                "reprompt" => item.reprompt = map.next_value_seed(Count)?,
+                "collectionIds" | "attachments" => map.next_value_seed(Empty)?,
+                _ => map.next_value_seed(Null)?,
+            }
+            Ok(())
+        })?;
+        Ok(item)
+    }
+    decline!(unit, bool, numbers, str, seq);
+}
+
+/// Decode a plain login record, or decline with the constant error.
+fn simple_item(record: &str) -> Result<SimpleItem, serde_json::Error> {
+    use serde::de::DeserializeSeed;
+    Item.deserialize(&mut serde_json::Deserializer::from_str(record))
 }
 
 fn simple_text(first: Option<SecretString>, second: Option<SecretString>) -> Option<String> {
@@ -183,7 +515,7 @@ fn simple_record(
     losses: &mut ImportLosses,
     path: &str,
 ) -> Option<Result<Option<ImportedItem>, String>> {
-    let Object(value) = serde_json::from_str::<Object<SimpleItem>>(record).ok()?;
+    let value = simple_item(record).ok()?;
     let typed = value.item_type.is_some() || value.kind.is_some();
     if bitwarden {
         // Bitwarden reads only the numeric `type`; 1 is a login.
@@ -213,12 +545,12 @@ fn simple_login(
     losses: &mut ImportLosses,
     path: &str,
 ) -> Result<ImportedItem, String> {
-    let login = value.login.map(|Object(login)| login).unwrap_or_default();
+    let login = value.login.unwrap_or_default();
     let mut urls = Vec::new();
     if let Some(url) = simple_text(value.url, value.website) {
         urls.push(url);
     }
-    for Object(uri) in login.uris.into_iter().flatten() {
+    for uri in login.uris.into_iter().flatten() {
         if let Some(url) = simple_text(uri.uri, None) {
             urls.push(url);
         }
@@ -1562,6 +1894,9 @@ mod streaming_tests {
     /// Convert `record` both ways. `None` when the fast path declined (and
     /// then it must have recorded nothing); otherwise both projections.
     fn both_ways(record: &Value, bitwarden: bool) -> Option<(Value, Value)> {
+        if let Err(error) = simple_item(&record.to_string()) {
+            assert_constant(&error, &record.to_string());
+        }
         let mut fast = ImportLosses::default();
         let Some(result) = simple_record(&record.to_string(), 1, bitwarden, &mut fast, "t.json")
         else {
@@ -1578,6 +1913,52 @@ mod streaming_tests {
             project(result.map(|item| (item.into_iter().collect(), losses)))
         };
         Some((projected(result, fast), projected(reference, losses)))
+    }
+
+    /// A declined record's error is the constant message (and position),
+    /// never any part of the record.
+    fn assert_constant(error: &serde_json::Error, record: &str) {
+        let message = error.to_string();
+        assert_eq!(
+            message.split(" at line ").next(),
+            Some(DECLINED),
+            "{record}"
+        );
+    }
+
+    #[test]
+    fn declining_copies_nothing_from_the_record() {
+        const SECRET: &str = "synthetic-secret-7731";
+        let hostile = [
+            format!(r#"{{"name": "A", "password": "p", "login": "{SECRET}"}}"#),
+            format!(r#"{{"name": "A", "password": ["{SECRET}"]}}"#),
+            r#"{"name": "A", "password": 7731000017731}"#.to_owned(),
+            r#"{"name": "A", "password": -7731000017731}"#.to_owned(),
+            r#"{"name": "A", "password": 7731.25}"#.to_owned(),
+            format!(r#"{{"name": "A", "password": "p", "{SECRET}": 1}}"#),
+            format!(r#"{{"name": "A", "password": "p", "type": "{SECRET}"}}"#),
+            format!(r#"{{"name": "A", "password": "p", "favorite": "{SECRET}"}}"#),
+            format!(r#"{{"name": "A", "password": "p", "reprompt": "{SECRET}"}}"#),
+            format!(r#"{{"name": "A", "password": "p", "tags": [7731000017731, "{SECRET}"]}}"#),
+            format!(r#"{{"name": "A", "password": "p", "attachments": ["{SECRET}"]}}"#),
+            format!(r#"{{"name": "A", "password": "p", "folderId": "{SECRET}"}}"#),
+            format!(r#"{{"name": "A", "login": {{"password": {{"{SECRET}": "{SECRET}"}}}}}}"#),
+            format!(r#"{{"name": "A", "login": {{"{SECRET}": "p"}}}}"#),
+            format!(r#"{{"name": "A", "login": {{"uris": ["{SECRET}"]}}}}"#),
+            format!(
+                r#"{{"name": "A", "login": {{"uris": [{{"uri": "u", "match": "{SECRET}"}}]}}}}"#
+            ),
+            format!(r#"["login", null, null, "A", null, null, "{SECRET}"]"#),
+            format!(r#""{SECRET}""#),
+        ];
+        for record in &hostile {
+            let error = match simple_item(record) {
+                Ok(_) => panic!("accepted {record}"),
+                Err(error) => error,
+            };
+            assert_constant(&error, record);
+            assert!(!error.to_string().contains("7731"), "{record}: {error}");
+        }
     }
 
     #[test]
