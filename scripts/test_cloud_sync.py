@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -236,6 +237,42 @@ def main():
             desktop.run("sync", "enable")
             assert "Changed while disabled" in str(desktop.names())
             print("PASS: re-enabling sync downloads changes made while it was disabled")
+
+            # A restored backup of a synchronized layout never replaces the
+            # cloud copy unseen: unchanged, it takes the cloud copy; edited,
+            # it is compared and reported as a conflict.
+            def restart_desktop(restore_from=None):
+                desktop.run("lock")
+                desktop.close()
+                if restore_from is not None:
+                    shutil.rmtree(desktop.root / "data")
+                    shutil.copytree(restore_from, desktop.root / "data")
+                devices[1] = Device(binary, desktop.root)
+                devices[1].run("unlock", "--vault-file", active_filename, "--key", str(key))
+                return devices[1]
+
+            backup = root / "desktop-backup"
+            desktop.run("lock")
+            desktop.close()
+            shutil.copytree(desktop.root / "data", backup)
+            devices[1] = desktop = Device(binary, desktop.root)
+            desktop.run("unlock", "--vault-file", active_filename, "--key", str(key))
+            desktop.run("update", "--id", "1", "--name", "Edited after the backup")
+            desktop.run("sync", "now")
+            laptop.run("sync", "now")
+            assert "Edited after the backup" in str(laptop.names())
+            desktop = restart_desktop(backup)
+            assert "Edited after the backup" not in str(desktop.names())
+            desktop.run("sync", "now")
+            assert "Edited after the backup" in str(desktop.names())
+            desktop = restart_desktop(backup)
+            desktop.run("update", "--id", "1", "--name", "Edited in the restored backup")
+            restored = desktop.run("sync", "now", ok=False)
+            assert "conflict" in restored.stderr.lower(), restored.stderr
+            laptop.run("sync", "now")
+            names = str(laptop.names())
+            assert "Edited after the backup" in names and "Edited in the restored backup" not in names
+            print("PASS: a restored backup never replaces the cloud copy unseen")
 
             # Server persistence must survive a restart without changing the version.
             before = laptop.data("sync", "vaults")
