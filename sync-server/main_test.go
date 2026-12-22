@@ -729,6 +729,43 @@ func TestTransfersExtendDeadlinesOnlyWhileMakingProgress(t *testing.T) {
 	}
 }
 
+// A commit whose disk flushes outlast the whole request deadline still
+// delivers its acknowledgement: the reply's deadline starts with the reply,
+// so a committed upload never loses its reply to time spent on the disk.
+func TestACommitSlowerThanTheRequestDeadlineKeepsItsReply(t *testing.T) {
+	previous := requestTimeout
+	requestTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { requestTimeout = previous })
+	s, h, token := fixture(t)
+	id := strings.Repeat("e", 32)
+	path := "/v1/vaults/" + id
+	anchor := request(t, h, token, "PUT", path, "*", strings.Repeat("x", 4000)).Header.Get("ETag")
+	flush := syncFile
+	syncFile = func(f *os.File) error { time.Sleep(2 * requestTimeout); return flush(f) }
+	t.Cleanup(func() { syncFile = flush })
+	uploads := []struct{ name, path, base, body string }{
+		{"delta", path + "/delta", anchor, string(deltaRecord(id, 1, anchor, anchor, nil, "slow delta"))},
+		{"blob", path + "/blobs/" + blobID(1), "", sealedBlob("slow blob")},
+		{"snapshot", path, "", strings.Repeat("y", 4000)},
+	}
+	for _, upload := range uploads {
+		base := upload.base
+		if upload.name == "snapshot" {
+			base = `"` + s.state(id).head().Version + `"`
+		}
+		start := time.Now()
+		res := request(t, h, token, "PUT", upload.path, base, upload.body)
+		if res.StatusCode/100 != 2 {
+			t.Fatalf("%s: %s", upload.name, res.Status)
+		}
+		if _, err := io.ReadAll(res.Body); err != nil {
+			t.Fatalf("%s reply cut off after %v: %v", upload.name, time.Since(start), err)
+		}
+	}
+	syncFile = flush
+	checkStorage(t, s)
+}
+
 func TestStartupRemovesAbandonedFirstCommitsAndStagingFiles(t *testing.T) {
 	s, h, token := fixture(t)
 	committed := strings.Repeat("a", 32)

@@ -773,7 +773,8 @@ func (h *hashingWriter) Write(p []byte) (int, error) {
 // stage streams a request body of the declared size into a private file in
 // the data directory (so an interrupted first upload is never listed),
 // enforcing the transfer budget, and returns it with its SHA-256. On failure
-// it has answered the request and the file is gone.
+// it has answered the request and the file is gone. On success the
+// connection has no deadline left: the caller replies through replyAfter.
 func stage(w http.ResponseWriter, r *http.Request, root string, size int64) (*os.File, string, bool) {
 	rc := http.NewResponseController(w)
 	f, err := os.CreateTemp(root, ".upload-")
@@ -790,9 +791,8 @@ func stage(w http.ResponseWriter, r *http.Request, root string, size int64) (*os
 	disk := &diskWriter{f: f}
 	digest := &hashingWriter{disk, sha256.New()}
 	n, err := copyCiphertext(digest, io.LimitReader(&rateReader{body: r.Body, rc: rc, start: time.Now()}, size+1))
-	// The reply itself gets an ordinary deadline from here on.
-	_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
 	if err != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
 		// Never wait for the rest of a failed body: drop the connection.
 		w.Header().Set("Connection", "close")
 		code, message := uploadFailure(disk.err, err)
@@ -800,12 +800,44 @@ func stage(w http.ResponseWriter, r *http.Request, root string, size int64) (*os
 		return fail()
 	}
 	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
 	if n != size {
+		_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
 		http.Error(w, "upload does not match its Content-Length", 400)
 		return fail()
 	}
 	return f, hex.EncodeToString(digest.h.Sum(nil)), true
 }
+
+// replyAfter is w for a request whose body is staged: the reply gets an
+// ordinary write deadline when it starts, so the time a commit spends
+// waiting for the vault lock and flushing to disk never cuts off the reply
+// that acknowledges it (a client that loses it must reconcile).
+func replyAfter(w http.ResponseWriter) http.ResponseWriter { return &replyWriter{ResponseWriter: w} }
+
+type replyWriter struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (w *replyWriter) start() {
+	if !w.started {
+		w.started = true
+		_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(requestTimeout))
+	}
+}
+
+func (w *replyWriter) WriteHeader(code int) {
+	w.start()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *replyWriter) Write(p []byte) (int, error) {
+	w.start()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *replyWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // declaredSize checks an upload's Content-Length against limit.
 func declaredSize(w http.ResponseWriter, r *http.Request, limit int64) (int64, bool) {
@@ -896,6 +928,7 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	if !ok {
 		return
 	}
+	w = replyAfter(w)
 	defer os.Remove(f.Name())
 	// Keep the staged descriptor until the commit-time CAS check, so losing
 	// writers never force their unused bodies to stable storage.

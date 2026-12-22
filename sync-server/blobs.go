@@ -128,6 +128,7 @@ func (s *server) putBlob(w http.ResponseWriter, r *http.Request, v *vaultRequest
 	if !ok {
 		return
 	}
+	w = replyAfter(w)
 	defer os.Remove(f.Name())
 	defer f.Close()
 	prefix := make([]byte, len(blobMagic))

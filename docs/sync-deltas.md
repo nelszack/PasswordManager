@@ -478,6 +478,10 @@ loads a vault. To commit, it:
 3. writes and fsyncs a new `head` and renames it over the old one;
 4. fsyncs the directory before acknowledging.
 
+The acknowledgement gets its own write deadline when it starts, after the
+commit: time spent waiting for the vault lock or flushing to disk never
+cuts off the reply to an upload that committed.
+
 A write-key change rides on the same rename. Retention keeps `--keep`
 snapshots. A snapshot commit removes every delta of the chains it
 supersedes, since they are never served again.
