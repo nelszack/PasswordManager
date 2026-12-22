@@ -330,3 +330,20 @@ fn an_audit_of_every_password_prunes_scores_of_removed_ones() {
     assert_eq!(file(&vault).entries(), (4, true), "only the live passwords");
     assert_eq!(audit(&reopen(directory.path())).1, 0);
 }
+
+#[test]
+fn the_scoring_worker_runs_submitted_jobs_in_order() {
+    let (sender, received) = std::sync::mpsc::channel();
+    for n in 0..3 {
+        let sender = sender.clone();
+        worker::submit(Box::new(move || sender.send(n).unwrap()));
+    }
+    let order: Vec<_> = (0..3)
+        .map(|_| {
+            received
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(order, [0, 1, 2]);
+}

@@ -420,8 +420,9 @@ backup or export, and is never sent anywhere.
   another estimator or epoch) and the next batch rewrites the file. A score
   above 4 is treated as absent; nothing in the file can make the vault
   unopenable. A file over 4 MiB is ignored.
-- **Written.** A single add or edit scores its new password on the vault queue
-  as it commits and appends one chunk. Batches (imports, multi-item updates)
+- **Written.** A single add or edit scores its new password right after it
+  commits, on a background thread so the commit never waits for zxcvbn, and
+  appends one chunk. Batches (imports, multi-item updates)
   and passwords from other devices are scored by the next audit or weak list
   off the vault queue, which appends what it scored in one chunk per batch.
   Appends are not synchronized: a lost one only costs a rescore. An audit that

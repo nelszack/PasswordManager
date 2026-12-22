@@ -159,6 +159,25 @@ impl StrengthFile {
         run_blocking_io(|| crate::file::write_private(&self.path, &bytes, true).is_ok())
     }
 
+    /// Score one password just written and keep the score, on the scoring
+    /// worker so the commit does not wait for zxcvbn (whose cost grows with
+    /// the password's length). The item shares `cache`, so a reader that
+    /// needs the score meanwhile waits for, or computes, the same value.
+    /// Tests score inline.
+    pub(in crate::vault) fn score_later(self, password: SecretString, cache: CachedStrength) {
+        let work = move || {
+            let score = *cache
+                .0
+                .get_or_init(|| zxcvbn::zxcvbn(password.expose(), &[]).score());
+            self.record(&password, score);
+        };
+        if cfg!(test) {
+            work();
+        } else {
+            worker::submit(Box::new(work));
+        }
+    }
+
     /// Keep one score computed at write time.
     pub(in crate::vault) fn record(&self, password: &SecretString, score: zxcvbn::Score) {
         let entry = [(self.fingerprint(password), score)];
@@ -224,6 +243,32 @@ impl StrengthFile {
             self.append(&fresh);
         }
         Ok(fresh.len())
+    }
+}
+
+/// One long-lived thread for write-time scores, started by the first.
+mod worker {
+    use std::sync::{Mutex, OnceLock, mpsc};
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    /// Queue `job`. If the worker cannot run, the score is left for the
+    /// next audit, which computes and keeps it.
+    pub(super) fn submit(job: Job) {
+        static QUEUE: OnceLock<Option<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
+        let queue = QUEUE.get_or_init(|| {
+            let (sender, jobs) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("strength-scores".into())
+                .spawn(move || jobs.into_iter().for_each(|job| job()))
+                .ok()
+                .map(|_| Mutex::new(sender))
+        });
+        if let Some(queue) = queue
+            && let Ok(sender) = queue.lock()
+        {
+            let _ = sender.send(job);
+        }
     }
 }
 
