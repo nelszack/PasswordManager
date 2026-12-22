@@ -1046,7 +1046,10 @@ mod tests {
             .find_map(|line| line.trim().strip_prefix("maxChain = "))
             .and_then(|value| value.parse::<usize>().ok())
             .expect("sync-server/records.go declares maxChain");
-        assert_eq!(MAX_CHAIN, max_chain, "clients accept the server's whole chain");
+        assert_eq!(
+            MAX_CHAIN, max_chain,
+            "clients accept the server's whole chain"
+        );
     }
 
     /// The longest chain the server serves parses within the download limit,
