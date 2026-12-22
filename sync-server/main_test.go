@@ -797,7 +797,7 @@ func TestStartupRemovesAbandonedFirstCommitsAndStagingFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := removeAbandoned(s.root); err != nil {
+	if err := startupCleanup(s.root); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(headless); !errors.Is(err, os.ErrNotExist) {

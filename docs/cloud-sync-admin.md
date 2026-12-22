@@ -348,7 +348,12 @@ the records of its chain and checks every link. It then answers requests
 from that in-memory index, updating it on each commit, so change files
 under `vaults/` only while the server is stopped. A vault that fails
 verification is logged at startup and is neither served nor overwritten
-(listing vaults fails) until it is repaired. Administrators can recover
+(listing vaults fails) until it is repaired. Nothing of such a vault is
+deleted, not by startup cleanup, retention or freeing space: its files stay
+exactly as they are for the repair. A vault directory whose `head` is
+missing counts as damaged when it still holds a delta or a blob; one that
+holds only snapshots is an interrupted first upload, never acknowledged, and
+startup removes it. Administrators can recover
 retained snapshots from the filesystem; there is no network history or
 restore API yet. A retained `VERSION.vault` is a complete encrypted vault:
 copy it out and open it with its password or external key. A commit is
@@ -364,7 +369,8 @@ of at least one filesystem block: plan for up to about 2,050 files and, with
 4 KiB blocks, 8 MiB of small deltas per vault on top of its snapshots. A
 full snapshot removes every delta of the chains it supersedes, except a
 chain a download is still reading, which goes when that download ends (at
-most 16 such chains server-wide, 2 per device); a restart removes them all.
+most 16 such chains server-wide, 2 per device); a restart removes them all once the current chain has
+verified.
 Deltas reference
 attachments as blobs that are uploaded once per vault. The server keeps a
 blob while a retained delta declares it, or for an hour after its upload,

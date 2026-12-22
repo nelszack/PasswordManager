@@ -153,7 +153,7 @@ func (s *server) reclaim(ctx context.Context, need int64) (removed bool, err err
 			removeSnapshot(filepath.Join(dir, old.file.Name())) == nil {
 			removed = true
 			_ = syncDirectory(dir)
-			s.pruneChains(dir, old.id, state.anchor().Version)
+			s.pruneChains(dir, old.id, state)
 		}
 		release()
 	}

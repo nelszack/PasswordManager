@@ -512,7 +512,11 @@ the chain is bounded by it and runs rarely:
   it reads: a chain a new snapshot supersedes stays on disk exactly while a
   download reads it. Each snapshot commit and the end of each download of a
   superseded chain remove every superseded chain no download reads, and
-  startup, where nothing reads, removes every chain but the current one.
+  startup, where nothing reads, removes every chain but the current one
+  once that chain has verified (the same pass, so each chain is hashed
+  once). A vault that fails verification keeps every file. Pruning decides
+  by the verified chain in memory: no record it names and no blob it
+  declares is removed, whatever the file says now.
 - Every delta is a file: a vault holds at most 2,048 delta files in its
   current chain. Each superseded chain kept for a reader needs a download in
   progress, so at most 16 are kept server-wide (2 per device), each at most

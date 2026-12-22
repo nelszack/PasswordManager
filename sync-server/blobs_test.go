@@ -106,7 +106,7 @@ func TestBlobCollectionKeepsReferencedAndRecentBlobs(t *testing.T) {
 	for _, n := range []byte{1, 3} {
 		os.Chtimes(filepath.Join(dir, "blobs", blobID(n)), old, old)
 	}
-	collectBlobs(dir, time.Now())
+	collectBlobs(dir, time.Now(), s.state(id))
 	if got := storedBlobs(dir); !reflect.DeepEqual(got, []string{blobID(1), blobID(2)}) {
 		t.Fatalf("while the delta is current: %v", got)
 	}
@@ -116,7 +116,7 @@ func TestBlobCollectionKeepsReferencedAndRecentBlobs(t *testing.T) {
 		t.Fatalf("after the snapshot: %v", got)
 	}
 	// Startup collects the same way, and removes interrupted uploads.
-	collectBlobs(dir, time.Now().Add(2*blobGrace))
+	collectBlobs(dir, time.Now().Add(2*blobGrace), s.state(id))
 	if got := storedBlobs(dir); len(got) != 0 {
 		t.Fatalf("after the grace period: %v", got)
 	}

@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // The vault index keeps every vault's committed chain in memory. The data
@@ -33,6 +34,15 @@ type vaultState struct {
 func (v *vaultState) head() snapshot   { return v.records[len(v.records)-1] }
 func (v *vaultState) anchor() snapshot { return v.records[0] }
 
+// names lists the file names of the chain's records.
+func (v *vaultState) names() map[string]bool {
+	names := make(map[string]bool, len(v.records))
+	for _, record := range v.records {
+		names[recordName(record.Version, record.delta)] = true
+	}
+	return names
+}
+
 // advance is the state after committing next on top of v (nil for a new
 // vault) under write-key hash key.
 func (v *vaultState) advance(next snapshot, key [32]byte) *vaultState {
@@ -57,11 +67,20 @@ func (v *vaultState) advance(next snapshot, key [32]byte) *vaultState {
 }
 
 // loadVault verifies a vault's head and whole chain. It returns nil for a
-// directory without a head (an abandoned first commit).
+// directory without a head that holds only what an abandoned first commit
+// leaves (abandoned); any other failure, a missing head beside a delta or a
+// blob included, rejects the vault.
 func loadVault(dir, id string) *vaultState {
 	h, err := readHead(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		var first bool
+		if first, err = abandoned(dir); first {
+			return nil
+		}
+		if err == nil {
+			err = errors.New("head is missing but deltas or blobs remain")
+		}
+		return &vaultState{err: err}
 	}
 	if err == nil {
 		var top snapshot
@@ -73,6 +92,26 @@ func loadVault(dir, id string) *vaultState {
 		}
 	}
 	return &vaultState{err: err}
+}
+
+// abandoned reports whether a vault directory without a head holds only
+// what an interrupted first commit leaves: staging files and snapshots
+// (each attempt writes its own, and none was acknowledged, since the head
+// is flushed before any acknowledgement). A delta or a blob needs a
+// committed vault, so either means its head was lost. (A vault of
+// snapshots alone whose head was lost looks the same as an abandoned one.)
+func abandoned(dir string) (bool, error) {
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	for _, f := range files {
+		name := f.Name()
+		if !strings.HasPrefix(name, ".pending-") && !(strings.HasSuffix(name, ".vault") && f.Type().IsRegular()) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // loadIndex reads every vault under root/vaults.

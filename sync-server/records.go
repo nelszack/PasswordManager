@@ -315,11 +315,14 @@ func retainedDeltas(dir string) map[string]*deltaHeader {
 // pruneDeltas removes every delta record of a chain keep refuses, and
 // those whose header cannot be read: deltas of a superseded chain are never
 // served again once no download reads them, and would keep their blobs
-// stored. The caller holds the vault lock or runs offline.
-func pruneDeltas(dir string, keep func(anchor string) bool) {
+// stored. A record of current, the verified chain, is never removed,
+// whatever its file now says. The caller holds the vault lock or runs
+// offline.
+func pruneDeltas(dir string, current *vaultState, keep func(anchor string) bool) {
 	removed := false
+	chain := current.names()
 	for name, h := range retainedDeltas(dir) {
-		if h != nil && keep(h.anchor) {
+		if chain[name] || (h != nil && keep(h.anchor)) {
 			continue
 		}
 		if removeSnapshot(filepath.Join(dir, name)) == nil {
@@ -329,30 +332,6 @@ func pruneDeltas(dir string, keep func(anchor string) bool) {
 	if removed {
 		_ = syncDirectory(dir)
 	}
-}
-
-// headAnchor names the anchor of the chain the vault in dir serves, read
-// from its head (offline: startup).
-func headAnchor(dir string) (string, bool) {
-	h, err := readHead(dir)
-	if err != nil {
-		return "", false
-	}
-	version, kind, _ := strings.Cut(h.record, ".")
-	if kind == "vault" {
-		return version, validID(version, 32)
-	}
-	f, err := os.Open(filepath.Join(dir, h.record))
-	if err != nil {
-		return "", false
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return "", false
-	}
-	delta, err := parseDelta(f, info.Size())
-	return delta.anchor, err == nil
 }
 
 // serveChain answers a client that accepts sync-v2. If-None-Match names
@@ -527,7 +506,7 @@ func (s *server) pinChain(id, anchor string) (unpin func()) {
 		}
 		defer unlock()
 		if state := s.state(id); servable(state) {
-			s.pruneChains(filepath.Join(s.root, "vaults", id), id, state.anchor().Version)
+			s.pruneChains(filepath.Join(s.root, "vaults", id), id, state)
 		}
 	}
 }
@@ -543,13 +522,14 @@ func (s *server) pinned(id string) (anchors map[string]bool, left bool) {
 	return anchors, s.leftover[id]
 }
 
-// pruneChains removes every delta outside anchor's chain and the chains
+// pruneChains removes every delta outside current's chain and the chains
 // downloads read, and the blobs no retained delta references (pruneDeltas,
-// collectBlobs). The caller holds the vault lock.
-func (s *server) pruneChains(dir, id, anchor string) {
+// collectBlobs). current is the vault's verified committed state. The
+// caller holds the vault lock.
+func (s *server) pruneChains(dir, id string, current *vaultState) {
 	s.mu.Lock()
 	keep, _ := s.pinned(id)
-	keep[anchor] = true
+	keep[current.anchor().Version] = true
 	// Chains read now stay behind; their downloads prune them at the end.
 	if len(keep) > 1 {
 		s.leftover[id] = true
@@ -557,8 +537,8 @@ func (s *server) pruneChains(dir, id, anchor string) {
 		delete(s.leftover, id)
 	}
 	s.mu.Unlock()
-	pruneDeltas(dir, func(chain string) bool { return keep[chain] })
-	collectBlobs(dir, time.Now())
+	pruneDeltas(dir, current, func(chain string) bool { return keep[chain] })
+	collectBlobs(dir, time.Now(), current)
 }
 
 // superseded reports whether a superseded chain of vault id, whose anchor

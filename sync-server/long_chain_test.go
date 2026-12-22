@@ -318,7 +318,7 @@ func TestStartupRemovesEveryChainButTheCurrentOne(t *testing.T) {
 		t.Fatalf("chains before the restart: %v", got)
 	}
 	// The server stops while the download runs.
-	if err := removeAbandoned(s.root); err != nil {
+	if err := startupCleanup(s.root); err != nil {
 		t.Fatal(err)
 	}
 	if got := chainsOnDisk(s, id); !slices.Equal(got, []string{current}) {

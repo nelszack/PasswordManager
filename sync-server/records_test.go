@@ -167,7 +167,7 @@ func TestRecordCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 				t.Fatalf("failure returned %d", w.Code)
 			}
 			restore()
-			if err := removeAbandoned(s.root); err != nil {
+			if err := startupCleanup(s.root); err != nil {
 				t.Fatal(err)
 			}
 			checkStorage(t, s)
@@ -231,7 +231,7 @@ func TestRecordHeadRejectsTearsTamperingAndMissingTargets(t *testing.T) {
 				t.Fatalf("corrupt head treated as valid/absent: %+v", state)
 			}
 			// Startup cleanup must retain evidence of corruption and all other records.
-			if err := removeAbandoned(s.root); err != nil {
+			if err := startupCleanup(s.root); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := os.Lstat(headPath); err != nil {

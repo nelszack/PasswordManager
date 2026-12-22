@@ -159,6 +159,9 @@ func newServer(root string, l limits) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err = removeAbandoned(root, vaults); err != nil {
+		return nil, err
+	}
 	if err = recoverPermits(root, func(id string) bool { return vaults[id] != nil }); err != nil {
 		return nil, err
 	}
@@ -373,11 +376,17 @@ func atomicWrite(path string, data []byte) error {
 	return nil
 }
 
-// removeAbandoned deletes what interrupted commits leave inside vault
-// directories: snapshots of a vault whose first head was never written (the
-// client was told the outcome is uncertain and sees no vault, so it uploads
-// again) and staging files from atomicWrite. Run before serving.
-func removeAbandoned(root string) error {
+// removeAbandoned deletes what interrupted commits and superseded chains
+// leave inside vault directories, using the verified index (loadIndex, so
+// startup hashes each chain once). A directory without a head that holds
+// only an abandoned first commit (abandoned: the client was told the
+// outcome is uncertain and sees no vault, so it uploads again) is removed.
+// In a vault whose chain verified, staging files from atomicWrite, every
+// chain but the current one (nothing reads one yet) and expired blobs are
+// removed. A vault that failed verification is left exactly as it is, for
+// its repair: nothing in it can be trusted to say what is superseded. Run
+// before serving.
+func removeAbandoned(root string, index map[string]*vaultState) error {
 	vaults := filepath.Join(root, "vaults")
 	entries, err := os.ReadDir(vaults)
 	if err != nil {
@@ -388,10 +397,9 @@ func removeAbandoned(root string) error {
 			continue
 		}
 		dir := filepath.Join(vaults, e.Name())
-		_, err := os.Lstat(filepath.Join(dir, "head"))
-		headless := errors.Is(err, os.ErrNotExist)
-		if err != nil && !headless {
-			return err
+		state, indexed := index[e.Name()]
+		if indexed && !servable(state) {
+			continue
 		}
 		files, err := os.ReadDir(dir)
 		if err != nil {
@@ -399,30 +407,19 @@ func removeAbandoned(root string) error {
 		}
 		for _, f := range files {
 			name := f.Name()
-			if strings.HasPrefix(name, ".pending-") || (headless && (strings.HasSuffix(name, ".vault") ||
-				strings.HasSuffix(name, ".delta"))) {
+			if strings.HasPrefix(name, ".pending-") || (!indexed && strings.HasSuffix(name, ".vault")) {
 				if err := os.Remove(filepath.Join(dir, name)); err != nil {
 					return err
 				}
 			}
 		}
-		if headless {
-			_ = os.RemoveAll(filepath.Join(dir, "blobs"))
+		if !indexed {
 			_ = os.Remove(dir) // Only succeeds when nothing else remains.
-		} else {
-			// Nothing reads a chain yet: keep only the current one (or,
-			// for a head that cannot be read, the chains whose anchors
-			// remain, for its repair).
-			keep := func(anchor string) bool {
-				_, err := os.Lstat(filepath.Join(dir, anchor+".vault"))
-				return !errors.Is(err, os.ErrNotExist)
-			}
-			if current, ok := headAnchor(dir); ok {
-				keep = func(anchor string) bool { return anchor == current }
-			}
-			pruneDeltas(dir, keep)
-			collectBlobs(dir, time.Now())
+			continue
 		}
+		anchor := state.anchor().Version
+		pruneDeltas(dir, state, func(chain string) bool { return chain == anchor })
+		collectBlobs(dir, time.Now(), state)
 	}
 	return syncDirectory(vaults)
 }
@@ -1065,9 +1062,9 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		for i := 0; i < len(previous)-max(s.limits.keep-1, 0); i++ {
 			_ = removeSnapshot(filepath.Join(dir, previous[i].Name()))
 		}
-		s.pruneChains(dir, id, version)
+		s.pruneChains(dir, id, committed)
 	} else if s.superseded(id, committed.anchor().Version) {
-		s.pruneChains(dir, id, committed.anchor().Version)
+		s.pruneChains(dir, id, committed)
 	}
 	if current == nil {
 		s.usePermit(v.device, id)
@@ -1247,9 +1244,6 @@ func main() {
 	pending, _ := filepath.Glob(filepath.Join(*root, ".upload-*"))
 	for _, p := range pending {
 		_ = os.Remove(p)
-	}
-	if err := removeAbandoned(*root); err != nil {
-		log.Fatal(err)
 	}
 	s, err := newServer(*root, limits{keep: *keep, minFree: *minFree, maxVaults: *maxVaults})
 	if err != nil {

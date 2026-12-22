@@ -159,7 +159,7 @@ func (s *server) putBlob(w http.ResponseWriter, r *http.Request, v *vaultRequest
 	}
 	over := func() bool { return blobBytes(filepath.Dir(dir))-existing+size > maxVaultBlobs }
 	if over() {
-		collectBlobs(filepath.Dir(dir), time.Now())
+		collectBlobs(filepath.Dir(dir), time.Now(), current)
 		if over() {
 			http.Error(w, blobQuotaMessage, http.StatusConflict)
 			return
@@ -236,14 +236,20 @@ func (s *server) getBlob(w http.ResponseWriter, r *http.Request, v *vaultRequest
 // collectBlobs removes the blobs of the vault in dir that no retained delta
 // declares and that are older than blobGrace, and interrupted staging files.
 // A delta whose header cannot be read keeps every blob (it is pruned with
-// its anchor). The caller holds the vault lock or runs offline.
-func collectBlobs(dir string, now time.Time) {
+// its anchor), and so does every blob current, the verified chain,
+// declares. The caller holds the vault lock or runs offline.
+func collectBlobs(dir string, now time.Time, current *vaultState) {
 	blobs := filepath.Join(dir, "blobs")
 	entries, err := os.ReadDir(blobs)
 	if err != nil {
 		return
 	}
 	referenced := map[string]bool{}
+	for _, record := range current.records {
+		for _, id := range record.blobs {
+			referenced[id] = true
+		}
+	}
 	for _, h := range retainedDeltas(dir) {
 		if h == nil {
 			return

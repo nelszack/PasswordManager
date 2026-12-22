@@ -367,7 +367,7 @@ func TestDeltaCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 				t.Fatalf("failure returned %d", w.Code)
 			}
 			restore()
-			if err := removeAbandoned(s.root); err != nil {
+			if err := startupCleanup(s.root); err != nil {
 				t.Fatal(err)
 			}
 			checkStorage(t, s)
@@ -434,7 +434,7 @@ func TestStartupRemovesDeltasWithoutAnchors(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, orphan+".delta"), record, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := removeAbandoned(s.root); err != nil {
+	if err := startupCleanup(s.root); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, orphan+".delta")); !errors.Is(err, os.ErrNotExist) {
