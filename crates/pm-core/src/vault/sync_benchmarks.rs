@@ -168,6 +168,29 @@ fn proxy(port: u16, up: Arc<AtomicUsize>, down: Arc<AtomicUsize>) -> String {
     url
 }
 
+fn copy_tree(from: &Path, to: &Path) {
+    if from.is_dir() {
+        std::fs::create_dir(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            copy_tree(&entry.path(), &to.join(entry.file_name()));
+        }
+    } else {
+        std::fs::copy(from, to).unwrap();
+    }
+}
+
+fn tree_bytes(path: &Path) -> u64 {
+    if path.is_dir() {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| tree_bytes(&entry.unwrap().path()))
+            .sum()
+    } else {
+        std::fs::metadata(path).unwrap().len()
+    }
+}
+
 fn open(directory: &Path, filename: &str, credentials: &VaultCredentials) -> Vault {
     let mut credentials = credentials.clone();
     crate::vault::persistence::lookup_vault_in(directory, &mut credentials, Some(filename))
@@ -231,14 +254,19 @@ fn sync_benchmarks() {
         runtime
             .block_on(engine::sync(&a, None, Bind::Enable))
             .unwrap();
-        let snapshot_bytes = std::fs::metadata(a_dir.path().join("a.enc")).unwrap().len();
+        // The encrypted vault on disk: the manifest and its transaction storage.
+        let snapshot_bytes = tree_bytes(&a_dir.path().join("a.enc"))
+            + tree_bytes(&a_dir.path().join("a.enc.storage"));
         let b_dir = tempfile::tempdir().unwrap();
-        std::fs::copy(a_dir.path().join("a.enc"), b_dir.path().join("b.enc")).unwrap();
-        std::fs::copy(
-            a_dir.path().join("a.sync.json"),
-            b_dir.path().join("b.sync.json"),
-        )
-        .unwrap();
+        // Device B starts as a byte copy of A: manifest, transaction storage
+        // and sync state.
+        for (from, to) in [
+            ("a.enc", "b.enc"),
+            ("a.enc.storage", "b.enc.storage"),
+            ("a.sync.json", "b.sync.json"),
+        ] {
+            copy_tree(&a_dir.path().join(from), &b_dir.path().join(to));
+        }
         let b = Device {
             url,
             token: server.token.clone(),
@@ -248,8 +276,13 @@ fn sync_benchmarks() {
                 credentials.clone(),
             )),
         };
+        // B's first sync of the copy may upload a snapshot of its own; A
+        // takes it, so the measurements start with both devices settled.
         runtime
             .block_on(engine::sync(&b, None, Bind::Existing))
+            .unwrap();
+        runtime
+            .block_on(engine::sync(&a, None, Bind::Existing))
             .unwrap();
         record("snapshot_bytes", size, "bytes", vec![snapshot_bytes as f64]);
 
