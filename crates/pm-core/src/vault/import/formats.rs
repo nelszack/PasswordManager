@@ -648,6 +648,25 @@ fn unknown_properties(value: &Value, known: &[&str]) -> SensitiveJson {
     ))
 }
 
+/// `value` as JSON text. `to_string` grows an ordinary `String` and frees each
+/// outgrown allocation unwiped; a [`SecretBuffer`] wipes them, and its final
+/// allocation becomes the returned text without another copy.
+fn secret_json_text(value: &Value) -> String {
+    let mut text = crate::secret::SecretBuffer::default();
+    if serde_json::to_writer(&mut text, value).is_err() {
+        // Unreachable: a `Value` always serializes and the buffer never fails.
+        return String::new();
+    }
+    match String::from_utf8(std::mem::take(&mut *text.into_inner())) {
+        Ok(text) => text,
+        // Unreachable too: serde_json writes UTF-8. Wipe rather than leak.
+        Err(error) => {
+            zeroize::Zeroize::zeroize(&mut error.into_bytes());
+            String::new()
+        }
+    }
+}
+
 fn field(item: &mut ImportedItem, name: &str, value: Option<String>, secret: bool) {
     if let Some(value) = value.filter(|value| !value.is_empty()) {
         item.custom_fields.push(CustomField {
@@ -920,7 +939,7 @@ fn external_record(
             Some(Value::String(value)) => value.clone(),
             Some(value) => {
                 losses.warn(index, "non-text custom field retained as JSON text");
-                value.to_string()
+                secret_json_text(value)
             }
         };
         item.custom_fields.push(CustomField {
@@ -1172,7 +1191,7 @@ fn external_record(
         field(
             &mut item,
             "imported extra data",
-            Some(extra.to_string()),
+            Some(secret_json_text(&extra)),
             true,
         );
         losses.warn(
@@ -1554,6 +1573,19 @@ mod tests {
         assert_eq!(losses.unsupported, 150);
         assert_eq!(losses.count, 150);
         assert_eq!(losses.messages.len(), 100);
+    }
+
+    #[test]
+    fn retained_json_text_is_what_serde_json_writes() {
+        for value in [
+            json!(null),
+            json!(false),
+            json!(-1.5),
+            json!("é\"\\\u{1}"),
+            json!({ "a": [1, { "b": "x".repeat(5000) }], "c": {} }),
+        ] {
+            assert_eq!(secret_json_text(&value), value.to_string());
+        }
     }
 
     #[test]
