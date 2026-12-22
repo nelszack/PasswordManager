@@ -93,12 +93,41 @@ pub(crate) struct BaseState {
 
 impl BaseState {
     fn of(vault: &Vault, position: Position) -> Self {
+        FullBase::of(vault).at_position(position)
+    }
+}
+
+/// The [`BaseState`] a full snapshot upload of the local file leaves, before
+/// that snapshot's version is known: [`FullBase::at`] anchors it there. The
+/// version (a SHA-256 of the whole file) is computed only by an upload that
+/// sends the snapshot.
+#[derive(Clone, Debug)]
+pub(crate) struct FullBase {
+    revision: u64,
+    next_item_id: u64,
+    commit: Option<CommitPoint>,
+}
+
+impl FullBase {
+    fn of(vault: &Vault) -> Self {
         Self {
-            position,
             revision: vault.data.revision,
             next_item_id: vault.data.next_item_id,
             commit: vault.store.commit_point(),
         }
+    }
+    fn at_position(self, position: Position) -> BaseState {
+        BaseState {
+            position,
+            revision: self.revision,
+            next_item_id: self.next_item_id,
+            commit: self.commit,
+        }
+    }
+    /// The base once the snapshot with this hex version and size is the
+    /// cloud's.
+    pub(crate) fn at(self, version: &str, len: usize) -> Option<BaseState> {
+        Position::anchor(version, len).map(|position| self.at_position(position))
     }
 }
 
@@ -456,6 +485,9 @@ pub(crate) enum ChainError {
     /// spliced chain, an unknown base, or another key): download the full
     /// chain instead.
     Gap,
+    /// No sealed base is usable, so they can only follow the local snapshot
+    /// itself: apply again with its version.
+    Unanchored,
     /// The data cannot be applied; nothing changed.
     Rejected(String),
 }
@@ -625,7 +657,7 @@ pub(crate) struct Outgoing {
     /// A delta record, unless a full snapshot is needed.
     pub delta: Option<OutgoingDelta>,
     /// The base a full snapshot upload of the local file leaves.
-    pub full: Option<BaseState>,
+    pub full: Option<FullBase>,
     pub write: Option<WriteKeys>,
 }
 
@@ -705,17 +737,16 @@ impl Vault {
 
     /// Prepares the upload of this (committed, changed) state. `base_file`
     /// is the sealed sync base, `checkpoint` the binding's version and
-    /// digest, and `local` the version and size of the local snapshot that
-    /// holds this state. A delta is built from the transactions committed
-    /// since the base, and only while the chain stays short.
+    /// digest. A delta is built from the transactions committed since the
+    /// base, and only while the chain stays short; a full upload anchors
+    /// `full` at the local snapshot's version.
     pub(crate) fn prepare_sync_upload(
         &self,
         credentials: &VaultCredentials,
         base_file: Option<&[u8]>,
         checkpoint: (Option<&str>, Option<&str>),
-        local: (&str, usize),
     ) -> Outgoing {
-        let full = self.sync_base_at_anchor(local.0, local.1);
+        let full = Some(FullBase::of(self));
         let write = self.sync_write_keys(credentials);
         let delta = self
             .checkpoint_base(credentials, base_file, checkpoint)
@@ -841,15 +872,18 @@ impl Vault {
 
     /// Applies delta `records` that follow this device's synchronized state:
     /// the sealed `base_file` for `checkpoint`, or the local snapshot itself
-    /// (version and size `local`) when the records start at it. `blobs` are
-    /// the sealed blobs they need that this device lacked. The caller has
-    /// checked that the local snapshot is unchanged since that checkpoint.
+    /// (version and size `local`) when the records start at it. Without a
+    /// usable base and the local version (which costs a hash of the whole
+    /// file, so callers pass it only when asked) the answer is
+    /// [`ChainError::Unanchored`]. `blobs` are the sealed blobs they need that
+    /// this device lacked. The caller has checked that the local snapshot is
+    /// unchanged since that checkpoint.
     pub(crate) fn apply_cloud_deltas(
         &mut self,
         credentials: &mut VaultCredentials,
         base_file: Option<&[u8]>,
         checkpoint: (Option<&str>, Option<&str>),
-        local: (&str, usize),
+        local: (Option<&str>, usize),
         records: &[Vec<u8>],
         blobs: &[(BlobId, Vec<u8>)],
     ) -> Result<Applied, ChainError> {
@@ -862,7 +896,10 @@ impl Vault {
             });
         let position = match base {
             Some(base) => base.state.position,
-            None => Position::anchor(local.0, local.1).ok_or(ChainError::Gap)?,
+            None => {
+                let version = local.0.ok_or(ChainError::Unanchored)?;
+                Position::anchor(version, local.1).ok_or(ChainError::Gap)?
+            }
         };
         self.import_blobs(blobs)?;
         let blob_dir = self.store.blob_dir(credentials)?;
@@ -959,10 +996,12 @@ impl Vault {
         let blob_dir = self.store.blob_dir(&key).map_err(|e| e.to_string())?;
         let (overlay, position, revision, next_item_id) =
             fold(&data, &key, &blob_dir, anchor, records).map_err(|error| match error {
-                ChainError::Gap => "Cloud changes failed verification (a missing, reordered, \
+                ChainError::Gap | ChainError::Unanchored => {
+                    "Cloud changes failed verification (a missing, reordered, \
                                    modified or foreign record, or other credentials); local \
                                    vault preserved"
-                    .to_owned(),
+                        .to_owned()
+                }
                 ChainError::Rejected(message) => message,
             })?;
         adopt(&mut data, overlay, revision, next_item_id);

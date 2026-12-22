@@ -171,6 +171,77 @@ async fn one_item_changes_travel_as_small_deltas_in_both_directions() {
 
 /// Transaction storage sends and receives deltas too; a delta spanning
 /// several revisions replaces its committed state in one step.
+/// Idle syncs, and deltas sent or applied from a sealed base, never hash the
+/// whole local snapshot. A full upload, and an apply that follows the local
+/// file itself, hash it once, and use that version.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_full_uploads_and_anchored_applies_hash_the_local_snapshot() {
+    let hashes = |host: &Host| engine::hash_counts::of(&path(host));
+    let synced = |host: &Host| {
+        crate::cloud::binding(&path(host))
+            .unwrap()
+            .unwrap()
+            .version
+            .unwrap()
+    };
+    let local = |host: &Host| crate::cloud::version(&std::fs::read(path(host)).unwrap());
+    let (_a_dir, a, remote) = connected(300).await;
+    let (_b_dir, b) = second_device(&a, &a.url);
+    // The creation is a full upload: acknowledged as the file's version.
+    assert_eq!(hashes(&a), 1);
+    assert_eq!(synced(&a), local(&a));
+    for _ in 0..3 {
+        assert_eq!(
+            engine::sync(&a, None, Bind::Existing).await.unwrap(),
+            "Vault is up to date"
+        );
+    }
+    assert_eq!(requests(&remote).len(), 3);
+    assert_eq!(hashes(&a), 1, "an idle sync never hashes the snapshot");
+
+    rename(&a, 7, "Edited on A");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(1))]
+    );
+    assert_eq!(hashes(&a), 1, "a delta upload never hashes the snapshot");
+
+    // B has no sync base: the chain follows its untouched file, which it
+    // hashes for that once.
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(1))]);
+    assert_eq!(data(&b), data(&a));
+    assert_eq!(hashes(&b), 1);
+    // From the base that apply sealed, B applies and idles without hashing.
+    rename(&a, 8, "Edited again on A");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        engine::sync(&b, None, Bind::Existing).await.unwrap(),
+        "Vault is up to date"
+    );
+    assert_eq!(data(&b), data(&a));
+    assert_eq!(hashes(&b), 1, "an apply from a sealed base never hashes");
+    requests(&remote);
+
+    // A credential change goes up as a full snapshot, hashed once.
+    rekey(
+        &a,
+        &PasswordType::Password("Cedar-Lantern-Quartz-9274!".into()),
+    );
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(3))]);
+    assert_eq!(hashes(&a), 2);
+    assert_eq!(synced(&a), local(&a));
+    assert_eq!(
+        remote.lock().unwrap().bytes,
+        std::fs::read(path(&a)).unwrap()
+    );
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(hashes(&a), 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn transaction_storage_vaults_exchange_deltas() {
     let (a_dir, a, remote) = connected(300).await;
@@ -587,14 +658,12 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
         &key,
         Some(&sealed),
         (Some("34".repeat(32).as_str()), Some(digest.as_str())),
-        (&digest, 4096),
     );
     assert!(outgoing.delta.is_none() && outgoing.full.is_some());
     let outgoing = changed.prepare_sync_upload(
         &key,
         Some(&earlier),
         (Some(version.as_str()), Some(digest.as_str())),
-        (&"00".repeat(32), 1 << 20),
     );
     assert!(
         outgoing.delta.is_none(),
@@ -604,7 +673,6 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
         &key,
         Some(&sealed),
         (Some(version.as_str()), Some(digest.as_str())),
-        (&"00".repeat(32), 1 << 20),
     );
     assert!(outgoing.delta.is_some());
 }

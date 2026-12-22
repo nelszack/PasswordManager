@@ -660,12 +660,14 @@ impl CloudClient {
             .map(DeltaUploaded::Committed)
     }
     /// Replaces the snapshot only if the cloud version still equals `version`
-    /// (or, without one, if no snapshot exists yet).
+    /// (or, without one, if no snapshot exists yet). `bytes` go with
+    /// their own version `expected` (the caller hashed them already), which
+    /// the acknowledgement must name.
     pub(crate) async fn try_upload(
         &self,
         id: &str,
         version: Option<&str>,
-        bytes: Vec<u8>,
+        (bytes, expected): (Vec<u8>, &str),
         write: &WriteAuth<'_>,
     ) -> Result<Uploaded, String> {
         if !valid_id(id)
@@ -674,7 +676,7 @@ impl CloudClient {
         {
             return Err("Invalid sync upload".into());
         }
-        let expected = self::version(&bytes);
+        debug_assert_eq!(expected, self::version(&bytes));
         let mut request = self
             .transfer(reqwest::Method::PUT, &format!("/v1/vaults/{id}"))
             .timeout(upload_deadline(bytes.len()))
@@ -695,7 +697,7 @@ impl CloudClient {
             _ => {}
         }
         let response = Self::checked(response)?;
-        Self::acknowledged(response, &expected)
+        Self::acknowledged(response, expected)
             .await
             .map(Uploaded::Committed)
     }
