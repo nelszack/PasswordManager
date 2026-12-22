@@ -47,10 +47,9 @@ fn totp(item: &mut ImportedItem, value: Option<String>, index: usize, losses: &m
 }
 
 /// Third-party JSON (a plain array or an unencrypted Bitwarden export), read
-/// one bounded record at a time. `outline` has already checked the document.
+/// one record at a time. `outline` has already checked the document.
 pub(super) fn external(
-    contents: &str,
-    outline: json::Outline,
+    outline: &json::Outline,
     path: &str,
 ) -> Result<(Vec<ImportedItem>, ImportLosses), String> {
     if outline.encrypted {
@@ -65,19 +64,23 @@ pub(super) fn external(
     let mut items = Vec::new();
     let mut losses = ImportLosses::default();
     let mut position = 0;
-    json::for_each_item(contents, path, |record| {
-        position += 1;
-        let item = external_record(
-            &record,
-            position,
-            bitwarden,
-            &outline.folders,
-            &mut losses,
-            path,
-        )?;
-        items.extend(item);
-        Ok(())
-    })?;
+    outline.for_each_item(
+        path,
+        &|index, error| format!("invalid JSON in {path:?}: item {index}: {error}"),
+        |record: SensitiveJson| {
+            position += 1;
+            let item = external_record(
+                &record,
+                position,
+                bitwarden,
+                &outline.folders,
+                &mut losses,
+                path,
+            )?;
+            items.extend(item);
+            Ok(())
+        },
+    )?;
     if items.is_empty() && losses.unsupported == 0 {
         return Err(format!("no supported entries were found in {path:?}"));
     }

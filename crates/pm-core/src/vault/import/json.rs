@@ -6,17 +6,22 @@
 //!    allocates only for the few root properties it keeps), and collects the
 //!    root facts conversion depends on wherever they appear in the file: the
 //!    portable format and version, Bitwarden's encryption flags and folders.
-//! 2. [`for_each_item`] streams the items again, one record at a time, into a
-//!    bounded [`Value`] that is wiped when dropped, and hands each to the
-//!    caller to convert before the next is read.
+//! 2. [`Outline::for_each_item`] streams the items again, decoding each record
+//!    straight into the caller's type and handing it over to convert before the
+//!    next is read.
 //!
-//! Every limit is checked before the value it guards is allocated, so a small
-//! file (a million `{}`, a deep nest, one huge string) cannot demand memory out
-//! of proportion to what an import may legitimately produce. Repeated
-//! properties are rejected at every level, in pass 1, rather than silently
-//! resolved; each object remembers only hashes of its property names.
+//! Every limit is checked in pass 1, before pass 2 allocates anything, so a
+//! small file (a million `{}`, a deep nest, one huge string) cannot demand
+//! memory out of proportion to what an import may legitimately produce. Pass 2
+//! reads only text pass 1 accepted (it is a method of the [`Outline`] that
+//! pass 1 returns for that text), so every value it can build is within those
+//! budgets and it repeats none of the checks. Repeated properties are rejected
+//! at every level, in pass 1, rather than silently resolved; each object
+//! remembers its first few property names, then only hashes of them.
 use super::*;
-use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{
+    self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::{Map, Value};
 use std::cell::{Cell, RefCell};
 use std::hash::{BuildHasher, RandomState};
@@ -99,6 +104,52 @@ impl Limits {
         self.failure
             .take()
             .unwrap_or_else(|| format!("invalid JSON in {path:?}: {error}"))
+    }
+}
+
+/// Objects up to this many properties compare their names directly.
+const FEW_NAMES: usize = 16;
+
+/// The property names of one object, to find a repeat. Names that borrow the
+/// document (any without escapes) are compared as they are while the object
+/// is small; past that, or once a name needs unescaping, every name is kept
+/// as a randomly keyed hash.
+struct Names<'de> {
+    few: [&'de str; FEW_NAMES],
+    len: usize,
+    hashes: Option<HashSet<u64>>,
+}
+
+impl<'de> Names<'de> {
+    fn new() -> Self {
+        Self {
+            few: [""; FEW_NAMES],
+            len: 0,
+            hashes: None,
+        }
+    }
+    /// Names seen so far.
+    fn count(&self) -> usize {
+        self.hashes.as_ref().map_or(self.len, HashSet::len)
+    }
+    /// Record a name borrowed from the document; `false` if it repeats one.
+    fn insert_borrowed(&mut self, name: &'de str, keys: &RandomState) -> bool {
+        if self.hashes.is_none() && self.len < FEW_NAMES {
+            if self.few[..self.len].contains(&name) {
+                return false;
+            }
+            self.few[self.len] = name;
+            self.len += 1;
+            return true;
+        }
+        self.insert_hashed(name, keys)
+    }
+    /// Record any name by its hash; `false` if it repeats one.
+    fn insert_hashed(&mut self, name: &str, keys: &RandomState) -> bool {
+        let few = &self.few[..self.len];
+        self.hashes
+            .get_or_insert_with(|| few.iter().map(|&name| keys.hash_one(name)).collect())
+            .insert(keys.hash_one(name))
     }
 }
 
@@ -199,7 +250,7 @@ impl<'de> Visitor<'de> for Node<'_> {
         self.limits.value()?;
         let child = self.child()?;
         let mut object = SensitiveJson(Value::Object(Map::new()));
-        let mut names = HashSet::new();
+        let mut names = Names::new();
         while let Some(key) = map.next_key_seed(Key {
             node: self,
             names: &mut names,
@@ -221,33 +272,17 @@ fn duplicate(key: &str) -> String {
 }
 
 /// A property name, checked before it is copied (and only copied when built).
-/// `names` holds the hashes of the object's earlier names, which is how a
-/// repeat is found whether or not the object is being built.
-struct Key<'a, 'n> {
+/// `names` holds the object's earlier names, which is how a repeat is found
+/// whether or not the object is being built.
+struct Key<'a, 'n, 'de> {
     node: Node<'a>,
-    names: &'n mut HashSet<u64>,
+    names: &'n mut Names<'de>,
 }
 
-impl<'de> DeserializeSeed<'de> for Key<'_, '_> {
-    type Value = String;
-    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
-        deserializer.deserialize_str(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Key<'_, '_> {
-    type Value = String;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a property name")
-    }
-    fn visit_str<E: de::Error>(self, key: &str) -> Result<String, E> {
+impl Key<'_, '_, '_> {
+    fn checked<E: de::Error>(&self, key: &str, repeated: bool) -> Result<String, E> {
         let limits = self.node.limits;
-        if key.len() > MAX_KEY_BYTES {
-            return Err(limits.fail(format!(
-                "an import property name exceeds {MAX_KEY_BYTES} bytes"
-            )));
-        }
-        if !self.names.insert(limits.names.hash_one(key)) {
+        if repeated {
             return Err(limits.fail(duplicate(key)));
         }
         Ok(if self.node.build {
@@ -255,6 +290,39 @@ impl<'de> Visitor<'de> for Key<'_, '_> {
         } else {
             String::new()
         })
+    }
+    fn length<E: de::Error>(&self, key: &str) -> Result<(), E> {
+        if key.len() > MAX_KEY_BYTES {
+            return Err(self.node.limits.fail(format!(
+                "an import property name exceeds {MAX_KEY_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Key<'_, '_, 'de> {
+    type Value = String;
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Key<'_, '_, 'de> {
+    type Value = String;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a property name")
+    }
+    fn visit_borrowed_str<E: de::Error>(self, key: &'de str) -> Result<String, E> {
+        self.length(key)?;
+        let repeated = !self.names.insert_borrowed(key, &self.node.limits.names);
+        self.checked(key, repeated)
+    }
+    /// A name that needed unescaping, so it lives only for this call.
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<String, E> {
+        self.length(key)?;
+        let repeated = !self.names.insert_hashed(key, &self.node.limits.names);
+        self.checked(key, repeated)
     }
 }
 
@@ -354,9 +422,11 @@ impl<'de> Visitor<'de> for Records<'_, '_> {
     }
 }
 
-/// Root facts collected by [`outline`].
+/// Root facts collected by [`outline`], for the text it accepted.
 #[derive(Default)]
-pub(super) struct Outline {
+pub(super) struct Outline<'a> {
+    /// The text pass 1 checked; pass 2 reads only this.
+    contents: &'a str,
     pub array: bool,
     /// `Some(is_array)` when the root object has an `items` property.
     pub items: Option<bool>,
@@ -371,12 +441,12 @@ pub(super) struct Outline {
     pub folders: HashMap<String, String>,
 }
 
-struct OutlineVisitor<'a> {
+struct OutlineVisitor<'a, 'c> {
     limits: &'a Limits,
-    outline: &'a mut Outline,
+    outline: &'a mut Outline<'c>,
 }
 
-impl<'de> Visitor<'de> for OutlineVisitor<'_> {
+impl<'de> Visitor<'de> for OutlineVisitor<'_, '_> {
     type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a JSON value")
@@ -400,13 +470,13 @@ impl<'de> Visitor<'de> for OutlineVisitor<'_> {
             depth: 0,
             build: true,
         };
-        // Names are copied one at a time to be matched; only hashes are kept.
-        let mut names = HashSet::new();
+        // Names are copied one at a time to be matched; none is kept.
+        let mut names = Names::new();
         while let Some(key) = map.next_key_seed(Key {
             node: root,
             names: &mut names,
         })? {
-            if names.len() > MAX_ROOT_PROPERTIES {
+            if names.count() > MAX_ROOT_PROPERTIES {
                 return Err(limits.fail(format!(
                     "an import document has more than {MAX_ROOT_PROPERTIES} top-level properties"
                 )));
@@ -489,9 +559,12 @@ impl<'de> Visitor<'de> for OutlineVisitor<'_> {
 
 /// Pass 1: check the whole document against the import budgets and collect
 /// its root facts. Item records are checked, never built.
-pub(super) fn outline(contents: &str, path: &str) -> Result<Outline, String> {
+pub(super) fn outline<'a>(contents: &'a str, path: &str) -> Result<Outline<'a>, String> {
     let limits = Limits::new();
-    let mut outline = Outline::default();
+    let mut outline = Outline {
+        contents,
+        ..Outline::default()
+    };
     let mut deserializer = serde_json::Deserializer::from_str(contents);
     de::Deserializer::deserialize_any(
         &mut deserializer,
@@ -505,39 +578,76 @@ pub(super) fn outline(contents: &str, path: &str) -> Result<Outline, String> {
     Ok(outline)
 }
 
-struct ItemsVisitor<'a, 'f> {
-    limits: &'a Limits,
-    each: &'f mut dyn FnMut(SensitiveJson) -> Result<(), String>,
+/// Pass 2 state: decodes each item as `T` and hands it to `each`.
+struct ItemsVisitor<'f, T> {
+    /// What `each` or a decoding failure reported, in place of the parser's
+    /// positional error.
+    failure: &'f RefCell<Option<String>>,
+    describe: &'f dyn Fn(usize, &str) -> String,
+    each: &'f mut dyn FnMut(T) -> Result<(), String>,
 }
 
-impl<'de> Visitor<'de> for ItemsVisitor<'_, '_> {
+impl<T> ItemsVisitor<'_, T> {
+    fn fail<E: de::Error>(&self, message: String) -> E {
+        self.failure.borrow_mut().get_or_insert(message);
+        E::custom("import rejected")
+    }
+}
+
+/// Whether a root property name is `items`, without copying it.
+struct IsItems;
+
+impl<'de> DeserializeSeed<'de> for IsItems {
+    type Value = bool;
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for IsItems {
+    type Value = bool;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a property name")
+    }
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<bool, E> {
+        Ok(key == "items")
+    }
+}
+
+impl<'de, T: DeserializeOwned> DeserializeSeed<'de> for ItemsVisitor<'_, T> {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de, T: DeserializeOwned> Visitor<'de> for ItemsVisitor<'_, T> {
     type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("an import document")
     }
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
-        let is_array = Cell::new(false);
-        Records {
-            limits: self.limits,
-            depth: 1,
-            build: true,
-            is_array: &is_array,
-            each: Some(self.each),
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut index = 0;
+        loop {
+            index += 1;
+            let item = match seq.next_element::<T>() {
+                Ok(Some(item)) => item,
+                Ok(None) => return Ok(()),
+                // Pass 1 accepted this record's syntax and size, so the error
+                // is its shape (a missing field, a wrong type).
+                Err(error) => {
+                    return Err(self.fail((self.describe)(index, &error.to_string())));
+                }
+            };
+            (self.each)(item).map_err(|message| self.fail::<A::Error>(message))?;
         }
-        .visit_seq(seq)
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        // The outline rejected repeated properties, so `items` occurs once.
-        while let Some(key) = map.next_key::<SecretString>()? {
-            if key.expose() == "items" {
-                let is_array = Cell::new(false);
-                map.next_value_seed(Records {
-                    limits: self.limits,
-                    depth: 2,
-                    build: true,
-                    is_array: &is_array,
-                    each: Some(&mut *self.each),
-                })?;
+        // Pass 1 rejected repeated properties, so `items` occurs once.
+        let mut items = Some(self);
+        while let Some(is_items) = map.next_key_seed(IsItems)? {
+            if is_items && let Some(visitor) = items.take() {
+                map.next_value_seed(visitor)?;
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -546,24 +656,34 @@ impl<'de> Visitor<'de> for ItemsVisitor<'_, '_> {
     }
 }
 
-/// Pass 2: stream the items (the root array, or the root object's `items`)
-/// one bounded record at a time. An error from `each` stops the read and is
-/// returned as is. Call only after [`outline`] accepted `contents`.
-pub(super) fn for_each_item(
-    contents: &str,
-    path: &str,
-    mut each: impl FnMut(SensitiveJson) -> Result<(), String>,
-) -> Result<(), String> {
-    let limits = Limits::new();
-    let mut deserializer = serde_json::Deserializer::from_str(contents);
-    de::Deserializer::deserialize_any(
-        &mut deserializer,
-        ItemsVisitor {
-            limits: &limits,
-            each: &mut each,
-        },
-    )
-    .map_err(|error| limits.error(error, path))
+impl Outline<'_> {
+    /// Pass 2: stream the items (the root array, or the root object's
+    /// `items`), decoding one record at a time straight into `T` and handing
+    /// it to `each` before the next is read. A record that does not decode is
+    /// reported by `describe` (with its 1-based position); an error from
+    /// `each` stops the read and is returned as is.
+    pub(super) fn for_each_item<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        describe: &dyn Fn(usize, &str) -> String,
+        mut each: impl FnMut(T) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let failure = RefCell::new(None);
+        let mut deserializer = serde_json::Deserializer::from_str(self.contents);
+        de::Deserializer::deserialize_any(
+            &mut deserializer,
+            ItemsVisitor {
+                failure: &failure,
+                describe,
+                each: &mut each,
+            },
+        )
+        .map_err(|error| {
+            failure
+                .take()
+                .unwrap_or_else(|| format!("invalid JSON in {path:?}: {error}"))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -635,17 +755,21 @@ mod tests {
         }
         // The same name in different objects is not a repeat.
         assert!(outline(r#"[{"a": {"a": 1}}, {"a": 2}]"#, "t.json").is_ok());
-        let mut items = Vec::new();
-        let error = for_each_item(r#"[{"name":"a","name":"b"}]"#, "t.json", |record| {
-            items.push(record.to_string());
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(
-            error.contains("repeats the JSON property \"name\""),
-            "{error}"
-        );
-        assert!(items.is_empty());
+        // Escaped names are compared unescaped, whether the object is small
+        // (names compared directly) or large (hashed).
+        let fields =
+            |count: usize| -> String { (0..count).map(|i| format!(r#""f{i}": 0, "#)).collect() };
+        for count in [0, 3, FEW_NAMES - 1, FEW_NAMES, FEW_NAMES + 5] {
+            for (first, second) in [("a", "\\u0061"), ("\\u0061", "a"), ("\\u0061", "\\u0061")] {
+                let document = format!(r#"[{{"{first}": 1, {}"{second}": 2}}]"#, fields(count));
+                let error = rejected(&document);
+                assert!(error.contains("repeats the JSON property \"a\""), "{error}");
+                let late = format!(r#"[{{{}"{first}": 1, "{second}": 2}}]"#, fields(count));
+                assert!(rejected(&late).contains("repeats"), "{late}");
+            }
+            let distinct = format!(r#"[{{"a": 1, {}"\\u0062": 2}}]"#, fields(count));
+            assert!(outline(&distinct, "t.json").is_ok(), "{distinct}");
+        }
     }
 
     #[test]
@@ -690,22 +814,124 @@ mod tests {
         assert!(outline.exported_at);
     }
 
+    /// Every budget holds through the whole import, pass 2's typed decoding
+    /// included: a portable export exactly at a limit imports, and one value,
+    /// byte or level past it is rejected.
+    #[test]
+    fn limits_trip_exactly_at_their_boundaries_through_the_whole_import() {
+        let export = |root: &str, item: &str| {
+            format!(
+                r#"{{"format": "{PORTABLE_FORMAT}", "version": {PORTABLE_VERSION},
+                    "exported_at": "2026-01-01T00:00:00Z"{root}, "items": [{{"id": 1,
+                    "name": "n", "password": "p", "created": "2026-01-01T00:00:00Z",
+                    "modified": "2026-01-01T00:00:00Z", "type": "login", "additional_urls": [],
+                    "custom_fields": [], "password_history": []{item}}}]}}"#
+            )
+        };
+        let portable = |item: &str| export("", item);
+        let imports = |document: &str| match import_json(document, "t.json") {
+            Ok(items) => items.len(),
+            Err(error) => panic!("rejected at the limit: {error}"),
+        };
+        let rejects = |document: &str, expected: &str| {
+            let error = import_json(document, "t.json").err().unwrap_or_default();
+            assert!(error.contains(expected), "{expected}: {error}");
+        };
+        assert_eq!(imports(&portable("")), 1);
+
+        let string = |bytes: usize| portable(&format!(r#", "x": "{}""#, "s".repeat(bytes)));
+        assert_eq!(imports(&string(MAX_STRING_BYTES)), 1);
+        rejects(&string(MAX_STRING_BYTES + 1), "string exceeds");
+
+        let key = |bytes: usize| portable(&format!(r#", "{}": 0"#, "k".repeat(bytes)));
+        assert_eq!(imports(&key(MAX_KEY_BYTES)), 1);
+        rejects(&key(MAX_KEY_BYTES + 1), "property name exceeds");
+
+        // The item is level 2, so its property values start at level 3.
+        let nested = |levels: usize| {
+            portable(&format!(
+                r#", "x": {}{}"#,
+                "[".repeat(levels),
+                "]".repeat(levels)
+            ))
+        };
+        assert_eq!(imports(&nested(MAX_DEPTH - 3)), 1);
+        rejects(&nested(MAX_DEPTH - 2), "nests more than");
+
+        // Pad the item with an array, which counts itself and its elements.
+        fn values(value: &Value) -> usize {
+            1 + match value {
+                Value::Array(elements) => elements.iter().map(values).sum(),
+                Value::Object(map) => map.values().map(values).sum(),
+                _ => 0,
+            }
+        }
+        let plain: Value = serde_json::from_str(&portable("")).unwrap();
+        let room = MAX_RECORD_VALUES - values(&plain["items"][0]) - 1;
+        let padded =
+            |zeros: usize| portable(&format!(r#", "x": [{}]"#, vec!["0"; zeros].join(",")));
+        assert_eq!(imports(&padded(room)), 1);
+        rejects(&padded(room + 1), "JSON values");
+
+        // Four root properties are the export's own.
+        let root = |extra: usize| {
+            let extra: String = (0..extra).map(|i| format!(r#", "r{i}": 0"#)).collect();
+            export(&extra, "")
+        };
+        assert_eq!(imports(&root(MAX_ROOT_PROPERTIES - 4)), 1);
+        rejects(&root(MAX_ROOT_PROPERTIES - 3), "top-level properties");
+
+        let items = |count: usize| format!(r#"{{"items": [{}]}}"#, vec!["{}"; count].join(","));
+        assert_eq!(imports(&items(MAX_IMPORT_ITEMS)), 0);
+        rejects(&items(MAX_IMPORT_ITEMS + 1), &too_many_items());
+
+        // Repeats, plain or escaped, among the decoded fields or not.
+        for item in [
+            r#", "name": "m""#,
+            r#", "n\u0061me": "m""#,
+            r#", "x": 0, "x": 1"#,
+        ] {
+            rejects(&portable(item), "repeats the JSON property");
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Record {
+        n: u64,
+    }
+
     #[test]
     fn items_stream_one_record_at_a_time_and_conversion_errors_stop_the_read() {
+        let document = r#"{"x": [1], "items": [{"n": 1}, {"n": 2}, {"n": 3}], "y": {}}"#;
+        let outline = outline(document, "t.json").unwrap();
+        let describe = |index: usize, error: &str| format!("item {index}: {error}");
         let mut seen = Vec::new();
-        let result = for_each_item(
-            r#"{"x": [1], "items": [{"n": 1}, {"n": 2}, {"n": 3}]}"#,
-            "t.json",
-            |record| {
-                seen.push(record["n"].as_u64().unwrap());
-                if seen.len() == 2 {
-                    Err("stop".into())
-                } else {
-                    Ok(())
-                }
-            },
-        );
+        let result = outline.for_each_item("t.json", &describe, |record: Record| {
+            seen.push(record.n);
+            if seen.len() == 2 {
+                Err("stop".into())
+            } else {
+                Ok(())
+            }
+        });
         assert_eq!(result.unwrap_err(), "stop");
         assert_eq!(seen, [1, 2]);
+        // Properties after the items are read past; a record that does not
+        // decode is reported with its position.
+        seen.clear();
+        assert!(
+            outline
+                .for_each_item("t.json", &describe, |record: Record| {
+                    seen.push(record.n);
+                    Ok(())
+                })
+                .is_ok()
+        );
+        assert_eq!(seen, [1, 2, 3]);
+        let outline = super::outline(r#"[{"n": 1}, {"n": "two"}]"#, "t.json").unwrap();
+        let error = outline
+            .for_each_item("t.json", &describe, |_: Record| Ok(()))
+            .unwrap_err();
+        assert!(error.starts_with("item 2: invalid type"), "{error}");
     }
 }
