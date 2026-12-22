@@ -5,9 +5,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -116,10 +119,10 @@ func TestADownloadKeepsItsChainThroughACompaction(t *testing.T) {
 		t.Fatalf("superseded deltas outlived the download: %v", deltas)
 	}
 	s.mu.Lock()
-	pinned, owed := len(s.streams), len(s.prunesOwed)
+	pinned, left := len(s.pins), len(s.leftover)
 	s.mu.Unlock()
-	if pinned != 0 || owed != 0 {
-		t.Fatalf("pins left: %d streaming, %d owed", pinned, owed)
+	if pinned != 0 || left != 0 {
+		t.Fatalf("pins left: %d pinned, %d with superseded chains", pinned, left)
 	}
 	checkStorage(t, s)
 }
@@ -171,4 +174,203 @@ func BenchmarkLongChain(b *testing.B) {
 			b.ReportMetric(median(downloads[maxChain-64:]), "last64-get-µs")
 		})
 	}
+}
+
+// gatedDownloads holds chain downloads at "streaming", each by the version
+// it names in If-None-Match, until released.
+type gatedDownloads struct {
+	mu    sync.Mutex
+	gates map[string]chan struct{}
+}
+
+func gateDownloads(s *server) *gatedDownloads {
+	g := &gatedDownloads{gates: map[string]chan struct{}{}}
+	s.commitHook = func(point string, r *http.Request) {
+		if point != "streaming" {
+			return
+		}
+		g.mu.Lock()
+		gate := g.gates[r.Header.Get("If-None-Match")]
+		g.mu.Unlock()
+		if gate != nil {
+			gate <- struct{}{} // Streaming.
+			<-gate             // Released.
+		}
+	}
+	return g
+}
+
+// start begins a download of the records after since, held once it has
+// pinned its chain; finish releases it and returns its response.
+func (g *gatedDownloads) start(t *testing.T, s *server, token, id, since string) (finish func() *httptest.ResponseRecorder) {
+	t.Helper()
+	gate := make(chan struct{})
+	g.mu.Lock()
+	g.gates[since] = gate
+	g.mu.Unlock()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- chainGet(s, token, id, since) }()
+	select {
+	case <-gate:
+	case <-time.After(5 * time.Second):
+		t.Fatal("download did not start streaming")
+	}
+	return func() *httptest.ResponseRecorder {
+		gate <- struct{}{}
+		select {
+		case w := <-done:
+			return w
+		case <-time.After(5 * time.Second):
+			t.Fatal("download did not finish")
+			return nil
+		}
+	}
+}
+
+// generation commits a new snapshot after base and n deltas on it,
+// returning its anchor and head.
+func generation(t *testing.T, s *server, token, id, base string, n int, body string) (anchor, head string) {
+	t.Helper()
+	w := localPut(s, token, id, base, body)
+	if w.Code != 200 {
+		t.Fatalf("snapshot: %d %s", w.Code, w.Body)
+	}
+	anchor = etag(w)
+	head = anchor
+	for i := 0; i < n; i++ {
+		w := deltaPut(s, token, id, head, fmt.Sprintf("%s delta %d", body[:8], i))
+		if w.Code != 200 {
+			t.Fatalf("delta: %d %s", w.Code, w.Body)
+		}
+		head = etag(w)
+	}
+	return anchor, head
+}
+
+// chainsOnDisk lists the anchors of the vault's delta files.
+func chainsOnDisk(s *server, id string) []string {
+	var anchors []string
+	seen := map[string]bool{}
+	for _, h := range retainedDeltas(filepath.Join(s.root, "vaults", id)) {
+		if h != nil && !seen[h.anchor] {
+			seen[h.anchor] = true
+			anchors = append(anchors, `"`+h.anchor+`"`)
+		}
+	}
+	sort.Strings(anchors)
+	return anchors
+}
+
+func sorted(versions ...string) []string {
+	versions = append([]string(nil), versions...)
+	sort.Strings(versions)
+	return versions
+}
+
+// Overlapping downloads keep only the chains they read: each superseded
+// chain goes when its own last download ends, even while a download of a
+// later one still runs, so five generations never pile up.
+func TestOnlyChainsBeingReadOutliveTheirSupersession(t *testing.T) {
+	s, _, token := fixture(t)
+	gates := gateDownloads(s)
+	id := strings.Repeat("e", 32)
+	anchor, head := generation(t, s, token, id, "*", 3, fmt.Sprintf("gen %04d %s", 0, strings.Repeat("x", 2000)))
+	finish := gates.start(t, s, token, id, anchor)
+	for gen := 1; gen <= 5; gen++ {
+		next, nextHead := generation(t, s, token, id, head, 3, fmt.Sprintf("gen %04d %s", gen, strings.Repeat("x", 2000)))
+		if got, want := chainsOnDisk(s, id), sorted(anchor, next); !slices.Equal(got, want) {
+			t.Fatalf("generation %d: chains %v, want the one read and the current one %v", gen, got, want)
+		}
+		// A download of the new chain starts before the old one ends.
+		nextFinish := gates.start(t, s, token, id, next)
+		if parts := parseChain(t, finish()); len(parts) != 3 {
+			t.Fatalf("download of generation %d: %d parts", gen-1, len(parts))
+		}
+		if got, want := chainsOnDisk(s, id), []string{next}; !slices.Equal(got, want) {
+			t.Fatalf("after generation %d's download: chains %v, want %v", gen-1, got, want)
+		}
+		anchor, head, finish = next, nextHead, nextFinish
+	}
+	finish()
+	if got := chainsOnDisk(s, id); !slices.Equal(got, []string{anchor}) {
+		t.Fatalf("chains left: %v", got)
+	}
+	s.mu.Lock()
+	pinned, left := len(s.pins), len(s.leftover)
+	s.mu.Unlock()
+	if pinned != 0 || left != 0 {
+		t.Fatalf("pins left: %d pinned, %d with superseded chains", pinned, left)
+	}
+	checkStorage(t, s)
+}
+
+// Which chains downloads read is not kept across a restart, and nothing
+// reads one at startup: it removes every chain but the current one, even
+// when the superseded chain's anchor is still retained history.
+func TestStartupRemovesEveryChainButTheCurrentOne(t *testing.T) {
+	s, _, token := fixture(t)
+	gates := gateDownloads(s)
+	id := strings.Repeat("f", 32)
+	old, head := generation(t, s, token, id, "*", 3, "gen 0000 "+strings.Repeat("x", 2000))
+	finish := gates.start(t, s, token, id, old)
+	current, _ := generation(t, s, token, id, head, 2, "gen 0001 "+strings.Repeat("x", 2000))
+	if got := chainsOnDisk(s, id); !slices.Equal(got, sorted(old, current)) {
+		t.Fatalf("chains before the restart: %v", got)
+	}
+	// The server stops while the download runs.
+	if err := removeAbandoned(s.root); err != nil {
+		t.Fatal(err)
+	}
+	if got := chainsOnDisk(s, id); !slices.Equal(got, []string{current}) {
+		t.Fatalf("chains after startup: %v, want only %s", got, current)
+	}
+	if _, err := os.Stat(filepath.Join(s.root, "vaults", id, unquote(old)+".vault")); err != nil {
+		t.Fatalf("retained history removed: %v", err)
+	}
+	restarted := restart(t, s)
+	if parts := parseChain(t, chainGet(restarted, token, id, "")); len(parts) != 3 {
+		t.Fatalf("current chain after the restart: %d parts", len(parts))
+	}
+	finish() // The stopped server's download fails; nothing reads it.
+}
+
+// Space held by a chain a download still reads is freed when it ends: an
+// upload that only fits then is asked to retry (503), not refused as if
+// the disk were full (507), and fits once the download is done.
+func TestAChainBeingReadMakesAFullDiskAskToRetry(t *testing.T) {
+	s, _, token := fixture(t)
+	s.limits.keep = 1 // No history to reclaim: only the superseded chain.
+	gates := gateDownloads(s)
+	id, other := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	old, head := generation(t, s, token, id, "*", 3, "gen 0000 "+strings.Repeat("x", 4000))
+	finish := gates.start(t, s, token, id, old)
+	generation(t, s, token, id, head, 0, "gen 0001 "+strings.Repeat("x", 4000))
+	var held int64
+	for name := range retainedDeltas(filepath.Join(s.root, "vaults", id)) {
+		info, err := os.Stat(filepath.Join(s.root, "vaults", id, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		held += info.Size()
+	}
+	if held == 0 {
+		t.Fatal("the superseded chain is not on disk")
+	}
+	simulateDisk(t, s, 1<<20)
+	free, err := diskFree(s.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Repeat("y", 1000)
+	s.limits.minFree = free - int64(len(body)+maxHeadBytes) + held/2
+	if w := localPut(s, token, other, "*", body); w.Code != 503 || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("upload while a download holds space: %d %s", w.Code, w.Body)
+	}
+	if parts := parseChain(t, finish()); len(parts) != 3 {
+		t.Fatalf("download of the superseded chain: %d parts", len(parts))
+	}
+	if w := localPut(s, token, other, "*", body); w.Code != 200 {
+		t.Fatalf("upload after the download ended: %d %s", w.Code, w.Body)
+	}
+	checkStorage(t, s)
 }

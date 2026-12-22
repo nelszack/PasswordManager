@@ -360,9 +360,12 @@ After a full snapshot, clients upload only the items that changed, as
 end-to-end encrypted delta records chained to that snapshot. At most 2,048
 deltas follow one snapshot and their total never exceeds the snapshot's
 size, so clients upload a new full snapshot regularly. Each delta is a file
-of at least one filesystem block: plan for up to about 4,100 files and, with
+of at least one filesystem block: plan for up to about 2,050 files and, with
 4 KiB blocks, 8 MiB of small deltas per vault on top of its snapshots. A
-full snapshot removes every delta of the chains it supersedes. Deltas reference
+full snapshot removes every delta of the chains it supersedes, except a
+chain a download is still reading, which goes when that download ends (at
+most 16 such chains server-wide, 2 per device); a restart removes them all.
+Deltas reference
 attachments as blobs that are uploaded once per vault. The server keeps a
 blob while a retained delta declares it, or for an hour after its upload,
 and limits a vault's blobs to 128 MiB. That cap is checked when a blob

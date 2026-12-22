@@ -312,19 +312,15 @@ func retainedDeltas(dir string) map[string]*deltaHeader {
 	return deltas
 }
 
-// pruneDeltas removes delta records whose anchor snapshot no longer exists
-// (pruned history, or an abandoned commit) and, when anchor is not empty,
-// every delta of another chain than anchor's: deltas of a superseded chain
-// are never served again, and would keep their blobs stored. Deltas of the
-// current chain always have their anchor. The caller holds the vault lock
-// or runs offline.
-func pruneDeltas(dir, anchor string) {
+// pruneDeltas removes every delta record of a chain keep refuses, and
+// those whose header cannot be read: deltas of a superseded chain are never
+// served again once no download reads them, and would keep their blobs
+// stored. The caller holds the vault lock or runs offline.
+func pruneDeltas(dir string, keep func(anchor string) bool) {
 	removed := false
 	for name, h := range retainedDeltas(dir) {
-		if h != nil && (anchor == "" || h.anchor == anchor) {
-			if _, err := os.Lstat(filepath.Join(dir, h.anchor+".vault")); !errors.Is(err, os.ErrNotExist) {
-				continue
-			}
+		if h != nil && keep(h.anchor) {
+			continue
 		}
 		if removeSnapshot(filepath.Join(dir, name)) == nil {
 			removed = true
@@ -333,6 +329,30 @@ func pruneDeltas(dir, anchor string) {
 	if removed {
 		_ = syncDirectory(dir)
 	}
+}
+
+// headAnchor names the anchor of the chain the vault in dir serves, read
+// from its head (offline: startup).
+func headAnchor(dir string) (string, bool) {
+	h, err := readHead(dir)
+	if err != nil {
+		return "", false
+	}
+	version, kind, _ := strings.Cut(h.record, ".")
+	if kind == "vault" {
+		return version, validID(version, 32)
+	}
+	f, err := os.Open(filepath.Join(dir, h.record))
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", false
+	}
+	delta, err := parseDelta(f, info.Size())
+	return delta.anchor, err == nil
 }
 
 // serveChain answers a client that accepts sync-v2. If-None-Match names
@@ -406,7 +426,7 @@ func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequ
 		}
 		defer anchor.Close()
 	}
-	defer s.pinChain(v.id)()
+	defer s.pinChain(v.id, state.anchor().Version)()
 	unlock()
 	if s.commitHook != nil {
 		s.commitHook("streaming", r)
@@ -468,31 +488,39 @@ func openRecord(dir string, record snapshot) (*os.File, error) {
 	return f, nil
 }
 
-// A download streams its deltas after releasing the vault lock. While any
-// download of a vault streams, the deltas of a chain that a new snapshot
-// superseded stay on disk (and so do the blobs only they reference): the
-// last such download removes them when it ends. A vault is pinned at most
-// for the write deadline of its slowest download.
+// A download streams its deltas after releasing the vault lock, so it pins
+// the chain it reads (by its anchor): a superseded chain stays on disk, with
+// the blobs only it references, exactly while a download reads it. Each
+// snapshot commit and the end of each download of a superseded chain prune
+// every superseded chain no download reads; a delta commit does when a
+// chain was left behind. Each pinned chain needs a download in progress,
+// so at most transferSlots chains (deviceTransfers per device) are pinned
+// beside the current ones, each for at most its download's write deadline.
 
-// pinChain marks a download of vault id as streaming and returns its end.
-// The caller holds the vault lock.
-func (s *server) pinChain(id string) (unpin func()) {
+// pinChain marks a download of anchor's chain of vault id as streaming and
+// returns its end. The caller holds the vault lock.
+func (s *server) pinChain(id, anchor string) (unpin func()) {
 	s.mu.Lock()
-	s.streams[id]++
+	if s.pins[id] == nil {
+		s.pins[id] = map[string]int{}
+	}
+	s.pins[id][anchor]++
 	s.mu.Unlock()
 	return func() {
 		s.mu.Lock()
-		s.streams[id]--
-		owed := s.streams[id] == 0 && s.prunesOwed[id]
-		if s.streams[id] == 0 {
-			delete(s.streams, id)
+		if s.pins[id][anchor]--; s.pins[id][anchor] == 0 {
+			delete(s.pins[id], anchor)
 		}
+		if len(s.pins[id]) == 0 {
+			delete(s.pins, id)
+		}
+		_, left := s.pinned(id)
 		s.mu.Unlock()
-		if !owed {
+		if !left {
 			return
 		}
-		// If the lock wait fails, the prune stays owed: the vault's next
-		// download, snapshot commit or a restart does it.
+		// If the lock wait fails, the chain stays until the vault's next
+		// commit, the end of another download, reclaim or a restart.
 		unlock, err := s.lockVault(context.Background(), id)
 		if err != nil {
 			return
@@ -504,21 +532,46 @@ func (s *server) pinChain(id string) (unpin func()) {
 	}
 }
 
-// pruneChains removes the deltas outside anchor's chain and the blobs no
-// retained delta references (pruneDeltas, collectBlobs), or, while a
-// download of the vault streams, leaves that to its end. The caller holds
-// the vault lock.
+// pinned lists the anchors whose chains downloads of vault id read, and
+// reports whether a superseded chain was left on disk. The caller holds
+// s.mu.
+func (s *server) pinned(id string) (anchors map[string]bool, left bool) {
+	anchors = map[string]bool{}
+	for anchor := range s.pins[id] {
+		anchors[anchor] = true
+	}
+	return anchors, s.leftover[id]
+}
+
+// pruneChains removes every delta outside anchor's chain and the chains
+// downloads read, and the blobs no retained delta references (pruneDeltas,
+// collectBlobs). The caller holds the vault lock.
 func (s *server) pruneChains(dir, id, anchor string) {
 	s.mu.Lock()
-	busy := s.streams[id] > 0
-	if busy {
-		s.prunesOwed[id] = true
+	keep, _ := s.pinned(id)
+	keep[anchor] = true
+	// Chains read now stay behind; their downloads prune them at the end.
+	if len(keep) > 1 {
+		s.leftover[id] = true
 	} else {
-		delete(s.prunesOwed, id)
+		delete(s.leftover, id)
 	}
 	s.mu.Unlock()
-	if !busy {
-		pruneDeltas(dir, anchor)
-		collectBlobs(dir, time.Now())
+	pruneDeltas(dir, func(chain string) bool { return keep[chain] })
+	collectBlobs(dir, time.Now())
+}
+
+// superseded reports whether a superseded chain of vault id, whose anchor
+// is current, was left on disk although no download reads it any more (its
+// last download could not take the vault lock). The caller holds the vault
+// lock.
+func (s *server) superseded(id, current string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for anchor := range s.pins[id] {
+		if anchor != current {
+			return false // That download prunes when it ends.
+		}
 	}
+	return s.leftover[id]
 }

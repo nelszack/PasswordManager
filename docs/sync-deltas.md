@@ -503,14 +503,20 @@ the chain is bounded by it and runs rarely:
   to remove the superseded chain and collect blobs: once per chain.
 - A download opens the anchor, then each delta only while sending it, so it
   holds about two descriptors whatever the chain's length; the framing adds
-  41 bytes per record (84 KiB for a whole chain). While a download streams,
-  the deltas a new snapshot supersedes stay on disk, and the last such
-  download removes them when it ends (at most its write deadline later).
-- Every delta is a file: a vault holds at most 2,048 delta files, or twice
-  that for the length of a download that spans a compaction. On a
+  41 bytes per record (84 KiB for a whole chain). A download pins the chain
+  it reads: a chain a new snapshot supersedes stays on disk exactly while a
+  download reads it. Each snapshot commit and the end of each download of a
+  superseded chain remove every superseded chain no download reads, and
+  startup, where nothing reads, removes every chain but the current one.
+- Every delta is a file: a vault holds at most 2,048 delta files in its
+  current chain. Each superseded chain kept for a reader needs a download in
+  progress, so at most 16 are kept server-wide (2 per device), each at most
+  the size of its anchor (whose file the download also keeps open) plus as
+  much again in deltas, for at most its download's write deadline. On a
   filesystem with 4 KiB blocks a full chain of small deltas occupies about
   8 MiB. The free-space floor reads the filesystem's free space, so it
-  counts the blocks really used.
+  counts the blocks really used; an upload that would fit once a download
+  of a superseded chain ends is told to retry (`503`), not refused (`507`).
 
 Blobs are bounded per blob (5 MiB attachment plus 48 bytes) and per vault
 (128 MiB), and are subject to the free-disk floor and admission. A blob is

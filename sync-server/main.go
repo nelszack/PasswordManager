@@ -140,11 +140,11 @@ type server struct {
 	// download (shutdown).
 	closing   chan struct{}
 	closeOnce sync.Once
-	// streams counts, per vault, downloads streaming its records; a vault
-	// in prunesOwed has superseded deltas to remove when the last ends
+	// pins counts, per vault and chain anchor, the downloads streaming that
+	// chain; leftover marks the vaults with a superseded chain on disk
 	// (pinChain). Under mu.
-	streams    map[string]int
-	prunesOwed map[string]bool
+	pins     map[string]map[string]int
+	leftover map[string]bool
 	// permitsMu serializes claiming creation permits (permits.go).
 	permitsMu sync.Mutex
 	// openCreation lets any device create vaults without a permit: only
@@ -175,8 +175,8 @@ func newServer(root string, l limits) (*server, error) {
 		deviceTransfers: deviceTransfers,
 		deviceWaits:     deviceWaits,
 		closing:         make(chan struct{}),
-		streams:         make(map[string]int),
-		prunesOwed:      make(map[string]bool),
+		pins:            make(map[string]map[string]int),
+		leftover:        make(map[string]bool),
 	}
 	s.routes()
 	return s, nil
@@ -410,7 +410,17 @@ func removeAbandoned(root string) error {
 			_ = os.RemoveAll(filepath.Join(dir, "blobs"))
 			_ = os.Remove(dir) // Only succeeds when nothing else remains.
 		} else {
-			pruneDeltas(dir, "")
+			// Nothing reads a chain yet: keep only the current one (or,
+			// for a head that cannot be read, the chains whose anchors
+			// remain, for its repair).
+			keep := func(anchor string) bool {
+				_, err := os.Lstat(filepath.Join(dir, anchor+".vault"))
+				return !errors.Is(err, os.ErrNotExist)
+			}
+			if current, ok := headAnchor(dir); ok {
+				keep = func(anchor string) bool { return anchor == current }
+			}
+			pruneDeltas(dir, keep)
 			collectBlobs(dir, time.Now())
 		}
 	}
@@ -1056,6 +1066,8 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 			_ = removeSnapshot(filepath.Join(dir, previous[i].Name()))
 		}
 		s.pruneChains(dir, id, version)
+	} else if s.superseded(id, committed.anchor().Version) {
+		s.pruneChains(dir, id, committed.anchor().Version)
 	}
 	if current == nil {
 		s.usePermit(v.device, id)

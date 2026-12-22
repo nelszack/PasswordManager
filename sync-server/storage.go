@@ -157,7 +157,28 @@ func (s *server) reclaim(ctx context.Context, need int64) (removed bool, err err
 		}
 		release()
 	}
+	// Superseded chains that downloads still read free their space when
+	// those end: like a busy vault, that is not proof of a full disk.
+	if !s.fits(need) && s.readersHoldSpace() {
+		return removed, errVaultBusy
+	}
 	return removed, nil
+}
+
+// readersHoldSpace reports whether a download reads a superseded chain
+// (pinChain), whose files stay until it ends.
+func (s *server) readersHoldSpace() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, anchors := range s.pins {
+		state := s.vaults[id]
+		for anchor := range anchors {
+			if !servable(state) || anchor != state.anchor().Version {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // claimVault counts a vault that is about to get its first head against the
