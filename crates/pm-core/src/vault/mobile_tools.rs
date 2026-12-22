@@ -336,14 +336,15 @@ impl MobileState {
         let replacement = self
             .with_unlocked(|_, credentials| crate::encryption::rewrap(credentials, &candidate))?;
         let vault = self.vault()?;
-        let path = vault.sync_path()?;
         let recovery = self.directory.join(format!(
             "{}{}-{}.enc",
             REKEY_RECOVERY_PREFIX,
             hex::encode(vault.vault_id()),
             hex::encode(rand::random::<[u8; 8]>())
         ));
-        let original = fs::read(&path).map_err(|_| "Could not read recovery snapshot")?;
+        let original = vault
+            .sync_snapshot()
+            .map_err(|_| "Could not read recovery snapshot")?;
         crate::file::write_private(&recovery, &original, false)?;
         let result = self
             .with_unlocked(|vault, credentials| vault.rekey_credentials(credentials, replacement));

@@ -13,6 +13,7 @@ const BASE_MAGIC: &[u8; 4] = b"PMSB";
 /// Format 2: keys are subkeys of the vault's data key (encryption format 3).
 const FORMAT: u8 = 2;
 const SUMMARY_KEY: &str = "password-manager 2026-12 sync state summary v1";
+const TOKEN_KEY: &str = "password-manager 2026-12 local sync state token v1";
 /// Cleartext delta header (the AEAD associated data): magic, format, three
 /// reserved bytes, vault ID, sequence, anchor and previous-record digests.
 const HEADER: usize = 4 + 4 + 16 + 4 + 32 + 32;
@@ -478,19 +479,13 @@ fn adopt(data: &mut VaultData, overlay: Overlay, revision: u64, next_item_id: u6
     data.next_item_id = next_item_id;
 }
 
-/// What a changed local vault uploads.
-pub(crate) struct Outgoing {
-    /// A delta record and the base it leaves, unless a full snapshot is needed.
-    pub delta: Option<(Vec<u8>, BaseState)>,
-    /// The base a full snapshot upload of the local file leaves.
-    pub full: Option<BaseState>,
-}
-
 /// The local state after applying cloud records. Returned whenever the
 /// replacement committed (it is then active), even if its durability could
 /// not be confirmed: an `Err` from an apply always means nothing was replaced.
 pub(crate) struct Applied {
-    /// Digest of the local encrypted snapshot now on disk.
+    /// What the sync checkpoint records for the local state now committed:
+    /// its [`Vault::state_token`] (or, after a full chain, the digest of
+    /// the cloud snapshot it installed).
     pub digest: String,
     pub base: BaseState,
     /// Why the committed replacement may not survive a crash (a directory
@@ -509,6 +504,30 @@ pub(super) fn commit_status(result: Result<(), VaultError>) -> Result<Option<Str
 }
 
 impl Vault {
+    /// Identifies this committed state for cloud sync's change detection:
+    /// BLAKE3 (its own context) over the [`summary`] of the vault identity,
+    /// revision, next item ID and every item's revision, and the session's
+    /// key block digest. Every local commit advances the revision, a cloud
+    /// apply moves it forward to the sender's, and a credential change
+    /// writes a new key block, so a different state always has a different
+    /// token. Cheap: no snapshot is read or materialized. The same summary is
+    /// how a delta record names the sender's state.
+    pub(crate) fn state_token(&self, key_block: Option<&[u8; 32]>) -> String {
+        let summary = summary(
+            &self.data.vault_id,
+            self.data.revision,
+            self.data.next_item_id,
+            self.data
+                .items
+                .iter()
+                .map(|(id, item)| (id.0, item.revision)),
+        );
+        let mut hasher = blake3::Hasher::new_derive_key(TOKEN_KEY);
+        hasher.update(&summary);
+        hasher.update(key_block.unwrap_or(&[0; 32]));
+        hasher.finalize().to_hex().to_string()
+    }
+
     /// The sync base to keep for this state if a sync leaves it synchronized
     /// at the full snapshot with this digest and size.
     pub(crate) fn sync_base_at_anchor(&self, digest: &str, len: usize) -> Option<BaseState> {
@@ -547,28 +566,24 @@ impl Vault {
             .filter(|base| checkpoint == (Some(base.version.as_str()), Some(base.digest.as_str())))
     }
 
-    /// Prepares the upload of this (committed, changed) state. `base_file`
-    /// is the sealed sync base, `checkpoint` the binding's version and
-    /// digest, and `local` the digest and size of the local snapshot that
-    /// holds this state. A delta is derived only from a base that belongs to
-    /// the checkpoint and only while the chain stays short.
+    /// The delta record that uploads this (committed, changed) state, and
+    /// the base it leaves. `base_file` is the sealed sync base and
+    /// `checkpoint` the binding's version and digest. A delta is derived only
+    /// from a base that belongs to the checkpoint and only while the chain
+    /// stays short; otherwise the state travels as a full snapshot.
     pub(crate) fn prepare_sync_upload(
         &self,
         credentials: &VaultCredentials,
         base_file: Option<&[u8]>,
         checkpoint: (Option<&str>, Option<&str>),
-        local: (&str, usize),
-    ) -> Outgoing {
-        let full = self.sync_base_at_anchor(local.0, local.1);
-        let delta = self
-            .checkpoint_base(credentials, base_file, checkpoint)
+    ) -> Option<(Vec<u8>, BaseState)> {
+        self.checkpoint_base(credentials, base_file, checkpoint)
             .filter(|base| {
                 Some(base.key_block) == current_key_block(credentials)
                     && base.state.revision < self.data.revision
                     && base.state.next_item_id <= self.data.next_item_id
             })
-            .and_then(|base| self.encode_delta(credentials, base.state).ok().flatten());
-        Outgoing { delta, full }
+            .and_then(|base| self.encode_delta(credentials, base.state).ok().flatten())
     }
 
     fn encode_delta(
@@ -636,7 +651,7 @@ impl Vault {
         credentials: &mut VaultCredentials,
         base_file: Option<&[u8]>,
         checkpoint: (Option<&str>, Option<&str>),
-        local: (&str, usize),
+        anchor: Option<(&str, usize)>,
         records: &[Vec<u8>],
     ) -> Result<Applied, ChainError> {
         let base = self
@@ -648,47 +663,24 @@ impl Vault {
             });
         let position = match base {
             Some(base) => base.state.position,
-            None => Position::anchor(local.0, local.1).ok_or(ChainError::Gap)?,
+            None => anchor
+                .and_then(|(digest, len)| Position::anchor(digest, len))
+                .ok_or(ChainError::Gap)?,
         };
         let (mut overlay, position, revision, next_item_id) =
             fold(&self.data, credentials, position, records)?;
+        // One storage transaction, like a local edit: only the changed items
+        // are written, and the commit is atomic (nothing is replaced unless
+        // the manifest naming it is). The portable snapshot is materialized
+        // only if a later sync needs it.
         let selected = overlay.selected();
         let mut staged = empty(self.data.vault_id, revision, next_item_id);
         staged.items = std::mem::take(&mut overlay.items);
-        let encoded = persistence::encode_document(&self.data, Some((&staged, &selected)));
-        overlay.items = std::mem::take(&mut staged.items);
-        let mut plaintext = encoded?;
-        persistence::validate_encrypted_size(
-            plaintext.len(),
-            0,
-            persistence::active_vault_limit(),
-            "vault",
-        )?;
         let mut candidate = credentials.clone();
-        let bytes = try_encrypt_file_in_place(&mut candidate, std::mem::take(&mut *plaintext))
-            .map_err(|e| ChainError::Rejected(e.to_string()))?;
-        let digest = crate::cloud::digest(&bytes);
-        let result = match &self.store {
-            VaultStore::Log(_) => {
-                // Transaction storage replaces its committed state and caches
-                // these bytes as its snapshot (docs/storage-log.md).
-                let mut full = empty(self.data.vault_id, revision, next_item_id);
-                full.items = self
-                    .data
-                    .items
-                    .iter()
-                    .filter(|(id, _)| !selected.contains(id))
-                    .map(|(id, item)| (*id, item.clone()))
-                    .collect();
-                full.items
-                    .extend(overlay.items.iter().map(|(id, item)| (*id, item.clone())));
-                self.store
-                    .replace(&self.data, &full, &bytes, &mut candidate)
-            }
-            _ => Err(VaultError::Persistence(
-                "Only saved vaults can synchronize".into(),
-            )),
-        };
+        let result = self
+            .store
+            .apply(&self.data, &staged, &selected, &mut candidate);
+        overlay.items = std::mem::take(&mut staged.items);
         if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
             let ids = selected.len();
             let changes = (ids <= 256).then(|| {
@@ -709,7 +701,7 @@ impl Vault {
         }
         let unconfirmed = commit_status(result)?;
         Ok(Applied {
-            digest,
+            digest: self.state_token(current_key_block(credentials).as_ref()),
             base: BaseState::of(&self.data, position),
             unconfirmed,
         })

@@ -32,7 +32,14 @@ external replacement) no longer matches the binding the base names, and the
 client uploads a full snapshot instead.
 
 Every local vault is transaction storage ([storage-log.md](storage-log.md));
-the anchor is its materialized portable snapshot.
+the anchor is its materialized portable snapshot. The `.sync.json` checkpoint
+records the local state it synchronized as a **state token** (the summary
+below, under the key block; storage-log.md, *Cloud and session lifetime*), or
+the digest of the cached snapshot that holds it after a download. Telling
+whether the vault changed therefore reads no vault data, a delta upload
+encodes only the changed items, and an applied delta commits one transaction
+holding only them. The portable snapshot is materialized only for a full
+upload, a conflict resolution or a recovery copy.
 
 ## Delta record
 
@@ -54,8 +61,7 @@ plaintext = base_revision: u64 BE ‖ summary[32] ‖ record
   other devices, and deltas resume from there. A data-key rotation starts a new chain that only
   the vault's credentials open. Format 1 records (a key derived from the
   password) are refused.
-- `anchor` is BLAKE3 of the anchor snapshot's ciphertext (the same digest the
-  `.sync.json` checkpoint records). `prev` is the anchor for `seq = 1`, then
+- `anchor` is BLAKE3 of the anchor snapshot's ciphertext. `prev` is the anchor for `seq = 1`, then
   BLAKE3 of the previous complete delta record.
 - `record` is the transaction-storage record encoding (#85,
   `{document, removed}`): complete changed items with the new revision and
@@ -160,9 +166,10 @@ Threat model: a malicious or compromised sync server, a network attacker
   generation decides that ([storage-log.md](storage-log.md)).
   It is written atomically before that checkpoint, so it never names a
   checkpoint that was not saved; a lost or stale base only costs a full
-  upload or download. Applying downloaded deltas requires the local file to
-  be unchanged since the sync read it: the same file identity, size and times
-  (every vault write replaces the file), or else the same content digest.
+  upload or download. Applying downloaded deltas requires the local state to
+  be unchanged since the sync looked at it (the same state token and
+  checkpoint, checked under the vault owner), and commits like a local edit:
+  atomically, and only a state replay accepts.
 - **Limitations.** Record sizes reveal roughly how much changed (as
   transaction storage does locally). A server can withhold deltas (equivalent
   to withholding a newer snapshot today).

@@ -480,13 +480,53 @@ impl VaultStore {
             _ => Err(VaultError::Persistence("vault has no durable store".into())),
         }
     }
-    pub(super) fn snapshot_path(&self, data: &VaultData) -> Result<std::path::PathBuf, VaultError> {
+    /// Applies cloud changes as one transaction: `staged` items replace the
+    /// `selected` ones, and the revision moves to `staged`'s.
+    pub(super) fn apply(
+        &self,
+        live: &VaultData,
+        staged: &VaultData,
+        selected: &HashSet<ItemId>,
+        credentials: &mut VaultCredentials,
+    ) -> Result<(), VaultError> {
         match self {
-            Self::Log(store) => store.snapshot_path(data),
+            Self::Log(store) => store.commit(
+                live,
+                log::Change::Apply(staged, selected),
+                credentials,
+                active_vault_limit(),
+            ),
+            _ => Err(VaultError::Persistence("vault has no durable store".into())),
+        }
+    }
+    fn log(&self) -> Result<&log::LogStore, VaultError> {
+        match self {
+            Self::Log(store) => Ok(store),
             _ => Err(VaultError::Persistence(
                 "Only saved vaults can synchronize".into(),
             )),
         }
+    }
+    /// The digest of the session's key block, if this store has one.
+    pub(super) fn key_digest(&self) -> Option<[u8; 32]> {
+        self.log().ok()?.key_digest()
+    }
+    /// Where the vault's portable snapshot is cached (see
+    /// [`log::LogStore::snapshot_file`]).
+    pub(super) fn snapshot_file(&self) -> Result<std::path::PathBuf, VaultError> {
+        Ok(self.log()?.snapshot_file())
+    }
+    pub(super) fn manifest_file(&self) -> Result<std::path::PathBuf, VaultError> {
+        Ok(self.log()?.manifest_file())
+    }
+    pub(super) fn cached_snapshot(
+        &self,
+        data: &VaultData,
+    ) -> Result<Option<([u8; 32], u64)>, VaultError> {
+        self.log()?.cached_snapshot(data)
+    }
+    pub(super) fn snapshot_bytes(&self, data: &VaultData) -> Result<Vec<u8>, VaultError> {
+        self.log()?.snapshot_bytes(data)
     }
     pub(super) fn wipe(&self) {
         if let Self::Log(store) = self {
@@ -1514,7 +1554,7 @@ mod tests {
         let (directory, mut vault, mut credentials) = stored();
         let before = vault.clone();
         // The limit applies to the portable size, whatever the storage layout.
-        let portable = fs::read(vault.sync_path().unwrap()).unwrap().len();
+        let portable = vault.sync_snapshot().unwrap().len();
         let bytes = fs::read(directory.path().join("vault.enc")).unwrap();
         struct Restore(u64);
         impl Drop for Restore {
@@ -1616,7 +1656,7 @@ mod tests {
     fn key_file_lookup_without_selection_skips_other_vaults_and_reports_the_real_problem() {
         let (directory, mut vault, mut credentials) = stored();
         // A portable vault under another key (the fixture's synthetic one).
-        let other_key = fs::read(vault.sync_path().unwrap()).unwrap();
+        let other_key = vault.sync_snapshot().unwrap();
         let key_path = directory.path().join("vault.key").display().to_string();
         vault
             .rekey(&mut credentials, PasswordType::Key(key_path.clone()))
@@ -1650,7 +1690,7 @@ mod tests {
     fn selected_lookup_checks_structure_authentication_and_independent_document_schema() {
         let (directory, vault, _) = stored();
         // Portable copies: each converts to its own layout when it opens.
-        let valid = fs::read(vault.sync_path().unwrap()).unwrap();
+        let valid = vault.sync_snapshot().unwrap();
         fs::write(directory.path().join("broken.enc"), b"broken").unwrap();
         assert!(
             lookup_vault_in(directory.path(), &mut session(42), None).is_err(),

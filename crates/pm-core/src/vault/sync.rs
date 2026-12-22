@@ -78,15 +78,65 @@ pub(super) fn check_fresh(local: &VaultData, data: &VaultData) -> Result<(), Str
     Ok(())
 }
 
+/// This vault's state as cloud sync sees it ([`Vault::sync_state`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SyncState {
+    /// Identifies the committed state: its identity, revision, next item
+    /// ID, every item's revision and the key block ([`Vault::state_token`]).
+    pub token: String,
+    /// Hex digest and size of the cached portable snapshot, when its
+    /// authenticated cache record names this state (a downloaded copy, or
+    /// one materialized since the last commit).
+    pub cached: Option<(String, usize)>,
+    /// Digest of the session's key block.
+    pub key: Option<[u8; 32]>,
+}
+
 impl Vault {
-    /// The encrypted portable snapshot that cloud sync compares, uploads, and
-    /// replaces: transaction storage materializes one for the committed state
-    /// (docs/storage-log.md). It carries the vault's key block, so a
-    /// credential change reaches other devices with the next full upload.
+    /// Where cloud sync keeps this vault's portable snapshot; its sync
+    /// checkpoint and base sit beside it. Only the location: the file may be
+    /// stale, empty or absent ([`Self::sync_snapshot`] reads it).
     pub fn sync_path(&self) -> Result<std::path::PathBuf, String> {
         self.store
-            .snapshot_path(&self.data)
+            .snapshot_file()
             .map_err(|error| error.to_string())
+    }
+    /// The file every commit of this vault replaces, so its identity and
+    /// times change with each commit (a watcher stamps it without reading).
+    pub fn committed_file(&self) -> Result<std::path::PathBuf, String> {
+        self.store
+            .manifest_file()
+            .map_err(|error| error.to_string())
+    }
+    /// The encrypted portable snapshot of the committed state that a full
+    /// upload sends and recovery copies keep: transaction storage reads its
+    /// cached copy once, or materializes one when the state changed since
+    /// (docs/storage-log.md). It carries the vault's key block, so a
+    /// credential change reaches other devices with the next full upload.
+    pub fn sync_snapshot(&self) -> Result<Vec<u8>, String> {
+        self.store
+            .snapshot_bytes(&self.data)
+            .map_err(|error| error.to_string())
+    }
+    /// The [`Vault::state_token`] of the committed state under the session's
+    /// key block.
+    pub(crate) fn sync_token(&self) -> String {
+        self.state_token(self.store.key_digest().as_ref())
+    }
+    /// What cloud sync compares to tell whether this vault changed since
+    /// its checkpoint, without reading or materializing the snapshot.
+    pub(crate) fn sync_state(&self) -> Result<SyncState, String> {
+        let key = self.store.key_digest();
+        let cached = self
+            .store
+            .cached_snapshot(&self.data)
+            .map_err(|error| error.to_string())?;
+        Ok(SyncState {
+            token: self.state_token(key.as_ref()),
+            cached: cached
+                .and_then(|(digest, len)| Some((hex::encode(digest), len.try_into().ok()?))),
+            key,
+        })
     }
     #[cfg(test)]
     pub(crate) fn apply_cloud(
@@ -194,7 +244,7 @@ mod tests {
         // Re-encrypting the same state at the same revision is harmless.
         let same = encrypt(&vault.data, &credentials);
         vault.apply_cloud(&mut credentials, &same).unwrap();
-        assert_eq!(fs::read(vault.sync_path().unwrap()).unwrap(), same);
+        assert_eq!(vault.sync_snapshot().unwrap(), same);
         let mut newer = older;
         newer.revision = 6;
         let bytes = encrypt(&newer, &credentials);
@@ -291,7 +341,7 @@ mod tests {
                     fs::read(directory.path().join("test.enc")).unwrap(),
                     original_file
                 );
-                assert_eq!(fs::read(vault.sync_path().unwrap()).unwrap(), expected_file);
+                assert_eq!(vault.sync_snapshot().unwrap(), expected_file);
                 let decoded = decrypt_file(&mut credentials, &expected_file).unwrap();
                 assert_eq!(persistence::decode_document(&decoded).unwrap(), expected);
             }
@@ -505,15 +555,7 @@ pub(super) mod engine_tests {
         }
         fn snapshot(&self) -> impl std::future::Future<Output = Result<Snapshot, String>> + Send {
             let guard = self.vault.lock().unwrap();
-            let snapshot = guard.0.sync_path().and_then(|path| {
-                let state = binding(&path)?;
-                Snapshot::read(
-                    path,
-                    hex::encode(guard.0.vault_id()),
-                    "session".into(),
-                    state,
-                )
-            });
+            let snapshot = Snapshot::of(&guard.0, "session".into());
             async move { snapshot }
         }
         /// The vault's own directory, as on a real device, so each test
@@ -583,7 +625,7 @@ pub(super) mod engine_tests {
 
         // A replayed older snapshot is not applied and is reported as stuck.
         let path = host.vault.lock().unwrap().0.sync_path().unwrap();
-        let local_file = fs::read(&path).unwrap();
+        let local_state = host.vault.lock().unwrap().0.sync_token();
         let mut older = newer.clone();
         older.revision -= 1;
         let version = publish(&remote, encrypt(&older, &credentials));
@@ -600,20 +642,21 @@ pub(super) mod engine_tests {
             stuck,
             Stuck {
                 remote: Some(version),
-                local: crate::cloud::digest(&local_file),
+                local: local_state.clone(),
             }
         );
         assert_eq!(host.vault.lock().unwrap().0.data, newer);
-        assert_eq!(fs::read(&path).unwrap(), local_file);
+        assert_eq!(host.vault.lock().unwrap().0.sync_token(), local_state);
         requests(&remote);
         assert!(engine::still_stuck(&host, &stuck).await.unwrap());
         assert_eq!(requests(&remote), ["HEAD"], "no full download while stuck");
 
         // Local and cloud both change: one rejected upload, one comparison download.
-        let mut local = newer.clone();
-        local.revision += 5;
-        local.items.get_mut(&ItemId(1)).unwrap().entry.name = "Local edit".into();
-        fs::write(&path, encrypt(&local, &credentials)).unwrap();
+        {
+            let mut guard = host.vault.lock().unwrap();
+            let (vault, credentials) = &mut *guard;
+            assert!(vault.delete_entry(Target::Id(1), credentials).unwrap());
+        }
         assert!(!engine::still_stuck(&host, &stuck).await.unwrap());
         requests(&remote);
         let error = engine::sync_checked(&host, None, Bind::Existing)

@@ -71,31 +71,37 @@ impl Probe {
     }
 }
 
-/// The open session's vault file, asked of the worker once per session.
+/// The open session's sync path and the file each of its commits replaces,
+/// asked of the worker once per session.
 #[derive(Default)]
-struct SessionPath(Option<(String, PathBuf)>);
+struct SessionPath(Option<(String, PathBuf, PathBuf)>);
 
 impl SessionPath {
-    async fn get(&mut self, worker: &VaultWorker, session: &str) -> Result<PathBuf, String> {
-        if let Some((known, path)) = &self.0
+    async fn get(
+        &mut self,
+        worker: &VaultWorker,
+        session: &str,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        if let Some((known, path, committed)) = &self.0
             && known == session
         {
-            return Ok(path.clone());
+            return Ok((path.clone(), committed.clone()));
         }
-        let (current, path) = worker
+        let (current, path, committed) = worker
             .with_session(|session| {
                 let vault = session.vault().ok_or(crate::protocol::VAULT_LOCKED)?;
                 Ok::<_, String>((
                     session.session_id().ok_or(crate::protocol::VAULT_LOCKED)?,
                     vault.sync_path()?,
+                    vault.committed_file()?,
                 ))
             })
             .await??;
-        self.0 = Some((current.clone(), path.clone()));
+        self.0 = Some((current.clone(), path.clone(), committed.clone()));
         if current != session {
             return Err("Unlock session changed".into());
         }
-        Ok(path)
+        Ok((path, committed))
     }
 }
 
@@ -107,7 +113,7 @@ async fn probe(
     // Built from the worker's published session and revision, so a periodic
     // probe never queues work in front of a user or extension request.
     let session = worker.session_id().ok_or(crate::protocol::VAULT_LOCKED)?;
-    let path = paths.get(worker, &session).await?;
+    let (path, committed) = paths.get(worker, &session).await?;
     let revision = worker
         .vault_revision()
         .ok_or(crate::protocol::VAULT_LOCKED)?;
@@ -117,7 +123,7 @@ async fn probe(
             revision,
             binding: binding(&path)?,
             configured_server,
-            file: FileStamp::of(&path).map_err(|e| e.to_string())?,
+            file: FileStamp::of(&committed).map_err(|e| e.to_string())?,
             path,
         })
     })
@@ -651,8 +657,9 @@ mod tests {
         crate::file::init_test_data_dir();
         let vault = Vault::from_entries(vec![], Some("probe.enc".into()));
         let path = vault.sync_path().unwrap();
-        // Probing must work without opening or decoding the snapshot contents.
-        std::fs::write(&path, b"synthetic ciphertext").unwrap();
+        let committed = vault.committed_file().unwrap();
+        // Probing must work without opening or decoding the vault.
+        std::fs::write(&committed, b"synthetic ciphertext").unwrap();
         let session = VaultSession::unlock(vault, crate::encryption::synthetic_session(42, true));
         let worker = VaultWorker::start(
             session,
@@ -675,7 +682,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        std::fs::write(&path, b"a changed encrypted snapshot").unwrap();
+        std::fs::write(&committed, b"a changed encrypted vault").unwrap();
         assert_ne!(
             first,
             probe(&worker, &mut paths, "https://one.example".into())
@@ -713,8 +720,11 @@ mod tests {
         );
         // A known session's path is not asked of the worker again: the
         // worker here is locked and would refuse.
-        let cached = PathBuf::from("/cached/vault.enc");
-        paths.0 = Some(("known".into(), cached.clone()));
+        let cached = (
+            PathBuf::from("/cached/vault.snapshot"),
+            PathBuf::from("/cached/vault.enc"),
+        );
+        paths.0 = Some(("known".into(), cached.0.clone(), cached.1.clone()));
         assert_eq!(paths.get(&worker, "known").await.unwrap(), cached);
         assert!(paths.get(&worker, "other").await.is_err());
     }

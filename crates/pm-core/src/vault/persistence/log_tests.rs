@@ -257,7 +257,7 @@ fn rekey_rewraps_the_data_key_without_rewriting_any_data() {
         .iter()
         .map(|name| fs::read(paths(directory.path()).root.join(name)).unwrap())
         .collect();
-    let snapshot = fs::read(vault.sync_path().unwrap()).unwrap();
+    let snapshot = vault.sync_snapshot().unwrap();
     vault
         .rekey(
             &mut credentials,
@@ -290,7 +290,7 @@ fn rekey_rewraps_the_data_key_without_rewriting_any_data() {
         );
     }
     // The next sync snapshot carries the new key block for other devices.
-    let next = fs::read(vault.sync_path().unwrap()).unwrap();
+    let next = vault.sync_snapshot().unwrap();
     assert_ne!(next, snapshot);
     assert!(decrypt_file(&mut new_key(), &next).is_ok());
     assert!(decrypt_file(&mut key(42), &next).is_ok(), "same data key");
@@ -338,7 +338,7 @@ fn rotation_rewrites_every_generation_under_a_new_data_key_and_epoch() {
     // The old data key opens neither the layout nor new snapshots.
     let mut stale = old_session;
     assert!(read_manifest(&paths(directory.path()), &mut stale).is_err());
-    let snapshot = fs::read(vault.sync_path().unwrap()).unwrap();
+    let snapshot = vault.sync_snapshot().unwrap();
     assert!(decrypt_file(&mut stale, &snapshot).is_err());
     rename(&mut vault, &mut credentials, 3, "After rotation");
     assert_eq!(
@@ -593,7 +593,7 @@ fn every_storage_fault_boundary_leaves_one_complete_old_or_new_state() {
 #[test]
 fn cloud_snapshots_are_portable_stable_and_invalidated_before_commits() {
     let (directory, mut vault, mut credentials) = stored(6);
-    vault.sync_path().unwrap();
+    vault.sync_snapshot().unwrap();
     rename(&mut vault, &mut credentials, 3, "Local");
     let snapshot = paths(directory.path()).snapshot;
     assert_eq!(
@@ -601,23 +601,19 @@ fn cloud_snapshots_are_portable_stable_and_invalidated_before_commits() {
         0,
         "invalidated by the commit"
     );
-    let first = fs::read(vault.sync_path().unwrap()).unwrap();
+    let first = vault.sync_snapshot().unwrap();
     let decoded = decode_document(&decrypt_file(&mut key(42), &first).unwrap()).unwrap();
     assert_eq!(
         decoded, vault.data,
         "materialization equals the portable format"
     );
-    assert_eq!(
-        fs::read(vault.sync_path().unwrap()).unwrap(),
-        first,
-        "stable bytes"
-    );
+    assert_eq!(vault.sync_snapshot().unwrap(), first, "stable bytes");
     // The cache survives a restart: no spurious re-encryption for sync.
     let reopened = reopen(directory.path()).unwrap();
-    assert_eq!(fs::read(reopened.sync_path().unwrap()).unwrap(), first);
+    assert_eq!(reopened.sync_snapshot().unwrap(), first);
     // A forged cache record is not trusted.
     fs::write(paths(directory.path()).snapshot_cache(), [0; 72]).unwrap();
-    let regenerated = fs::read(vault.sync_path().unwrap()).unwrap();
+    let regenerated = vault.sync_snapshot().unwrap();
     assert_ne!(regenerated, first);
     assert_eq!(
         decode_document(&decrypt_file(&mut key(42), &regenerated).unwrap()).unwrap(),
@@ -635,7 +631,7 @@ fn cloud_snapshots_are_portable_stable_and_invalidated_before_commits() {
     .unwrap();
     vault.apply_cloud(&mut credentials, &bytes).unwrap();
     assert_eq!(vault.data, remote);
-    assert_eq!(fs::read(vault.sync_path().unwrap()).unwrap(), bytes);
+    assert_eq!(vault.sync_snapshot().unwrap(), bytes);
     assert_eq!(reopen(directory.path()).unwrap().data, remote);
     let mut older = remote.clone();
     older.revision -= 1;
@@ -648,7 +644,7 @@ fn cloud_snapshots_are_portable_stable_and_invalidated_before_commits() {
     assert_eq!(reopen(directory.path()).unwrap().data, remote);
     // Locking wipes the cached credentials: nothing can be materialized.
     vault.zeroize();
-    assert!(vault.sync_path().is_err());
+    assert!(vault.sync_snapshot().is_err());
 }
 
 #[test]
@@ -708,7 +704,7 @@ fn deleting_a_vault_removes_its_whole_layout() {
     let mut vault = created.unwrap();
     add(&mut vault, &mut credentials, "Doomed");
     add(&mut vault, &mut credentials, "Doomed too");
-    vault.sync_path().unwrap();
+    vault.sync_snapshot().unwrap();
     let paths = Paths::new(&data_dir(), &filename);
     assert!(paths.root.is_dir() && paths.snapshot.is_file());
     drop(vault);
@@ -808,7 +804,7 @@ proptest! {
         }
         prop_assert_eq!(&reopen(directory.path()).unwrap().data, &vault.data);
         prop_assert_eq!(manifest(directory.path()).portable_len(), portable(&vault));
-        let snapshot = fs::read(vault.sync_path().unwrap()).unwrap();
+        let snapshot = vault.sync_snapshot().unwrap();
         prop_assert_eq!(&decode_document(&decrypt_file(&mut key(42), &snapshot).unwrap()).unwrap(), &vault.data);
     }
 }

@@ -155,7 +155,7 @@ fn storage_benchmarks() {
                     .unwrap();
                 (directory, value)
             },
-            |(_, value)| black_box(value.sync_path().unwrap()),
+            |(_, value)| black_box(value.sync_snapshot().unwrap()),
         );
     }
 }

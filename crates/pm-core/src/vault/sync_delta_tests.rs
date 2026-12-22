@@ -42,6 +42,11 @@ fn data(host: &Host) -> VaultData {
     host.vault.lock().unwrap().0.data.clone()
 }
 
+/// The portable snapshot of `host`'s committed state.
+fn snapshot(host: &Host) -> Vec<u8> {
+    host.vault.lock().unwrap().0.sync_snapshot().unwrap()
+}
+
 fn path(host: &Host) -> std::path::PathBuf {
     host.vault.lock().unwrap().0.sync_path().unwrap()
 }
@@ -51,7 +56,7 @@ fn path(host: &Host) -> std::path::PathBuf {
 fn second_device(host: &Host, remote_url: &str) -> (tempfile::TempDir, Host) {
     let directory = tempfile::tempdir().unwrap();
     let from = path(host);
-    std::fs::copy(&from, directory.path().join("device.enc")).unwrap();
+    std::fs::write(directory.path().join("device.enc"), snapshot(host)).unwrap();
     std::fs::copy(
         from.with_extension("sync.json"),
         directory.path().join("device.sync.json"),
@@ -95,7 +100,7 @@ fn transferred(remote: &Mutex<Remote>) -> (usize, usize) {
 #[tokio::test(flavor = "multi_thread")]
 async fn one_item_changes_travel_as_small_deltas_in_both_directions() {
     let (_a_dir, a, remote) = connected(300).await;
-    let snapshot = std::fs::read(path(&a)).unwrap().len();
+    let snapshot = snapshot(&a).len();
     let (_b_dir, b) = second_device(&a, &a.url);
     transferred(&remote);
 
@@ -201,6 +206,94 @@ async fn transaction_storage_vaults_exchange_deltas() {
     );
 }
 
+/// The size of `host`'s cached snapshot file (0 when absent).
+fn cached_len(host: &Host) -> u64 {
+    std::fs::metadata(path(host)).map_or(0, |metadata| metadata.len())
+}
+
+/// Checkpoint generations in a storage directory.
+fn checkpoints(storage: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(storage)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".checkpoint"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Syncs scale with what changed, not with the vault: an unchanged vault
+/// and a delta upload never materialize the portable snapshot, and applied
+/// deltas commit one transaction (no checkpoint rewrite) that may advance the
+/// revision by several steps and replays after a restart. An apply that
+/// fails changes nothing, so the retry applies the same records.
+#[tokio::test(flavor = "multi_thread")]
+async fn syncs_touch_only_what_changed_and_applied_deltas_are_one_transaction() {
+    let (_a_dir, a, remote) = connected(50).await;
+    let (b_dir, b) = second_device(&a, &a.url);
+    for (id, name) in [(1, "One"), (2, "Two"), (3, "Three")] {
+        rename(&a, id, name);
+    }
+    assert_eq!(cached_len(&a), 0, "edits invalidate the cached snapshot");
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(1))]
+    );
+    assert_eq!(cached_len(&a), 0, "a delta upload needs no snapshot");
+    assert_eq!(
+        engine::sync(&a, None, Bind::Existing).await.unwrap(),
+        "Vault is up to date"
+    );
+    assert_eq!(cached_len(&a), 0, "nor does an unchanged vault");
+    requests(&remote);
+
+    let storage = b_dir.path().join("device.enc.storage");
+    let before = (checkpoints(&storage), data(&b));
+    // The commit fails before it replaces anything.
+    let error = {
+        let _fault = persistence::write_fault_guard(1);
+        engine::sync_checked(&b, None, Bind::Existing)
+            .await
+            .unwrap_err()
+    };
+    assert!(
+        error.message.contains("injected failure"),
+        "{}",
+        error.message
+    );
+    assert_eq!((checkpoints(&storage), data(&b)), before);
+    assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(1))]);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(1))]);
+    assert_eq!(data(&b), data(&a));
+    assert_eq!(data(&b).revision, before.1.revision + 3);
+    assert_eq!(checkpoints(&storage), before.0, "one appended transaction");
+    assert_eq!(cached_len(&b), 0, "no snapshot was materialized");
+    let mut credentials = b.vault.lock().unwrap().1.clone();
+    let (_, reopened) =
+        persistence::lookup_vault_in(b_dir.path(), &mut credentials, Some("device.enc"))
+            .unwrap()
+            .unwrap();
+    assert_eq!(reopened.data, data(&a), "the frame replays");
+    assert_eq!(
+        engine::sync(&b, None, Bind::Existing).await.unwrap(),
+        "Vault is up to date"
+    );
+    assert_eq!(cached_len(&b), 0);
+    // B continues the chain from its base.
+    rename(&b, 4, "Four");
+    requests(&remote);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(2))]
+    );
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&a), data(&b));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_device_installs_the_anchor_and_applies_the_chain() {
     let (_a_dir, a, remote) = connected(50).await;
@@ -237,7 +330,7 @@ async fn tampered_reordered_dropped_replayed_and_spliced_deltas_are_rejected() {
             engine::sync(&a, None, Bind::Existing).await.unwrap();
         }
         let before = data(&b);
-        let file = std::fs::read(path(&b)).unwrap();
+        let file = snapshot(&b);
         {
             let mut remote = remote.lock().unwrap();
             match attack {
@@ -299,7 +392,7 @@ async fn tampered_reordered_dropped_replayed_and_spliced_deltas_are_rejected() {
             "{attack}"
         );
         assert_eq!(data(&b), before, "{attack}");
-        assert_eq!(std::fs::read(path(&b)).unwrap(), file, "{attack}");
+        assert_eq!(snapshot(&b), file, "{attack}");
     }
 }
 
@@ -574,26 +667,24 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
         &key,
         Some(&sealed),
         (Some("34".repeat(16).as_str()), Some(digest.as_str())),
-        (&digest, 4096),
     );
-    assert!(outgoing.delta.is_none() && outgoing.full.is_some());
+    assert!(outgoing.is_none());
+    assert!(changed.sync_base_at_anchor(&digest, 4096).is_some());
     let outgoing = changed.prepare_sync_upload(
         &key,
         Some(&earlier),
         (Some(version.as_str()), Some(digest.as_str())),
-        (&"00".repeat(32), 1 << 20),
     );
     assert!(
-        outgoing.delta.is_none(),
+        outgoing.is_none(),
         "another key block needs a full snapshot"
     );
     let outgoing = changed.prepare_sync_upload(
         &key,
         Some(&sealed),
         (Some(version.as_str()), Some(digest.as_str())),
-        (&"00".repeat(32), 1 << 20),
     );
-    assert!(outgoing.delta.is_some());
+    assert!(outgoing.is_some());
 }
 
 #[test]
@@ -1320,7 +1411,7 @@ async fn a_leftover_apply_copy_is_kept_unannounced_until_deleted() {
             &a.url,
             &id,
             None,
-            std::fs::read(path(&a)).unwrap(),
+            snapshot(&a),
             true,
         )
         .unwrap();
@@ -1374,7 +1465,7 @@ async fn an_edited_leftover_apply_copy_survives_the_next_sync() {
         &a.url,
         &id,
         None,
-        std::fs::read(path(&a)).unwrap(),
+        snapshot(&a),
         true,
     )
     .unwrap();
@@ -1424,7 +1515,7 @@ async fn a_copy_under_an_older_credential_generation_is_never_adopted() {
     rename(&c, 2, "From C again");
     assert!(data(&c).revision > data(&b).revision);
     assert!(generation(&c) < generation(&b));
-    crate::vault::sync::engine_tests::publish(&remote, std::fs::read(path(&c)).unwrap());
+    crate::vault::sync::engine_tests::publish(&remote, snapshot(&c));
 
     let before = (data(&b), block(&b));
     let error = engine::sync(&b, None, Bind::Existing).await.unwrap_err();
@@ -1457,7 +1548,7 @@ async fn a_withheld_credential_change_is_adopted_once_released() {
     rename(&a, 1, "Warm-up");
     engine::sync(&a, None, Bind::Existing).await.unwrap();
     engine::sync(&b, None, Bind::Existing).await.unwrap();
-    let withheld = std::fs::read(path(&a)).unwrap();
+    let withheld = snapshot(&a);
     let password = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
     rekey(&a, &password);
     engine::sync(&a, None, Bind::Existing).await.unwrap();
@@ -1545,7 +1636,7 @@ async fn a_merge_never_adopts_a_rolled_back_cloud_credential() {
     rename(&a, 1, "Warm-up");
     engine::sync(&a, None, Bind::Existing).await.unwrap();
     engine::sync(&b, None, Bind::Existing).await.unwrap();
-    let old = std::fs::read(path(&a)).unwrap();
+    let old = snapshot(&a);
     let old_block = block(&a);
 
     let password = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
