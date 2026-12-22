@@ -1,6 +1,635 @@
 use super::*;
 use serde_json::Value;
 
+// Typed fast path for plain login records (in generic arrays and unencrypted
+// Bitwarden JSON). It decodes a record straight into secret-owning strings
+// instead of a `Value` tree. Its accepted subset is deliberately narrow: every
+// property it does not model exactly, any non-null value where the reference
+// decoder would report a loss, and any other shape (an array where an object
+// belongs, a number where text belongs…) makes it decline (`None`), so
+// `external_record` remains the single definition of the semantics.
+//
+// Declining must not copy the record. serde's default visitor methods, derived
+// structs (`unknown_field`) and serde_json's typed requests (`deserialize_map`,
+// `deserialize_str`…) all describe the unexpected value or name in their
+// error, which would leave an unwiped copy of a secret in the discarded
+// message. So the decoder is written by hand: every read is a
+// `deserialize_any`, every JSON shape is handled, and every decline is the
+// same constant error ([`declined`]).
+
+const DECLINED: &str = "record needs the full decoder";
+
+fn declined<E: serde::de::Error>() -> E {
+    E::custom(DECLINED)
+}
+
+/// An error type that keeps nothing, for parsing a kind name without
+/// formatting it into a message.
+#[derive(Debug)]
+struct Discarded;
+impl std::fmt::Display for Discarded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(DECLINED)
+    }
+}
+impl std::error::Error for Discarded {}
+impl serde::de::Error for Discarded {
+    fn custom<T: std::fmt::Display>(_: T) -> Self {
+        Discarded
+    }
+}
+
+/// Visitor methods that decline, for each JSON shape a visitor does not
+/// accept (`deserialize_any` reaches only these).
+macro_rules! decline {
+    (unit) => {
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+    };
+    (bool) => {
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+    };
+    (numbers) => {
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+    };
+    (signed) => {
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+    };
+    (str) => {
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Err(declined())
+        }
+    };
+    (seq) => {
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+            Err(declined())
+        }
+    };
+    (map) => {
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+            Err(declined())
+        }
+    };
+    ($($shape:ident),+) => {
+        $(decline!($shape);)+
+    };
+}
+
+/// A fast-path value: read with `deserialize_any` into `$value`.
+macro_rules! fast_value {
+    ($(#[$meta:meta])* $name:ident -> $value:ty) => {
+        $(#[$meta])*
+        struct $name;
+        impl<'de> serde::de::DeserializeSeed<'de> for $name {
+            type Value = $value;
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<$value, D::Error> {
+                deserializer.deserialize_any(self)
+            }
+        }
+    };
+}
+
+fast_value!(Text -> Option<SecretString>);
+impl<'de> serde::de::Visitor<'de> for Text {
+    type Value = Option<SecretString>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("text or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Some(value.into()))
+    }
+    decline!(bool, numbers, seq, map);
+}
+
+/// The next text element of a list, `None` at its end.
+fn next_text<'de, A: serde::de::SeqAccess<'de>>(
+    seq: &mut A,
+) -> Result<Option<SecretString>, A::Error> {
+    match seq.next_element_seed(Text)? {
+        // A `null` element is something the reference reports differently.
+        Some(None) => Err(declined()),
+        Some(text) => Ok(text),
+        None => Ok(None),
+    }
+}
+
+fast_value!(Texts -> Option<Vec<SecretString>>);
+impl<'de> serde::de::Visitor<'de> for Texts {
+    type Value = Option<Vec<SecretString>>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a list of text or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut texts = Vec::new();
+        while let Some(text) = next_text(&mut seq)? {
+            texts.push(text);
+        }
+        Ok(Some(texts))
+    }
+    decline!(bool, numbers, str, map);
+}
+
+fast_value!(Flag -> Option<bool>);
+impl<'de> serde::de::Visitor<'de> for Flag {
+    type Value = Option<bool>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("true, false or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Some(value))
+    }
+    decline!(numbers, str, seq, map);
+}
+
+fast_value!(Count -> Option<u64>);
+impl<'de> serde::de::Visitor<'de> for Count {
+    type Value = Option<u64>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a whole number or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Some(value))
+    }
+    decline!(bool, signed, str, seq, map);
+}
+
+/// A Bitwarden numeric type or a generic kind name; which one is valid
+/// depends on the export shape and is checked after decoding.
+enum SimpleKind {
+    Number(u64),
+    Name(ItemKind),
+}
+
+fast_value!(Kind -> Option<SimpleKind>);
+impl<'de> serde::de::Visitor<'de> for Kind {
+    type Value = Option<SimpleKind>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an item type or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Some(SimpleKind::Number(value)))
+    }
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        ItemKind::deserialize(serde::de::value::StrDeserializer::<Discarded>::new(value))
+            .map(|kind| Some(SimpleKind::Name(kind)))
+            .map_err(|Discarded| declined())
+    }
+    decline!(bool, signed, seq, map);
+}
+
+fast_value!(
+    /// Accepts only `null`, so a present-but-empty property cannot hide data.
+    Null -> ()
+);
+impl<'de> serde::de::Visitor<'de> for Null {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    decline!(bool, numbers, str, seq, map);
+}
+
+fast_value!(
+    /// Accepts only `null` or `[]`.
+    Empty -> ()
+);
+impl<'de> serde::de::Visitor<'de> for Empty {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("null or an empty list")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        match seq.next_element::<serde::de::IgnoredAny>()? {
+            Some(_) => Err(declined()),
+            None => Ok(()),
+        }
+    }
+    decline!(bool, numbers, str, map);
+}
+
+/// A property name out of `names`, as its position there, without copying
+/// it; any other name declines.
+struct Property(&'static [&'static str]);
+impl<'de> serde::de::DeserializeSeed<'de> for Property {
+    type Value = usize;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for Property {
+    type Value = usize;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a property name")
+    }
+    fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<usize, E> {
+        self.0
+            .iter()
+            .position(|&known| known == name)
+            .ok_or_else(declined)
+    }
+    decline!(unit, bool, numbers, seq, map);
+}
+
+/// Read an object whose property names are `names`, each at most once,
+/// handing every property to `read` with its position in `names`.
+fn properties<'de, A: serde::de::MapAccess<'de>>(
+    map: &mut A,
+    names: &'static [&'static str],
+    mut read: impl FnMut(&mut A, usize) -> Result<(), A::Error>,
+) -> Result<(), A::Error> {
+    let mut seen = 0_u64;
+    while let Some(name) = map.next_key_seed(Property(names))? {
+        // The outline already rejected repeats; stay exact regardless.
+        if seen & (1 << name) != 0 {
+            return Err(declined());
+        }
+        seen |= 1 << name;
+        read(map, name)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SimpleUri {
+    uri: Option<SecretString>,
+}
+
+const URI_PROPERTIES: &[&str] = &["uri", "match"];
+fast_value!(Uri -> SimpleUri);
+impl<'de> serde::de::Visitor<'de> for Uri {
+    type Value = SimpleUri;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a URI object")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<SimpleUri, A::Error> {
+        let mut uri = SimpleUri::default();
+        properties(&mut map, URI_PROPERTIES, |map, name| {
+            match URI_PROPERTIES[name] {
+                "uri" => uri.uri = map.next_value_seed(Text)?,
+                _ => map.next_value_seed(Null)?,
+            }
+            Ok(())
+        })?;
+        Ok(uri)
+    }
+    decline!(unit, bool, numbers, str, seq);
+}
+
+fast_value!(Uris -> Option<Vec<SimpleUri>>);
+impl<'de> serde::de::Visitor<'de> for Uris {
+    type Value = Option<Vec<SimpleUri>>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a list of URI objects or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut uris = Vec::new();
+        while let Some(uri) = seq.next_element_seed(Uri)? {
+            uris.push(uri);
+        }
+        Ok(Some(uris))
+    }
+    decline!(bool, numbers, str, map);
+}
+
+#[derive(Default)]
+struct SimpleLogin {
+    username: Option<SecretString>,
+    password: Option<SecretString>,
+    totp: Option<SecretString>,
+    uris: Option<Vec<SimpleUri>>,
+    password_revision_date: Option<SecretString>,
+}
+
+const LOGIN_PROPERTIES: &[&str] = &[
+    "username",
+    "password",
+    "totp",
+    "uris",
+    "passwordRevisionDate",
+    "fido2Credentials",
+];
+fast_value!(Login -> Option<SimpleLogin>);
+impl<'de> serde::de::Visitor<'de> for Login {
+    type Value = Option<SimpleLogin>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a login object or null")
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut login = SimpleLogin::default();
+        properties(&mut map, LOGIN_PROPERTIES, |map, name| {
+            match LOGIN_PROPERTIES[name] {
+                "username" => login.username = map.next_value_seed(Text)?,
+                "password" => login.password = map.next_value_seed(Text)?,
+                "totp" => login.totp = map.next_value_seed(Text)?,
+                "uris" => login.uris = map.next_value_seed(Uris)?,
+                "passwordRevisionDate" => {
+                    login.password_revision_date = map.next_value_seed(Text)?
+                }
+                _ => map.next_value_seed(Empty)?,
+            }
+            Ok(())
+        })?;
+        Ok(Some(login))
+    }
+    decline!(bool, numbers, str, seq);
+}
+
+/// A plain login record. `item_type` and `kind` are `Some(None)` for an
+/// explicit `null`, `None` when absent.
+#[derive(Default)]
+struct SimpleItem {
+    item_type: Option<Option<SimpleKind>>,
+    kind: Option<Option<SimpleKind>>,
+    name: Option<SecretString>,
+    title: Option<SecretString>,
+    username: Option<SecretString>,
+    password: Option<SecretString>,
+    url: Option<SecretString>,
+    website: Option<SecretString>,
+    notes: Option<SecretString>,
+    note: Option<SecretString>,
+    created: Option<SecretString>,
+    modified: Option<SecretString>,
+    creation_date: Option<SecretString>,
+    revision_date: Option<SecretString>,
+    login: Option<SimpleLogin>,
+    additional_urls: Option<Vec<SecretString>>,
+    totp: Option<SecretString>,
+    password_changed: Option<SecretString>,
+    tags: Option<Vec<SecretString>>,
+    favorite: Option<bool>,
+    reprompt: Option<u64>,
+}
+
+const ITEM_PROPERTIES: &[&str] = &[
+    "type",
+    "kind",
+    "id",
+    "name",
+    "title",
+    "username",
+    "password",
+    "url",
+    "website",
+    "notes",
+    "note",
+    "created",
+    "modified",
+    "creationDate",
+    "revisionDate",
+    "login",
+    "additional_urls",
+    "totp",
+    "password_changed",
+    "tags",
+    "favorite",
+    "reprompt",
+    // Properties whose non-null (or non-empty) values carry data or report a
+    // loss.
+    "folderId",
+    "organizationId",
+    "collectionIds",
+    "attachments",
+    "passwordHistory",
+    "password_history",
+    "fields",
+    "custom_fields",
+    "card",
+    "identity",
+    "sshKey",
+    "secureNote",
+];
+fast_value!(Item -> SimpleItem);
+impl<'de> serde::de::Visitor<'de> for Item {
+    type Value = SimpleItem;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a login record")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<SimpleItem, A::Error> {
+        let mut item = SimpleItem::default();
+        properties(&mut map, ITEM_PROPERTIES, |map, name| {
+            let text = |map: &mut A| map.next_value_seed(Text);
+            match ITEM_PROPERTIES[name] {
+                "type" => item.item_type = Some(map.next_value_seed(Kind)?),
+                "kind" => item.kind = Some(map.next_value_seed(Kind)?),
+                // Known to the reference decoder and never used.
+                "id" => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                "name" => item.name = text(map)?,
+                "title" => item.title = text(map)?,
+                "username" => item.username = text(map)?,
+                "password" => item.password = text(map)?,
+                "url" => item.url = text(map)?,
+                "website" => item.website = text(map)?,
+                "notes" => item.notes = text(map)?,
+                "note" => item.note = text(map)?,
+                "created" => item.created = text(map)?,
+                "modified" => item.modified = text(map)?,
+                "creationDate" => item.creation_date = text(map)?,
+                "revisionDate" => item.revision_date = text(map)?,
+                "login" => item.login = map.next_value_seed(Login)?,
+                "additional_urls" => item.additional_urls = map.next_value_seed(Texts)?,
+                "totp" => item.totp = text(map)?,
+                "password_changed" => item.password_changed = text(map)?,
+                "tags" => item.tags = map.next_value_seed(Texts)?,
+                "favorite" => item.favorite = map.next_value_seed(Flag)?,
+                "reprompt" => item.reprompt = map.next_value_seed(Count)?,
+                "collectionIds" | "attachments" => map.next_value_seed(Empty)?,
+                _ => map.next_value_seed(Null)?,
+            }
+            Ok(())
+        })?;
+        Ok(item)
+    }
+    decline!(unit, bool, numbers, str, seq);
+}
+
+/// Decode a plain login record, or decline with the constant error.
+fn simple_item(record: &str) -> Result<SimpleItem, serde_json::Error> {
+    use serde::de::DeserializeSeed;
+    Item.deserialize(&mut serde_json::Deserializer::from_str(record))
+}
+
+fn simple_text(first: Option<SecretString>, second: Option<SecretString>) -> Option<String> {
+    first
+        .or(second)
+        .map(|text| text.expose().trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+/// Convert one plain login record with the typed fast path, or `None` when it
+/// needs [`external_record`]. Results match `external_record` on what it
+/// accepts; nothing is recorded in `losses` before it decides.
+fn simple_record(
+    record: &str,
+    index: usize,
+    bitwarden: bool,
+    losses: &mut ImportLosses,
+    path: &str,
+) -> Option<Result<Option<ImportedItem>, String>> {
+    let value = simple_item(record).ok()?;
+    let typed = value.item_type.is_some() || value.kind.is_some();
+    if bitwarden {
+        // Bitwarden reads only the numeric `type`; 1 is a login.
+        match &value.item_type {
+            Some(Some(SimpleKind::Number(1))) => {}
+            None | Some(None) => {
+                losses.unsupported += 1;
+                losses.warn(index, "unsupported item type; item was not imported");
+                return Some(Ok(None));
+            }
+            Some(Some(_)) => return None,
+        }
+    } else {
+        match value.item_type.as_ref().or(value.kind.as_ref()) {
+            None | Some(Some(SimpleKind::Name(ItemKind::Login))) => {}
+            Some(_) => return None,
+        }
+    }
+    Some(simple_login(value, index, bitwarden, typed, losses, path).map(Some))
+}
+
+fn simple_login(
+    value: SimpleItem,
+    index: usize,
+    bitwarden: bool,
+    typed: bool,
+    losses: &mut ImportLosses,
+    path: &str,
+) -> Result<ImportedItem, String> {
+    let login = value.login.unwrap_or_default();
+    let mut urls = Vec::new();
+    if let Some(url) = simple_text(value.url, value.website) {
+        urls.push(url);
+    }
+    for uri in login.uris.into_iter().flatten() {
+        if let Some(url) = simple_text(uri.uri, None) {
+            urls.push(url);
+        }
+    }
+    urls.extend(
+        value
+            .additional_urls
+            .into_iter()
+            .flatten()
+            .map(SecretString::expose_owned),
+    );
+    let mut seen = HashSet::new();
+    urls.retain(|url| seen.insert(url.clone()));
+    let name = simple_text(value.name, value.title)
+        .or_else(|| urls.first().cloned())
+        .ok_or_else(|| format!("source item {index} in {path:?} has no name or URL"))?;
+    let password = login
+        .password
+        .or(value.password)
+        .or_else(|| bitwarden.then(SecretString::default))
+        .ok_or_else(|| format!("source item {index} in {path:?} has no password"))?;
+    let mut item = ImportedItem::login(VaultEntry {
+        id: 0,
+        name,
+        password,
+        username: login
+            .username
+            .or(value.username)
+            .map(SecretString::expose_owned),
+        url: urls.first().cloned(),
+        notes: value.notes.or(value.note),
+        created: imported_timestamp(
+            simple_text(value.created, value.creation_date),
+            index,
+            "creation timestamp",
+            losses,
+        ),
+        modified: imported_timestamp(
+            simple_text(value.modified, value.revision_date),
+            index,
+            "modification timestamp",
+            losses,
+        ),
+    });
+    item.kind = ItemKind::Login;
+    item.additional_urls = urls.into_iter().skip(1).collect();
+    item.password_changed = value
+        .password_changed
+        .or(login.password_revision_date)
+        .map(|value| {
+            imported_timestamp(
+                Some(value.expose_owned()),
+                index,
+                "password change timestamp",
+                losses,
+            )
+        });
+    totp(
+        &mut item,
+        login.totp.or(value.totp).map(SecretString::expose_owned),
+        index,
+        losses,
+    );
+    item.favorite = value.favorite == Some(true);
+    for tag in value.tags.into_iter().flatten() {
+        item.add_tag(tag.expose());
+    }
+    if value.reprompt.is_some_and(|reprompt| reprompt != 0) {
+        losses.warn(index, "per-item master-password reprompt policy omitted");
+    }
+    item.portable = bitwarden
+        || typed
+        || !item.additional_urls.is_empty()
+        || !item.custom_fields.is_empty()
+        || item.password_changed.is_some()
+        || item.totp.is_some();
+    losses.source_positions.push(index);
+    Ok(item)
+}
+
 fn raw(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
 }
@@ -16,6 +645,25 @@ fn unknown_properties(value: &Value, known: &[&str]) -> SensitiveJson {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
     ))
+}
+
+/// `value` as JSON text. `to_string` grows an ordinary `String` and frees each
+/// outgrown allocation unwiped; a [`SecretBuffer`] wipes them, and its final
+/// allocation becomes the returned text without another copy.
+fn secret_json_text(value: &Value) -> String {
+    let mut text = crate::secret::SecretBuffer::default();
+    if serde_json::to_writer(&mut text, value).is_err() {
+        // Unreachable: a `Value` always serializes and the buffer never fails.
+        return String::new();
+    }
+    match String::from_utf8(std::mem::take(&mut *text.into_inner())) {
+        Ok(text) => text,
+        // Unreachable too: serde_json writes UTF-8. Wipe rather than leak.
+        Err(error) => {
+            zeroize::Zeroize::zeroize(&mut error.into_bytes());
+            String::new()
+        }
+    }
 }
 
 fn field(item: &mut ImportedItem, name: &str, value: Option<String>, secret: bool) {
@@ -47,10 +695,11 @@ fn totp(item: &mut ImportedItem, value: Option<String>, index: usize, losses: &m
 }
 
 /// Third-party JSON (a plain array or an unencrypted Bitwarden export), read
-/// one bounded record at a time. `outline` has already checked the document.
+/// one record at a time. `outline` has already checked the document. Each
+/// record's text is borrowed from it: plain logins decode with the typed fast
+/// path, anything else as a wiped `Value` for [`external_record`].
 pub(super) fn external(
-    contents: &str,
-    outline: json::Outline,
+    outline: &json::Outline,
     path: &str,
 ) -> Result<(Vec<ImportedItem>, ImportLosses), String> {
     if outline.encrypted {
@@ -65,16 +714,24 @@ pub(super) fn external(
     let mut items = Vec::new();
     let mut losses = ImportLosses::default();
     let mut position = 0;
-    json::for_each_item(contents, path, |record| {
+    outline.for_each_record(path, |record| {
         position += 1;
-        let item = external_record(
-            &record,
-            position,
-            bitwarden,
-            &outline.folders,
-            &mut losses,
-            path,
-        )?;
+        let item = match simple_record(record, position, bitwarden, &mut losses, path) {
+            Some(item) => item?,
+            None => {
+                // Cannot fail: the outline accepted this record.
+                let value: SensitiveJson = serde_json::from_str(record)
+                    .map_err(|e| format!("invalid JSON in {path:?}: {e}"))?;
+                external_record(
+                    &value,
+                    position,
+                    bitwarden,
+                    &outline.folders,
+                    &mut losses,
+                    path,
+                )?
+            }
+        };
         items.extend(item);
         Ok(())
     })?;
@@ -277,7 +934,7 @@ fn external_record(
             Some(Value::String(value)) => value.clone(),
             Some(value) => {
                 losses.warn(index, "non-text custom field retained as JSON text");
-                value.to_string()
+                secret_json_text(value)
             }
         };
         item.custom_fields.push(CustomField {
@@ -529,7 +1186,7 @@ fn external_record(
         field(
             &mut item,
             "imported extra data",
-            Some(extra.to_string()),
+            Some(secret_json_text(&extra)),
             true,
         );
         losses.warn(
@@ -914,6 +1571,55 @@ mod tests {
     }
 
     #[test]
+    fn serde_json_marker_names_are_ordinary_properties() {
+        // serde_json's private marker names are only property names here: the
+        // record imports and its extra data keeps the object as written.
+        let marker = json!({ "$serde_json::private::RawValue": "1" });
+        let number = json!({ "$serde_json::private::Number": "1" });
+        for (document, expected) in [
+            (
+                r#"[{"name":"A","password":"p","extra":{"$serde_json::private::RawValue":"1"}}]"#,
+                json!({ "extra": marker }),
+            ),
+            (
+                r#"{"items":[{"type":1,"name":"A","login":{"password":"p"},"extra":{"$serde_json::private::RawValue":"1"}}]}"#,
+                json!({ "extra": marker }),
+            ),
+            (
+                r#"[{"$serde_json::private::RawValue":"1","name":"A","password":"p"}]"#,
+                marker.clone(),
+            ),
+            (
+                r#"[{"name":"A","password":"p","extra":{"$serde_json::private::Number":"1"}}]"#,
+                json!({ "extra": number }),
+            ),
+        ] {
+            let (items, _) = import_json_with_losses(document, "t.json").expect(document);
+            assert_eq!(items[0].entry.password.expose(), "p", "{document}");
+            let extra = items[0]
+                .custom_fields
+                .iter()
+                .find(|field| field.name == "imported extra data")
+                .expect(document);
+            let data: Value = serde_json::from_str(extra.value.expose()).unwrap();
+            assert_eq!(data, expected, "{document}");
+        }
+    }
+
+    #[test]
+    fn retained_json_text_is_what_serde_json_writes() {
+        for value in [
+            json!(null),
+            json!(false),
+            json!(-1.5),
+            json!("é\"\\\u{1}"),
+            json!({ "a": [1, { "b": "x".repeat(5000) }], "c": {} }),
+        ] {
+            assert_eq!(secret_json_text(&value), value.to_string());
+        }
+    }
+
+    #[test]
     fn nested_export_extensions_and_boolean_fields_are_preserved() {
         let (items, losses) = external_json(json!({ "items": [{
             "type": 1, "name": "Account",
@@ -1081,6 +1787,11 @@ mod streaming_tests {
         r#"{"name": "Unknown null", "password": "p", "extra": null}"#,
         r#"{"name": "Unknown", "password": "p", "extra": 1}"#,
         r#"{"name": "Card null", "password": "p", "card": null, "secureNote": null}"#,
+        r#"{"name": "Null sections", "password": "p", "attachments": null, "fields": null, "identity": null}"#,
+        r#"{"name": "Underscored", "password": "p", "_attachments": [], "_fields": null, "_card": null}"#,
+        r#"{"name": "Positional login", "password": "outer", "login": ["alice", "inner", null, null, null]}"#,
+        r#"{"name": "Positional uri", "password": "p", "login": {"uris": [["https://x.example", null]]}}"#,
+        r#"["Positional record", "p"]"#,
         r#""just a string""#,
     ];
 
@@ -1178,6 +1889,408 @@ mod streaming_tests {
             );
         }
         assert_eq!(repeated, 3);
+    }
+
+    #[test]
+    fn typed_records_match_the_value_decoder() {
+        let mut accepted = 0;
+        for document in documents() {
+            let Ok(root) = serde_json::from_str::<Value>(&document) else {
+                continue;
+            };
+            let bitwarden = root.get("items").is_some();
+            let Some(records) = root
+                .get("items")
+                .and_then(Value::as_array)
+                .or_else(|| root.as_array())
+            else {
+                continue;
+            };
+            for (position, record) in records.iter().enumerate() {
+                let index = position + 1;
+                let mut fast = ImportLosses::default();
+                let Some(result) =
+                    simple_record(&record.to_string(), index, bitwarden, &mut fast, "t.json")
+                else {
+                    assert_eq!(fast.count, 0, "{record}");
+                    continue;
+                };
+                accepted += 1;
+                let mut losses = ImportLosses::default();
+                let reference = external_record(
+                    record,
+                    index,
+                    bitwarden,
+                    &HashMap::new(),
+                    &mut losses,
+                    "t.json",
+                );
+                let projected = |result: Result<Option<ImportedItem>, String>, losses| {
+                    project(result.map(|item| (item.into_iter().collect(), losses)))
+                };
+                assert_eq!(
+                    projected(result, fast),
+                    projected(reference, losses),
+                    "{record}"
+                );
+            }
+        }
+        // The common shapes, including a real Bitwarden login, use the fast path.
+        assert!(accepted >= 25, "{accepted}");
+        let mut losses = ImportLosses::default();
+        assert!(simple_record(ITEMS[15], 1, true, &mut losses, "t").is_some());
+        // The core benchmark's Bitwarden login.
+        let bench = serde_json::to_string(&json!({
+            "type": 1, "name": "Synthetic account 1",
+            "creationDate": "2026-01-01T00:00:00Z", "revisionDate": "2026-01-01T00:00:00Z",
+            "login": { "username": "person-1@example.invalid",
+                "password": "  exact synthetic-password-1 \n",
+                "uris": [{ "uri": "https://example.invalid" }] }
+        }))
+        .unwrap();
+        assert!(matches!(
+            simple_record(&bench, 1, true, &mut losses, "t"),
+            Some(Ok(Some(_)))
+        ));
+    }
+
+    /// Convert `record` both ways. `None` when the fast path declined (and
+    /// then it must have recorded nothing); otherwise both projections.
+    fn both_ways(record: &Value, bitwarden: bool) -> Option<(Value, Value)> {
+        if let Err(error) = simple_item(&record.to_string()) {
+            assert_constant(&error, &record.to_string());
+        }
+        let mut fast = ImportLosses::default();
+        let Some(result) = simple_record(&record.to_string(), 1, bitwarden, &mut fast, "t.json")
+        else {
+            assert!(
+                fast.count == 0 && fast.unsupported == 0 && fast.source_positions.is_empty(),
+                "{record}"
+            );
+            return None;
+        };
+        let mut losses = ImportLosses::default();
+        let reference =
+            external_record(record, 1, bitwarden, &HashMap::new(), &mut losses, "t.json");
+        let projected = |result: Result<Option<ImportedItem>, String>, losses| {
+            project(result.map(|item| (item.into_iter().collect(), losses)))
+        };
+        Some((projected(result, fast), projected(reference, losses)))
+    }
+
+    /// A declined record's error is the constant message (and position),
+    /// never any part of the record.
+    fn assert_constant(error: &serde_json::Error, record: &str) {
+        let message = error.to_string();
+        assert_eq!(
+            message.split(" at line ").next(),
+            Some(DECLINED),
+            "{record}"
+        );
+    }
+
+    #[test]
+    fn declining_copies_nothing_from_the_record() {
+        const SECRET: &str = "synthetic-secret-7731";
+        let hostile = [
+            format!(r#"{{"name": "A", "password": "p", "login": "{SECRET}"}}"#),
+            format!(r#"{{"name": "A", "password": ["{SECRET}"]}}"#),
+            r#"{"name": "A", "password": 7731000017731}"#.to_owned(),
+            r#"{"name": "A", "password": -7731000017731}"#.to_owned(),
+            r#"{"name": "A", "password": 7731.25}"#.to_owned(),
+            format!(r#"{{"name": "A", "password": "p", "{SECRET}": 1}}"#),
+            format!(r#"{{"name": "A", "password": "p", "type": "{SECRET}"}}"#),
+            format!(r#"{{"name": "A", "password": "p", "favorite": "{SECRET}"}}"#),
+            format!(r#"{{"name": "A", "password": "p", "reprompt": "{SECRET}"}}"#),
+            format!(r#"{{"name": "A", "password": "p", "tags": [7731000017731, "{SECRET}"]}}"#),
+            format!(r#"{{"name": "A", "password": "p", "attachments": ["{SECRET}"]}}"#),
+            format!(r#"{{"name": "A", "password": "p", "folderId": "{SECRET}"}}"#),
+            format!(r#"{{"name": "A", "login": {{"password": {{"{SECRET}": "{SECRET}"}}}}}}"#),
+            format!(r#"{{"name": "A", "login": {{"{SECRET}": "p"}}}}"#),
+            format!(r#"{{"name": "A", "login": {{"uris": ["{SECRET}"]}}}}"#),
+            format!(
+                r#"{{"name": "A", "login": {{"uris": [{{"uri": "u", "match": "{SECRET}"}}]}}}}"#
+            ),
+            format!(r#"["login", null, null, "A", null, null, "{SECRET}"]"#),
+            format!(r#""{SECRET}""#),
+        ];
+        for record in &hostile {
+            let error = match simple_item(record) {
+                Ok(_) => panic!("accepted {record}"),
+                Err(error) => error,
+            };
+            assert_constant(&error, record);
+            assert!(!error.to_string().contains("7731"), "{record}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_fast_path_takes_only_objects_and_exact_property_names() {
+        let record = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        // Arrays decode by position into derived structs: decline them at
+        // every level, so the reference keeps them as extra data.
+        for text in [
+            r#"{"name": "A", "password": "outer", "login": ["alice", "inner", null, null, null]}"#,
+            r#"{"name": "A", "password": "p", "login": {"uris": [["https://x.example", null]]}}"#,
+        ] {
+            assert!(both_ways(&record(text), false).is_none(), "{text}");
+        }
+        // A whole record by position: type, kind, id, name, title, username,
+        // password, then the other fields up to `reprompt`.
+        for (kind, bitwarden) in [(r#""login""#, false), ("1", true)] {
+            let mut fields = vec!["null"; 22];
+            (fields[0], fields[3], fields[6]) = (kind, r#""A""#, r#""p""#);
+            let text = format!("[{}]", fields.join(","));
+            assert!(both_ways(&record(&text), bitwarden).is_none(), "{text}");
+        }
+        let (items, _) = import_json_with_losses(
+            r#"[{"name": "A", "password": "outer", "login": ["alice", "inner", null, null, null]}]"#,
+            "t.json",
+        )
+        .unwrap();
+        assert_eq!(items[0].entry.password.expose(), "outer");
+        assert!(
+            items[0]
+                .custom_fields
+                .iter()
+                .any(|field| field.name == "imported extra data"
+                    && field.value.expose().contains("inner"))
+        );
+        // The JSON names are recognised; the Rust field names are not.
+        for name in ["attachments", "fields", "card", "identity"] {
+            let plain = record(&format!(
+                r#"{{"name": "A", "password": "p", "{name}": null}}"#
+            ));
+            let (fast, reference) = both_ways(&plain, false).expect(name);
+            assert_eq!(fast, reference, "{name}");
+            let underscored = record(&format!(
+                r#"{{"name": "A", "password": "p", "_{name}": []}}"#
+            ));
+            assert!(both_ways(&underscored, false).is_none(), "_{name}");
+            let (items, losses) =
+                import_json_with_losses(&format!("[{underscored}]"), "t.json").unwrap();
+            assert!(losses.count > 0, "_{name}");
+            assert!(
+                items[0]
+                    .custom_fields
+                    .iter()
+                    .any(|field| field.value.expose().contains(&format!("_{name}"))),
+                "_{name}"
+            );
+        }
+    }
+
+    /// A small deterministic generator (xorshift), so failures reproduce.
+    struct Shapes(u64);
+    impl Shapes {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % bound as u64) as usize
+        }
+        fn pick(&mut self, choices: &[&str]) -> Value {
+            serde_json::from_str(choices[self.below(choices.len())]).unwrap()
+        }
+        fn text(&mut self) -> Value {
+            self.pick(&[
+                "null",
+                r#""""#,
+                r#"" ""#,
+                r#""Account""#,
+                r#"" padded ""#,
+                r#""p""#,
+                r#""2024-01-01T00:00:00Z""#,
+                r#""yesterday""#,
+                r#""otpauth://totp/x?secret=JBSWY3DPEHPK3PXP""#,
+                r#""https://example.com""#,
+            ])
+        }
+        /// Field values by position, as a derived struct would read them:
+        /// mostly `null`, which any optional field accepts, and now and then
+        /// a login type, which the item's first field (`type`) needs.
+        fn positional(&mut self, length: usize) -> Value {
+            Value::Array(
+                (0..length)
+                    .map(|_| match self.below(10) {
+                        0..6 => Value::Null,
+                        6 => self.pick(&["1", r#""login""#]),
+                        _ => self.text(),
+                    })
+                    .collect(),
+            )
+        }
+        /// Any JSON value, of any shape.
+        fn any(&mut self, depth: usize) -> Value {
+            match self.below(if depth == 0 { 7 } else { 10 }) {
+                6 => {
+                    let length = self.below(9);
+                    self.positional(length)
+                }
+                0 => self.text(),
+                1 => self.pick(&["true", "false", "0", "1", "2", "-1", "1.5"]),
+                2 => self.pick(&["[]", "{}", "[null]", r#"["login"]"#]),
+                3..6 => self.pick(&["null", r#""p""#, "1"]),
+                7 | 8 => Value::Array((0..self.below(4)).map(|_| self.any(depth - 1)).collect()),
+                _ => {
+                    let keys = ["uri", "username", "password", "name", "x", "_policy"];
+                    Value::Object(
+                        (0..self.below(3))
+                            .map(|_| {
+                                let key = keys[self.below(keys.len())].to_owned();
+                                (key, self.any(depth - 1))
+                            })
+                            .collect(),
+                    )
+                }
+            }
+        }
+        /// Usually the shape the fast path models for `key`; sometimes any.
+        fn field(&mut self, key: &str) -> Value {
+            if self.below(8) == 0 {
+                return self.any(2);
+            }
+            match key {
+                "type" | "kind" => {
+                    self.pick(&["1", "2", r#""login""#, r#""secure-note""#, "null", r#""1""#])
+                }
+                "favorite" => self.pick(&["true", "false", "null"]),
+                "reprompt" => self.pick(&["0", "1", "null"]),
+                "additional_urls" | "tags" => {
+                    Value::Array((0..self.below(3)).map(|_| self.text()).collect())
+                }
+                "collectionIds" | "attachments" | "fido2Credentials" => self.pick(&["[]", "null"]),
+                "id" => self.any(1),
+                "login" => self.record(LOGIN, 5),
+                "uris" => Value::Array((0..self.below(3)).map(|_| self.record(URI, 1)).collect()),
+                key if NULL_ONLY.contains(&key) => Value::Null,
+                _ => self.text(),
+            }
+        }
+        /// An object with some of `keys`, now and then an unmodelled one, and
+        /// now and then not an object at all: in particular an array of
+        /// `by_position` or a few more values, enough to fill the fast-path
+        /// struct's fields by position.
+        fn record(&mut self, keys: &[&str], by_position: usize) -> Value {
+            match self.below(16) {
+                0 => return self.any(2),
+                1 | 2 => {
+                    let length = by_position + self.below(3);
+                    return self.positional(length);
+                }
+                _ => {}
+            }
+            let mut object = serde_json::Map::new();
+            for key in keys {
+                if self.below(3) == 0 {
+                    let value = self.field(key);
+                    object.insert((*key).into(), value);
+                }
+            }
+            if self.below(6) == 0 {
+                let extra = [
+                    "_attachments",
+                    "_fields",
+                    "_card",
+                    "_identity",
+                    "_id",
+                    "extra",
+                    "uri",
+                    "login",
+                    "passwordRevisionDate",
+                    "_policy",
+                    "uris",
+                ];
+                let key = extra[self.below(extra.len())].to_owned();
+                let value = self.any(2);
+                object.insert(key, value);
+            }
+            Value::Object(object)
+        }
+    }
+    const ITEM: &[&str] = &[
+        "type",
+        "kind",
+        "id",
+        "name",
+        "title",
+        "username",
+        "password",
+        "url",
+        "website",
+        "notes",
+        "note",
+        "created",
+        "modified",
+        "creationDate",
+        "revisionDate",
+        "login",
+        "additional_urls",
+        "totp",
+        "password_changed",
+        "tags",
+        "favorite",
+        "reprompt",
+        "folderId",
+        "organizationId",
+        "collectionIds",
+        "attachments",
+        "passwordHistory",
+        "password_history",
+        "fields",
+        "custom_fields",
+        "card",
+        "identity",
+        "sshKey",
+        "secureNote",
+    ];
+    const LOGIN: &[&str] = &[
+        "username",
+        "password",
+        "totp",
+        "uris",
+        "passwordRevisionDate",
+        "fido2Credentials",
+    ];
+    const URI: &[&str] = &["uri", "match"];
+    /// Properties the fast path accepts only as `null`.
+    const NULL_ONLY: &[&str] = &[
+        "folderId",
+        "organizationId",
+        "passwordHistory",
+        "password_history",
+        "fields",
+        "custom_fields",
+        "card",
+        "identity",
+        "sshKey",
+        "secureNote",
+        "match",
+    ];
+
+    /// Records generated around the shapes the fast path models, with
+    /// properties of the wrong shape (arrays, objects, numbers), positional
+    /// arrays at every level, near-miss and unknown names: whatever the fast
+    /// path accepts must convert exactly as the reference converts it.
+    #[test]
+    fn generated_records_convert_alike_on_both_paths() {
+        let mut shapes = Shapes(0x9E37_79B9_7F4A_7C15);
+        let (mut accepted, mut declined) = (0, 0);
+        for case in 0..20_000 {
+            let record = shapes.record(ITEM, 22);
+            match both_ways(&record, case % 2 == 0) {
+                Some((fast, reference)) => {
+                    accepted += 1;
+                    assert_eq!(fast, reference, "{record}");
+                }
+                None => declined += 1,
+            }
+        }
+        // Both paths are exercised, not just the fallback.
+        assert!(
+            accepted > 2_000 && declined > 2_000,
+            "{accepted} {declined}"
+        );
     }
 
     #[test]
