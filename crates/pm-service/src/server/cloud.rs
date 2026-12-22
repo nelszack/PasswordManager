@@ -321,32 +321,65 @@ async fn check(host: &DesktopHost<'_>) -> Result<String, String> {
         status.remote.is_some()
     ))
 }
+/// How long the waiting downloads of [`remote_watch`] ask the server to
+/// hold them.
+#[derive(Clone, Copy, Debug)]
+struct Waits {
+    /// The normal wait: the server's maximum.
+    long: Duration,
+    /// The fallback after a long wait was cut off before its end.
+    short: Duration,
+    /// How long the fallback lasts before a long wait is tried again.
+    retry_long: Duration,
+}
+
+impl Waits {
+    const SERVER: Self = Self {
+        long: crate::cloud::WAIT,
+        short: SHORT_WAIT,
+        retry_long: LONG_WAIT_RETRY,
+    };
+}
+
 /// Waits for the cloud copy of the armed vault to change, one waiting
 /// download (`Prefer: wait`) at a time, and hands each change to the sync
 /// loop through `found`. A disarmed receiver owns no pending request: a new
 /// binding (or none) cancels the request in flight before credentials for
 /// the next one are loaded.
 ///
-/// `wait(binding, known)` resolves to `None` when the cloud stayed at
-/// `known` for the server's wait, or to the new cloud version (`None` when
-/// the vault is gone) and what was downloaded. An answer sooner than
-/// `min_wait` that reports no progress (a server that does not hold
-/// requests) is paced like a failure, so it never becomes a request loop.
-async fn remote_watch<T, F, Fut>(
+/// `wait(binding, known, wait)` resolves to `None` when the cloud stayed at
+/// `known` for `wait`, or to the new cloud version (`None` when the vault is
+/// gone) and what was downloaded.
+///
+/// - A wait that ends without progress after at least `waits.short` but
+///   before its end was cut by something in between, typically a reverse
+///   proxy's idle timeout: the watcher waits `waits.short` at a time for
+///   `waits.retry_long`, then tries a long wait again. That is not a failure.
+/// - An answer in less than half the wait without progress (a server that
+///   does not hold requests) is paced like a failure, so it never becomes a
+///   request loop.
+/// - `resumed()` resolves after the computer was suspended and resumed: the
+///   connection may not have survived, so the wait starts again at once.
+async fn remote_watch<T, F, Fut, R, RFut>(
     mut armed: tokio::sync::watch::Receiver<Option<Binding>>,
     found: Arc<std::sync::Mutex<Option<T>>>,
     wake: Arc<tokio::sync::Notify>,
-    min_wait: Duration,
+    waits: Waits,
     wait: F,
+    resumed: R,
 ) where
-    F: Fn(Binding, String) -> Fut,
+    F: Fn(Binding, String, Duration) -> Fut,
     Fut: std::future::Future<Output = Result<Option<(Option<String>, T)>, String>>,
+    R: Fn() -> RFut,
+    RFut: std::future::Future<Output = ()>,
 {
     let mut watched: Option<Binding> = None;
     // The newest version seen, so a change the sync loop could not apply
     // (a conflict) is reported once, not on every request.
     let mut known = None;
     let mut failures = 0u32;
+    // Until when waits are short after a long one was cut off.
+    let mut short_until: Option<tokio::time::Instant> = None;
     loop {
         let current = armed.borrow_and_update().clone();
         if current != watched {
@@ -362,12 +395,17 @@ async fn remote_watch<T, F, Fut>(
             continue;
         };
         let started = tokio::time::Instant::now();
+        let requested = match short_until {
+            Some(until) if started < until => waits.short,
+            _ => waits.long,
+        };
         let result = tokio::select! {
             changed = armed.changed() => {
                 if changed.is_err() { return; }
                 continue;
             }
-            result = wait(binding, version.clone()) => result,
+            () = resumed() => continue,
+            result = wait(binding, version.clone(), requested) => result,
         };
         let backoff = |failures: &mut u32| {
             *failures = failures.saturating_add(1);
@@ -375,16 +413,22 @@ async fn remote_watch<T, F, Fut>(
                 .saturating_mul(1 << (*failures).min(8))
                 .min(MAX_BACKOFF)
         };
-        let quick = started.elapsed() < min_wait;
+        let elapsed = started.elapsed();
+        let progressed =
+            matches!(&result, Ok(Some((next, _))) if next.as_deref() != Some(version.as_str()));
+        if !progressed && requested > waits.short && elapsed >= waits.short && elapsed < requested {
+            short_until = Some(tokio::time::Instant::now() + waits.retry_long);
+            failures = 0;
+            continue;
+        }
+        let quick = elapsed < requested / 2;
         let pause = match result {
             Ok(None) if quick => backoff(&mut failures),
             Ok(None) => {
                 failures = 0;
                 continue;
             }
-            Ok(Some((next, _))) if quick && next.as_deref() == Some(version.as_str()) => {
-                backoff(&mut failures)
-            }
+            Ok(Some(_)) if quick && !progressed => backoff(&mut failures),
             Ok(Some((next, payload))) => {
                 failures = 0;
                 let gone = next.is_none();
@@ -412,11 +456,37 @@ async fn remote_watch<T, F, Fut>(
     }
 }
 
+/// Resolves after the computer was suspended and resumed: the wall clock
+/// then moves ahead of the monotonic clock, which stops while suspended
+/// (Linux, macOS). Elsewhere a connection lost meanwhile is still noticed by
+/// keepalive. A forward jump of the wall clock looks the same, and only
+/// restarts a wait.
+async fn suspend_resumed() {
+    loop {
+        let (wall, monotonic) = (std::time::SystemTime::now(), tokio::time::Instant::now());
+        tokio::time::sleep(SUSPEND_CHECK).await;
+        let wall = std::time::SystemTime::now()
+            .duration_since(wall)
+            .unwrap_or_default();
+        if wall > monotonic.elapsed() + SUSPEND_CHECK {
+            return;
+        }
+    }
+}
+
+/// How often [`suspend_resumed`] compares the clocks.
+const SUSPEND_CHECK: Duration = Duration::from_secs(15);
+/// The wait after a long one was cut off before its end; most reverse
+/// proxies allow at least 60 s for an idle request.
+const SHORT_WAIT: Duration = Duration::from_secs(25);
+/// How long waits stay short before a long one is tried again.
+const LONG_WAIT_RETRY: Duration = Duration::from_secs(60 * 60);
+
 /// First pause after a failed waiting download; doubles per failure.
 const WATCH_RETRY: Duration = Duration::from_secs(5);
 /// How often the loop looks for local changes made by other processes. A
 /// local check only stats the vault file: no network request.
-const LOCAL_RECHECK: Duration = crate::cloud::WAIT;
+const LOCAL_RECHECK: Duration = Duration::from_secs(25);
 /// First retry after a failed sync; doubles per failure. A healthy loop
 /// makes no request of its own: the waiting download reports cloud changes.
 const RETRY: Duration = Duration::from_secs(30);
@@ -586,18 +656,17 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
             armed_receiver,
             found.clone(),
             wake.clone(),
-            // A server holds a waiting download for the whole wait unless
-            // the vault changes.
-            crate::cloud::WAIT / 2,
-            |state: Binding, known| async move {
+            Waits::SERVER,
+            |state: Binding, known, wait| async move {
                 let client = client().await?;
                 if client.url != state.server_url {
                     return Err("Sync connection changed".into());
                 }
-                Ok(engine::wait_remote(&client, &state.vault_id, &known)
+                Ok(engine::wait_remote(&client, &state.vault_id, &known, wait)
                     .await?
                     .map(|prefetched| (prefetched.version().map(str::to_owned), prefetched)))
             },
+            suspend_resumed,
         )));
         let mut last_probe = None;
         let mut last_sync = std::time::Instant::now();
@@ -1026,7 +1095,12 @@ mod event_tests {
         while uploads.last().is_none_or(|(_, carried)| *carried != last) {
             tokio::time::timeout(
                 Duration::from_secs(600),
-                edits_due(&mut revisions, &mut seen, last_sync_end, retry.local_window()),
+                edits_due(
+                    &mut revisions,
+                    &mut seen,
+                    last_sync_end,
+                    retry.local_window(),
+                ),
             )
             .await
             .expect("every edit is uploaded");
@@ -1127,8 +1201,12 @@ mod event_tests {
                 receiver,
                 found.clone(),
                 wake.clone(),
-                Duration::ZERO,
-                move |state: Binding, known: String| {
+                Waits {
+                    long: Duration::ZERO,
+                    short: Duration::ZERO,
+                    retry_long: Duration::ZERO,
+                },
+                move |state: Binding, known: String, _| {
                     let calls = calls.clone();
                     let timeouts = timeouts.clone();
                     async move {
@@ -1154,6 +1232,7 @@ mod event_tests {
                         }
                     }
                 },
+                std::future::pending,
             ));
             tokio::task::yield_now().await;
             assert!(
@@ -1201,11 +1280,16 @@ mod event_tests {
             receiver,
             Arc::new(std::sync::Mutex::new(None::<()>)),
             Arc::new(tokio::sync::Notify::new()),
-            Duration::from_secs(3600),
-            move |_: Binding, _: String| {
+            Waits {
+                long: Duration::from_secs(7200),
+                short: Duration::from_secs(3600),
+                retry_long: Duration::from_secs(3600),
+            },
+            move |_: Binding, _: String, _| {
                 counted.fetch_add(1, Ordering::SeqCst);
                 async { Ok(None) }
             },
+            std::future::pending,
         ));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1, "an instant 304 backs off");
@@ -1214,5 +1298,128 @@ mod event_tests {
             .await
             .expect("dropping the binding stops the watcher")
             .unwrap();
+    }
+
+    /// A watcher over a scripted server: `answer(requested)` is how long a
+    /// wait of `requested` is held and how it ends. Returns, per wait, when
+    /// it started and what it asked for, until `until`.
+    async fn scripted_waits(
+        waits: Waits,
+        answer: impl Fn(Duration) -> (Duration, Result<Option<(Option<String>, ())>, String>)
+        + Send
+        + Sync
+        + 'static,
+        resume: Arc<tokio::sync::Notify>,
+        until: Duration,
+    ) -> Vec<(Duration, Duration)> {
+        let (armed, receiver) = tokio::sync::watch::channel(Some(bound("s", Some("v1"))));
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = tokio::time::Instant::now();
+        let recorded = calls.clone();
+        let answer = Arc::new(answer);
+        let task = tokio::spawn(remote_watch(
+            receiver,
+            Arc::new(std::sync::Mutex::new(None::<()>)),
+            Arc::new(tokio::sync::Notify::new()),
+            waits,
+            move |_: Binding, _: String, requested| {
+                recorded.lock().unwrap().push((start.elapsed(), requested));
+                let answer = answer.clone();
+                async move {
+                    let (held, result) = answer(requested);
+                    tokio::time::sleep(held).await;
+                    result
+                }
+            },
+            move || {
+                let resume = resume.clone();
+                async move { resume.notified().await }
+            },
+        ));
+        tokio::time::sleep(until).await;
+        drop(armed);
+        task.await.unwrap();
+        Arc::try_unwrap(calls).unwrap().into_inner().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_wait_cut_by_a_proxy_falls_back_to_short_waits() {
+        let waits = Waits {
+            long: Duration::from_secs(270),
+            short: Duration::from_secs(25),
+            retry_long: Duration::from_secs(3600),
+        };
+        // A proxy ends every request idle for 60 s (as an error); shorter
+        // waits run their course.
+        let calls = scripted_waits(
+            waits,
+            |requested| {
+                if requested > Duration::from_secs(60) {
+                    (Duration::from_secs(60), Err("HTTP 504".into()))
+                } else {
+                    (requested, Ok(None))
+                }
+            },
+            Arc::new(tokio::sync::Notify::new()),
+            Duration::from_secs(3600 + 200),
+        )
+        .await;
+        // The cut is not a failure: short waits follow at once, back to back.
+        assert_eq!(calls[0], (Duration::ZERO, waits.long));
+        assert_eq!(calls[1], (Duration::from_secs(60), waits.short));
+        assert_eq!(calls[2], (Duration::from_secs(85), waits.short));
+        // About an hour later a long wait is tried again, and cut again.
+        let retried = calls
+            .iter()
+            .skip(1)
+            .position(|(_, requested)| *requested == waits.long);
+        let retried = retried.expect("a long wait is tried again") + 1;
+        assert!(calls[retried].0 >= Duration::from_secs(60 + 3600));
+        assert!(calls[retried].0 < Duration::from_secs(60 + 3600 + 30));
+        assert_eq!(calls[retried + 1].1, waits.short);
+        assert!(
+            calls[1..retried]
+                .iter()
+                .all(|(_, requested)| *requested == waits.short)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_restart_after_a_resume_and_fast_answers_back_off() {
+        let waits = Waits::SERVER;
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let notify = resume.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(100)).await;
+            notify.notify_one();
+        });
+        // A healthy server holds every wait for its whole length; the
+        // resume at 100 s abandons the first one and waits again at once.
+        let calls = scripted_waits(
+            waits,
+            |requested| (requested, Ok(None)),
+            resume,
+            Duration::from_secs(400),
+        )
+        .await;
+        assert_eq!(
+            calls,
+            [
+                (Duration::ZERO, waits.long),
+                (Duration::from_secs(100), waits.long),
+                (Duration::from_secs(370), waits.long),
+            ]
+        );
+        // A long wait refused at once (no proxy cut: too quick) backs off.
+        let calls = scripted_waits(
+            waits,
+            |_| (Duration::from_secs(1), Err("HTTP 429".into())),
+            Arc::new(tokio::sync::Notify::new()),
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls[1].0, Duration::from_secs(1) + WATCH_RETRY * 2);
+        assert!(calls.iter().all(|(_, requested)| *requested == waits.long));
     }
 }

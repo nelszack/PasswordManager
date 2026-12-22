@@ -394,16 +394,18 @@ impl Prefetched {
     }
 }
 
-/// Waits (at most [`super::WAIT`]) for cloud vault `id` to move past version
-/// `known`. `None` means it did not; otherwise the records already
-/// downloaded, which [`sync_prefetched`] applies instead of downloading them
-/// again when `known` is still the version the vault last synchronized.
+/// Waits up to `wait` (at most [`super::WAIT`]) for cloud vault `id` to
+/// move past version `known`. `None` means it did not; otherwise the records
+/// already downloaded, which [`sync_prefetched`] applies instead of
+/// downloading them again when `known` is still the version the vault last
+/// synchronized.
 pub async fn wait_remote(
     client: &CloudClient,
     id: &str,
     known: &str,
+    wait: std::time::Duration,
 ) -> Result<Option<Prefetched>, String> {
-    match client.fetch(id, Some(known), Some(super::WAIT)).await? {
+    match client.fetch(id, Some(known), Some(wait)).await? {
         Fetched::NotModified => Ok(None),
         fetched => Ok(Some(Prefetched {
             known: known.to_owned(),

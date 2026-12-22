@@ -20,13 +20,20 @@ pub use pm_contracts::cloud::{
 };
 
 pub const MAX_BYTES: u64 = pm_contracts::vault::MAX_VAULT_BYTES;
-/// Total deadline for small requests (metadata, acknowledgements). It must
-/// exceed the sync server's longest waiting download (`maxWait` in
-/// `sync-server/main.go`, 25 s), so a quiet wait ends normally; a test checks.
+/// Total deadline for small requests (metadata, acknowledgements).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
 /// How long a waiting download asks the server to hold the request
-/// (`Prefer: wait`): the server's maximum.
-pub const WAIT: Duration = Duration::from_secs(25);
+/// (`Prefer: wait`): the server's maximum (`maxWait` in
+/// `sync-server/main.go`; a test checks). Only that request allows for it:
+/// its reply may take `wait` plus [`REQUEST_TIMEOUT`].
+pub const WAIT: Duration = Duration::from_secs(270);
+/// Keepalive on the waiting download's connection, so a connection that died
+/// without a close (sleep, a network change, a NAT timeout) fails within
+/// about 45 s instead of at the end of the wait. Probes are TCP packets on
+/// that one idle connection, not requests.
+const WAIT_KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+const WAIT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const WAIT_KEEPALIVE_PROBES: u32 = 3;
 /// A vault transfer fails only when no progress is made for this long, so a
 /// large vault on a slow link is not cut off by a fixed total deadline.
 const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
@@ -433,6 +440,8 @@ pub struct CloudClient {
     pub url: String,
     token: std::sync::Arc<Zeroizing<String>>,
     http: reqwest::Client,
+    /// The pool for waiting downloads (TCP keepalive).
+    waits: reqwest::Client,
 }
 
 const TIMED_OUT: &str = "Sync request timed out";
@@ -501,10 +510,30 @@ impl CloudClient {
                 .no_proxy()
         })
         .map_err(transport_error)?;
+        // Waiting downloads have their own pool, so keepalive probes go only
+        // over connections that sit idle in a wait.
+        static WAITS: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let waits = crate::http::pooled(&WAITS, || {
+            let builder = crate::http::client(false)
+                .connect_timeout(Duration::from_secs(5))
+                .no_proxy()
+                .tcp_keepalive(WAIT_KEEPALIVE_IDLE)
+                .tcp_keepalive_interval(WAIT_KEEPALIVE_INTERVAL)
+                .tcp_keepalive_retries(WAIT_KEEPALIVE_PROBES);
+            // Unacknowledged data (a request sent into a dead connection)
+            // fails as quickly where the platform supports it.
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            let builder = builder.tcp_user_timeout(
+                WAIT_KEEPALIVE_IDLE + WAIT_KEEPALIVE_INTERVAL * WAIT_KEEPALIVE_PROBES,
+            );
+            builder
+        })
+        .map_err(transport_error)?;
         Ok(Self {
             url: url.trim_end_matches('/').into(),
             token: std::sync::Arc::new(token),
             http,
+            waits,
         })
     }
     fn request(&self, method: reqwest::Method, suffix: &str) -> reqwest::RequestBuilder {
@@ -608,7 +637,8 @@ impl CloudClient {
     /// Downloads what changed since `known` (If-None-Match) in one
     /// response: nothing, the delta records after it, or the full copy.
     /// With `wait`, the server holds the request until the vault changes or
-    /// `wait` passes (at most [`WAIT`], below the request deadlines).
+    /// `wait` passes (at most [`WAIT`]); only this request's deadline allows
+    /// for it, and it goes over the keepalive pool.
     pub(crate) async fn fetch(
         &self,
         id: &str,
@@ -618,17 +648,31 @@ impl CloudClient {
         if !valid_id(id) || known.is_some_and(|v| !valid_version(v)) {
             return Err("Invalid cloud vault ID".into());
         }
-        let mut request = self
-            .transfer(reqwest::Method::GET, &format!("/v1/vaults/{id}"))
+        let wait = known
+            .and(wait)
+            .map(|wait| wait.clamp(Duration::from_secs(1), WAIT));
+        let http = if wait.is_some() {
+            &self.waits
+        } else {
+            &self.http
+        };
+        let mut request = http
+            .get(format!("{}/v1/vaults/{id}", self.url))
+            .bearer_auth(self.token.as_str())
             .header(ACCEPT_HEADER, PROTOCOL);
         if let Some(known) = known {
             request = request.header(reqwest::header::IF_NONE_MATCH, format!("\"{known}\""));
-            if let Some(wait) = wait {
-                let seconds = wait.min(WAIT).as_secs().max(1);
-                request = request.header("prefer", format!("wait={seconds}"));
-            }
         }
-        let response = idle(request.send()).await?;
+        let response = match wait {
+            Some(wait) => {
+                request = request.header("prefer", format!("wait={}", wait.as_secs()));
+                tokio::time::timeout(wait_deadline(wait), request.send())
+                    .await
+                    .map_err(|_| IDLE_TIMEOUT_MESSAGE.to_owned())?
+                    .map_err(transport_error)?
+            }
+            None => idle(request.send()).await?,
+        };
         match response.status() {
             reqwest::StatusCode::NOT_FOUND => return Ok(Fetched::Missing),
             reqwest::StatusCode::NOT_MODIFIED if known.is_some() => {
@@ -848,6 +892,12 @@ async fn idle<T>(
 }
 const IDLE_TIMEOUT_MESSAGE: &str = "Sync request timed out: no progress from the server";
 
+/// How long a waiting download's reply may take: the wait, then an
+/// ordinary request's time.
+fn wait_deadline(wait: Duration) -> Duration {
+    wait + REQUEST_TIMEOUT
+}
+
 fn upload_deadline(len: usize) -> Duration {
     REQUEST_TIMEOUT + Duration::from_secs(len as u64 / MIN_UPLOAD_BYTES_PER_SECOND)
 }
@@ -973,15 +1023,14 @@ mod tests {
             .and_then(|value| value.strip_suffix(" * time.Second"))
             .and_then(|seconds| seconds.parse::<u64>().ok())
             .expect("sync-server/main.go declares maxWait in seconds");
-        assert!(
-            Duration::from_secs(max_wait) < REQUEST_TIMEOUT
-                && Duration::from_secs(max_wait) < TRANSFER_IDLE_TIMEOUT,
-            "the server's longest wait must end before the client's request deadlines"
-        );
         assert_eq!(
             WAIT,
             Duration::from_secs(max_wait),
             "clients ask for the whole wait"
+        );
+        assert!(
+            wait_deadline(WAIT) > WAIT + Duration::from_secs(10),
+            "a waiting download's deadline must leave time for the reply"
         );
         let blobs = include_str!("../../../sync-server/blobs.go");
         assert!(

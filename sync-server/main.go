@@ -15,8 +15,10 @@ import (
 	"hash"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -47,10 +49,16 @@ func versionInfo() serverVersion { return serverVersion{2, version, buildID, syn
 
 const maxVault = 128 << 20
 
-// maxWait bounds a waiting download (GET with Prefer: wait). Clients give up
-// after 35 s (REQUEST_TIMEOUT in crates/pm-core/src/cloud.rs, whose test
-// parses this line); staying shorter lets an idle wait end normally.
-const maxWait = 25 * time.Second
+// maxWait bounds a waiting download (GET with Prefer: wait). Clients ask for
+// exactly this (WAIT in crates/pm-core/src/cloud.rs, whose test parses this
+// line) and allow for it on that request only. A wait extends its own
+// connection deadlines (getVault); every other request keeps ServeHTTP's.
+const maxWait = 270 * time.Second
+
+// authRecheck is how often a waiting download checks that its device is
+// still registered, so a revoked device's wait ends within this time. A
+// variable so tests can shorten it.
+var authRecheck = 10 * time.Second
 
 // diskWriter records write failures so they are not reported as client errors.
 type diskWriter struct {
@@ -127,6 +135,10 @@ type server struct {
 	devices         map[string]*deviceUse
 	deviceTransfers int
 	deviceWaits     int
+	// closing is closed when the server shuts down, ending every waiting
+	// download (shutdown).
+	closing   chan struct{}
+	closeOnce sync.Once
 	// permitsMu serializes claiming creation permits (permits.go).
 	permitsMu sync.Mutex
 	// openCreation lets any device create vaults without a permit: only
@@ -156,9 +168,16 @@ func newServer(root string, l limits) (*server, error) {
 		devices:         make(map[string]*deviceUse),
 		deviceTransfers: deviceTransfers,
 		deviceWaits:     deviceWaits,
+		closing:         make(chan struct{}),
 	}
 	s.routes()
 	return s, nil
+}
+
+// shutdown ends every waiting download at once (503, Retry-After), so a
+// graceful stop never waits for them.
+func (s *server) shutdown() {
+	s.closeOnce.Do(func() { close(s.closing) })
 }
 
 // vaultLock serializes one vault's disk work: commits, and opening records
@@ -546,7 +565,7 @@ func (s *server) getVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		// first, and its vault is served if it committed. It is a transfer
 		// from the start, so admission bounds the downloads waiting.
 		var status int
-		if slot, status = s.admitDevice(v.device, false); slot == nil {
+		if slot, status = s.admitDevice(v.device); slot == nil {
 			refuse(w, status)
 			return
 		}
@@ -586,23 +605,33 @@ func (s *server) getVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 	}
 	if since != "" && since == v.state.head().Version {
 		if wait := requestedWait(r); wait > 0 {
-			release, status := s.admitDevice(v.device, true)
+			release, replaced, status := s.admitWait(v.device, v.id)
 			if release == nil {
 				refuse(w, status)
 				return
 			}
-			state, changed := s.watch(v.id)
-			if state.head().Version == since {
-				timer := time.NewTimer(wait)
-				select {
-				case <-changed:
-				case <-timer.C:
-				case <-r.Context().Done():
-				}
-				timer.Stop()
-			}
+			// The wait outlives ServeHTTP's deadlines: an expiring read
+			// deadline would cancel the request (and close the connection)
+			// mid-wait. The reply then gets an ordinary deadline again.
+			rc := http.NewResponseController(w)
+			_ = rc.SetReadDeadline(time.Now().Add(wait + requestTimeout))
+			_ = rc.SetWriteDeadline(time.Now().Add(wait + requestTimeout))
+			ended := s.awaitChange(r, v, since, wait, replaced)
 			release()
-			if r.Context().Err() != nil {
+			_ = rc.SetReadDeadline(time.Now().Add(requestTimeout))
+			_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
+			switch ended {
+			case waitCancelled:
+				return
+			case waitClosing:
+				w.Header().Set("Retry-After", "5")
+				http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+				return
+			}
+			// Also after a change: a device revoked during its wait never
+			// receives what was committed after its revocation.
+			if ended == waitRevoked || s.authorized(r) != v.device {
+				http.Error(w, "unauthorized", 401)
 				return
 			}
 			w.Header().Set("Preference-Applied", "wait="+strconv.Itoa(int(wait/time.Second)))
@@ -616,6 +645,47 @@ func (s *server) getVault(w http.ResponseWriter, r *http.Request, v *vaultReques
 		}
 	}
 	s.serveChain(w, r, v, since, slot)
+}
+
+// How a waiting download ended (awaitChange).
+const (
+	waitEnded     = iota // A commit, the end of the wait, or a newer wait of the device for this vault.
+	waitCancelled        // The client went away.
+	waitRevoked          // The device credential was revoked.
+	waitClosing          // The server is shutting down.
+)
+
+// awaitChange holds a waiting download until vault v moves past since, the
+// wait passes, a newer wait of the same device for this vault replaces it
+// (replaced), the client goes away, the device is revoked (checked every
+// authRecheck) or the server shuts down.
+func (s *server) awaitChange(r *http.Request, v *vaultRequest, since string, wait time.Duration, replaced <-chan struct{}) int {
+	state, changed := s.watch(v.id)
+	if state.head().Version != since {
+		return waitEnded
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	recheck := time.NewTicker(authRecheck)
+	defer recheck.Stop()
+	for {
+		select {
+		case <-changed:
+			return waitEnded
+		case <-timer.C:
+			return waitEnded
+		case <-replaced:
+			return waitEnded
+		case <-r.Context().Done():
+			return waitCancelled
+		case <-s.closing:
+			return waitClosing
+		case <-recheck.C:
+			if s.authorized(r) != v.device {
+				return waitRevoked
+			}
+		}
+	}
 }
 
 func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultRequest) {
@@ -792,7 +862,7 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		http.Error(w, "vault limit reached", 507)
 		return
 	}
-	slot, status := s.admitDevice(v.device, false)
+	slot, status := s.admitDevice(v.device)
 	if slot == nil {
 		refuse(w, status)
 		return
@@ -1134,8 +1204,45 @@ func main() {
 		log.Fatal(err)
 	}
 	s.instance = instance
+	stop, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	ln, err := listener(context.Background(), *listen)
+	if err != nil {
+		log.Fatal(err)
+	}
 	// Body deadlines are per request (see ServeHTTP); headers stay short.
-	srv := &http.Server{Addr: *listen, Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
+	srv := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		<-stop.Done()
+		// Waiting downloads end at once; transfers and commits in progress
+		// get a moment to finish.
+		s.shutdown()
+		ctx, done := context.WithTimeout(context.Background(), shutdownGrace)
+		defer done()
+		_ = srv.Shutdown(ctx)
+	}()
 	log.Printf("Encrypted vault sync listening on %s", *listen)
-	log.Fatal(srv.ListenAndServe())
+	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+	<-stopped
+	log.Printf("Encrypted vault sync stopped")
+}
+
+// shutdownGrace bounds how long a stopping server lets requests in progress
+// finish.
+const shutdownGrace = 15 * time.Second
+
+// listener listens on addr with TCP keepalive tuned so that a client that
+// vanished without closing its connection (sleep, a network change) is
+// noticed within about a minute, freeing its waiting download. Behind a
+// reverse proxy the proxy is the peer; waits then rely on admitWait's
+// replacement.
+func listener(ctx context.Context, addr string) (net.Listener, error) {
+	config := net.ListenConfig{KeepAliveConfig: net.KeepAliveConfig{
+		Enable: true, Idle: 30 * time.Second, Interval: 10 * time.Second, Count: 3,
+	}}
+	return config.Listen(ctx, "tcp", addr)
 }

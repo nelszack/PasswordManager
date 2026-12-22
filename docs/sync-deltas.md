@@ -354,7 +354,7 @@ vault as opaque files and serves them to that vault only.
 
 | Request | Response |
 |---|---|
-| `GET /v1/vaults/{id}` + `PM-Sync-Accept: sync-v2` [+ `If-None-Match: "v"`] [+ `Prefer: wait=N`] | `304` if `v` is current (after waiting up to `N` ≤ 25 s for a change, with `Preference-Applied`); otherwise a chain body (`PM-Sync-Format: sync-v2`): only the records after `v` when `v` is in the current chain, else the anchor and every delta. Without `If-None-Match`, it is a fence for the device's earlier uploads (*Lost replies*). Without `PM-Sync-Accept`, `400` |
+| `GET /v1/vaults/{id}` + `PM-Sync-Accept: sync-v2` [+ `If-None-Match: "v"`] [+ `Prefer: wait=N`] | `304` if `v` is current (after waiting up to `N` ≤ 270 s for a change, with `Preference-Applied`); otherwise a chain body (`PM-Sync-Format: sync-v2`): only the records after `v` when `v` is in the current chain, else the anchor and every delta. Without `If-None-Match`, it is a fence for the device's earlier uploads (*Lost replies*). Without `PM-Sync-Accept`, `400` |
 | `HEAD /v1/vaults/{id}` | The current version (`ETag`) and its anchor snapshot's size |
 | `PUT /v1/vaults/{id}/delta` + `If-Match: "v"` + `PM-Write-Key` | Appends one record after `v`. `412` if `v` is not current, `403` for a wrong key, `409` when a snapshot is required, `424` for missing blobs |
 | `PUT /v1/vaults/{id}` + `If-Match: "v"` or `If-None-Match: *` + `PM-Write-Key` [+ `PM-New-Write-Key`] | A full snapshot, which starts a new chain |
@@ -370,19 +370,46 @@ version[32] ‖ length: u64 BE ‖ bytes`, anchor first; the last version is the
 
 `/v1/events` is gone. Automatic sync holds one waiting download per armed
 vault: `GET` with `If-None-Match: "<synchronized version>"` and `Prefer:
-wait=25`. The server answers `304` when the wait ends without a change.
+wait=270`. The server answers `304` when the wait ends without a change.
 Otherwise it answers `200` with the records after that version as soon as
 the vault changes. The desktop applies those records directly instead of
 downloading them again.
 
-- The wait (25 s, `maxWait`) stays below the client's request and transfer
-  deadlines. A pm-core test checks this against the Go source.
-- #98's per-device caps still apply: two waiting requests per device, and
-  admission is cancelled when the client disconnects or the server stops.
+- **Deadlines.** The wait (270 s, `maxWait`) is longer than the server's
+  ordinary 60 s request deadline, so the server extends the read and write
+  deadlines of a waiting request for the wait and restores an ordinary one
+  for the reply. Every other request keeps its own. The client allows for
+  the wait on that request only (the wait plus 35 s for the reply). A
+  pm-core test checks that the client asks for the server's `maxWait`.
+- **Dead connections.** Waiting downloads use their own connection pool
+  with TCP keepalive (15 s idle, then 3 probes 10 s apart, and
+  `TCP_USER_TIMEOUT` on Linux and Android), so a connection that died
+  without a close (sleep, a network change, a NAT timeout) fails within
+  about 45 s, not at the end of the wait. Keepalive probes are TCP packets
+  on that idle connection, not requests. After a suspend and resume, which
+  the client detects from the wall clock moving ahead of the monotonic
+  clock, the wait starts again at once. The server's listener uses
+  keepalive too (30 s, 3 probes 10 s apart).
+- **Admission.** #98's per-device caps still apply: two waiting requests
+  per device. At the cap, a device's newest wait for a vault replaces its
+  oldest wait for the same vault (answered `304`), so a device whose
+  connections dropped silently is not refused until they expire. Waits for
+  other vaults are never replaced.
+- **Ending early.** A server shutdown ends every wait at once (`503`,
+  `Retry-After`). A revoked device's wait ends within 10 s, and the
+  authorization is checked again before any answer, so a wait woken by a
+  commit made after the revocation returns `401`, not the change. On the
+  client, a new binding, disabling sync or locking the vault cancels the
+  request in flight; a changed connection (`pm sync connect`) is noticed by
+  the next local check, within 25 s.
+- **Proxies.** Reverse proxies often end a request idle for 60 s. A long
+  wait that ends without progress after at least 25 s but before its end
+  is taken as cut by something in between, not as a failure. The client then
+  waits 25 s at a time for an hour before trying a long wait again. An
+  answer in less than half the wait with no progress (a server that does
+  not hold requests) is paced like a failure, never looped.
 - After a change it could not apply (a conflict), the watcher waits from the
   newest version it has seen, so it does not report the same change again.
-- A new binding, disabling sync or locking the vault cancels the request in
-  flight.
 
 The sync loop makes no request of its own while healthy. It retries a failed
 sync with exponential backoff (30 s up to 15 min) and a stuck one in full
@@ -406,9 +433,10 @@ latest edit:
   30 s) and resets after a success, so editing never retries a failing sync
   faster than once per window.
 
-Idle cost per vault: about 2.4 requests per minute (one wait per 25 s),
-compared with about 4.4 before (an events request per 25 s plus the 30 s
-`GET` recheck), and no 2 s timer.
+Idle cost per vault: about 0.22 requests per minute (one wait per 270 s),
+compared with 2.4 with 25 s waits and about 4.4 before waiting downloads (an
+events request per 25 s plus the 30 s `GET` recheck). Through a proxy that
+cuts idle requests at 60 s it is 2.4.
 
 ## Downloads, gaps and conflicts
 

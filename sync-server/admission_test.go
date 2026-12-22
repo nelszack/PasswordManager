@@ -152,20 +152,24 @@ func TestDeviceTransferLimit(t *testing.T) {
 }
 
 // One credential holds at most deviceWaits waiting downloads; a cancelled
-// wait gives its place back at once.
+// wait gives its place back at once. A wait for another vault is never
+// replaced (wait_test.go covers replacement within one vault).
 func TestDeviceWaitLimit(t *testing.T) {
 	s, h, token := fixture(t)
 	other := addDevice(t, s)
-	path := "/v1/vaults/" + strings.Repeat("6", 32)
-	first := request(t, h, token, "PUT", path, "*", "first")
-	if first.StatusCode != 200 {
-		t.Fatal(first.Status)
+	paths := []string{"/v1/vaults/" + strings.Repeat("6", 32), "/v1/vaults/" + strings.Repeat("7", 32), "/v1/vaults/" + strings.Repeat("8", 32)}
+	versions := map[string]string{}
+	for _, path := range paths {
+		first := request(t, h, token, "PUT", path, "*", "first")
+		if first.StatusCode != 200 {
+			t.Fatal(first.Status)
+		}
+		versions[path] = first.Header.Get("ETag")
 	}
-	version := first.Header.Get("ETag")
-	poll := func(ctx context.Context, token string) *http.Response {
+	poll := func(ctx context.Context, token, path string) *http.Response {
 		req, _ := http.NewRequestWithContext(ctx, "GET", h.URL+path, nil)
 		requestHeaders(req, token, "")
-		req.Header.Set("If-None-Match", version)
+		req.Header.Set("If-None-Match", versions[path])
 		req.Header.Set("Prefer", "wait=20")
 		res, err := h.Client().Do(req)
 		if err != nil {
@@ -176,15 +180,14 @@ func TestDeviceWaitLimit(t *testing.T) {
 	}
 	results := make(chan *http.Response, 3)
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() { results <- poll(ctx, token) }()
-	for _, t := range []string{token, other} {
-		go func() { results <- poll(context.Background(), t) }()
-	}
+	go func() { results <- poll(ctx, token, paths[0]) }()
+	go func() { results <- poll(context.Background(), token, paths[1]) }()
+	go func() { results <- poll(context.Background(), other, paths[1]) }()
 	eventually(t, s, func() bool {
-		return s.devices[deviceID(token)] != nil && s.devices[deviceID(token)].waits == 2 &&
+		return s.devices[deviceID(token)] != nil && len(s.devices[deviceID(token)].waits) == 2 &&
 			s.devices[deviceID(other)] != nil
 	})
-	if res := poll(context.Background(), token); res == nil || res.StatusCode != 429 {
+	if res := poll(context.Background(), token, paths[2]); res == nil || res.StatusCode != 429 {
 		t.Fatalf("third wait of one device: %v", res)
 	}
 	// Cancelling a wait frees its place.
@@ -192,12 +195,12 @@ func TestDeviceWaitLimit(t *testing.T) {
 	if res := <-results; res != nil {
 		t.Fatalf("cancelled wait answered: %v", res.Status)
 	}
-	eventually(t, s, func() bool { return s.devices[deviceID(token)].waits == 1 })
+	eventually(t, s, func() bool { return len(s.devices[deviceID(token)].waits) == 1 })
 	// Without a matching version nothing waits, so nothing is limited.
-	if res := request(t, h, token, "GET", path, "", ""); res.StatusCode != 200 {
+	if res := request(t, h, token, "GET", paths[1], "", ""); res.StatusCode != 200 {
 		t.Fatalf("download: %s", res.Status)
 	}
-	if res := request(t, h, token, "PUT", path, version, "wake"); res.StatusCode != 200 {
+	if res := request(t, h, token, "PUT", paths[1], versions[paths[1]], "wake"); res.StatusCode != 200 {
 		t.Fatal(res.Status)
 	}
 	for i := 0; i < 2; i++ {

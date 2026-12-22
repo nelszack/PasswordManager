@@ -346,7 +346,7 @@ func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequ
 	dir := filepath.Join(s.root, "vaults", v.id)
 	if slot == nil {
 		var status int
-		if slot, status = s.admitDevice(v.device, false); slot == nil {
+		if slot, status = s.admitDevice(v.device); slot == nil {
 			refuse(w, status)
 			return
 		}

@@ -104,7 +104,7 @@ func (s *server) putBlob(w http.ResponseWriter, r *http.Request, v *vaultRequest
 		http.Error(w, "invalid blob", 400)
 		return
 	}
-	slot, status := s.admitDevice(v.device, false)
+	slot, status := s.admitDevice(v.device)
 	if slot == nil {
 		refuse(w, status)
 		return
@@ -199,7 +199,7 @@ func (s *server) getBlob(w http.ResponseWriter, r *http.Request, v *vaultRequest
 	if !ok {
 		return
 	}
-	slot, status := s.admitDevice(v.device, false)
+	slot, status := s.admitDevice(v.device)
 	if slot == nil {
 		refuse(w, status)
 		return

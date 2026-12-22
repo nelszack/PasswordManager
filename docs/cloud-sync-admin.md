@@ -48,7 +48,15 @@ with a certificate your devices trust. Common choices:
 
 Use the resulting HTTPS URL, including any nondefault port, on clients. If the
 proxy runs in a different network namespace or host, make sure it can reach the
-service's listen address. Clients need only that URL and a separately issued
+service's listen address.
+
+**Idle timeouts.** Automatic sync keeps one waiting download per armed vault
+open for up to 270 seconds with no bytes flowing (see *Transfers and
+timeouts*). Many reverse proxies end such a request after 60 seconds: with
+nginx, set `proxy_read_timeout 300s;` (and `proxy_send_timeout 300s;`) for the
+sync location. Caddy's `reverse_proxy` has no such default. Clients notice a
+cut wait and fall back to 25-second waits for an hour, which works through a
+60-second limit at about ten times the idle request rate. Clients need only that URL and a separately issued
 device token, as shown below.
 Desktop/CLI clients permit localhost HTTP for development; Android's connection
 form requires HTTPS. Clients do not follow
@@ -126,7 +134,9 @@ Keystore instead of the desktop token file. Every enrolled device has access
 to all vaults on this personal server; multi-user vault access controls are not
 implemented.
 
-Revoke a device immediately, without restarting the server:
+Revoke a device immediately, without restarting the server. A waiting
+download the device already holds ends within 10 seconds, and never delivers
+a change committed after the revocation:
 
 ```bash
 ~/.local/bin/pm-sync --data ~/.local/share/pm-sync --revoke-device ID_PRINTED_DURING_ENROLLMENT
@@ -271,7 +281,14 @@ the client downloads the current version to compare. Uploads larger than
 192 KiB first check the cloud version, so a stale upload is not transferred.
 
 Request headers must arrive within 10 seconds and ordinary requests finish
-within 60 seconds. A vault transfer instead gets a budget from its size: 60
+within 60 seconds. The exception is a waiting download (`Prefer: wait=N`, at
+most 270 seconds): the server answers it when the vault changes or the wait
+ends, extends that request's own deadlines for the wait, and gives the reply
+an ordinary deadline again. Clients ask for the whole 270 seconds, about 0.22
+requests per minute per idle device and vault, and allow for the wait on that
+request only. TCP keepalive (every 15 s when idle on the client, 30 s on the
+server) notices a connection that died without a close within about a
+minute. Keepalive probes are packets on the open connection, not requests. A vault transfer instead gets a budget from its size: 60
 seconds to get going, then an average of at least 32 KiB/s, and never more
 than 60 seconds without progress, so large vaults work over slow links while
 a client that trickles bytes is cut off after about a minute. Uploads must
@@ -282,7 +299,12 @@ The server runs at most 16 vault transfers (uploads and downloads with a
 body) at once and refuses more with `503`. One device credential may hold at
 most two of them and two waiting downloads (`Prefer: wait`); beyond
 that it gets `429` with `Retry-After`, so a misbehaving or stolen credential
-cannot starve other devices. Version checks (`HEAD`, `304` answers) and vault
+cannot starve other devices. A device that comes back after its connections
+dropped without a close (sleep, a network change) is not refused until its
+old waits expire: at the limit, its newest wait for a vault replaces its
+oldest wait for the same vault. Stopping the server (`SIGTERM` or `SIGINT`)
+ends every waiting download at once with `503` and `Retry-After`, and lets
+transfers in progress finish for up to 15 seconds. Version checks (`HEAD`, `304` answers) and vault
 listings take no transfer slot and never wait for a vault's lock. Only
 admitted transfers wait while another commit to the same vault is being
 written; such a wait ends when the client disconnects, or with `503` and
