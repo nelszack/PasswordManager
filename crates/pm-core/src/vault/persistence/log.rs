@@ -72,6 +72,23 @@ struct Manifest {
     /// size limit is enforced without serializing the whole vault.
     item_count: u64,
     item_bytes: u64,
+    /// Total attachment bytes of every item, kept like the size accounting
+    /// so a commit checks the vault limit without visiting every item.
+    attachment_bytes: u64,
+    /// Identifies the history of committed changes that led here: a chain
+    /// over every commit since the layout was created ([`next_history`]).
+    /// Authenticated with the manifest, kept by compaction, and different
+    /// for any other sequence of commits, such as edits made after
+    /// restoring an older copy of the layout. Sync uses it to tell states
+    /// apart ([`LogStore::history`]).
+    history: [u8; 32],
+    /// The history of the newest synchronized state on this line of
+    /// commits ([`LogStore::mark_synced`]; zero for none). Ordinary commits
+    /// carry it, so it equals the history the checkpoint and sync base
+    /// record only while the state descends from theirs. A restored older
+    /// layout carries an older value, and sync then never takes it for a
+    /// successor of the newer checkpoint.
+    synced: [u8; 32],
     /// Committed frames after `position`, carried in the manifest itself
     /// (same `len ‖ sealed` encoding and chain as the log file).
     #[serde(with = "tail_bytes")]
@@ -111,6 +128,8 @@ struct Commit {
     generation: [u8; 16],
     sequence: u64,
     digest: [u8; 32],
+    history: [u8; 32],
+    synced: [u8; 32],
 }
 
 impl Manifest {
@@ -120,6 +139,8 @@ impl Manifest {
             generation: self.generation,
             sequence: self.sequence,
             digest: self.digest,
+            history: self.history,
+            synced: self.synced,
         }
     }
     fn validate(&self) -> Result<(), VaultError> {
@@ -130,16 +151,21 @@ impl Manifest {
             && self.epoch != [0; 16]
             && self.generation != [0; 16]
             && self.checkpoint_bytes <= MAX_VAULT_BYTES
-            // Every frame advances the vault revision by exactly one.
+            // Every frame advances the vault revision: a local transaction
+            // by exactly one, applied cloud changes to the sender's revision.
             && frames.is_some_and(|frames| {
                 frames <= COMPACT_RECORDS
-                    && self.revision.checked_sub(self.base_revision) == Some(frames)
+                    && self
+                        .revision
+                        .checked_sub(self.base_revision)
+                        .is_some_and(|advanced| advanced >= frames && (frames > 0 || advanced == 0))
             })
             && self.revision <= MAX_ITEM_ID
             && self.position <= MAX_VAULT_BYTES.saturating_mul(2)
             && self.tail.len() <= MAX_TAIL_BYTES
             && (1..=MAX_ITEM_ID + 1).contains(&self.next_item_id)
             && self.item_count < self.next_item_id
+            && self.attachment_bytes <= attachments::MAX_VAULT_ATTACHMENT_BYTES as u64
             && self.portable_len() <= MAX_VAULT_BYTES;
         if valid {
             Ok(())
@@ -316,12 +342,37 @@ fn portable_len(
         .saturating_add(array_header(count))
         .saturating_add(bytes)
 }
-fn sizes<'a>(
-    mut items: impl Iterator<Item = (ItemId, &'a Item)>,
-) -> Result<(u64, u64), VaultError> {
-    items.try_fold((0u64, 0u64), |(count, bytes), (id, item)| {
-        Ok((count + 1, bytes + item_len(id, item)?))
+/// The manifest's accounting of a set of items.
+#[derive(Clone, Copy, Default)]
+struct Sizes {
+    count: u64,
+    /// Portable encoded size.
+    bytes: u64,
+    attachments: u64,
+}
+
+fn sizes<'a>(mut items: impl Iterator<Item = (ItemId, &'a Item)>) -> Result<Sizes, VaultError> {
+    items.try_fold(Sizes::default(), |sizes, (id, item)| {
+        Ok(Sizes {
+            count: sizes.count + 1,
+            bytes: sizes.bytes + item_len(id, item)?,
+            attachments: sizes.attachments + item.attachment_bytes() as u64,
+        })
     })
+}
+
+/// The history after a commit that leaves `manifest` (see
+/// [`Manifest::history`]): BLAKE3 over the previous history and the new
+/// commit point, whose chain digest covers a freshly sealed frame or
+/// checkpoint, so no other commit leads to the same value.
+fn next_history(previous: &[u8; 32], manifest: &Manifest) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key("password-manager 2026-12 storage history v1");
+    hasher.update(previous);
+    hasher.update(&manifest.epoch);
+    hasher.update(&manifest.generation);
+    hasher.update(&manifest.sequence.to_be_bytes());
+    hasher.update(&manifest.digest);
+    *hasher.finalize().as_bytes()
 }
 
 fn invalid(message: impl Into<String>) -> VaultError {
@@ -584,7 +635,7 @@ fn collect_blobs(
     new_generation: bool,
 ) {
     let (released, full) = match change {
-        Change::Overlay(staged, selected) => {
+        Change::Overlay(staged, selected) | Change::Apply(staged, selected) => {
             let before = blobs::references(
                 selected
                     .iter()
@@ -607,7 +658,7 @@ fn collect_blobs(
     #[cfg(test)]
     REFERENCE_SCANS.set(REFERENCE_SCANS.get() + 1);
     let reachable = match change {
-        Change::Overlay(staged, selected) => blobs::references(
+        Change::Overlay(staged, selected) | Change::Apply(staged, selected) => blobs::references(
             live.items
                 .iter()
                 .filter(|(id, _)| !selected.contains(id) && !staged.items.contains_key(id))
@@ -766,7 +817,8 @@ fn load(
             })?;
             let (mut delta, removed) = decode_stored_record(&plain, manifest.vault_id, blobs)?;
             drop(plain);
-            if Some(delta.revision) != next_revision(data.revision)
+            if delta.revision <= data.revision
+                || delta.revision > MAX_ITEM_ID
                 || delta.next_item_id < data.next_item_id
             {
                 return Err(invalid(
@@ -806,9 +858,9 @@ fn load(
         || data
             .items
             .values()
-            .map(Item::attachment_bytes)
-            .sum::<usize>()
-            > attachments::MAX_VAULT_ATTACHMENT_BYTES
+            .map(|item| item.attachment_bytes() as u64)
+            .sum::<u64>()
+            != manifest.attachment_bytes
     {
         return Err(invalid("transaction log does not match its commit point"));
     }
@@ -831,6 +883,37 @@ struct State {
     /// those, cleared by a complete sweep; a compaction then sweeps even
     /// when it released no reference itself.
     blobs_unswept: bool,
+    /// The storage histories of the last [`LINEAGE`] commits this session
+    /// observed, oldest first, ending with `commit`'s. The session commits on
+    /// top of exactly the commit it last observed, so these are ancestors of
+    /// the current state ([`LogStore::mark_synced`]).
+    lineage: std::collections::VecDeque<[u8; 32]>,
+}
+
+/// How many of its own commits a session remembers as ancestors.
+const LINEAGE: usize = 256;
+
+impl State {
+    fn new(credentials: VaultCredentials, commit: Commit, blobs: Arc<BlobDir>) -> Self {
+        Self {
+            credentials,
+            commit,
+            blobs,
+            next_blobs: None,
+            blobs_unswept: true,
+            lineage: std::collections::VecDeque::from([commit.history]),
+        }
+    }
+    /// Adopts `commit` as the session's latest.
+    fn observe(&mut self, commit: Commit) {
+        self.commit = commit;
+        if self.lineage.back() != Some(&commit.history) {
+            if self.lineage.len() == LINEAGE {
+                self.lineage.pop_front();
+            }
+            self.lineage.push_back(commit.history);
+        }
+    }
 }
 
 /// A vault saved in transaction storage. Owned by its `Vault`, so cached
@@ -852,6 +935,7 @@ impl Clone for LogStore {
                 blobs: state.blobs.clone(),
                 next_blobs: state.next_blobs.clone(),
                 blobs_unswept: state.blobs_unswept,
+                lineage: state.lineage.clone(),
             }),
         }
     }
@@ -874,6 +958,10 @@ impl std::fmt::Debug for LogStore {
 pub(super) enum Change<'a> {
     /// A transaction: staged complete items replace `selected` ones.
     Overlay(&'a VaultData, &'a HashSet<ItemId>),
+    /// Cloud changes applied as one transaction, like [`Change::Overlay`]
+    /// but advancing the revision to the sender's, which may be more than
+    /// one ahead (a delta carries every change since the last sync).
+    Apply(&'a VaultData, &'a HashSet<ItemId>),
     /// A complete replacement (cloud apply, full save). With bytes, they are
     /// the portable snapshot of exactly this state and become the sync cache.
     Replace(&'a VaultData, Option<&'a [u8]>),
@@ -892,13 +980,7 @@ impl LogStore {
         Self {
             directory: directory.to_owned(),
             filename: filename.to_owned(),
-            state: Mutex::new(State {
-                credentials,
-                commit,
-                blobs,
-                next_blobs: None,
-                blobs_unswept: true,
-            }),
+            state: Mutex::new(State::new(credentials, commit, blobs)),
         }
     }
     fn paths(&self) -> Paths {
@@ -1068,11 +1150,22 @@ impl LogStore {
         let mut next = old.clone();
         let mut removed = Vec::new();
         let full = match change {
-            Change::Overlay(staged, selected) => {
-                if Some(staged.revision) != next_revision(old.revision) {
+            Change::Overlay(staged, selected) | Change::Apply(staged, selected) => {
+                let advances = match change {
+                    Change::Overlay(..) => Some(staged.revision) == next_revision(old.revision),
+                    _ => staged.revision > old.revision && staged.revision <= MAX_ITEM_ID,
+                };
+                if !advances {
                     return Err(invalid(
                         "a transaction must advance the vault revision once",
                     ));
+                }
+                // What replay checks after the last frame ([`load`]), so a
+                // commit never makes the vault unopenable. Only the changed
+                // items are visited: live IDs are below the old next item ID.
+                let highest = staged.items.keys().next_back().map_or(0, |id| id.0);
+                if staged.next_item_id < old.next_item_id || highest >= staged.next_item_id {
+                    return Err(invalid("a transaction must keep the vault consistent"));
                 }
                 // Effective set: live minus selected, plus staged (staged wins).
                 let replaced: Vec<_> = selected
@@ -1083,17 +1176,21 @@ impl LogStore {
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .collect();
-                let (old_count, old_bytes) =
-                    sizes(replaced.iter().map(|id| (*id, &live.items[id])))?;
-                let (new_count, new_bytes) = sizes(staged.items.iter().map(|(id, i)| (*id, i)))?;
+                let before = sizes(replaced.iter().map(|id| (*id, &live.items[id])))?;
+                let after = sizes(staged.items.iter().map(|(id, i)| (*id, i)))?;
                 let adjust = |total: u64, old: u64, new: u64| {
                     total
                         .checked_sub(old)
                         .and_then(|rest| rest.checked_add(new))
                         .ok_or_else(|| invalid("transaction storage size accounting is invalid"))
                 };
-                next.item_count = adjust(old.item_count, old_count, new_count)?;
-                next.item_bytes = adjust(old.item_bytes, old_bytes, new_bytes)?;
+                next.item_count = adjust(old.item_count, before.count, after.count)?;
+                next.item_bytes = adjust(old.item_bytes, before.bytes, after.bytes)?;
+                next.attachment_bytes =
+                    adjust(old.attachment_bytes, before.attachments, after.attachments)?;
+                if next.attachment_bytes > attachments::MAX_VAULT_ATTACHMENT_BYTES as u64 {
+                    return Err(invalid("a transaction must keep the vault consistent"));
+                }
                 removed = replaced
                     .into_iter()
                     .filter(|id| !staged.items.contains_key(id))
@@ -1108,8 +1205,12 @@ impl LogStore {
                         "a replacement cannot move the vault revision backward",
                     ));
                 }
-                (next.item_count, next.item_bytes) =
-                    sizes(data.items.iter().map(|(id, i)| (*id, i)))?;
+                let all = sizes(data.items.iter().map(|(id, i)| (*id, i)))?;
+                if all.attachments > attachments::MAX_VAULT_ATTACHMENT_BYTES as u64 {
+                    return Err(invalid("a replacement must keep the vault consistent"));
+                }
+                (next.item_count, next.item_bytes, next.attachment_bytes) =
+                    (all.count, all.bytes, all.attachments);
                 next.revision = data.revision;
                 next.next_item_id = data.next_item_id;
                 true
@@ -1126,13 +1227,15 @@ impl LogStore {
             Change::Replace(_, snapshot) => snapshot,
             _ => None,
         };
-        // A sync that read the previous snapshot must see a change before
-        // this commit becomes visible (cloud `unchanged_since`).
+        // The cached snapshot never outlives the commit it was made for (its
+        // record stops authenticating anyway once the manifest changes).
         invalidate_snapshot(&paths)?;
         // Blobs first referenced by this change become durable before any
         // record names them.
         let changed: Box<dyn Iterator<Item = &Item>> = match change {
-            Change::Overlay(staged, _) => Box::new(staged.items.values()),
+            Change::Overlay(staged, _) | Change::Apply(staged, _) => {
+                Box::new(staged.items.values())
+            }
             Change::Replace(data, _) => Box::new(data.items.values()),
             Change::Compact => Box::new(live.items.values()),
         };
@@ -1152,11 +1255,13 @@ impl LogStore {
             next.position = 0;
             next.tail.clear();
             let items = match change {
-                Change::Overlay(staged, selected) => DocumentItems {
-                    live,
-                    overlay: Some((staged, selected)),
-                    encoding,
-                },
+                Change::Overlay(staged, selected) | Change::Apply(staged, selected) => {
+                    DocumentItems {
+                        live,
+                        overlay: Some((staged, selected)),
+                        encoding,
+                    }
+                }
                 Change::Replace(data, _) => DocumentItems {
                     live: data,
                     overlay: None,
@@ -1170,7 +1275,7 @@ impl LogStore {
             };
             write_checkpoint(&paths, &mut next, items, &candidate)?;
         } else {
-            let Change::Overlay(staged, _) = change else {
+            let (Change::Overlay(staged, _) | Change::Apply(staged, _)) = change else {
                 unreachable!("only transactions append");
             };
             let plain = encode_record(
@@ -1209,13 +1314,22 @@ impl LogStore {
                 next.tail.clear();
             }
         }
+        // Compaction rewrites the same state, so it keeps the history.
+        if !matches!(change, Change::Compact) {
+            next.history = next_history(&old.history, &next);
+        }
+        // Applied cloud changes are the state the sync base is sealed for
+        // next, so they mark it at no extra write.
+        if matches!(change, Change::Apply(..)) {
+            next.synced = next.history;
+        }
         if let Some(bytes) = snapshot {
             install_snapshot_cache(&paths, &next, &candidate, bytes)?;
         }
         let result = commit_manifest(&paths, &next, &candidate, false);
         if result.as_ref().map_or_else(VaultError::committed, |_| true) {
             state.credentials = candidate.clone();
-            state.commit = next.commit();
+            state.observe(next.commit());
             if !same_key {
                 state.blobs = blobs.clone();
                 state.next_blobs = None;
@@ -1240,9 +1354,80 @@ impl LogStore {
         result
     }
 
-    /// The portable schema-3 snapshot of the committed state for cloud sync,
-    /// regenerated only when the committed state changed since it was written.
-    pub(super) fn snapshot_path(&self, data: &VaultData) -> Result<PathBuf, VaultError> {
+    /// The storage history of the commit this session last observed (and
+    /// authenticated): see [`Manifest::history`].
+    pub(super) fn history(&self) -> Option<[u8; 32]> {
+        Some(self.state().ok()?.commit.history)
+    }
+
+    /// The history of the newest synchronized state, as the commit this
+    /// session last observed records it ([`Manifest::synced`]).
+    pub(super) fn synced(&self) -> Option<[u8; 32]> {
+        Some(self.state().ok()?.commit.synced)
+    }
+
+    /// Records that the state with this `history` is synchronized: one
+    /// manifest write without a frame, which leaves the state and its
+    /// history as they are. Only if the vault is that state or one of this
+    /// session's own later commits (an edit made during the upload), so the
+    /// current state descends from it. Returns whether the manifest records it.
+    pub(super) fn mark_synced(
+        &self,
+        data: &VaultData,
+        history: [u8; 32],
+    ) -> Result<bool, VaultError> {
+        run_blocking_io(|| {
+            let paths = self.paths();
+            paths.check_root()?;
+            let _lock = lock(&paths)?;
+            let mut state = self.state()?;
+            if !state.credentials.cached() {
+                return Err(VaultError::Locked);
+            }
+            let manifest = self.current(&paths, &state, data)?;
+            if !state.lineage.contains(&history) {
+                return Ok(false);
+            }
+            if manifest.synced == history {
+                return Ok(true);
+            }
+            let mut next = manifest;
+            next.synced = history;
+            let result = commit_manifest(&paths, &next, &state.credentials, false);
+            if result.as_ref().map_or_else(VaultError::committed, |_| true) {
+                state.observe(next.commit());
+            }
+            result.map(|()| true)
+        })
+    }
+
+    /// The digest of the session's key block.
+    pub(super) fn key_digest(&self) -> Option<[u8; 32]> {
+        let state = self.state().ok()?;
+        crate::encryption::key_block(&state.credentials).map(|block| block.digest())
+    }
+
+    /// Where the portable snapshot cache of this vault is kept. Its contents
+    /// may be stale, empty or absent: only [`Self::snapshot_bytes`] vouches
+    /// for them.
+    pub(super) fn snapshot_file(&self) -> PathBuf {
+        self.paths().snapshot
+    }
+
+    /// The manifest, which every commit replaces atomically.
+    pub(super) fn manifest_file(&self) -> PathBuf {
+        self.paths().manifest
+    }
+
+    /// The digest and size of the cached portable snapshot when the cache
+    /// record names the committed state, without reading the snapshot: the
+    /// record is AEAD-bound to that commit, so it vouches for the bytes
+    /// installed for exactly this state (which are checked against it when
+    /// read, and may since have been removed).
+    pub(super) fn cached_snapshot(
+        &self,
+        data: &VaultData,
+    ) -> Result<Option<([u8; 32], u64)>, VaultError> {
         run_blocking_io(|| {
             let paths = self.paths();
             paths.check_root()?;
@@ -1252,8 +1437,29 @@ impl LogStore {
                 return Err(VaultError::Locked);
             }
             let manifest = self.current(&paths, &state, data)?;
-            if cached_snapshot(&paths, &manifest, &state.credentials)? {
-                return Ok(paths.snapshot);
+            cache_record(&paths, &manifest, &state.credentials)
+        })
+    }
+
+    /// The portable schema-3 snapshot of the committed state for cloud sync,
+    /// read once and checked against its cache record, or regenerated (and
+    /// cached) when the committed state changed since it was written. Only a
+    /// sync that uploads or preserves the whole vault needs it.
+    pub(super) fn snapshot_bytes(&self, data: &VaultData) -> Result<Vec<u8>, VaultError> {
+        run_blocking_io(|| {
+            let paths = self.paths();
+            paths.check_root()?;
+            let _lock = lock(&paths)?;
+            let state = self.state()?;
+            if !state.credentials.cached() {
+                return Err(VaultError::Locked);
+            }
+            let manifest = self.current(&paths, &state, data)?;
+            if let Some((expected, _)) = cache_record(&paths, &manifest, &state.credentials)?
+                && let Ok(bytes) = read_ciphertext(&paths.snapshot)
+                && digest(&[&bytes]) == expected
+            {
+                return Ok(bytes);
             }
             let mut plain = encode_document(data, None)?;
             validate_encrypted_size(plain.len(), 0, MAX_VAULT_BYTES, "cloud snapshot")?;
@@ -1262,7 +1468,7 @@ impl LogStore {
                 std::mem::take(&mut *plain),
             )?;
             install_snapshot_cache(&paths, &manifest, &state.credentials, &bytes)?;
-            Ok(paths.snapshot)
+            Ok(bytes)
         })
     }
 
@@ -1391,33 +1597,53 @@ fn install_snapshot_cache(
 ) -> Result<(), VaultError> {
     install(&paths.snapshot, bytes, true)?;
     let key = storage_key(credentials, Purpose::StorageSnapshotCache, manifest)?;
+    let mut named = digest(&[bytes]).to_vec();
+    named.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
     let record = seal_storage(
         &key,
         &aad(manifest, KIND_SNAPSHOT, manifest.sequence, &manifest.digest),
-        &digest(&[bytes]),
+        &named,
     )?;
     install(&paths.snapshot_cache(), &record, true)
 }
-fn cached_snapshot(
+/// The snapshot digest and size the cache record names for the commit
+/// `manifest` describes, if the record is for exactly that commit.
+fn cache_record(
     paths: &Paths,
     manifest: &Manifest,
     credentials: &VaultCredentials,
-) -> Result<bool, VaultError> {
+) -> Result<Option<([u8; 32], u64)>, VaultError> {
     let Ok(record) = crate::file::read_bounded_file(&paths.snapshot_cache(), 1024) else {
-        return Ok(false);
+        return Ok(None);
     };
     let key = storage_key(credentials, Purpose::StorageSnapshotCache, manifest)?;
-    let Some(expected) = open_storage(
+    Ok(open_storage(
         &key,
         &aad(manifest, KIND_SNAPSHOT, manifest.sequence, &manifest.digest),
         &record,
-    ) else {
-        return Ok(false);
-    };
-    Ok(
-        crate::file::read_bounded_file(&paths.snapshot, MAX_VAULT_BYTES)
-            .is_ok_and(|bytes| digest(&[&bytes[..]])[..] == expected[..]),
     )
+    .and_then(|named| {
+        let (digest, len) = named.split_first_chunk::<32>()?;
+        Some((*digest, u64::from_be_bytes(len.try_into().ok()?)))
+    }))
+}
+
+/// A regular file of at most the vault size limit, read in one pass. The
+/// bytes are ciphertext, so they are not wiped when dropped.
+fn read_ciphertext(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_VAULT_BYTES {
+        return Err(std::io::Error::other("not a snapshot"));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    (&mut file)
+        .take(MAX_VAULT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_VAULT_BYTES {
+        return Err(std::io::Error::other("snapshot too large"));
+    }
+    Ok(bytes)
 }
 
 /// Best-effort removal of superseded generations and interrupted temporary
@@ -1489,7 +1715,10 @@ pub(super) enum Origin<'a> {
     /// A portable snapshot already at that name (a cloud download, picked
     /// file or recovery copy) whose decrypted contents are the state to
     /// store. Its bytes stay the sync snapshot, so a cloud binding stays current.
-    Snapshot(&'a [u8]),
+    /// `synchronized` when its checkpoint names exactly these bytes at a
+    /// cloud version (a download): the new layout is then marked synced
+    /// ([`Manifest::synced`]) from its first commit.
+    Snapshot { bytes: &'a [u8], synchronized: bool },
 }
 
 /// Store `data` as a new transaction-storage layout under session
@@ -1552,7 +1781,10 @@ fn create_layout(
     store: &mut Option<LogStore>,
 ) -> Result<(), VaultError> {
     let _lock = lock(paths)?;
-    if let Origin::Snapshot(original) = origin {
+    if let Origin::Snapshot {
+        bytes: original, ..
+    } = origin
+    {
         // Under the lock: another process may have converted it meanwhile.
         let current = crate::file::read_bounded_file(&paths.manifest, MAX_VAULT_BYTES)
             .map_err(io("read vault"))?;
@@ -1579,7 +1811,7 @@ fn create_layout(
         adopted.items.insert(*id, item);
     }
     let live = &adopted;
-    let (item_count, item_bytes) = sizes(live.items.iter().map(|(id, i)| (*id, i)))?;
+    let all = sizes(live.items.iter().map(|(id, i)| (*id, i)))?;
     let mut manifest = Manifest {
         format: FORMAT,
         schema: DOCUMENT_VERSION,
@@ -1595,8 +1827,11 @@ fn create_layout(
         digest: [0; 32],
         revision: live.revision,
         next_item_id: live.next_item_id,
-        item_count,
-        item_bytes,
+        item_count: all.count,
+        item_bytes: all.bytes,
+        attachment_bytes: all.attachments,
+        history: [0; 32],
+        synced: [0; 32],
         tail: Vec::new(),
     };
     validate_encrypted_size(
@@ -1622,7 +1857,15 @@ fn create_layout(
         },
         credentials,
     )?;
-    if let Origin::Snapshot(original) = origin {
+    manifest.history = next_history(&[0; 32], &manifest);
+    if let Origin::Snapshot {
+        bytes: original,
+        synchronized,
+    } = origin
+    {
+        if *synchronized {
+            manifest.synced = manifest.history;
+        }
         install_snapshot_cache(paths, &manifest, credentials, original)?;
     }
     let result = commit_manifest(paths, &manifest, credentials, matches!(origin, Origin::New));

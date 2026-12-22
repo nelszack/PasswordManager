@@ -260,8 +260,18 @@ pub(super) fn check_stored(attachments: &[Attachment]) -> Result<(), VaultError>
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many items this thread asked for their attachment bytes, so a test
+    /// can check that a commit visits only the items it changes.
+    pub(crate) static ATTACHMENT_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Item {
     pub(super) fn attachment_bytes(&self) -> usize {
+        #[cfg(test)]
+        ATTACHMENT_SCANS.set(ATTACHMENT_SCANS.get() + 1);
+        // The reference's size: no blob is read.
         self.attachments
             .iter()
             .map(|a| usize::try_from(a.content.size()).unwrap_or(usize::MAX))

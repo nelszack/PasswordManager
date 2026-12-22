@@ -1678,12 +1678,13 @@ impl MobileState {
     fn file_request(&mut self, request: Request) -> Result<Value, String> {
         match request {
             Request::Snapshot => {
-                let path = self.vault()?.sync_path()?;
-                let bytes = crate::file::read_bounded_file(&path, MAX_MOBILE_TRANSFER_BYTES as u64)
-                    .map_err(
-                        |_| "Encrypted vault exceeds mobile transfer limit or could not be read",
-                    )?;
-                Ok(binary_reply(bytes))
+                let bytes = self
+                    .vault()?
+                    .sync_snapshot()
+                    .ok()
+                    .filter(|bytes| bytes.len() <= MAX_MOBILE_TRANSFER_BYTES)
+                    .ok_or("Encrypted vault exceeds mobile transfer limit or could not be read")?;
+                Ok(binary_reply(bytes.into()))
             }
             Request::ExportItems { format, confirmed } => {
                 self.export_items(format.as_deref() != Some("csv"), confirmed)
@@ -3457,7 +3458,7 @@ mod tests {
                 .join(created["vault"].as_str().unwrap())
                 .is_file()
         );
-        let raw = fs::read(api.state().vault().unwrap().sync_path().unwrap()).unwrap();
+        let raw = api.state().vault().unwrap().sync_snapshot().unwrap();
         assert!(
             !raw.windows(b"private_key".len())
                 .any(|w| w == b"private_key")

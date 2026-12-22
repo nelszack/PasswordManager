@@ -74,7 +74,7 @@ pub use persistence::{LogStore, VaultStore};
 pub(crate) use persistence::{SYNC_RECOVERY_PREFIXES, sync_recovery_copies};
 pub use persistence::{create_vault, delete_recovery_copies, delete_vault, recovery_copies};
 pub use persistence::{list_vaults, validate_vault_filename};
-pub(crate) use sync_delta::{BaseState, ChainError, Outgoing, is_delta};
+pub(crate) use sync_delta::{BaseState, ChainError, is_delta};
 mod transaction;
 use transaction::TransactionScope;
 

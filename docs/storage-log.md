@@ -273,7 +273,7 @@ happen.
 | Desktop server, CLI, Android host | Open and save through the log. |
 | A portable snapshot at a vault name (cloud download, `pm sync pull --copy`, conflict and Android rekey recovery copies, a file copied in by hand) | Converted to transaction storage on its first successful unlock; the original bytes stay as the sync snapshot, so a cloud binding stays current. A wrong credential converts nothing. |
 | Backup restore, import into a new vault | Create a new layout directly. |
-| Cloud sync (`Vault::sync_path`, unchanged engine and wire format) | Works through a materialized portable snapshot (below). |
+| Cloud sync (unchanged wire format) | Detects local changes from a state token, applies cloud deltas as one transaction, and materializes a portable snapshot only for a full upload or a recovery copy (below). |
 | Encrypted backup / export | Work from the unlocked state; output is portable. |
 | Android file picker (`import_vault`) | A portable snapshot is accepted; a manifest is refused ("…cannot be imported on its own…"). |
 | Vault deletion | Removes the manifest (the vault), then its storage directory and snapshot. |
@@ -324,11 +324,15 @@ large checkpoint twice. It is decrypted in place.
 
 The manifest payload is a named MessagePack map: format, schema, vault ID,
 epoch, generation, checkpoint length and digest, base sequence/revision,
-committed sequence/position/digest, revision, next item ID, and the portable
-item count and byte total, and the **frame tail**: committed frames after the
+committed sequence/position/digest, revision, next item ID, the portable
+item count and byte total, the attachment byte total, the **storage history**
+and the **synced marker** (below), and the **frame tail**: committed frames after the
 log's committed length, in the same encoding and chain (at most 16 KiB). It
-must satisfy `revision − base_revision = sequence − base_sequence ≤ 256` (every
-frame advances the revision by exactly one).
+must satisfy `sequence − base_sequence ≤ 256` and
+`revision − base_revision ≥ sequence − base_sequence` (every frame advances
+the revision: a local transaction by exactly one, applied cloud changes to the
+sender's revision, which may be further ahead). Replay requires each frame to
+raise the revision and never lower the next item ID or an item's revision.
 
 ## Commit
 
@@ -341,8 +345,9 @@ frame advances the revision by exactly one).
 2. Enforce the portable size limit: item sizes are counted for changed items
    only (an attachment counts as its inline portable size, from its
    reference, without reading the blob); the manifest keeps totals.
-3. Truncate `<stem>.snapshot` to zero bytes if it holds a snapshot, so a sync
-   that read it before this commit sees a change (`unchanged_since`).
+3. Truncate `<stem>.snapshot` to zero bytes if it holds a snapshot, so it
+   never outlives the commit it was cached for. (A sync notices the commit
+   from its state token, below.)
 4. Publish every blob the change references for the first time
    (*Attachment blobs*). Then either add the frame to the manifest's tail, or, when the tail would exceed
    16 KiB, append the whole tail to the log in one write (truncate the
@@ -498,15 +503,67 @@ with attachments still carries their content.
 
 ## Cloud and session lifetime
 
-`Vault::sync_path` returns `<stem>.snapshot`. If its sealed cache record
-authenticates for the current commit and the file's digest matches, the
-existing bytes are returned unchanged (also across restarts), so ciphertext
-randomization never manufactures a cloud edit. Otherwise the in-memory state
-(which equals the authenticated commit) is encoded and encrypted with a fresh
-nonce under the session's data key and current key block, and the cache record
-is rewritten (reading each attachment blob once). Conversion installs the downloaded bytes and cloud apply installs
-the applied bytes as the snapshot, so existing bindings stay current. The
-engine and wire format are unchanged.
+Sync never needs the portable snapshot to tell whether the vault changed. The
+sync checkpoint records a **state token**: BLAKE3 (`derive_key` "password-manager
+2026-12 local sync state token v1") of the delta summary (vault ID, revision,
+next item ID, every item's ID and revision), the digest of the session's key
+block, and the manifest's storage history. The history is a chain over every
+commit since the layout was created: each commit sets it to BLAKE3
+(`derive_key` "password-manager 2026-12 storage history v1") of the previous
+value, the epoch, generation and sequence, and the new chain digest, which
+covers a freshly sealed frame or checkpoint. Compaction keeps it, since it
+rewrites the same state. Counters alone can repeat with other contents (restore
+an older copy of the layout, then edit it); the history never does, and it is
+authenticated with the manifest. So the token changes with every committed
+change and costs no file read. It identifies the state only to this device;
+nothing about it is trusted from the cloud.
+
+`Vault::sync_snapshot` returns the portable snapshot, which only a full upload,
+a conflict resolution or a recovery copy needs. `<stem>.snapshot` is read once:
+if its sealed cache record authenticates for the current commit and the bytes
+read match its digest, they are returned unchanged (also across restarts), so
+ciphertext randomization never manufactures a cloud edit. Otherwise the
+in-memory state (which equals the authenticated commit) is encoded and
+encrypted with a fresh nonce under the session's data key and current key
+block, and the cache record is rewritten (reading each attachment blob once,
+so the snapshot is self-contained). Conversion installs the downloaded
+bytes, and applying a full cloud chain installs the applied bytes, as the
+snapshot. A checkpoint that names that snapshot's digest (a downloaded vault)
+stays current: the authenticated cache record vouches for it without a read.
+
+Applying cloud deltas commits one transaction frame holding only the changed
+items, like a local edit: nothing is re-encoded, re-encrypted or rewritten
+beyond them, and the commit is atomic (until the manifest naming it replaces
+the old one, nothing changed). The frame takes the sender's revision. A commit
+refuses a state replay would reject (a lowered next item ID, an item ID at or
+above it, attachments over the vault limit), so it can never make the vault
+unopenable. Like the size accounting, the attachment total is kept in the
+manifest and adjusted by the changed items only (from each attachment's
+reference, so no blob is read); replay checks it against the items it loads.
+Incoming attachments are published as blobs before the frame names them, and
+the attachments of replaced or removed items release their references like a
+local edit's (*Attachment blobs*).
+
+The **synced marker** in the manifest is the storage history of the newest
+synchronized state; the checkpoint and the sealed base record the same
+history. Before either is written, `Vault::mark_synced` sets the marker with one
+manifest write that adds no frame and leaves the state and its history alone,
+or, for applied cloud deltas, the apply commit sets it. It is set only for the
+current state or one of the session's own earlier commits (an edit made during
+the upload), so the current state descends from it. Ordinary commits and
+compaction carry it. A delta is derived only while the marker equals the
+base's history: revision counters alone cannot tell a restored older layout
+that was edited since from one that went on from the base (a different edit
+to an item can repeat its synchronized revision, and a delta would leave it
+out). The checkpoint records the marked history too, and a full upload may
+replace the cloud copy only while the marker still names it, so a restored
+layout, whose older marker names another history, never replaces the cloud
+copy: unedited, it downloads it; edited, it reports a conflict whose
+resolution keeps both sides (sync-deltas.md). A portable snapshot whose
+checkpoint names exactly its bytes at a cloud version (a download) converts
+to a layout marked synced from its first commit. `Vault::sync_path` names only where the snapshot, checkpoint and
+sync base are kept, and `Vault::committed_file` the manifest, whose stamp a
+watcher compares to notice commits.
 
 The cached data key lives in `VaultStore::Log`, owned by the unlocked `Vault`:
 it is never persisted, is replaced on rotation, wiped by `Vault::zeroize`, and

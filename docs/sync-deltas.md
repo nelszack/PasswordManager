@@ -29,10 +29,61 @@ credential change or data-key rotation the base names another key block than
 the session's (and a rotation's base no longer opens), so it yields no delta. Any state that was not produced
 by those paths since the base (a resolved conflict, a restored file, an
 external replacement) no longer matches the binding the base names, and the
-client uploads a full snapshot instead.
+client uploads a full snapshot instead. The base also records the local
+storage history of its state, and a delta is derived only while the
+manifest's synced marker names it, that is, while the local state descends
+from the base's (storage-log.md, *Cloud and session lifetime*): a restored
+older layout can repeat item revisions with other contents.
+
+The checkpoint names the same history once storage recorded it as synced,
+so this holds without a base too, and a changed vault uploads (a delta or a
+full snapshot that may replace the cloud copy) only with proof that it
+descends from the checkpoint's state:
+
+- storage still records the checkpoint's history as synced (the vault went
+  on from it), or
+- the vault is exactly the state whose history the checkpoint names: a
+  conflict resolution records its merge this way, without marking it
+  synced, so its follow-up upload may replace the reviewed version but a
+  later edit or a restored layout may not, or
+- the checkpoint names no cloud version, so the upload can only create the
+  cloud vault.
+
+Anything else uploads nothing and downloads the full cloud copy instead:
+
+- A restored older layout, unchanged since that older synchronized state
+  (storage's marker is its own history), holds nothing the cloud lacks and
+  takes the cloud copy like an unchanged vault.
+- Any other state (a restored layout edited since, a backup that already
+  held unsynchronized edits, or a checkpoint whose history is missing,
+  null or malformed) is compared with the cloud copy as with a concurrent
+  edit. A cloud copy byte-for-byte equal to the vault's cached snapshot is
+  recorded as synchronized; otherwise it reports a conflict, whose
+  resolution keeps both sides as `recovery-local-` and `recovery-cloud-`
+  copies.
+
+The checkpoint is plain JSON and not authenticated. Damaging or removing its
+history therefore cannot cause a replacement, only a comparison, and a
+needless conflict at worst. Histories are recorded wherever the state is
+known to be the cloud's: after every upload, download or applied delta that
+storage could mark; when a download converts to transaction storage on its
+first unlock (the checkpoint names exactly the downloaded bytes, so the new
+layout is marked synced from its first commit and the checkpoint then names
+its history); and when an unchanged vault finds the cloud still at its
+version. A checkpoint left without one (the session ended before the
+upload's checkpoint was saved, or storage could not mark it) compares on the
+next changed sync. So does a crash between the marker and the checkpoint.
 
 Every local vault is transaction storage ([storage-log.md](storage-log.md));
-the anchor is its materialized portable snapshot.
+the anchor is its materialized portable snapshot. The `.sync.json` checkpoint
+records the local state it synchronized as a **state token** (the summary
+below, the key block and the authenticated storage history of the commit;
+storage-log.md, *Cloud and session lifetime*), or
+the digest of the cached snapshot that holds it after a download. Telling
+whether the vault changed therefore reads no vault data, a delta upload
+encodes only the changed items, and an applied delta commits one transaction
+holding only them. The portable snapshot is materialized only for a full
+upload, a conflict resolution or a recovery copy.
 
 ## Delta record
 
@@ -54,8 +105,7 @@ plaintext = base_revision: u64 BE ‖ summary[32] ‖ record
   other devices, and deltas resume from there. A data-key rotation starts a new chain that only
   the vault's credentials open. Format 1 records (a key derived from the
   password) are refused.
-- `anchor` is BLAKE3 of the anchor snapshot's ciphertext (the same digest the
-  `.sync.json` checkpoint records). `prev` is the anchor for `seq = 1`, then
+- `anchor` is BLAKE3 of the anchor snapshot's ciphertext. `prev` is the anchor for `seq = 1`, then
   BLAKE3 of the previous complete delta record.
 - `record` is the transaction-storage record encoding (#85,
   `{document, removed}`) in its portable form: complete changed items with
@@ -165,9 +215,10 @@ Threat model: a malicious or compromised sync server, a network attacker
   generation decides that ([storage-log.md](storage-log.md)).
   It is written atomically before that checkpoint, so it never names a
   checkpoint that was not saved; a lost or stale base only costs a full
-  upload or download. Applying downloaded deltas requires the local file to
-  be unchanged since the sync read it: the same file identity, size and times
-  (every vault write replaces the file), or else the same content digest.
+  upload or download. Applying downloaded deltas requires the local state to
+  be unchanged since the sync looked at it (the same state token and
+  checkpoint, checked under the vault owner), and commits like a local edit:
+  atomically, and only a state replay accepts.
 - **Limitations.** Record sizes reveal roughly how much changed (as
   transaction storage does locally). A server can withhold deltas (equivalent
   to withholding a newer snapshot today).

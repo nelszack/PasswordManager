@@ -16,6 +16,13 @@ impl SensitiveJson {
         self.0.as_object_mut().expect("wraps a JSON object")
     }
 }
+/// Records reach this only after the outline accepted them, so building the
+/// value cannot fail part-way.
+impl<'de> Deserialize<'de> for SensitiveJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde_json::Value::deserialize(deserializer).map(Self)
+    }
+}
 impl std::ops::Deref for SensitiveJson {
     type Target = serde_json::Value;
     fn deref(&self) -> &Self::Target {
@@ -95,7 +102,7 @@ pub(super) fn import_json(contents: &str, path: &str) -> Result<Vec<ImportedItem
 
 /// Read a JSON import: a portable export, or a third-party array or Bitwarden
 /// export. The whole document is checked against the import budgets before
-/// any item is built, then items are converted one at a time
+/// any item is built, then items are decoded and converted one at a time
 /// (`import/json.rs`).
 fn import_json_with_losses(
     contents: &str,
@@ -103,13 +110,12 @@ fn import_json_with_losses(
 ) -> Result<(Vec<ImportedItem>, ImportLosses), String> {
     let outline = json::outline(contents, path)?;
     if outline.format.as_deref() == Some(PORTABLE_FORMAT) {
-        return import_portable(contents, &outline, path);
+        return import_portable(&outline, path);
     }
-    formats::external(contents, outline, path)
+    formats::external(&outline, path)
 }
 
 fn import_portable(
-    contents: &str,
     outline: &json::Outline,
     path: &str,
 ) -> Result<(Vec<ImportedItem>, ImportLosses), String> {
@@ -132,12 +138,14 @@ fn import_portable(
     }
     let mut items = Vec::new();
     let mut attachment_bytes = 0;
-    json::for_each_item(contents, path, |record| {
-        let item = PortableItem::deserialize(&*record)
-            .map_err(|error| invalid(&format!("item {}: {error}", items.len() + 1)))?;
-        items.push(portable_item(item, path, &mut attachment_bytes)?);
-        Ok(())
-    })?;
+    outline.for_each_item(
+        path,
+        &|index, error| invalid(&format!("item {index}: {error}")),
+        |item: PortableItem| {
+            items.push(portable_item(item, path, &mut attachment_bytes)?);
+            Ok(())
+        },
+    )?;
     Ok((
         items,
         ImportLosses {

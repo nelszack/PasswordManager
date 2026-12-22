@@ -263,7 +263,7 @@ fn tampered_missing_swapped_truncated_and_foreign_blobs_fail_clearly() {
                 .to_string();
             assert!(error.contains(expected), "{case}: {error}");
             assert!(
-                opened.sync_path().is_err(),
+                opened.sync_snapshot().is_err(),
                 "{case}: no snapshot omits content"
             );
             assert!(opened.attachment_data(&Target::Id(2), "b.bin").is_ok());
@@ -723,7 +723,7 @@ fn backups_exports_and_snapshots_carry_content_and_restore_as_blobs() {
     assert_eq!(blob_files(target_dir.path()).len(), 1);
     // The sync snapshot is a portable file with the content inline; a
     // portable snapshot at a vault name converts to blobs.
-    let snapshot = fs::read(vault.sync_path().unwrap()).unwrap();
+    let snapshot = vault.sync_snapshot().unwrap();
     let plain = decrypt_file(&mut credentials.clone(), &snapshot).unwrap();
     let decoded = persistence::decode_document(&plain).unwrap();
     assert_eq!(decoded, vault.data, "inline content equals its blob");
@@ -782,7 +782,7 @@ fn sealed_blobs_move_between_devices_of_a_vault_unchanged() {
     let device = tempfile::tempdir().unwrap();
     fs::write(
         device.path().join("vault.enc"),
-        fs::read(vault.sync_path().unwrap()).unwrap(),
+        vault.sync_snapshot().unwrap(),
     )
     .unwrap();
     let other = reopen(device.path()).unwrap();
