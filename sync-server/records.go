@@ -2,17 +2,20 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Storage layout v4 (docs/sync-deltas.md). A vault directory holds:
@@ -41,7 +44,7 @@ const (
 	syncAccept   = "PM-Sync-Accept"
 	formatHeader = "PM-Sync-Format"
 	// maxChain bounds the deltas after one anchor; a client compacts earlier.
-	maxChain = 64
+	maxChain = 2048
 	// maxDelta bounds one delta body; the chain is also bounded by its anchor.
 	maxDelta = 16 << 20
 	// maxDeltaBlobs bounds the blob references one delta may declare.
@@ -355,9 +358,8 @@ func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequ
 	if since == "" {
 		s.fence(v.id, v.device)
 	}
-	// Lock while opening records, so retention cannot remove them first,
-	// and serve the state current under the lock (after any commit in
-	// progress).
+	// Serve the state current under the lock (after any commit in
+	// progress), and pin it before retention can remove its records.
 	unlock, err := s.lockVault(r.Context(), v.id)
 	if err != nil {
 		lockRefused(w)
@@ -373,38 +375,42 @@ func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequ
 		return
 	}
 	records := state.records
+	// A device is usually a record or two behind: search from the head.
 	start := 0
-	for i, record := range records {
-		if record.Version == since {
+	for i := len(records) - 1; i >= 0; i-- {
+		if records[i].Version == since {
 			start = i + 1
+			break
 		}
 	}
-	type part struct {
-		record snapshot
-		file   *os.File
-	}
-	var parts []part
-	defer func() {
-		for _, p := range parts {
-			p.file.Close()
-		}
-	}()
+	records = records[start:]
+	// A missing or resized record fails the download before its headers.
+	// The anchor is opened now: retention may remove it once a later
+	// snapshot commits. Deltas are opened one at a time as they are sent,
+	// so a long chain never holds a descriptor per record; pinning the
+	// vault keeps them on disk until this download ends (pruneChains).
 	total := int64(4)
-	for _, record := range records[start:] {
-		f, err := os.Open(filepath.Join(dir, recordName(record.Version, record.delta)))
-		if err != nil {
+	for _, record := range records {
+		info, err := os.Stat(filepath.Join(dir, recordName(record.Version, record.delta)))
+		if err != nil || info.Size() != record.Size {
 			http.Error(w, "record unavailable", 500)
-			return
-		}
-		parts = append(parts, part{record, f})
-		if info, err := f.Stat(); err != nil || info.Size() != record.Size {
-			http.Error(w, "invalid record", 500)
 			return
 		}
 		total += 1 + 32 + 8 + record.Size
 	}
-	// Records are immutable; open descriptors survive later pruning.
+	var anchor *os.File
+	if !records[0].delta {
+		if anchor, err = openRecord(dir, records[0]); err != nil {
+			http.Error(w, "record unavailable", 500)
+			return
+		}
+		defer anchor.Close()
+	}
+	defer s.pinChain(v.id)()
 	unlock()
+	if s.commitHook != nil {
+		s.commitHook("streaming", r)
+	}
 	w.Header().Set("Content-Type", "application/vnd.pm-sync.chain")
 	w.Header().Set(formatHeader, syncFeature)
 	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
@@ -416,21 +422,103 @@ func (s *server) serveChain(w http.ResponseWriter, r *http.Request, v *vaultRequ
 	if _, err := w.Write([]byte("PMC2")); err != nil {
 		return
 	}
-	for _, p := range parts {
+	for _, record := range records {
 		prefix := make([]byte, 0, 41)
 		kind := byte(1)
-		if p.record.delta {
+		if record.delta {
 			kind = 2
 		}
 		prefix = append(prefix, kind)
-		version, _ := hex.DecodeString(p.record.Version)
+		version, _ := hex.DecodeString(record.Version)
 		prefix = append(prefix, version...)
-		prefix = binary.BigEndian.AppendUint64(prefix, uint64(p.record.Size))
+		prefix = binary.BigEndian.AppendUint64(prefix, uint64(record.Size))
 		if _, err := w.Write(prefix); err != nil {
 			return
 		}
-		if _, err := copyCiphertext(w, io.NewSectionReader(p.file, 0, p.record.Size)); err != nil {
+		f := anchor
+		if record.delta {
+			if f, err = openRecord(dir, record); err != nil {
+				// Never expected (the chain is pinned): the short body
+				// fails the download, which the client retries.
+				log.Printf("vault %s: %v", v.id, err)
+				return
+			}
+		}
+		_, err = copyCiphertext(w, io.NewSectionReader(f, 0, record.Size))
+		if record.delta {
+			f.Close()
+		}
+		if err != nil {
 			return
 		}
+	}
+}
+
+// openRecord opens a committed record of the vault in dir, checking that it
+// still has its committed size.
+func openRecord(dir string, record snapshot) (*os.File, error) {
+	f, err := os.Open(filepath.Join(dir, recordName(record.Version, record.delta)))
+	if err != nil {
+		return nil, err
+	}
+	if info, err := f.Stat(); err != nil || info.Size() != record.Size {
+		f.Close()
+		return nil, fmt.Errorf("record %s changed size", record.Version)
+	}
+	return f, nil
+}
+
+// A download streams its deltas after releasing the vault lock. While any
+// download of a vault streams, the deltas of a chain that a new snapshot
+// superseded stay on disk (and so do the blobs only they reference): the
+// last such download removes them when it ends. A vault is pinned at most
+// for the write deadline of its slowest download.
+
+// pinChain marks a download of vault id as streaming and returns its end.
+// The caller holds the vault lock.
+func (s *server) pinChain(id string) (unpin func()) {
+	s.mu.Lock()
+	s.streams[id]++
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		s.streams[id]--
+		owed := s.streams[id] == 0 && s.prunesOwed[id]
+		if s.streams[id] == 0 {
+			delete(s.streams, id)
+		}
+		s.mu.Unlock()
+		if !owed {
+			return
+		}
+		// If the lock wait fails, the prune stays owed: the vault's next
+		// download, snapshot commit or a restart does it.
+		unlock, err := s.lockVault(context.Background(), id)
+		if err != nil {
+			return
+		}
+		defer unlock()
+		if state := s.state(id); servable(state) {
+			s.pruneChains(filepath.Join(s.root, "vaults", id), id, state.anchor().Version)
+		}
+	}
+}
+
+// pruneChains removes the deltas outside anchor's chain and the blobs no
+// retained delta references (pruneDeltas, collectBlobs), or, while a
+// download of the vault streams, leaves that to its end. The caller holds
+// the vault lock.
+func (s *server) pruneChains(dir, id, anchor string) {
+	s.mu.Lock()
+	busy := s.streams[id] > 0
+	if busy {
+		s.prunesOwed[id] = true
+	} else {
+		delete(s.prunesOwed, id)
+	}
+	s.mu.Unlock()
+	if !busy {
+		pruneDeltas(dir, anchor)
+		collectBlobs(dir, time.Now())
 	}
 }

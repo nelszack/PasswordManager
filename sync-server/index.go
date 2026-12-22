@@ -18,6 +18,9 @@ type vaultState struct {
 	// records is the committed chain, anchor snapshot first; the last record
 	// is the head. Empty only when err is set.
 	records []snapshot
+	// used is how much of records' array the states sharing it hold: a
+	// commit appends in place only to the longest of them (advance).
+	used *int
 	// writeKey is the SHA-256 of the vault's write key: every write must
 	// present the key (constant-time comparison of the hashes).
 	writeKey [32]byte
@@ -38,8 +41,19 @@ func (v *vaultState) advance(next snapshot, key [32]byte) *vaultState {
 	}
 	h := v.head()
 	next.total = h.total + uint64(next.Size)
-	// Full-slice expression: never append into a slice a reader may hold.
-	return &vaultState{records: append(v.records[:len(v.records):len(v.records)], next), writeKey: key}
+	// Appending in place keeps a commit's cost independent of the chain's
+	// length. Readers of v never look past its length; a slot another
+	// state may already hold (a commit that never published, say) is never
+	// overwritten: then the chain is copied. Commits are serialized by the
+	// vault lock, which also guards used.
+	n := len(v.records)
+	records, used := v.records, v.used
+	if used == nil || *used != n || cap(records) == n {
+		records = append(make([]snapshot, 0, 2*n+1), v.records...)
+		used = new(int)
+	}
+	*used = n + 1
+	return &vaultState{records: append(records, next), used: used, writeKey: key}
 }
 
 // loadVault verifies a vault's head and whole chain. It returns nil for a

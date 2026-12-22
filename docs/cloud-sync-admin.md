@@ -357,10 +357,12 @@ flushed to disk. The server, CLI, desktop app, extension and Android app are
 released together; run the same version of each.
 
 After a full snapshot, clients upload only the items that changed, as
-end-to-end encrypted delta records chained to that snapshot. At most 64
+end-to-end encrypted delta records chained to that snapshot. At most 2,048
 deltas follow one snapshot and their total never exceeds the snapshot's
-size, so clients upload a new full snapshot regularly. A full snapshot
-removes every delta of the chains it supersedes. Deltas reference
+size, so clients upload a new full snapshot regularly. Each delta is a file
+of at least one filesystem block: plan for up to about 4,100 files and, with
+4 KiB blocks, 8 MiB of small deltas per vault on top of its snapshots. A
+full snapshot removes every delta of the chains it supersedes. Deltas reference
 attachments as blobs that are uploaded once per vault. The server keeps a
 blob while a retained delta declares it, or for an hour after its upload,
 and limits a vault's blobs to 128 MiB. That cap is checked when a blob

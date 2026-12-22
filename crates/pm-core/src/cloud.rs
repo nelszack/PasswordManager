@@ -53,7 +53,10 @@ const ACCEPT_HEADER: &str = "pm-sync-accept";
 const WRITE_KEY_HEADER: &str = "pm-write-key";
 const NEW_WRITE_KEY_HEADER: &str = "pm-new-write-key";
 /// The server's limit on records after one full snapshot.
-const MAX_CHAIN: usize = 64;
+const MAX_CHAIN: usize = 2048;
+/// The largest chain download: its snapshot, deltas that never exceed it
+/// (the server refuses more), and the framing of every record.
+const MAX_CHAIN_BODY: u64 = 2 * MAX_BYTES + 4 + 41 * (MAX_CHAIN as u64 + 1);
 /// The largest sealed attachment blob: a 5 MiB attachment and its seal.
 const MAX_BLOB: u64 =
     crate::vault::attachments::MAX_ATTACHMENT_BYTES as u64 + crate::vault::BLOB_OVERHEAD;
@@ -682,7 +685,7 @@ impl CloudClient {
         }
         let response = Self::checked(response)?;
         let version = Self::response_version(&response)?;
-        let bytes = Self::read(response, 2 * MAX_BYTES + 4096).await?;
+        let bytes = Self::read(response, MAX_CHAIN_BODY).await?;
         let (snapshot, deltas) = parse_chain(bytes, &version)?;
         Ok(Fetched::Remote(Remote {
             version,
@@ -1037,6 +1040,51 @@ mod tests {
             blobs.contains("maxBlob = 5<<20 + 48") && MAX_BLOB == (5 << 20) + 48,
             "sync-server/blobs.go maxBlob must equal the client's sealed attachment limit"
         );
+        let records = include_str!("../../../sync-server/records.go");
+        let max_chain = records
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("maxChain = "))
+            .and_then(|value| value.parse::<usize>().ok())
+            .expect("sync-server/records.go declares maxChain");
+        assert_eq!(MAX_CHAIN, max_chain, "clients accept the server's whole chain");
+    }
+
+    /// The longest chain the server serves parses within the download limit,
+    /// and one record more is refused.
+    #[test]
+    fn a_whole_chain_of_max_chain_deltas_parses_within_the_body_limit() {
+        // A delta header (sync_delta.rs) without blobs, then an opaque
+        // sealed body: parse_chain only checks the framing and the header.
+        let delta = |n: usize| {
+            let mut record = b"PMSD\x03\0\0\0".to_vec();
+            record.extend_from_slice(&[0; 86]);
+            record.extend_from_slice(&[0; 80]);
+            record.extend_from_slice(&(n as u64).to_be_bytes());
+            assert!(crate::vault::is_delta(&record));
+            record
+        };
+        let chain = |count: usize| {
+            let mut body = b"PMC2".to_vec();
+            let mut head = String::new();
+            for n in 0..count {
+                let record = delta(n);
+                let version = version_of(&record);
+                body.push(2);
+                body.extend_from_slice(&version);
+                body.extend_from_slice(&(record.len() as u64).to_be_bytes());
+                body.extend_from_slice(&record);
+                head = hex::encode(version);
+            }
+            (body, head)
+        };
+        let (body, head) = chain(MAX_CHAIN);
+        let framing = 4 + 41 * (MAX_CHAIN as u64 + 1);
+        assert!(MAX_CHAIN_BODY - 2 * MAX_BYTES >= framing);
+        let (snapshot, deltas) = parse_chain(body, &head).expect("a whole chain");
+        assert!(snapshot.is_none());
+        assert_eq!(deltas.len(), MAX_CHAIN);
+        let (body, head) = chain(MAX_CHAIN + 1);
+        assert!(parse_chain(body, &head).is_err(), "a chain past MAX_CHAIN");
     }
 
     use super::*;

@@ -40,7 +40,17 @@ func checkIndex(t *testing.T, s *server) {
 	fromDisk, err := loadIndex(s.root)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err != nil || !reflect.DeepEqual(fromDisk, s.vaults) {
+	// Compare what a state commits, not how its records are shared (used).
+	committed := func(index map[string]*vaultState) map[string]vaultState {
+		states := map[string]vaultState{}
+		for id, state := range index {
+			if state != nil {
+				states[id] = vaultState{records: state.records, writeKey: state.writeKey, err: state.err}
+			}
+		}
+		return states
+	}
+	if err != nil || len(fromDisk) != len(s.vaults) || !reflect.DeepEqual(committed(fromDisk), committed(s.vaults)) {
 		t.Fatalf("index differs from disk (%v):\nmemory %s\ndisk   %s", err, describeIndex(s.vaults), describeIndex(fromDisk))
 	}
 }

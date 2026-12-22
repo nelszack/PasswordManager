@@ -124,7 +124,8 @@ type server struct {
 	fences map[string]*fenceState
 	// commitHook, when set (tests only), runs at points of a record commit:
 	// "locked" right after the vault lock is taken, "publishing" before the
-	// new head is written.
+	// new head is written; and "streaming" when a chain download has
+	// released the vault lock and starts sending its records.
 	commitHook func(point string, r *http.Request)
 	instance   string                 // This process's ID, as /v1/health and server.lock report it.
 	pending    int64                  // Free space held for admitted uploads (storage.go).
@@ -139,6 +140,11 @@ type server struct {
 	// download (shutdown).
 	closing   chan struct{}
 	closeOnce sync.Once
+	// streams counts, per vault, downloads streaming its records; a vault
+	// in prunesOwed has superseded deltas to remove when the last ends
+	// (pinChain). Under mu.
+	streams    map[string]int
+	prunesOwed map[string]bool
 	// permitsMu serializes claiming creation permits (permits.go).
 	permitsMu sync.Mutex
 	// openCreation lets any device create vaults without a permit: only
@@ -169,6 +175,8 @@ func newServer(root string, l limits) (*server, error) {
 		deviceTransfers: deviceTransfers,
 		deviceWaits:     deviceWaits,
 		closing:         make(chan struct{}),
+		streams:         make(map[string]int),
+		prunesOwed:      make(map[string]bool),
 	}
 	s.routes()
 	return s, nil
@@ -1014,8 +1022,7 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		for i := 0; i < len(previous)-max(s.limits.keep-1, 0); i++ {
 			_ = removeSnapshot(filepath.Join(dir, previous[i].Name()))
 		}
-		pruneDeltas(dir, version)
-		collectBlobs(dir, time.Now())
+		s.pruneChains(dir, id, version)
 	}
 	if current == nil {
 		s.usePermit(v.device, id)

@@ -1,7 +1,7 @@
 # Encrypted sync, protocol 2 (`sync-v2`)
 
 The cloud copy of a vault is a short **chain**: one full encrypted snapshot
-(the *anchor*) and at most 64 encrypted **delta records**, each holding only
+(the *anchor*) and at most 2,048 encrypted **delta records**, each holding only
 the items that changed. Protocol 2 makes every record content-addressed,
 proves knowledge of the vault key on every write, waits on the vault instead
 of polling, pads every record to a size bucket, builds deltas from the local
@@ -243,7 +243,7 @@ uploads a full snapshot instead. It also uploads a full snapshot when:
   anchor;
 - the server answers `409`.
 
-The server refuses a delta (`409`) past 64 records, or when the chain's
+The server refuses a delta (`409`) past 2,048 records, or when the chain's
 deltas would exceed the anchor's size.
 
 The base also records the digest of the key block the cloud held at its
@@ -468,7 +468,7 @@ vaults/<id>/blobs/<blob id>   attachment blobs
 ```
 
 The chain is the head record and the records its delta headers name, at most
-64. The server checks every link, sequence number and running total when it
+2,048. The server checks every link, sequence number and running total when it
 loads a vault. To commit, it:
 
 1. stages and fsyncs the record;
@@ -480,12 +480,39 @@ A write-key change rides on the same rename. Retention keeps `--keep`
 snapshots. A snapshot commit removes every delta of the chains it
 supersedes, since they are never served again.
 
+Chain length costs nothing per commit or per download: a delta commit
+writes its record and the head and appends to the in-memory index (no
+directory listing, no rereading earlier records), and a download of the
+records after a version reads only those. `BenchmarkLongChain` in
+`sync-server/long_chain_test.go` commits 2,048 deltas and downloads each
+after its commit: without fsync, the median commit took 0.19 ms over the
+first 64 deltas and 0.20 ms over the last 64, and the download of the new
+delta 0.04 ms in both (before the in-place index append and the search from
+the head, the last 64 cost 0.31 ms and 0.08 ms). Work that does scale with
+the chain is bounded by it and runs rarely:
+
+- Startup verification rehashes each current chain once: at most 2,049
+  files, whose deltas total at most the anchor's size.
+- A snapshot commit lists the vault directory and reads each delta's header
+  to remove the superseded chain and collect blobs: once per chain.
+- A download opens the anchor, then each delta only while sending it, so it
+  holds about two descriptors whatever the chain's length; the framing adds
+  41 bytes per record (84 KiB for a whole chain). While a download streams,
+  the deltas a new snapshot supersedes stay on disk, and the last such
+  download removes them when it ends (at most its write deadline later).
+- Every delta is a file: a vault holds at most 2,048 delta files, or twice
+  that for the length of a download that spans a compaction. On a
+  filesystem with 4 KiB blocks a full chain of small deltas occupies about
+  8 MiB. The free-space floor reads the filesystem's free space, so it
+  counts the blocks really used.
+
 Blobs are bounded per blob (5 MiB attachment plus 48 bytes) and per vault
 (128 MiB), and are subject to the free-disk floor and admission. A blob is
 collected once no retained delta declares it and it is older than one hour
 (the window between uploading a delta's blobs and the delta itself).
-Collection runs under the vault lock after each snapshot commit, before a
-blob is refused over the per-vault bound, and at startup. A delta commit checks under the same lock that its blobs exist, so
+Collection runs under the vault lock after each snapshot commit (or when
+the last download of the superseded chain ends), before a blob is refused
+over the per-vault bound, and at startup. A delta commit checks under the same lock that its blobs exist, so
 a committed record never names a collected blob.
 
 ## Security analysis

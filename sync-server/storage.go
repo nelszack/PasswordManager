@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 )
 
 // Storage limits. Instead of a byte quota reconstructed by scanning the data
@@ -154,8 +153,7 @@ func (s *server) reclaim(ctx context.Context, need int64) (removed bool, err err
 			removeSnapshot(filepath.Join(dir, old.file.Name())) == nil {
 			removed = true
 			_ = syncDirectory(dir)
-			pruneDeltas(dir, state.anchor().Version)
-			collectBlobs(dir, time.Now())
+			s.pruneChains(dir, old.id, state.anchor().Version)
 		}
 		release()
 	}
