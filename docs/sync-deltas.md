@@ -635,7 +635,9 @@ If another process synchronized the vault, turned its sync off or removed its
 checkpoint, the disk decides, and the held one is dropped. The save compares
 the two and renames its files under a lock (`sync.lock` in the vault
 directory) that every write or removal of a checkpoint takes, so it never
-replaces one that another process has just written. Files are flushed before
+replaces one that another process has just written. A checkpoint restored
+from the step is saved the same way, and restored again from the one on disk
+if that changed meanwhile. Files are flushed before
 the lock is taken and the directory after it is released: nobody waits for a
 flush there.
 

@@ -828,6 +828,55 @@ async fn a_failed_checkpoint_after_received_changes_is_restored() {
     }
 }
 
+/// Another process that turns sync off or removes the checkpoint while a lost
+/// one is being restored: that stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_checkpoint_yields_to_another_process() {
+    for removed in [false, true] {
+        let ((_a_dir, a), (_b_dir, b), remote) = edited_pair().await;
+        engine::sync(&a, None, Bind::Existing).await.unwrap();
+        let vault = path(&b);
+        fail_binding_saves(&vault, 1);
+        engine::sync(&b, None, Bind::Existing).await.unwrap();
+        rename(&b, 5, "Not to be uploaded");
+        requests(&remote);
+        let received = crate::cloud::binding(&path(&a)).unwrap().unwrap().version;
+        let other_path = vault.with_extension("enc");
+        let mut other = crate::cloud::binding(&vault).unwrap().unwrap();
+        assert_ne!(other.version, received, "it was not saved");
+        other.enabled = false;
+        let act = Mutex::new(Some(move || {
+            if removed {
+                crate::cloud::remove_saved(&other_path).unwrap();
+            } else {
+                crate::cloud::write_binding(&other_path, &other).unwrap();
+            }
+        }));
+        observe(
+            &vault,
+            Some(Arc::new(move |step| {
+                if step == Step::Flushed(1)
+                    && let Some(act) = act.lock().unwrap().take()
+                {
+                    act();
+                }
+            })),
+        );
+        let error = engine::sync(&b, None, Bind::Existing).await.unwrap_err();
+        observe(&vault, None);
+        let refusal = if removed { "not connected" } else { "disabled" };
+        assert!(error.contains(refusal), "{error}");
+        assert_eq!(requests(&remote), [""; 0]);
+        assert_eq!(
+            crate::cloud::binding(&vault)
+                .unwrap()
+                .map(|kept| (kept.enabled, kept.version)),
+            (!removed).then_some((false, received)),
+            "off, and restored to the received version"
+        );
+    }
+}
+
 /// A restored older layout also records a step it once received. It proves
 /// nothing about the newer checkpoint beside it: edited, it conflicts and
 /// uploads nothing; unedited, it takes the cloud copy.

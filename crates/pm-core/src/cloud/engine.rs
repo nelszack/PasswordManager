@@ -6,7 +6,7 @@ use super::{
     Binding, BlobStored, CREATE_REFUSED, CloudClient, ConflictReview, DIRECT_UPLOAD_BYTES,
     DeltaUploaded, Fetched, MAX_BYTES, MAX_PENDING, PendingUpload, Remote, RemoteVault, Resolution,
     StagedCheckpoint, Uploaded, WRITE_REFUSED, WriteAuth, base_path, binding, digest,
-    install_download, read_base, recovery, save_binding, saving, version,
+    install_download, read_base, recovery, replace_binding, save_binding, saving, version,
 };
 use crate::encryption::{KeyChoice, file_key_block, key_block};
 use crate::operations::VaultHost;
@@ -51,15 +51,21 @@ impl Snapshot {
     /// The open `vault`'s state and checkpoint for unlock `session`.
     pub fn of(vault: &Vault, session: String) -> Result<Self, String> {
         let path = vault.sync_path()?;
-        let mut state = binding(&path)?;
         let sync = vault.sync_state()?;
         let id = hex::encode(vault.vault_id());
-        if let Some(state) = &mut state
-            && state.vault_id == id
-            && catch_up(state, &sync)
-        {
-            save_binding(&path, state)?;
-        }
+        let state = loop {
+            let saved = binding(&path)?;
+            let mut state = saved.clone();
+            // Another process may change the checkpoint meanwhile, such as
+            // its sync setting: that stays, and is read again.
+            if !state
+                .as_mut()
+                .is_some_and(|state| state.vault_id == id && catch_up(state, &sync))
+                || replace_binding(&path, &saved, &state)?
+            {
+                break state;
+            }
+        };
         Ok(Self {
             path,
             id,

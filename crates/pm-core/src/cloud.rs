@@ -407,7 +407,29 @@ fn lock_checkpoints(vault: &Path) -> Result<fs::File, String> {
 pub fn save_binding(vault: &Path, state: &Binding) -> Result<(), String> {
     saving::supersede(vault, state, || write_binding(vault, state))
 }
+/// Saves the restored checkpoint `state`, unless the one on disk no longer
+/// is `saved`, from which it was restored: `false`, and nothing is written.
+fn replace_binding(
+    vault: &Path,
+    saved: &Option<Binding>,
+    state: &Option<Binding>,
+) -> Result<bool, String> {
+    let Some(state) = state else {
+        return Ok(saved.is_none());
+    };
+    saving::discard(vault);
+    write_binding_if(vault, state, || Ok(saved_binding(vault)? == *saved))
+}
 pub(crate) fn write_binding(vault: &Path, state: &Binding) -> Result<(), String> {
+    write_binding_if(vault, state, || Ok(true)).map(drop)
+}
+/// Saves `state` if `valid` still holds once it is flushed and no other
+/// process can change the checkpoint. Whether it was saved.
+fn write_binding_if(
+    vault: &Path,
+    state: &Binding,
+    valid: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
     #[cfg(test)]
     if test_faults::binding_save_fails(vault) {
         return Err("injected checkpoint write failure".into());
@@ -418,7 +440,10 @@ pub(crate) fn write_binding(vault: &Path, state: &Binding) -> Result<(), String>
     #[cfg(test)]
     test_faults::reached(vault, test_faults::Step::Flushed(1));
     let lock = lock_checkpoints(vault)?;
-    install_binding(vault, staged, lock)
+    if !valid()? {
+        return Ok(false);
+    }
+    install_binding(vault, staged, lock).map(|()| true)
 }
 /// Renames a flushed checkpoint of `vault` into place, releases `lock` and
 /// flushes the directory.
