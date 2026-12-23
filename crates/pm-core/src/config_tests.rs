@@ -50,20 +50,9 @@ fn default_vault_selection_is_validated_and_resettable() {
 
 #[test]
 fn updates_persist_all_fields_and_boundary_values() {
-    for (label, length, stats, copy, password_copy, clipboard, unlock, history, retention, port) in [
-        ("custom", 100, false, true, false, 12, 15, 25, 30, 8787),
-        (
-            "disabled timeouts",
-            12,
-            false,
-            true,
-            true,
-            0,
-            0,
-            10,
-            0,
-            crate::protocol::DEFAULT_PORT,
-        ),
+    for (label, length, stats, copy, password_copy, clipboard, unlock, history, retention) in [
+        ("custom", 100, false, true, false, 12, 15, 25, 30),
+        ("disabled timeouts", 12, false, true, true, 0, 0, 10, 0),
         (
             "maximum values",
             u8::MAX,
@@ -74,7 +63,6 @@ fn updates_persist_all_fields_and_boundary_values() {
             u64::MAX,
             10,
             0,
-            crate::protocol::DEFAULT_PORT,
         ),
     ] {
         let (_directory, config_path) = isolated_config();
@@ -89,7 +77,6 @@ fn updates_persist_all_fields_and_boundary_values() {
                 unlock_timeout: Some(unlock),
                 password_history_limit: Some(history),
                 trash_retention_days: Some(retention),
-                server_port: Some(port),
                 ..ConfigChanges::default()
             },
             &config_path,
@@ -114,10 +101,7 @@ fn updates_persist_all_fields_and_boundary_values() {
                     password_history_limit: history,
                     trash_retention_days: retention
                 },
-                server: ServerConfig {
-                    port,
-                    ssh_agent: false
-                },
+                server: ServerConfig { ssh_agent: false },
                 desktop: DesktopConfig::default(),
                 sync: SyncConfig::default(),
             },
@@ -139,7 +123,6 @@ fn defaults_and_single_field_updates_preserve_other_settings() {
         assert!(original.copy.passwords);
         assert_eq!(original.recovery.password_history_limit, 10);
         assert_eq!(original.recovery.trash_retention_days, 0);
-        assert_eq!(original.server.port, crate::protocol::DEFAULT_PORT);
         let mut expected = Config::default();
         expected.genpass.length = length;
         update(
@@ -236,19 +219,12 @@ fn successive_updates_preserve_previous_changes_and_reset_restores_defaults() {
 
 #[test]
 fn invalid_config_is_reported_without_overwriting_the_file() {
-    for (invalid, expected_error) in [
-        ("[genpass]\nlength = not-a-number\n", "left unchanged"),
-        (
-            "[server]\nport = 0\n",
-            "server.port must be between 1 and 65535",
-        ),
-    ] {
-        let (_directory, config_path) = isolated_config();
-        fs::write(&config_path, invalid).unwrap();
-        let error = try_read_config(&config_path).unwrap_err();
-        assert!(error.contains(expected_error), "{invalid:?}: {error}");
-        assert_eq!(fs::read_to_string(&config_path).unwrap(), invalid);
-    }
+    let invalid = "[genpass]\nlength = not-a-number\n";
+    let (_directory, config_path) = isolated_config();
+    fs::write(&config_path, invalid).unwrap();
+    let error = try_read_config(&config_path).unwrap_err();
+    assert!(error.contains("left unchanged"), "{invalid:?}: {error}");
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), invalid);
 }
 
 #[test]
@@ -316,14 +292,13 @@ password_history_limit = 4
     let updated = fs::read_to_string(&config_path).unwrap();
     assert!(updated.contains("scale = 100"));
     assert!(updated.contains("trash_retention_days = 0"));
-    assert!(updated.contains(&format!("port = {}", crate::protocol::DEFAULT_PORT)));
+    assert!(updated.contains("ssh_agent = false"));
 }
 
 #[test]
 fn complete_config_is_not_rewritten_during_reads() {
     let (_directory, config_path) = isolated_config();
-    let complete = format!(
-        r#"# Keep this comment and formatting.
+    let complete = r#"# Keep this comment and formatting.
 [genpass]
 length=12
 stats=false
@@ -338,7 +313,6 @@ passwords=true
 password_history_limit=10
 trash_retention_days=0
 [server]
-port={}
 ssh_agent=false
 [desktop]
 appearance="dark"
@@ -347,10 +321,8 @@ close_action="ask"
 [sync]
 server_url=""
 automatic=true
-"#,
-        crate::protocol::DEFAULT_PORT
-    );
-    fs::write(&config_path, &complete).unwrap();
+"#;
+    fs::write(&config_path, complete).unwrap();
 
     try_read_config(&config_path).unwrap();
 
@@ -405,11 +377,44 @@ fn a_removed_storage_section_is_ignored_and_dropped_on_rewrite() {
     let directory = tempfile::tempdir().unwrap();
     let config_path = directory.path().join("config.toml");
     // Every vault uses transaction storage; the old format setting is inert.
-    std::fs::write(&config_path, "[storage]\nnew_vaults = \"single-file\"\n").unwrap();
+    // A `port` left by protocol 11 releases is ignored too.
+    std::fs::write(
+        &config_path,
+        "[server]\nport = 7878\n[storage]\nnew_vaults = \"single-file\"\n",
+    )
+    .unwrap();
     read_config(&config_path);
     assert!(
         !std::fs::read_to_string(&config_path)
             .unwrap()
             .contains("[storage]")
+    );
+}
+
+#[test]
+fn clipboard_timeout_cache_follows_configuration_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    let write = |timeout: u8, modified: std::time::SystemTime| {
+        let mut config = Config::default();
+        config.clipboard.timeout = timeout;
+        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    };
+    let earlier = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    write(30, earlier);
+    assert_eq!(clipboard_timeout_at(&path), 30);
+    // Same length, so only the modification time reveals the edit.
+    write(45, earlier + std::time::Duration::from_secs(1));
+    assert_eq!(clipboard_timeout_at(&path), 45);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(
+        clipboard_timeout_at(&path),
+        Config::default().clipboard.timeout
     );
 }

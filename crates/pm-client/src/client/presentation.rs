@@ -718,6 +718,7 @@ mod tests {
             facets: None,
             items: vec![],
             total: 0,
+            truncated: false,
         };
         assert!(super::item_page(super::Style::default(), &page, None).contains("no items yet"));
         assert_eq!(

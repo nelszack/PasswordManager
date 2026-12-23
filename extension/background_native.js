@@ -1,4 +1,8 @@
-// The daemon owns mutation identity. Timeouts never replay a sent operation.
+// One native port to pm-bridge carries every request and the status
+// subscription. Requests are tagged with IDs and answered in any order; the
+// bridge keeps lock, status and cancel ahead of bulk work and answers each
+// request by its policy deadline. The daemon owns mutation identity, and a
+// timeout never replays a sent operation.
 const outcome = require("./operation_outcome.js");
 module.exports.create = function create({
     chrome,
@@ -11,21 +15,28 @@ module.exports.create = function create({
     clearTimeout,
     crypto = globalThis.crypto,
     idleTimeoutMs = 20_000,
-    recoveryGraceMs = 1000,
+    // The bridge answers every request by its deadline; a port silent for
+    // this long beyond it is stuck and is closed.
+    recoveryGraceMs = 5000,
 }) {
     const NATIVE_HOST = "com.myproject.password_manager";
-    const channels = new Map(
-        ["control", "work", "duo", "approval"].map(name => [
-            name,
-            { name, port: null, active: null, queue: [], idleTimer: null, recoveryTimer: null },
-        ])
-    );
+    // The bridge refuses work beyond its lanes; this bounds memory here.
+    const MAX_PENDING = 64;
+    let port = null;
+    let idleTimer = null;
+    // Requests sent or waiting to be sent, by ID.
+    const pending = new Map();
+    // Mutations run one at a time, each after the last is known to be settled.
+    const mutations = [];
+    let activeMutation = null;
+    const subscriptions = new Map();
     const unresolved = new Map();
     const observedUnknown = new Set();
     // Unresolved operations open views have been told about. An identity saved
     // before sending is listed but not yet announced.
     const announced = new Set();
     const storageKey = "pmUnresolvedOperations";
+    // IDs are never reused on a port, so a late answer cannot settle a newer request.
     let nextRequestId = 1;
     const session = chrome.storage?.session;
     let initialized = !session,
@@ -77,12 +88,12 @@ module.exports.create = function create({
     }
     // The operation became uncertain: list it and announce it once, even when
     // its identity was already listed before sending.
-    function remember(pending) {
-        if (!pending.operationId) return;
-        unresolved.set(pending.operationId, { operationId: pending.operationId, action: pending.action });
+    function remember(request) {
+        if (!request.operationId) return;
+        unresolved.set(request.operationId, { operationId: request.operationId, action: request.action });
         persist().catch(() => {});
-        if (announced.has(pending.operationId)) return;
-        announced.add(pending.operationId);
+        if (announced.has(request.operationId)) return;
+        announced.add(request.operationId);
         onUnresolvedChange();
     }
     function forget(operationId) {
@@ -92,10 +103,10 @@ module.exports.create = function create({
         persist().catch(() => {});
         onUnresolvedChange();
     }
-    function failure(pending, message) {
-        const uncertain = pending.phase === "sent" && pending.policy.mutates;
-        if (uncertain) remember(pending);
-        else if (pending.operationId) forget(pending.operationId);
+    function failure(request, message) {
+        const uncertain = request.phase === "sent" && request.policy.mutates;
+        if (uncertain) remember(request);
+        else if (request.operationId) forget(request.operationId);
         const error = new Error(
             uncertain
                 ? `${message}. The operation may still complete. Review its outcome before retrying.`
@@ -103,148 +114,166 @@ module.exports.create = function create({
         );
         Object.assign(error, {
             uncertain,
-            operationId: uncertain ? pending.operationId : undefined,
-            operationAction: uncertain ? pending.action : undefined,
+            operationId: uncertain ? request.operationId : undefined,
+            operationAction: uncertain ? request.action : undefined,
         });
         return error;
     }
-    function clearTimers(channel) {
-        clearTimeout(channel.idleTimer);
-        clearTimeout(channel.recoveryTimer);
-        channel.idleTimer = channel.recoveryTimer = null;
-    }
-    function release(channel, pending) {
-        clearTimeout(pending.timer);
-        if (channel.active === pending) channel.active = null;
-        pending.phase = "settled";
-        pending.fields = null;
-    }
-    function disconnected(channel, port, message, intentional = false) {
-        if (channel.port !== port) return;
-        channel.port = null;
-        clearTimers(channel);
-        const requests = [channel.active, ...channel.queue].filter(Boolean);
-        channel.active = null;
-        channel.queue = [];
-        for (const pending of requests) {
-            pending.reject(failure(pending, message || "Native messaging host disconnected"));
-            release(channel, pending);
+    // Settle a request once: later answers for its ID are stale and ignored.
+    function settle(request) {
+        clearTimeout(request.timer);
+        pending.delete(request.id);
+        request.phase = "settled";
+        request.fields = null;
+        if (activeMutation === request) {
+            activeMutation = null;
+            pumpMutations();
         }
-        if (!intentional && channel.name !== "duo") onDisconnect();
+        idle();
     }
-    function close(channel, reason, intentional = false) {
-        const port = channel.port;
-        if (!port) return;
-        disconnected(channel, port, reason, intentional);
+    function busy() {
+        return pending.size > 0 || subscriptions.size > 0;
+    }
+    function idle() {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+        if (!idleTimeoutMs || !port || busy()) return;
+        idleTimer = setTimeout(() => close("Idle native connection closed", true), idleTimeoutMs);
+    }
+    function disconnected(closing, message, intentional = false) {
+        if (port !== closing) return;
+        port = null;
+        clearTimeout(idleTimer);
+        idleTimer = null;
+        const reason = message || "Native messaging host disconnected";
+        // Sent mutations become uncertain; anything not sent yet just fails,
+        // and nothing waiting starts on a new port meanwhile.
+        const requests = [...pending.values()];
+        mutations.length = 0;
+        activeMutation = null;
+        for (const request of requests) {
+            request.reject(failure(request, reason));
+            settle(request);
+        }
+        for (const subscription of [...subscriptions.values()]) subscription.finish(reason);
+        if (!intentional) onDisconnect();
+    }
+    function close(reason, intentional = false) {
+        const closing = port;
+        if (!closing) return;
+        disconnected(closing, reason, intentional);
         try {
-            port.disconnect();
+            closing.disconnect();
         } catch (_) {
             /* Already closed. */
         }
     }
-    function idle(channel) {
-        if (!idleTimeoutMs || channel.active || channel.queue.length || !channel.port) return;
-        clearTimeout(channel.idleTimer);
-        channel.idleTimer = setTimeout(() => close(channel, "Idle native connection closed", true), idleTimeoutMs);
-    }
-    function connect(channel) {
-        clearTimeout(channel.idleTimer);
-        channel.idleTimer = null;
-        if (channel.port) return channel.port;
-        const port = chrome.runtime.connectNative(NATIVE_HOST);
-        channel.port = port;
-        port.onMessage.addListener(response => {
-            const pending = channel.active;
-            if (channel.port !== port || !pending || pending.id !== response?.id) return;
-            clearTimeout(pending.timer);
-            clearTimeout(channel.recoveryTimer);
-            channel.recoveryTimer = null;
-            channel.active = null;
-            try {
-                protocol.validateResponse(response, contract.protocolVersion, pending.operationId);
-                if (response.success) contract.validateResult(pending.action, response.data);
-                // A caller that timed out was already told the outcome is
-                // uncertain and to review it: a late answer keeps the entry
-                // listed until that review settles it, instead of silently
-                // removing what the person was sent to look at.
-                if (response.uncertain || pending.callerTimedOut) remember(pending);
-                else if (pending.operationId) forget(pending.operationId);
-                pending.resolve({
-                    ...response,
-                    ...(response.uncertain
-                        ? { operationId: pending.operationId, operationAction: pending.action }
-                        : {}),
-                });
-            } catch (error) {
-                const mismatch = error.code === "protocol_mismatch";
-                const rejected = failure(pending, mismatch ? error.message : "Invalid native host response");
-                // Keep the versions so status can say "Update needed", not "not installed".
-                if (mismatch) {
-                    const { code, protocolVersion, nativeVersion } = error;
-                    Object.assign(rejected, { code, protocolVersion, nativeVersion });
-                }
-                pending.reject(rejected);
-            }
-            release(channel, pending);
-            pump(channel);
-        });
-        port.onDisconnect.addListener(() => disconnected(channel, port, chrome.runtime.lastError?.message));
-        return port;
-    }
-    function pump(channel) {
-        if (channel.active) return;
-        if (!channel.queue.length) {
-            idle(channel);
+    function receive(from, response) {
+        if (port !== from) return;
+        const subscription = subscriptions.get(response?.id);
+        if (subscription) {
+            subscription.record(response);
             return;
         }
-        const pending = channel.queue.shift();
-        if (pending.policy.mutates && pending.action !== "lock" && unresolved.size) {
-            clearTimeout(pending.timer);
-            pending.reject(
-                Object.assign(new Error("A previous operation must be reconciled before another change"), {
-                    uncertain: true,
-                    operationId: unresolved.keys().next().value,
-                    operationAction: unresolved.values().next().value.action,
-                })
-            );
-            release(channel, pending);
-            pump(channel);
-            return;
-        }
-        channel.active = pending;
-        function send() {
-            if (channel.active !== pending || pending.callerTimedOut) return;
-            try {
-                const port = connect(channel);
-                port.postMessage({ ...pending.fields, id: pending.id, action: pending.action });
-                pending.phase = "sent";
-                pending.fields = null;
-            } catch (error) {
-                pending.reject(failure(pending, error.message));
-                release(channel, pending);
-                pump(channel);
-            }
-        }
-        if (pending.operationId && session) {
-            pending.phase = "persistingIdentity";
-            // Persist identity before sending; browser crashes must not erase an
-            // accepted mutation's reconciliation obligation. No secrets are stored.
-            unresolved.set(pending.operationId, { operationId: pending.operationId, action: pending.action });
-            persist().then(send, () => {
-                if (channel.active !== pending) return;
-                pending.reject(failure(pending, "Could not retain operation identity"));
-                release(channel, pending);
-                pump(channel);
+        const request = pending.get(response?.id);
+        // Unknown IDs: an answer after a cancel, or the bridge refusing a frame.
+        if (!request || request.phase !== "sent") return;
+        try {
+            protocol.validateResponse(response, contract.protocolVersion, request.operationId);
+            if (response.success) contract.validateResult(request.action, response.data);
+            if (response.uncertain) remember(request);
+            else if (request.operationId) forget(request.operationId);
+            request.resolve({
+                ...response,
+                ...(response.uncertain ? { operationId: request.operationId, operationAction: request.action } : {}),
             });
-        } else send();
+        } catch (error) {
+            const mismatch = error.code === "protocol_mismatch";
+            const rejected = failure(request, mismatch ? error.message : "Invalid native host response");
+            // Keep the versions so status can say "Update needed", not "not installed".
+            if (mismatch) {
+                const { code, protocolVersion, nativeVersion } = error;
+                Object.assign(rejected, { code, protocolVersion, nativeVersion });
+            }
+            request.reject(rejected);
+        }
+        settle(request);
+    }
+    function connect() {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+        if (port) return port;
+        const opened = chrome.runtime.connectNative(NATIVE_HOST);
+        port = opened;
+        opened.onMessage.addListener(response => receive(opened, response));
+        opened.onDisconnect.addListener(() => disconnected(opened, chrome.runtime.lastError?.message));
+        return opened;
+    }
+    function post(message) {
+        connect().postMessage(message);
+    }
+    function send(request) {
+        if (request.phase === "settled") return;
+        try {
+            post({ ...request.fields, id: request.id, action: request.action });
+        } catch (error) {
+            request.reject(failure(request, error.message));
+            settle(request);
+            return;
+        }
+        request.phase = "sent";
+        request.fields = null;
+        clearTimeout(request.timer);
+        // The bridge answers by the deadline; silence well past it means
+        // the port is stuck, and closing it settles everything sent on it.
+        request.timer = setTimeout(
+            () => close("Native connection recovery deadline elapsed"),
+            request.policy.timeoutMs + recoveryGraceMs
+        );
+    }
+    function start(request) {
+        if (!request.operationId || !session) {
+            send(request);
+            return;
+        }
+        request.phase = "persistingIdentity";
+        // Persist identity before sending; browser crashes must not erase an
+        // accepted mutation's reconciliation obligation. No secrets are stored.
+        unresolved.set(request.operationId, { operationId: request.operationId, action: request.action });
+        persist().then(
+            () => send(request),
+            () => {
+                if (request.phase === "settled") return;
+                request.reject(failure(request, "Could not retain operation identity"));
+                settle(request);
+            }
+        );
+    }
+    function pumpMutations() {
+        while (!activeMutation && mutations.length) {
+            const request = mutations.shift();
+            if (request.phase === "settled") continue;
+            if (unresolved.size) {
+                request.reject(
+                    Object.assign(new Error("A previous operation must be reconciled before another change"), {
+                        uncertain: true,
+                        operationId: unresolved.keys().next().value,
+                        operationAction: unresolved.values().next().value.action,
+                    })
+                );
+                settle(request);
+                continue;
+            }
+            activeMutation = request;
+            start(request);
+        }
     }
     function enqueue(action, fields) {
         const policy = contract.operations[action];
-        if (!policy || !channels.has(policy.lane || "work"))
+        if (!policy || action === "statusEvents" || action === "cancel")
             return Promise.reject(new Error("Unsupported native operation"));
         if (policy.mutates && restoreError) return Promise.reject(restoreError);
-        const channel = channels.get(policy.lane || "work");
-        if (channel.queue.length >= 32) return Promise.reject(new Error("Too many pending native requests"));
+        if (pending.size >= MAX_PENDING) return Promise.reject(new Error("Too many pending native requests"));
         const operationId = policy.mutates ? fields.operationId || crypto.randomUUID() : undefined;
         fields = Object.fromEntries(
             Object.entries({ ...fields, ...(operationId ? { operationId } : {}) }).filter(
@@ -257,44 +286,29 @@ module.exports.create = function create({
             return Promise.reject(error);
         }
         return new Promise((resolve, reject) => {
-            const pending = {
+            const request = {
                 id: nextRequestId++,
                 action,
                 policy,
                 operationId,
-                fields: { ...fields, ...(operationId ? { operationId } : {}) },
+                fields,
                 phase: "queued",
                 resolve,
                 reject,
             };
-            pending.timer = setTimeout(() => {
-                // Caller lifetime is independent of a sent operation's lifetime.
-                pending.callerTimedOut = true;
-                const queued = channel.queue.indexOf(pending);
-                if (queued >= 0) channel.queue.splice(queued, 1);
-                pending.fields = null;
-                reject(
-                    failure(
-                        pending,
-                        pending.phase === "sent"
-                            ? "Native messaging request timed out"
-                            : "Native request expired before it was sent"
-                    )
-                );
-                if (queued >= 0) release(channel, pending);
-                if (channel.active === pending && pending.phase !== "sent") {
-                    release(channel, pending);
-                    pump(channel);
-                } else if (channel.active === pending && !channel.recoveryTimer) {
-                    // Bound a silent live port without assuming its mutation failed.
-                    channel.recoveryTimer = setTimeout(
-                        () => close(channel, "Native connection recovery deadline elapsed"),
-                        recoveryGraceMs
-                    );
-                }
+            pending.set(request.id, request);
+            // Only a request still waiting here expires on this timer; once
+            // sent, the bridge's own deadline answers it.
+            request.timer = setTimeout(() => {
+                if (request.phase === "sent") return;
+                request.reject(failure(request, "Native request expired before it was sent"));
+                settle(request);
             }, policy.timeoutMs);
-            channel.queue.push(pending);
-            pump(channel);
+            // Lock is never held behind another change or its review.
+            if (policy.mutates && action !== "lock") {
+                mutations.push(request);
+                pumpMutations();
+            } else start(request);
         });
     }
     function request(action, fields = {}) {
@@ -311,54 +325,56 @@ module.exports.create = function create({
         }
         return response;
     }
-    // Pushed status on a port of its own. The host sends a record whenever
-    // status changes and at least every 20 seconds, and exits once this port
-    // closes. onEnd reports why an unrequested end happened and how many
-    // records arrived, so callers can tell an unsupported host from a stop.
+    // Pushed status under one request ID on the shared port. The bridge
+    // forwards a record whenever status changes and at least every 20
+    // seconds. onEnd reports why an unrequested end happened and how many
+    // records arrived, so callers can tell a refused subscription from a stop.
     function subscribeStatus({ onStatus, onEnd }) {
         const id = nextRequestId++;
-        let port = null;
-        let ended = false;
         let received = 0;
-        function stop() {
-            ended = true;
-            try {
-                port?.disconnect();
-            } catch (_) {
-                /* Already closed. */
-            }
-        }
-        function finish(error) {
-            if (ended) return;
-            stop();
-            onEnd({ error, received });
-        }
-        try {
-            port = chrome.runtime.connectNative(NATIVE_HOST);
-            port.onMessage.addListener(response => {
-                if (ended) return;
+        const subscription = {
+            record(response) {
                 try {
-                    // A host that cannot parse the request answers with ID 0.
-                    if (response?.id !== id) throw new Error("Native host does not support status events");
                     protocol.validateResponse(response, contract.protocolVersion);
                     if (!response.success) throw new Error(response.error);
                     contract.validateResult("statusEvents", response.data);
                 } catch (error) {
-                    finish(error.message || "Invalid native host response");
+                    subscription.finish(error.message || "Invalid native host response", true);
                     return;
                 }
                 received++;
                 onStatus(response);
-            });
-            port.onDisconnect.addListener(() =>
-                finish(chrome.runtime.lastError?.message || "Status subscription ended")
-            );
-            port.postMessage({ id, action: "statusEvents" });
+            },
+            finish(error, cancel = false) {
+                if (!subscriptions.delete(id)) return;
+                if (cancel) withdraw();
+                onEnd({ error, received });
+                idle();
+            },
+        };
+        function withdraw() {
+            if (!port) return;
+            try {
+                // Its answer carries an ID nothing waits for, and is ignored.
+                post({ id: nextRequestId++, action: "cancel", target: id });
+            } catch (_) {
+                /* The port is closing, which ends the subscription too. */
+            }
+        }
+        subscriptions.set(id, subscription);
+        try {
+            post({ id, action: "statusEvents" });
         } catch (error) {
             // Report asynchronously, like every other end of the stream.
-            setTimeout(() => finish(error.message), 0);
+            setTimeout(() => subscription.finish(error.message), 0);
         }
-        return { close: stop };
+        return {
+            close() {
+                if (!subscriptions.delete(id)) return;
+                withdraw();
+                idle();
+            },
+        };
     }
     function acknowledgeUnknown(operationId) {
         if (!unresolved.has(operationId) || !observedUnknown.has(operationId))
@@ -373,8 +389,7 @@ module.exports.create = function create({
         acknowledgeUnknown,
         unresolved: () => [...unresolved.values()],
         closeIdle: () => {
-            for (const channel of channels.values())
-                if (!channel.active && !channel.queue.length) close(channel, "Idle native connection closed", true);
+            if (!busy()) close("Idle native connection closed", true);
         },
     };
 };

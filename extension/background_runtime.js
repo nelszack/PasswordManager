@@ -49,7 +49,6 @@ const pendingCredentials = PasswordManagerBackgroundPending.create({
 const duo = PasswordManagerBackgroundDuo.create({
     chrome,
     security: PasswordManagerSecurity,
-    protocol: PasswordManagerNativeProtocol,
     detection: PasswordManagerDuoDetection,
     nativeRequest: native.request,
     // Duo pages report challenges every few seconds; reuse a recent status.
@@ -180,6 +179,19 @@ module.exports = (function () {
     "use strict";
     const protocolVersion = 12;
     const operations = Object.freeze({
+  "cancel": {
+    "mutates": false,
+    "lane": "control",
+    "timeoutMs": 5000,
+    "allowedSenders": [
+      "background"
+    ],
+    "requiredFields": [
+      "target"
+    ],
+    "optionalFields": [],
+    "resultShape": "message"
+  },
   "copyGenerated": {
     "mutates": false,
     "lane": "work",
@@ -298,9 +310,15 @@ module.exports = (function () {
     "allowedSenders": [
       "background"
     ],
-    "requiredFields": [],
-    "optionalFields": [],
-    "resultShape": "summaryArray"
+    "requiredFields": [
+      "kind"
+    ],
+    "optionalFields": [
+      "query",
+      "fields",
+      "cursor"
+    ],
+    "resultShape": "itemPage"
   },
   "getDuoItems": {
     "mutates": false,
@@ -341,8 +359,13 @@ module.exports = (function () {
     "requiredFields": [
       "domain"
     ],
-    "optionalFields": [],
-    "resultShape": "summaryArray"
+    "optionalFields": [
+      "query",
+      "fields",
+      "cursor",
+      "authenticator"
+    ],
+    "resultShape": "itemPage"
   },
   "getPasskeyAssertion": {
     "mutates": false,
@@ -638,7 +661,12 @@ module.exports = (function () {
                 case "expectedSession": valid = text(value) && /^[a-fA-F0-9]{64}$/.test(value); break;
                 case "entryId": valid = positive(value); break;
                 case "expectedRevision": valid = integer(value); break;
-                case "approve": case "addDomain": case "logins": valid = typeof value === "boolean"; break;
+                case "approve": case "addDomain": case "logins": case "authenticator": valid = typeof value === "boolean"; break;
+                case "target": valid = positive(value); break;
+                case "kind": valid = ["payment-card", "identity"].includes(value); break;
+                case "fields": valid = Array.isArray(value) && value.length <= 3 && new Set(value).size === value.length
+                    && value.every(field => ["username", "urls", "tags"].includes(field)); break;
+                case "cursor": valid = text(value) && /^[0-9a-f]{1,8}\.[0-9a-f]{32}$/.test(value); break;
                 case "domain": valid = bounded(value, 2048, true) && value.length > 0; break;
                 case "password": valid = bounded(value, 65536); break;
                 case "username": case "name": valid = bounded(value, 4096, true); break;
@@ -695,7 +723,9 @@ module.exports = (function () {
             case "receipt": valid = receipt(data); break;
             case "passkeyArray": valid = Array.isArray(data) && data.every(choice => object(choice) && positive(choice.id) && integer(choice.revision) && text(choice.rp_id) && typeof choice.user_name === "string" && typeof choice.display_name === "string"); break;
             case "loginSaveReview": valid = object(data) && (data.alreadySaved === null || summary(data.alreadySaved)) && Array.isArray(data.candidates) && data.candidates.every(summary) && Array.isArray(data.usernameMatches) && data.usernameMatches.every(positive) && (data.target === null || summary(data.target)) && typeof data.preferUpdate === "boolean"; break;
-            case "itemPage": valid = object(data) && Array.isArray(data.items) && data.items.every(summary) && integer(data.total); break;
+            case "itemPage": valid = object(data) && Array.isArray(data.items) && data.items.every(summary) && integer(data.total)
+                && (data.cursor === undefined || data.cursor === null || text(data.cursor))
+                && (data.truncated === undefined || typeof data.truncated === "boolean"); break;
             case "passkeyCredential": valid = object(data) && text(data.id) && data.rawId === data.id && data.type === "public-key" && object(data.response) && text(data.response.clientDataJSON) && object(data.clientExtensionResults); break;
         }
         if (!valid) fail("Invalid native operation result");
@@ -970,6 +1000,56 @@ function list(response) {
     return protocol.parseItems(response).filter(valid).map(summary);
 }
 
+// ResponseCode::Conflict. For a listing it means the cursor no longer applies:
+// the vault changed, or was unlocked again, since the listing's first page.
+const LISTING_CHANGED = 4;
+
+// One listing page (getLoginItems/getAutofillItems): its summaries, how many
+// items match in all, the cursor of the next page (null on the last one), and
+// whether a summary shows only a preview (then searching them can miss, so
+// searches go to the server).
+function page(response) {
+    const items = list(response);
+    const data = Array.isArray(response.data) ? {} : response.data;
+    return {
+        items,
+        total: Number.isSafeInteger(data.total) ? data.total : items.length,
+        cursor: typeof data.cursor === "string" ? data.cursor : null,
+        truncated: data.truncated === true,
+        sessionId: protocol.sessionId(response),
+    };
+}
+
+// Whether a failed page request should start its listing again.
+function listingChanged(response) {
+    return response?.success === false && response.code === LISTING_CHANGED;
+}
+
+// Every matching summary, following cursors to the last page. A listing the
+// vault changed under starts again, so the items are one revision's. Each page
+// holds at least one item, so a listing ends; a vault that keeps changing fails.
+async function listAll(nativeRequest, action, fields) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const items = [];
+        let cursor = null;
+        let first = null;
+        let truncated = false;
+        for (;;) {
+            const response = await nativeRequest(action, cursor ? { ...fields, cursor } : fields);
+            if (cursor && listingChanged(response)) break;
+            const current = page(response);
+            first ??= current;
+            // A cursor is bound to its unlock session; another session starts again.
+            if (current.sessionId !== first.sessionId) break;
+            items.push(...current.items);
+            truncated ||= current.truncated;
+            cursor = current.cursor;
+            if (!cursor) return { items, total: first.total, truncated, sessionId: first.sessionId };
+        }
+    }
+    throw new Error("The vault kept changing while it was listed; try again");
+}
+
 // What a page may see: revisions bind later requests and stay in the worker.
 function forPage({ revision, ...item }) {
     return item;
@@ -995,7 +1075,7 @@ async function search(nativeRequest, query, { logins = false, limit } = {}) {
     };
 }
 
-module.exports = { summary, list, forPage, search };
+module.exports = { summary, list, page, listAll, listingChanged, forPage, search };
 
 },
 "native_protocol.js": (module, exports, require) => {
@@ -1042,9 +1122,11 @@ function validateResponse(response, expectedProtocolVersion, expectedOperationId
     return response;
 }
 
+// Summaries from a whole list (getDuoItems) or one listing page (ItemPage).
 function parseItems(response) {
     if (!response?.success) throw new Error(response?.error || "Vault items unavailable");
-    const items = response.data;
+    const data = response.data;
+    const items = Array.isArray(data) ? data : data?.items;
     if (!Array.isArray(items)) throw new Error("Invalid vault item response");
     return items;
 }
@@ -1151,7 +1233,11 @@ module.exports = { MAX_AGE_MS, create, usable };
 
 },
 "background_native.js": (module, exports, require) => {
-// The daemon owns mutation identity. Timeouts never replay a sent operation.
+// One native port to pm-bridge carries every request and the status
+// subscription. Requests are tagged with IDs and answered in any order; the
+// bridge keeps lock, status and cancel ahead of bulk work and answers each
+// request by its policy deadline. The daemon owns mutation identity, and a
+// timeout never replays a sent operation.
 const outcome = require("operation_outcome.js");
 module.exports.create = function create({
     chrome,
@@ -1164,21 +1250,28 @@ module.exports.create = function create({
     clearTimeout,
     crypto = globalThis.crypto,
     idleTimeoutMs = 20_000,
-    recoveryGraceMs = 1000,
+    // The bridge answers every request by its deadline; a port silent for
+    // this long beyond it is stuck and is closed.
+    recoveryGraceMs = 5000,
 }) {
     const NATIVE_HOST = "com.myproject.password_manager";
-    const channels = new Map(
-        ["control", "work", "duo", "approval"].map(name => [
-            name,
-            { name, port: null, active: null, queue: [], idleTimer: null, recoveryTimer: null },
-        ])
-    );
+    // The bridge refuses work beyond its lanes; this bounds memory here.
+    const MAX_PENDING = 64;
+    let port = null;
+    let idleTimer = null;
+    // Requests sent or waiting to be sent, by ID.
+    const pending = new Map();
+    // Mutations run one at a time, each after the last is known to be settled.
+    const mutations = [];
+    let activeMutation = null;
+    const subscriptions = new Map();
     const unresolved = new Map();
     const observedUnknown = new Set();
     // Unresolved operations open views have been told about. An identity saved
     // before sending is listed but not yet announced.
     const announced = new Set();
     const storageKey = "pmUnresolvedOperations";
+    // IDs are never reused on a port, so a late answer cannot settle a newer request.
     let nextRequestId = 1;
     const session = chrome.storage?.session;
     let initialized = !session,
@@ -1230,12 +1323,12 @@ module.exports.create = function create({
     }
     // The operation became uncertain: list it and announce it once, even when
     // its identity was already listed before sending.
-    function remember(pending) {
-        if (!pending.operationId) return;
-        unresolved.set(pending.operationId, { operationId: pending.operationId, action: pending.action });
+    function remember(request) {
+        if (!request.operationId) return;
+        unresolved.set(request.operationId, { operationId: request.operationId, action: request.action });
         persist().catch(() => {});
-        if (announced.has(pending.operationId)) return;
-        announced.add(pending.operationId);
+        if (announced.has(request.operationId)) return;
+        announced.add(request.operationId);
         onUnresolvedChange();
     }
     function forget(operationId) {
@@ -1245,10 +1338,10 @@ module.exports.create = function create({
         persist().catch(() => {});
         onUnresolvedChange();
     }
-    function failure(pending, message) {
-        const uncertain = pending.phase === "sent" && pending.policy.mutates;
-        if (uncertain) remember(pending);
-        else if (pending.operationId) forget(pending.operationId);
+    function failure(request, message) {
+        const uncertain = request.phase === "sent" && request.policy.mutates;
+        if (uncertain) remember(request);
+        else if (request.operationId) forget(request.operationId);
         const error = new Error(
             uncertain
                 ? `${message}. The operation may still complete. Review its outcome before retrying.`
@@ -1256,148 +1349,166 @@ module.exports.create = function create({
         );
         Object.assign(error, {
             uncertain,
-            operationId: uncertain ? pending.operationId : undefined,
-            operationAction: uncertain ? pending.action : undefined,
+            operationId: uncertain ? request.operationId : undefined,
+            operationAction: uncertain ? request.action : undefined,
         });
         return error;
     }
-    function clearTimers(channel) {
-        clearTimeout(channel.idleTimer);
-        clearTimeout(channel.recoveryTimer);
-        channel.idleTimer = channel.recoveryTimer = null;
-    }
-    function release(channel, pending) {
-        clearTimeout(pending.timer);
-        if (channel.active === pending) channel.active = null;
-        pending.phase = "settled";
-        pending.fields = null;
-    }
-    function disconnected(channel, port, message, intentional = false) {
-        if (channel.port !== port) return;
-        channel.port = null;
-        clearTimers(channel);
-        const requests = [channel.active, ...channel.queue].filter(Boolean);
-        channel.active = null;
-        channel.queue = [];
-        for (const pending of requests) {
-            pending.reject(failure(pending, message || "Native messaging host disconnected"));
-            release(channel, pending);
+    // Settle a request once: later answers for its ID are stale and ignored.
+    function settle(request) {
+        clearTimeout(request.timer);
+        pending.delete(request.id);
+        request.phase = "settled";
+        request.fields = null;
+        if (activeMutation === request) {
+            activeMutation = null;
+            pumpMutations();
         }
-        if (!intentional && channel.name !== "duo") onDisconnect();
+        idle();
     }
-    function close(channel, reason, intentional = false) {
-        const port = channel.port;
-        if (!port) return;
-        disconnected(channel, port, reason, intentional);
+    function busy() {
+        return pending.size > 0 || subscriptions.size > 0;
+    }
+    function idle() {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+        if (!idleTimeoutMs || !port || busy()) return;
+        idleTimer = setTimeout(() => close("Idle native connection closed", true), idleTimeoutMs);
+    }
+    function disconnected(closing, message, intentional = false) {
+        if (port !== closing) return;
+        port = null;
+        clearTimeout(idleTimer);
+        idleTimer = null;
+        const reason = message || "Native messaging host disconnected";
+        // Sent mutations become uncertain; anything not sent yet just fails,
+        // and nothing waiting starts on a new port meanwhile.
+        const requests = [...pending.values()];
+        mutations.length = 0;
+        activeMutation = null;
+        for (const request of requests) {
+            request.reject(failure(request, reason));
+            settle(request);
+        }
+        for (const subscription of [...subscriptions.values()]) subscription.finish(reason);
+        if (!intentional) onDisconnect();
+    }
+    function close(reason, intentional = false) {
+        const closing = port;
+        if (!closing) return;
+        disconnected(closing, reason, intentional);
         try {
-            port.disconnect();
+            closing.disconnect();
         } catch (_) {
             /* Already closed. */
         }
     }
-    function idle(channel) {
-        if (!idleTimeoutMs || channel.active || channel.queue.length || !channel.port) return;
-        clearTimeout(channel.idleTimer);
-        channel.idleTimer = setTimeout(() => close(channel, "Idle native connection closed", true), idleTimeoutMs);
-    }
-    function connect(channel) {
-        clearTimeout(channel.idleTimer);
-        channel.idleTimer = null;
-        if (channel.port) return channel.port;
-        const port = chrome.runtime.connectNative(NATIVE_HOST);
-        channel.port = port;
-        port.onMessage.addListener(response => {
-            const pending = channel.active;
-            if (channel.port !== port || !pending || pending.id !== response?.id) return;
-            clearTimeout(pending.timer);
-            clearTimeout(channel.recoveryTimer);
-            channel.recoveryTimer = null;
-            channel.active = null;
-            try {
-                protocol.validateResponse(response, contract.protocolVersion, pending.operationId);
-                if (response.success) contract.validateResult(pending.action, response.data);
-                // A caller that timed out was already told the outcome is
-                // uncertain and to review it: a late answer keeps the entry
-                // listed until that review settles it, instead of silently
-                // removing what the person was sent to look at.
-                if (response.uncertain || pending.callerTimedOut) remember(pending);
-                else if (pending.operationId) forget(pending.operationId);
-                pending.resolve({
-                    ...response,
-                    ...(response.uncertain
-                        ? { operationId: pending.operationId, operationAction: pending.action }
-                        : {}),
-                });
-            } catch (error) {
-                const mismatch = error.code === "protocol_mismatch";
-                const rejected = failure(pending, mismatch ? error.message : "Invalid native host response");
-                // Keep the versions so status can say "Update needed", not "not installed".
-                if (mismatch) {
-                    const { code, protocolVersion, nativeVersion } = error;
-                    Object.assign(rejected, { code, protocolVersion, nativeVersion });
-                }
-                pending.reject(rejected);
-            }
-            release(channel, pending);
-            pump(channel);
-        });
-        port.onDisconnect.addListener(() => disconnected(channel, port, chrome.runtime.lastError?.message));
-        return port;
-    }
-    function pump(channel) {
-        if (channel.active) return;
-        if (!channel.queue.length) {
-            idle(channel);
+    function receive(from, response) {
+        if (port !== from) return;
+        const subscription = subscriptions.get(response?.id);
+        if (subscription) {
+            subscription.record(response);
             return;
         }
-        const pending = channel.queue.shift();
-        if (pending.policy.mutates && pending.action !== "lock" && unresolved.size) {
-            clearTimeout(pending.timer);
-            pending.reject(
-                Object.assign(new Error("A previous operation must be reconciled before another change"), {
-                    uncertain: true,
-                    operationId: unresolved.keys().next().value,
-                    operationAction: unresolved.values().next().value.action,
-                })
-            );
-            release(channel, pending);
-            pump(channel);
-            return;
-        }
-        channel.active = pending;
-        function send() {
-            if (channel.active !== pending || pending.callerTimedOut) return;
-            try {
-                const port = connect(channel);
-                port.postMessage({ ...pending.fields, id: pending.id, action: pending.action });
-                pending.phase = "sent";
-                pending.fields = null;
-            } catch (error) {
-                pending.reject(failure(pending, error.message));
-                release(channel, pending);
-                pump(channel);
-            }
-        }
-        if (pending.operationId && session) {
-            pending.phase = "persistingIdentity";
-            // Persist identity before sending; browser crashes must not erase an
-            // accepted mutation's reconciliation obligation. No secrets are stored.
-            unresolved.set(pending.operationId, { operationId: pending.operationId, action: pending.action });
-            persist().then(send, () => {
-                if (channel.active !== pending) return;
-                pending.reject(failure(pending, "Could not retain operation identity"));
-                release(channel, pending);
-                pump(channel);
+        const request = pending.get(response?.id);
+        // Unknown IDs: an answer after a cancel, or the bridge refusing a frame.
+        if (!request || request.phase !== "sent") return;
+        try {
+            protocol.validateResponse(response, contract.protocolVersion, request.operationId);
+            if (response.success) contract.validateResult(request.action, response.data);
+            if (response.uncertain) remember(request);
+            else if (request.operationId) forget(request.operationId);
+            request.resolve({
+                ...response,
+                ...(response.uncertain ? { operationId: request.operationId, operationAction: request.action } : {}),
             });
-        } else send();
+        } catch (error) {
+            const mismatch = error.code === "protocol_mismatch";
+            const rejected = failure(request, mismatch ? error.message : "Invalid native host response");
+            // Keep the versions so status can say "Update needed", not "not installed".
+            if (mismatch) {
+                const { code, protocolVersion, nativeVersion } = error;
+                Object.assign(rejected, { code, protocolVersion, nativeVersion });
+            }
+            request.reject(rejected);
+        }
+        settle(request);
+    }
+    function connect() {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+        if (port) return port;
+        const opened = chrome.runtime.connectNative(NATIVE_HOST);
+        port = opened;
+        opened.onMessage.addListener(response => receive(opened, response));
+        opened.onDisconnect.addListener(() => disconnected(opened, chrome.runtime.lastError?.message));
+        return opened;
+    }
+    function post(message) {
+        connect().postMessage(message);
+    }
+    function send(request) {
+        if (request.phase === "settled") return;
+        try {
+            post({ ...request.fields, id: request.id, action: request.action });
+        } catch (error) {
+            request.reject(failure(request, error.message));
+            settle(request);
+            return;
+        }
+        request.phase = "sent";
+        request.fields = null;
+        clearTimeout(request.timer);
+        // The bridge answers by the deadline; silence well past it means
+        // the port is stuck, and closing it settles everything sent on it.
+        request.timer = setTimeout(
+            () => close("Native connection recovery deadline elapsed"),
+            request.policy.timeoutMs + recoveryGraceMs
+        );
+    }
+    function start(request) {
+        if (!request.operationId || !session) {
+            send(request);
+            return;
+        }
+        request.phase = "persistingIdentity";
+        // Persist identity before sending; browser crashes must not erase an
+        // accepted mutation's reconciliation obligation. No secrets are stored.
+        unresolved.set(request.operationId, { operationId: request.operationId, action: request.action });
+        persist().then(
+            () => send(request),
+            () => {
+                if (request.phase === "settled") return;
+                request.reject(failure(request, "Could not retain operation identity"));
+                settle(request);
+            }
+        );
+    }
+    function pumpMutations() {
+        while (!activeMutation && mutations.length) {
+            const request = mutations.shift();
+            if (request.phase === "settled") continue;
+            if (unresolved.size) {
+                request.reject(
+                    Object.assign(new Error("A previous operation must be reconciled before another change"), {
+                        uncertain: true,
+                        operationId: unresolved.keys().next().value,
+                        operationAction: unresolved.values().next().value.action,
+                    })
+                );
+                settle(request);
+                continue;
+            }
+            activeMutation = request;
+            start(request);
+        }
     }
     function enqueue(action, fields) {
         const policy = contract.operations[action];
-        if (!policy || !channels.has(policy.lane || "work"))
+        if (!policy || action === "statusEvents" || action === "cancel")
             return Promise.reject(new Error("Unsupported native operation"));
         if (policy.mutates && restoreError) return Promise.reject(restoreError);
-        const channel = channels.get(policy.lane || "work");
-        if (channel.queue.length >= 32) return Promise.reject(new Error("Too many pending native requests"));
+        if (pending.size >= MAX_PENDING) return Promise.reject(new Error("Too many pending native requests"));
         const operationId = policy.mutates ? fields.operationId || crypto.randomUUID() : undefined;
         fields = Object.fromEntries(
             Object.entries({ ...fields, ...(operationId ? { operationId } : {}) }).filter(
@@ -1410,44 +1521,29 @@ module.exports.create = function create({
             return Promise.reject(error);
         }
         return new Promise((resolve, reject) => {
-            const pending = {
+            const request = {
                 id: nextRequestId++,
                 action,
                 policy,
                 operationId,
-                fields: { ...fields, ...(operationId ? { operationId } : {}) },
+                fields,
                 phase: "queued",
                 resolve,
                 reject,
             };
-            pending.timer = setTimeout(() => {
-                // Caller lifetime is independent of a sent operation's lifetime.
-                pending.callerTimedOut = true;
-                const queued = channel.queue.indexOf(pending);
-                if (queued >= 0) channel.queue.splice(queued, 1);
-                pending.fields = null;
-                reject(
-                    failure(
-                        pending,
-                        pending.phase === "sent"
-                            ? "Native messaging request timed out"
-                            : "Native request expired before it was sent"
-                    )
-                );
-                if (queued >= 0) release(channel, pending);
-                if (channel.active === pending && pending.phase !== "sent") {
-                    release(channel, pending);
-                    pump(channel);
-                } else if (channel.active === pending && !channel.recoveryTimer) {
-                    // Bound a silent live port without assuming its mutation failed.
-                    channel.recoveryTimer = setTimeout(
-                        () => close(channel, "Native connection recovery deadline elapsed"),
-                        recoveryGraceMs
-                    );
-                }
+            pending.set(request.id, request);
+            // Only a request still waiting here expires on this timer; once
+            // sent, the bridge's own deadline answers it.
+            request.timer = setTimeout(() => {
+                if (request.phase === "sent") return;
+                request.reject(failure(request, "Native request expired before it was sent"));
+                settle(request);
             }, policy.timeoutMs);
-            channel.queue.push(pending);
-            pump(channel);
+            // Lock is never held behind another change or its review.
+            if (policy.mutates && action !== "lock") {
+                mutations.push(request);
+                pumpMutations();
+            } else start(request);
         });
     }
     function request(action, fields = {}) {
@@ -1464,54 +1560,56 @@ module.exports.create = function create({
         }
         return response;
     }
-    // Pushed status on a port of its own. The host sends a record whenever
-    // status changes and at least every 20 seconds, and exits once this port
-    // closes. onEnd reports why an unrequested end happened and how many
-    // records arrived, so callers can tell an unsupported host from a stop.
+    // Pushed status under one request ID on the shared port. The bridge
+    // forwards a record whenever status changes and at least every 20
+    // seconds. onEnd reports why an unrequested end happened and how many
+    // records arrived, so callers can tell a refused subscription from a stop.
     function subscribeStatus({ onStatus, onEnd }) {
         const id = nextRequestId++;
-        let port = null;
-        let ended = false;
         let received = 0;
-        function stop() {
-            ended = true;
-            try {
-                port?.disconnect();
-            } catch (_) {
-                /* Already closed. */
-            }
-        }
-        function finish(error) {
-            if (ended) return;
-            stop();
-            onEnd({ error, received });
-        }
-        try {
-            port = chrome.runtime.connectNative(NATIVE_HOST);
-            port.onMessage.addListener(response => {
-                if (ended) return;
+        const subscription = {
+            record(response) {
                 try {
-                    // A host that cannot parse the request answers with ID 0.
-                    if (response?.id !== id) throw new Error("Native host does not support status events");
                     protocol.validateResponse(response, contract.protocolVersion);
                     if (!response.success) throw new Error(response.error);
                     contract.validateResult("statusEvents", response.data);
                 } catch (error) {
-                    finish(error.message || "Invalid native host response");
+                    subscription.finish(error.message || "Invalid native host response", true);
                     return;
                 }
                 received++;
                 onStatus(response);
-            });
-            port.onDisconnect.addListener(() =>
-                finish(chrome.runtime.lastError?.message || "Status subscription ended")
-            );
-            port.postMessage({ id, action: "statusEvents" });
+            },
+            finish(error, cancel = false) {
+                if (!subscriptions.delete(id)) return;
+                if (cancel) withdraw();
+                onEnd({ error, received });
+                idle();
+            },
+        };
+        function withdraw() {
+            if (!port) return;
+            try {
+                // Its answer carries an ID nothing waits for, and is ignored.
+                post({ id: nextRequestId++, action: "cancel", target: id });
+            } catch (_) {
+                /* The port is closing, which ends the subscription too. */
+            }
+        }
+        subscriptions.set(id, subscription);
+        try {
+            post({ id, action: "statusEvents" });
         } catch (error) {
             // Report asynchronously, like every other end of the stream.
-            setTimeout(() => finish(error.message), 0);
+            setTimeout(() => subscription.finish(error.message), 0);
         }
-        return { close: stop };
+        return {
+            close() {
+                if (!subscriptions.delete(id)) return;
+                withdraw();
+                idle();
+            },
+        };
     }
     function acknowledgeUnknown(operationId) {
         if (!unresolved.has(operationId) || !observedUnknown.has(operationId))
@@ -1526,8 +1624,7 @@ module.exports.create = function create({
         acknowledgeUnknown,
         unresolved: () => [...unresolved.values()],
         closeIdle: () => {
-            for (const channel of channels.values())
-                if (!channel.active && !channel.queue.length) close(channel, "Idle native connection closed", true);
+            if (!busy()) close("Idle native connection closed", true);
         },
     };
 };
@@ -2212,38 +2309,98 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
 
     const pickerSenderAllowed = pickers.owns;
 
-    async function loadSecurePickerItems(kind, domain) {
-        let items, response;
-        if (kind === "login" || kind === "totp") {
-            response = await nativeRequest("getLoginItems", { domain });
-            items = vaultItems.list(response);
-            if (kind === "totp") items = items.filter(item => item.hasTotp);
-        } else {
-            response = await nativeRequest("getAutofillItems");
-            items = vaultItems.list(response).filter(item => item.kind === kind);
+    // The search text the command contract allows in a listing request.
+    const SEARCH_BYTES = 256;
+
+    // One page of the picker's listing, filtered by the server: the site's
+    // logins (with a one-time code for "totp"), or cards or identities. The
+    // picker shows names and usernames only.
+    function listingPage(pending, query, cursor) {
+        const fields = { fields: ["username"], ...(query ? { query } : {}), ...(cursor ? { cursor } : {}) };
+        if (pending.kind === "login" || pending.kind === "totp") {
+            const authenticator = pending.kind === "totp" ? { authenticator: true } : {};
+            return nativeRequest("getLoginItems", { domain: pending.domain, ...authenticator, ...fields });
         }
-        return { items, sessionId: protocol.sessionId(response) };
+        return nativeRequest("getAutofillItems", { kind: pending.kind, ...fields });
+    }
+
+    // The first page for `query`, or with `more` the next page of the current
+    // listing. A next page the vault changed under starts the listing again.
+    async function loadSecurePickerItems(pending, query = "", more = false) {
+        let response = await listingPage(pending, query, more ? pending.cursor : null);
+        if (more && vaultItems.listingChanged(response)) {
+            more = false;
+            response = await listingPage(pending, query, null);
+        }
+        const page = vaultItems.page(response);
+        // Pages of one listing share its unlock session; revisions bind to it.
+        const append = more && page.sessionId === pending.sessionId;
+        return {
+            items: append ? pending.items.concat(page.items) : page.items,
+            total: page.total,
+            cursor: page.cursor,
+            truncated: (append && pending.truncated) || page.truncated,
+            query,
+            sessionId: page.sessionId,
+        };
     }
 
     // Fetch account metadata into the pending picker. The returned promise
     // always settles without rejecting, and a result for a picker that was
     // discarded or replaced in the meantime is ignored.
     function startLoading(token, pending, before = Promise.resolve()) {
-        Object.assign(pending, { loading: true, error: null, items: [], sessionId: null });
-        const current = () => pickers.current(token) === pending;
+        const listing = (pending.listing = (pending.listing || 0) + 1);
+        Object.assign(pending, {
+            loading: true,
+            error: null,
+            items: [],
+            sessionId: null,
+            cursor: null,
+            truncated: false,
+            query: "",
+        });
+        const current = () => pickers.current(token) === pending && pending.listing === listing;
         pending.load = before
-            .then(() => loadSecurePickerItems(pending.kind, pending.domain))
+            .then(() => loadSecurePickerItems(pending))
             .then(
                 result => {
                     if (current()) Object.assign(pending, result, { loading: false });
                 },
                 error => {
-                    if (pickers.get(token) !== pending) return;
+                    if (pickers.get(token) !== pending || pending.listing !== listing) return;
                     pending.loading = false;
                     pending.error = error.message || "Vault items unavailable";
                 }
             );
         return pending.load;
+    }
+
+    // Search the whole matching set on the server, or load the next page of
+    // the current search. Results replace the listing only while they are the
+    // latest request, so a slow search cannot overwrite a newer one. The items
+    // shown stay selectable while a search runs.
+    async function searchSecurePicker(request, sender) {
+        if (!pickerSenderAllowed(sender)) return { success: false, error: "Invalid picker sender" };
+        const pending = pickers.current(request?.token);
+        if (!pending) return { success: false, error: "Secure picker expired" };
+        if (pending.loading) await pending.load;
+        if (pickers.current(request.token) !== pending) return { success: false, error: "Secure picker expired" };
+        if (pending.error) return data({ token: request.token }, sender);
+        const query = typeof request.query === "string" ? request.query.trim() : "";
+        if (new TextEncoder().encode(query).length > SEARCH_BYTES) return { success: false, error: "Search is too long" };
+        const more = request.more === true;
+        // Nothing to add: the listing is complete, or belongs to another search.
+        if (more && (!pending.cursor || pending.query !== query)) return data({ token: request.token }, sender);
+        const listing = (pending.listing = (pending.listing || 0) + 1);
+        let result;
+        try {
+            result = await loadSecurePickerItems(pending, query, more);
+        } catch (error) {
+            return { success: false, error: error.message || "Search failed" };
+        }
+        if (pickers.current(request.token) !== pending) return { success: false, error: "Secure picker expired" };
+        if (pending.listing === listing) Object.assign(pending, result);
+        return data({ token: request.token }, sender);
     }
 
     function discardPicker(token) {
@@ -2430,6 +2587,12 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
                   topOrigin: pending.topOrigin,
                   crossOrigin: pending.crossOrigin,
                   items: pending.items.map(vaultItems.forPage),
+                  // The items are all of `total` matches once nothing is left to load.
+                  total: pending.total ?? pending.items.length,
+                  complete: !pending.cursor,
+                  // Previews cannot be searched here: the page asks the worker.
+                  searchable: !pending.truncated,
+                  query: pending.query || "",
                   loading: pending.loading,
                   error: pending.error,
               }
@@ -2452,6 +2615,7 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
         invalidate: invalidateSecurePickers,
         data,
         dataWhenLoaded,
+        search: searchSecurePicker,
         windowRemoved,
         matchesFilledLogin,
         rememberFilled,
@@ -3081,12 +3245,16 @@ module.exports.create = function create({
         openSecurePicker: { handle: (request, sender) => pickers.open(request, sender) },
         getSecurePickerData: { handle: (request, sender) => pickers.dataWhenLoaded(request, sender) },
         completeSecurePicker: { handle: (request, sender) => pickers.complete(request, sender) },
+        searchSecurePicker: { handle: (request, sender) => pickers.search(request, sender) },
         passkeyRequest: { handle: (request, sender) => passkeys.request(request, sender) },
         getPasskeyPromptData: { handle: (request, sender) => passkeys.data(request, sender) },
         completePasskeyPrompt: { handle: (request, sender) => passkeys.complete(request, sender) },
         cancelPasskeyRequest: { handle: (request, sender) => passkeys.cancel(request, sender) },
         popupOpen: { handle: (request, sender) => popup.open(request, sender) },
         popupLogins: { handle: (request, sender) => popup.logins(request, sender) },
+        popupSiteSearch: { handle: (request, sender) => popup.siteSearch(request, sender) },
+        popupReset: { handle: (request, sender) => popup.reset(request, sender) },
+        popupView: { handle: (request, sender) => popup.view(request, sender) },
         popupCopy: { handle: (request, sender) => popup.copy(request, sender) },
         popupSearch: { handle: (request, sender) => popup.search(request, sender) },
         popupCopyItem: { handle: (request, sender) => popup.copyItem(request, sender) },
@@ -3226,7 +3394,7 @@ module.exports = { duoOrigin, challenge };
 "background_duo.js": (module, exports, require) => {
 const vaultItems = require("vault_items.js");
 const vaultStatus = require("background_state.js");
-module.exports.create = function create({ chrome, security, protocol, detection, nativeRequest, refreshStatus, crypto, setTimeout, clearTimeout }) {
+module.exports.create = function create({ chrome, security, detection, nativeRequest, refreshStatus, crypto, setTimeout, clearTimeout }) {
     // Sessions are keyed by document (tab, frame, document); a session holds a
     // window token only while its Duo window is open. Ending that window's
     // decision leaves the session, whose requests then count as dismissed.
@@ -3461,9 +3629,9 @@ module.exports.create = function create({ chrome, security, protocol, detection,
         }
     }
     async function lookup(origin, action = "getLoginItems") {
-        const response = await nativeRequest(action, { domain: origin });
-        const items = vaultItems.list(response).filter(item => item.hasDuo);
-        return items.map(({ id, name }) => ({ id, name, sessionId: protocol.sessionId(response) }));
+        const fields = action === "getLoginItems" ? { domain: origin, fields: ["username"] } : { domain: origin };
+        const { items, sessionId } = await vaultItems.listAll(nativeRequest, action, fields);
+        return items.filter(item => item.hasDuo).map(({ id, name }) => ({ id, name, sessionId }));
     }
     // A session whose login page went away is discarded.
     async function stillCurrent(session) {
@@ -4071,6 +4239,7 @@ module.exports.create = function create({
 const vaultItems = require("vault_items.js");
 const credentialFields = require("credential_fields.js");
 const vaultState = require("background_state.js");
+const { SITE_ROWS } = require("popup_state.js");
 module.exports.create = function create({
     chrome,
     security,
@@ -4087,26 +4256,132 @@ module.exports.create = function create({
     const FILL_LIFETIME = 15_000;
     const FIELDS = new Set(["username", "password", "totp"]);
     const pendingFills = new Map();
-    let listing = null;
-    // The latest vault-wide search, so a copy names one of its results.
-    let found = null;
+    // What each open popup document shows, keyed by the instance ID it sends
+    // (only this extension's action popup can send popup actions). The popup
+    // numbers every listing load, search and reset from one counter that only
+    // grows. Per kind (the site listing, the site search, the vault search)
+    // the worker keeps the latest number it has heard and the result set shown
+    // for it: a newer number empties the set, an older one is refused, and an
+    // answer is recorded only while its number is still the latest. The popup
+    // also reports, numbered the same way, which site rows it renders (after
+    // filtering, searching and its row limit): Fill and Copy of a site login
+    // name that view and act only on its rows, Copy of a vault result names
+    // the vault set, so what may be filled or copied is what the popup shows. A popup the worker
+    // no longer knows (forgotten here, or after a lock), or a number that no
+    // longer matches, gets a `stale` answer: the popup lists and searches
+    // again and the user repeats the action. Two popups never share a set.
+    const MAX_POPUPS = 8;
+    const KINDS = new Set(["listing", "site", "vault"]);
+    const popups = new Map();
     let generation = 0;
 
-    // Every popup action must come from this extension's own popup page.
+    // A refusal the popup answers by listing and searching again.
+    function stale(message) {
+        return Object.assign(new Error(message), { stale: true });
+    }
+
+    function instanceOf(request) {
+        const instance = request?.instance;
+        if (typeof instance !== "string" || !instance || instance.length > 64) throw new Error("Invalid popup request");
+        return instance;
+    }
+
+    // This popup's state: created by a listing load or a search, only looked
+    // up by everything else. The most recently used last; the oldest goes first.
+    function stateOf(request, create = false) {
+        const instance = instanceOf(request);
+        let state = popups.get(instance);
+        if (state) popups.delete(instance);
+        else if (!create) return null;
+        else {
+            const kind = () => ({ sequence: 0, shown: null });
+            state = { instance, listing: kind(), site: kind(), vault: kind(), view: kind() };
+        }
+        popups.set(instance, state);
+        while (popups.size > MAX_POPUPS) popups.delete(popups.keys().next().value);
+        return state;
+    }
+
+    function numberOf(request) {
+        const sequence = request?.sequence;
+        return Number.isSafeInteger(sequence) && sequence > 0 ? sequence : null;
+    }
+
+    // A newer number for one kind: what it showed is gone. Older numbers are refused.
+    function begin(state, kind, sequence) {
+        if (sequence === null || sequence <= state[kind].sequence) return false;
+        state[kind].sequence = sequence;
+        if (kind !== "listing") state[kind].shown = null;
+        return true;
+    }
+
+    // Whether an answer may still be recorded: the popup is still known (not
+    // forgotten, no lock since) and nothing newer of its kind started.
+    function latest(state, kind, sequence) {
+        return popups.get(state.instance) === state && state[kind].sequence === sequence;
+    }
+
+    // A new listing (or none): the site search's results belonged to the old one.
+    function showListing(state, shown) {
+        state.listing.shown = shown;
+        state.site.shown = null;
+    }
+
+    // The popup no longer shows a kind's set (its text changed or was cleared,
+    // its search failed, its listing could not load): drop it, and refuse
+    // answers to anything it sent before.
+    function reset(request) {
+        if (!KINDS.has(request?.kind)) throw new Error("Invalid popup request");
+        const state = stateOf(request);
+        if (state && begin(state, request.kind, numberOf(request)) && request.kind === "listing") showListing(state, null);
+        return { success: true };
+    }
+
+    // The site rows the popup renders: from the listing or the site search's
+    // results (`set`, with that set's number in `of`), by ID. Nothing else in
+    // either set may be filled or copied. A view of a set the worker no longer
+    // holds shows nothing usable.
+    function view(request) {
+        const state = stateOf(request);
+        if (!state || !begin(state, "view", numberOf(request))) return { success: true };
+        const set = request.set === "site" ? "site" : "listing";
+        const listing = state.listing.shown;
+        const source = state[set].shown;
+        const ids = Array.isArray(request.ids) ? request.ids.slice(0, SITE_ROWS) : [];
+        if (listing && source && source.sequence === request.of) {
+            const items = new Map(ids.filter(id => source.items.has(id)).map(id => [id, source.items.get(id)]));
+            state.view.shown = { sequence: state.view.sequence, set, listing, source, items };
+        }
+        return { success: true };
+    }
+
+    // Every popup action must come from this extension's action popup: exactly
+    // its page, not in a tab (a popup.html opened in a tab, with or without a
+    // query, has `sender.tab`). Stale refusals are answers the popup recognizes.
+    const popupUrl = () => chrome.runtime.getURL("popup.html");
     const fromPopup =
         action =>
         async (request, sender) => {
-            if (!security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL("popup.html")))
+            if (
+                sender?.tab ||
+                sender?.url !== popupUrl() ||
+                !security.extensionPageSender(sender, chrome.runtime.id, popupUrl())
+            )
                 throw new Error("Invalid popup request");
-            return action(request, sender);
+            try {
+                return await action(request, sender);
+            } catch (error) {
+                if (error.stale) return { success: false, stale: true, error: error.message };
+                throw error;
+            }
         };
 
     // The listing's tab must still show the listed origin.
-    async function checkListing() {
+    async function checkListing(state, listing) {
         const tab = await chrome.tabs.get(listing.tabId).catch(() => null);
         if (!tab || security.urlOrigin(tab.url) !== listing.origin) {
-            listing = null;
-            throw new Error("The page changed; reopen the popup");
+            if (state.listing.shown === listing) showListing(state, null);
+            throw stale("The page changed");
         }
     }
 
@@ -4129,33 +4404,81 @@ module.exports.create = function create({
         return { origin, reason: null };
     }
 
-    async function logins() {
+    const byId = items => new Map(items.map(item => [item.id, item]));
+
+    async function logins(request) {
         const epoch = generation;
+        const state = stateOf(request, true);
+        const sequence = numberOf(request);
+        if (!begin(state, "listing", sequence)) throw stale("A newer listing replaced this one");
         const tab = await activeTab();
         const site = siteOf(tab);
         if (!site.origin) {
-            listing = null;
+            if (latest(state, "listing", sequence)) showListing(state, null);
             return { success: true, site: null, reason: site.reason, host: site.host || null, items: [] };
         }
-        const response = await nativeRequest("getLoginItems", { domain: site.origin });
+        // Every login for the site, however many pages; the popup shows no addresses.
+        const { items, sessionId, truncated } = await vaultItems.listAll(nativeRequest, "getLoginItems", {
+            domain: site.origin,
+            fields: ["username"],
+        });
         if (epoch !== generation) throw new Error("The vault locked; try again");
-        const items = vaultItems.list(response);
-        listing = { tabId: tab.id, origin: site.origin, items, sessionId: protocol.sessionId(response) };
+        if (!latest(state, "listing", sequence)) throw stale("A newer listing replaced this one");
+        showListing(state, { sequence, tabId: tab.id, origin: site.origin, items: byId(items), sessionId });
         return {
             success: true,
             site: site.origin,
-            items: items.map(({ id, name, username, hasTotp, hasDuo }) => ({ id, name, username, hasTotp, hasDuo })),
+            items: items.map(siteLogin),
+            // A name or username is only a preview: the popup searches with siteSearch.
+            searchable: !truncated,
         };
+    }
+
+    function siteLogin({ id, name, username, hasTotp, hasDuo }) {
+        return { id, name, username, hasTotp, hasDuo };
+    }
+
+    // The listing the popup shows, by its number.
+    function shownListing(state, request) {
+        const listing = state?.listing.shown;
+        if (!listing || listing.sequence !== request?.listing) throw stale("This popup's logins are out of date");
+        return listing;
+    }
+
+    // Search this site's listed logins on the server, over whole names and
+    // usernames, for a listing whose summaries are previews.
+    async function siteSearch(request) {
+        const epoch = generation;
+        const state = stateOf(request);
+        const listing = shownListing(state, request);
+        const query = typeof request?.query === "string" ? request.query.trim() : "";
+        if (new TextEncoder().encode(query).length > 256) throw new Error("Search is too long");
+        const sequence = numberOf(request);
+        if (!begin(state, "site", sequence)) throw stale("A newer search replaced this one");
+        if (!query) return { success: true, query, items: [] };
+        const { items, sessionId } = await vaultItems.listAll(nativeRequest, "getLoginItems", {
+            domain: listing.origin,
+            fields: ["username"],
+            query,
+        });
+        if (epoch !== generation) throw new Error("The vault locked; try again");
+        if (state.listing.shown !== listing || sessionId !== listing.sessionId)
+            throw stale("This popup's logins are out of date");
+        if (!latest(state, "site", sequence)) throw stale("A newer search replaced this one");
+        // The same site, tab and unlock session as the listing, at the
+        // revisions just read (a login added or changed since the listing included).
+        state.site.shown = { sequence, listing, items: byId(items) };
+        return { success: true, query, items: items.map(siteLogin) };
     }
 
     // Everything the popup shows first, in one message: status and, while
     // unlocked, this tab's logins. The tab lookup and listing start with the
     // status request unless the vault is already known to be unavailable;
     // the listing still binds to the session that answered it.
-    async function open() {
+    async function open(request) {
         const known = knownStatus();
         const listingFor = () =>
-            logins().catch(error => ({ success: false, error: error.message, items: [] }));
+            logins(request).catch(error => ({ success: false, error: error.message, items: [] }));
         let site = known && !vaultState.unlocked(known) ? null : listingFor();
         const status = await currentStatus().catch(error => ({
             native: false,
@@ -4173,12 +4496,22 @@ module.exports.create = function create({
         };
     }
 
-    // The selection must come from the latest listing for the same tab and origin.
+    // A site login row the popup renders, named by its view's number.
     async function selected(request) {
-        if (!listing) throw new Error("Reopen the popup to see this site's logins");
-        const item = listing.items.find(candidate => candidate.id === request?.id);
+        const state = stateOf(request);
+        const listing = state?.listing.shown;
+        const view = state?.view.shown;
+        if (
+            !listing ||
+            !view ||
+            view.sequence !== request?.view ||
+            view.listing !== listing ||
+            state[view.set].shown !== view.source
+        )
+            throw stale("This popup's logins are out of date");
+        const item = view.items.get(request?.id);
         if (!item) throw new Error("That login is no longer available");
-        await checkListing();
+        await checkListing(state, listing);
         return { item, origin: listing.origin, tabId: listing.tabId, sessionId: listing.sessionId };
     }
 
@@ -4200,10 +4533,14 @@ module.exports.create = function create({
     // Vault-wide search over names, usernames, and addresses; no secrets.
     async function search(request) {
         const epoch = generation;
+        const state = stateOf(request, true);
+        const sequence = numberOf(request);
+        if (!begin(state, "vault", sequence)) throw stale("A newer search replaced this one");
         const result = await vaultItems.search(nativeRequest, request?.query, { limit: 50 });
         if (epoch !== generation) throw new Error("The vault locked; try again");
+        if (!latest(state, "vault", sequence)) throw stale("A newer search replaced this one");
         if (!result) return { success: true, items: [], total: 0 };
-        found = { items: result.items, sessionId: protocol.sessionId(result) };
+        state.vault.shown = { sequence, items: byId(result.items), sessionId: protocol.sessionId(result) };
         return {
             success: true,
             total: result.total,
@@ -4218,18 +4555,20 @@ module.exports.create = function create({
         };
     }
 
-    // Copy a search result's main secret through the desktop service.
+    // Copy a shown vault search result's main secret through the desktop service.
     async function copyItem(request) {
-        const item = found?.items.find(candidate => candidate.id === request?.id);
-        if (!item) throw new Error("Search again to copy this item");
         const field = request?.field || "password";
         if (!FIELDS.has(field)) throw new Error("Invalid copy request");
+        const shown = stateOf(request)?.vault.shown;
+        if (!shown || shown.sequence !== request?.sequence) throw stale("These search results are out of date");
+        const item = shown.items.get(request?.id);
+        if (!item) throw new Error("Search again to copy this item");
         return reply(
             await nativeRequest("copyItem", {
                 entryId: item.id,
                 field,
                 expectedRevision: item.revision,
-                expectedSession: found.sessionId,
+                expectedSession: shown.sessionId,
             }),
             "Could not copy"
         );
@@ -4252,8 +4591,10 @@ module.exports.create = function create({
         // Limits are the command contract's; say which field breaks them.
         const problem = credentialFields.problem({ name, username, password });
         if (problem) throw new Error(problem);
-        if (!listing) throw new Error("Reopen the popup to add a login for this site");
-        await checkListing();
+        // For the site of the listing the popup shows.
+        const state = stateOf(request);
+        const listing = shownListing(state, request);
+        await checkListing(state, listing);
         return reply(
             await nativeRequest("saveCredentials", {
                 domain: listing.origin,
@@ -4351,13 +4692,13 @@ module.exports.create = function create({
     function invalidate() {
         generation++;
         pendingFills.clear();
-        listing = null;
-        found = null;
+        popups.clear();
     }
 
     return {
         open: fromPopup(open),
         logins: fromPopup(logins),
+        siteSearch: fromPopup(siteSearch),
         search: fromPopup(search),
         copyItem: fromPopup(copyItem),
         copy: fromPopup(copy),
@@ -4365,9 +4706,151 @@ module.exports.create = function create({
         save: fromPopup(save),
         fill: fromPopup(fill),
         duoCheck: fromPopup(duoCheck),
+        reset: fromPopup(reset),
+        view: fromPopup(view),
         claim,
         invalidate,
     };
+};
+
+},
+"popup_state.js": (module, exports, require) => {
+const siteNames = require("site_names.js");
+const vaultStatus = require("background_state.js");
+// The worker's status state (background_state.js), with the popup's own
+// "lost the worker" case in front of it.
+function stateOf(status = {}) {
+    return status.transportError ? "transport" : vaultStatus.stateOf(status);
+}
+// `tone` selects a theme colour and dot shape in popup.css.
+function presentation(status = {}) {
+    switch (stateOf(status)) {
+        case "transport":
+            return { tone: "warning", text: "Reconnecting…", canLock: false };
+        case "missing":
+            return { tone: "warning", text: "Not connected", canLock: false };
+        case "incompatible":
+            return { tone: "warning", text: "Update needed", canLock: false };
+        case "stopped":
+            return { tone: "muted", text: "Service stopped", canLock: false };
+        case "attention":
+            return { tone: "warning", text: "Needs attention", canLock: !status.locked };
+        // Locked is a normal state, not a problem.
+        case "locked":
+            return { tone: "locked", text: "Locked", canLock: false };
+        default:
+            return { tone: "success", text: "Unlocked", canLock: true };
+    }
+}
+// One sentence naming the next step; known problems in plain language.
+function hint(status = {}) {
+    switch (stateOf(status)) {
+        case "transport":
+            return "The extension restarted; reconnecting automatically. Choose Reconnect if this persists.";
+        case "missing":
+            return "Connect this browser to the desktop app to fill and save logins.";
+        case "incompatible":
+            return `${vaultStatus.INCOMPATIBLE} Update the desktop app or this extension so their versions match.`;
+        case "stopped":
+            return "The background service isn't running. Open the desktop app to start it and unlock your vault.";
+        case "attention":
+            return `The desktop app reported: ${status.error}`;
+        case "locked":
+            return "Unlock your vault in the desktop app; this popup updates by itself.";
+        default:
+            return "";
+    }
+}
+const ACTIONS = {
+    saveCredentials: "A login save may not have finished",
+    updateCredentials: "A login update may not have finished",
+    lockVault: "Locking may not have finished",
+};
+// Plain-language label; the short ID suffix still distinguishes repeats.
+function operationLabel(record = {}) {
+    const action =
+        ACTIONS[record.action] ||
+        String(record.action || "Change")
+            .replace(/([a-z])([A-Z])/g, "$1 $2")
+            .replace(/^./, c => c.toUpperCase());
+    return `${action} (#${String(record.operationId || "").slice(-6)})`;
+}
+// Popup controls cover the common choices; everything else keeps its saved value.
+function generatorSettings(stored, changes = {}) {
+    const settings = { ...(stored && typeof stored === "object" ? stored : {}), ...changes };
+    if ("passphrase" in changes) {
+        settings.mode = changes.passphrase ? "passphrase" : "password";
+        delete settings.passphrase;
+    }
+    return settings;
+}
+// While locked, the desktop app is where you unlock.
+function desktopLabel(status = {}) {
+    return vaultStatus.locked(status) ? "Unlock in desktop app" : "Open desktop app";
+}
+// The registration command for this browser family.
+function setupCommand(userAgent = "") {
+    if (/Firefox\//.test(userAgent)) return "pm native-host install --browser firefox";
+    if (/Chromium\//.test(userAgent)) return "pm native-host install --browser chromium";
+    return "pm native-host install --browser chrome";
+}
+// Why a page has no logins listed, with what to do about it.
+function siteMessage(site = {}) {
+    if (site.reason === "insecure")
+        return `Autofill is off on ${site.host} because the page is not encrypted (http).`;
+    if (site.reason === "unsupported") return "Open a website to see the logins saved for it.";
+    if (site.error) return site.error;
+    if (!site.items?.length)
+        return `No logins are saved for ${hostOf(site.site)} yet. Use Add above, or search all items below.`;
+    return "";
+}
+const hostOf = siteNames.hostOf;
+function filterLogins(items = [], query = "") {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return items;
+    return items.filter(item => `${item.name} ${item.username}`.toLowerCase().includes(needle));
+}
+// Whether every vault action is usable: connected, running, unlocked, current.
+function usable(status = {}) {
+    return !status.transportError && vaultStatus.unlocked(status);
+}
+// Copying without the desktop service cannot clear the clipboard, so only an
+// unreachable service (never a refusal such as "copying is off") allows it.
+function canCopyLocally(status = {}) {
+    return Boolean(status.transportError) || !vaultStatus.serving(status);
+}
+// Whether the worker reached the native host.
+function connected(status = {}) {
+    return !["missing", "transport"].includes(stateOf(status));
+}
+// A readable shortcut list from chrome.commands.getAll().
+function shortcutText(commands = []) {
+    const labels = { _execute_action: "Open", "fill-login": "Fill login" };
+    const parts = commands
+        .filter(command => labels[command.name] && command.shortcut)
+        .map(command => `${labels[command.name]}: ${command.shortcut}`);
+    return parts.length ? `Shortcuts — ${parts.join(" · ")}` : "";
+}
+// The most site rows the popup renders, and so the most a view it reports to
+// the worker may name (background_popup.js): "Show more" stops here.
+const SITE_ROWS = 10_000;
+module.exports = {
+    SITE_ROWS,
+    stateOf,
+    connected,
+    presentation,
+    hint,
+    operationLabel,
+    generatorSettings,
+    neverSaveSites: siteNames.neverSaveSites,
+    desktopLabel,
+    setupCommand,
+    siteMessage,
+    hostOf,
+    filterLogins,
+    shortcutText,
+    usable,
+    canCopyLocally,
 };
 
 }

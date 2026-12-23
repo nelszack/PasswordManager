@@ -12,14 +12,17 @@ fixtures = []
 directories = "6"
 tempfile = "3"
 zeroize = "1.7"
+# Names each data directory's local endpoint (`endpoint.rs`).
+blake3 = { version = "1.5", features = ["zeroize"] }
 arboard = { version = "3", default-features = false, optional = true }
 
 # Process hardening (`process.rs`): core-dump limits and PR_SET_DUMPABLE.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+# Peer credentials of local endpoint connections (`endpoint.rs`).
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting", "Win32_System_Kernel", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading"] }

@@ -1,6 +1,6 @@
 const vaultItems = require("./vault_items.js");
 const vaultStatus = require("./background_state.js");
-module.exports.create = function create({ chrome, security, protocol, detection, nativeRequest, refreshStatus, crypto, setTimeout, clearTimeout }) {
+module.exports.create = function create({ chrome, security, detection, nativeRequest, refreshStatus, crypto, setTimeout, clearTimeout }) {
     // Sessions are keyed by document (tab, frame, document); a session holds a
     // window token only while its Duo window is open. Ending that window's
     // decision leaves the session, whose requests then count as dismissed.
@@ -235,9 +235,9 @@ module.exports.create = function create({ chrome, security, protocol, detection,
         }
     }
     async function lookup(origin, action = "getLoginItems") {
-        const response = await nativeRequest(action, { domain: origin });
-        const items = vaultItems.list(response).filter(item => item.hasDuo);
-        return items.map(({ id, name }) => ({ id, name, sessionId: protocol.sessionId(response) }));
+        const fields = action === "getLoginItems" ? { domain: origin, fields: ["username"] } : { domain: origin };
+        const { items, sessionId } = await vaultItems.listAll(nativeRequest, action, fields);
+        return items.filter(item => item.hasDuo).map(({ id, name }) => ({ id, name, sessionId }));
     }
     // A session whose login page went away is discarded.
     async function stillCurrent(session) {

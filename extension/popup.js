@@ -10,18 +10,64 @@ const PasswordManagerOutcome = require("./operation_outcome.js");
 let pendingOperations = [];
 let reviewedOperationId = null;
 let lastStatus = null;
+// What this popup shows comes in sets the worker keeps for it: the site
+// listing, the site search's results (when the listing holds only previews)
+// and the vault search's results. Every listing load, search and reset takes
+// the next number from one counter; only the latest number of each kind
+// counts, here and in the worker. Fill and Copy name the set a row came from
+// by its number, and the popup tells the worker whenever it stops showing a
+// set, so the worker lets the popup act on exactly what it shows.
+let sequence = 0;
+const nextNumber = () => ++sequence;
+// The shown listing; `site.sequence` is its number.
 let site = { items: [] };
-let siteRequest = 0;
-let searchRequest = 0;
+let listingLatest = 0;
+// Worker results for a site search: { sequence, listing, query, items, error }.
+let siteMatches = null;
+let siteSearchTimer = null;
+let siteSearchLatest = 0;
+let vaultLatest = 0;
 let localCopyArmed = 0;
 // The opening popupOpen request is in flight; it brings the site's logins.
 let bootPending = true;
 // Long site lists show this many rows at a time.
 const SITE_PAGE = 50;
 let siteLimit = SITE_PAGE;
-const sendMessage = PasswordManagerUiTransport.send;
+// This popup document's own listing and search results in the worker: two
+// open popups never replace each other's.
+const popupInstance = crypto.randomUUID();
+const sendMessage = message =>
+    PasswordManagerUiTransport.send(
+        message.action.startsWith("popup") ? { ...message, instance: popupInstance } : message
+    );
 const element = id => document.getElementById(id);
 const State = PasswordManagerPopupState;
+
+// The popup no longer shows a set of this kind ("listing", "site" or
+// "vault"): the worker drops it and ignores anything sent for it before.
+function reset(kind) {
+    const number = nextNumber();
+    sendMessage({ action: "popupReset", kind, sequence: number });
+    return number;
+}
+
+// The worker no longer holds what the popup shows (it forgot this popup, the
+// page changed, or the vault locked and unlocked): show nothing from it, then
+// list and search again. The action that found out is not repeated by itself.
+function refresh() {
+    site = { ...site, items: [], loading: true };
+    siteMatches = null;
+    renderSite();
+    loadSite();
+    clearTimeout(pendingVaultSearch);
+    element("vaultResults")?.replaceChildren();
+    if (element("vaultQuery")) searchVault();
+}
+// `action`: a click found out, and the user repeats it; a search reruns by itself.
+function outdated(action = true) {
+    say(`This popup was out of date and has been refreshed.${action ? " Try again." : ""}`, true);
+    refresh();
+}
 
 function say(text, error = false) {
     const output = element("output");
@@ -68,12 +114,16 @@ function renderStatus(status) {
     const section = element("siteSection");
     if (section) {
         section.hidden = !unlocked;
-        if (unlocked && !wasUnlocked && !bootPending) loadSite();
+        if (unlocked && !wasUnlocked && !bootPending) refresh();
         if (!unlocked) {
             site = { items: [] };
-            // Results still in flight belong to the session that just ended.
-            siteRequest++;
-            searchRequest++;
+            siteMatches = null;
+            // Results still in flight belong to the session that just ended;
+            // the worker forgot this popup's sets when it locked. Searches
+            // still waiting to start would ask for sets nobody sees.
+            listingLatest = siteSearchLatest = vaultLatest = nextNumber();
+            clearTimeout(siteSearchTimer);
+            clearTimeout(pendingVaultSearch);
             if (wasUnlocked && clearAddDraft()) say("The unsaved login was cleared because the vault locked.");
         }
     }
@@ -141,14 +191,15 @@ function applyBootstrap(response) {
     renderStatus(response.status);
     bootPending = false;
     if (!State.usable(response.status)) return;
-    siteRequest++;
-    siteLimit = SITE_PAGE;
-    site = response.site?.success
-        ? response.site
-        : { items: [], error: response.site?.error || "Could not load logins" };
-    renderSite();
+    listingLatest = opening;
+    showSite(
+        response.site?.success
+            ? { ...response.site, sequence: opening }
+            : { items: [], error: response.site?.error || "Could not load logins" }
+    );
 }
-const bootstrap = sendMessage({ action: "popupOpen" }).then(applyBootstrap);
+const opening = nextNumber();
+const bootstrap = sendMessage({ action: "popupOpen", sequence: opening }).then(applyBootstrap);
 
 chrome.runtime.onMessage.addListener(message => {
     if (message.action === "statusChanged" && message.status) {
@@ -159,12 +210,27 @@ chrome.runtime.onMessage.addListener(message => {
 // --- Logins for the active tab -------------------------------------------------
 
 async function loadSite() {
-    const request = ++siteRequest;
-    const response = await sendMessage({ action: "popupLogins" });
-    if (request !== siteRequest) return;
-    site = response?.success ? response : { items: [], error: response?.error || "Could not load logins" };
+    const number = (listingLatest = nextNumber());
+    const response = await sendMessage({ action: "popupLogins", sequence: number });
+    if (number !== listingLatest) return;
+    if (response?.success) showSite({ ...response, sequence: number });
+    else {
+        listingLatest = reset("listing");
+        showSite({ items: [], error: response?.error || "Could not load logins" });
+    }
+}
+
+// Show a new listing. A search still in the box runs again against it: the
+// previous listing's results no longer apply.
+function showSite(next) {
+    site = next;
     siteLimit = SITE_PAGE;
+    // Searches sent or scheduled before this listing arrived asked the old
+    // one; the worker dropped their results with it.
+    siteSearchLatest = nextNumber();
+    siteMatches = null;
     renderSite();
+    scheduleSiteSearch(0);
 }
 
 function actionButton(label, accessibleName, onClick, primary = false) {
@@ -176,18 +242,21 @@ function actionButton(label, accessibleName, onClick, primary = false) {
     return button;
 }
 
-async function copyValue(item, field, label, button) {
-    const response = await sendMessage({ action: "popupCopy", id: item.id, field });
-    if (response?.success) {
+// `from` names the view the row is in: { view }.
+async function copyValue(item, from, field, label, button) {
+    const response = await sendMessage({ action: "popupCopy", id: item.id, field, ...from });
+    if (response?.stale) outdated();
+    else if (response?.success) {
         say(response.data || `${label} copied.`);
         if (button) flash(button);
     } else say(response?.error || `Could not copy the ${label.toLowerCase()}.`, true);
 }
 
-async function fillLogin(item) {
+async function fillLogin(item, from) {
     say(`Filling ${item.name}…`);
-    const response = await sendMessage({ action: "popupFill", id: item.id });
-    if (response?.success) {
+    const response = await sendMessage({ action: "popupFill", id: item.id, ...from });
+    if (response?.stale) outdated();
+    else if (response?.success) {
         window.close?.();
         say(`Filled ${item.name}.`);
     } else say(response?.error || "Could not fill this page.", true);
@@ -225,14 +294,28 @@ function itemRow(item, untitled, detail, buttons) {
     return row;
 }
 
-function loginRow(item) {
-    const copy = (field, label) => button => copyValue(item, field, label, button);
+function loginRow(item, from) {
+    const copy = (field, label) => button => copyValue(item, from, field, label, button);
     return itemRow(item, "Untitled login", item.username || null, [
-        actionButton("Fill", `Fill ${item.name} on this page`, () => fillLogin(item), true),
+        actionButton("Fill", `Fill ${item.name} on this page`, () => fillLogin(item, from), true),
         item.username && actionButton("Copy username", `Copy username for ${item.name}`, copy("username", "Username")),
         actionButton("Copy password", `Copy password for ${item.name}`, copy("password", "Password")),
         item.hasTotp && actionButton("Copy code", `Copy one-time code for ${item.name}`, copy("totp", "One-time code")),
     ]);
+}
+
+// Tell the worker which site rows are rendered (after filtering, searching and
+// the row limit): only those may be filled or copied. Each change of them is a
+// new view; Fill and Copy name the view their row is in.
+let siteView = { key: null, number: 0 };
+function showView(from, rows) {
+    const ids = rows.map(item => item.id);
+    const key = JSON.stringify([from.set, from.of ?? null, ids]);
+    if (key !== siteView.key) {
+        siteView = { key, number: nextNumber() };
+        sendMessage({ action: "popupView", sequence: siteView.number, ...from, ids });
+    }
+    return siteView.number;
 }
 
 function renderSite() {
@@ -244,17 +327,33 @@ function renderSite() {
     element("addLoginBtn").hidden = !site.site;
     // Search helps once a site has several accounts.
     search.hidden = (site.items || []).length < 4;
-    const shown = State.filterLogins(site.items || [], search.hidden ? "" : search.value || "");
-    list.replaceChildren(...shown.slice(0, siteLimit).map(loginRow));
+    const query = search.hidden ? "" : (search.value || "").trim();
+    // Previews cannot be searched here; the worker searches whole values.
+    const remote = Boolean(query) && site.searchable === false;
+    const matches =
+        remote && siteMatches && siteMatches.listing === site.sequence && siteMatches.query === query ? siteMatches : null;
+    const shown = remote ? matches?.items || [] : State.filterLogins(site.items || [], query);
+    const rows = shown.slice(0, Math.min(siteLimit, State.SITE_ROWS));
+    const from = remote ? { set: "site", of: matches?.sequence } : { set: "listing", of: site.sequence };
+    const view = { view: showView(from, rows) };
+    list.replaceChildren(...rows.map(item => loginRow(item, view)));
     const more = element("siteMore");
     if (more) {
-        const remaining = shown.length - Math.min(siteLimit, shown.length);
+        const remaining = Math.min(shown.length, State.SITE_ROWS) - rows.length;
         more.hidden = remaining === 0;
         more.textContent = `Show ${Math.min(remaining, SITE_PAGE)} more (${remaining} not shown)`;
     }
     const empty = element("siteEmpty");
-    empty.textContent =
-        site.items?.length && !shown.length ? "No logins match your search." : State.siteMessage(site);
+    empty.textContent = site.loading
+        ? "Loading…"
+        : remote && !matches
+        ? "Searching…"
+        : matches?.error ||
+          (site.items?.length && !shown.length
+              ? "No logins match your search."
+              : rows.length === State.SITE_ROWS && shown.length > rows.length
+              ? `Showing the first ${State.SITE_ROWS} logins. Refine your search to see more.`
+              : State.siteMessage(site));
     empty.hidden = !empty.textContent;
     // Duo detection runs by itself on Duo's pages and after a Duo-enrolled
     // sign-in; this asks for it on a site whose own page shows the Duo step.
@@ -268,8 +367,41 @@ element("duoCheck")?.addEventListener("click", async () => {
 });
 element("siteSearch")?.addEventListener("input", () => {
     siteLimit = SITE_PAGE;
+    // Rows shown are only ever the latest search's: an edit drops earlier
+    // results and searches, here and in the worker (only a listing of
+    // previews is searched there).
+    if (site.searchable === false) siteSearchLatest = reset("site");
+    siteMatches = null;
     renderSite();
+    scheduleSiteSearch(200);
 });
+
+// Search in the worker when the shown listing holds previews and the box
+// (if shown) has text; otherwise renderSite filters locally.
+function scheduleSiteSearch(delay) {
+    clearTimeout(siteSearchTimer);
+    const search = element("siteSearch");
+    if (site.searchable === false && search && !search.hidden && search.value.trim())
+        siteSearchTimer = setTimeout(searchSite, delay);
+}
+
+// Ask the worker to search this site's logins. Only the answer for the
+// current listing and text applies, a failure included.
+async function searchSite() {
+    const query = element("siteSearch").value.trim();
+    const listing = site.sequence;
+    const number = (siteSearchLatest = nextNumber());
+    const response = await sendMessage({ action: "popupSiteSearch", query, sequence: number, listing });
+    if (number !== siteSearchLatest || listing !== site.sequence || query !== element("siteSearch").value.trim()) return;
+    if (response?.stale) return outdated(false);
+    if (response?.success) siteMatches = { sequence: number, listing, query, items: response.items || [] };
+    else {
+        // Whatever the worker kept for it is not shown.
+        siteSearchLatest = reset("site");
+        siteMatches = { sequence: null, listing, query, items: [], error: response?.error || "Search failed" };
+    }
+    renderSite();
+}
 element("siteMore")?.addEventListener("click", () => {
     const first = Math.min(siteLimit, element("siteList").children.length);
     siteLimit += SITE_PAGE;
@@ -329,6 +461,7 @@ element("addForm")?.addEventListener("submit", async event => {
     element("addSave").disabled = true;
     const response = await sendMessage({
         action: "popupSave",
+        listing: site.sequence,
         name,
         username: element("addUsername").value,
         password,
@@ -346,7 +479,8 @@ element("addForm")?.addEventListener("submit", async event => {
         return;
     }
     element("addSave").disabled = false;
-    if (response?.success) {
+    if (response?.stale) outdated();
+    else if (response?.success) {
         say(
             own
                 ? `Saved ${name}.`
@@ -364,7 +498,7 @@ function lowerFirst(text) {
     return /^[A-Z][a-z]+(\s|$)/.test(text) ? text[0].toLowerCase() + text.slice(1) : text;
 }
 
-function resultRow(item) {
+function resultRow(item, sequence) {
     const profile = PasswordManagerCommandContract.itemProfiles[item.kind] || {
         title: "Login",
         owner: "Username",
@@ -379,8 +513,9 @@ function resultRow(item) {
         .join(" · ");
     const copyResult = field => async button => {
         // Every value goes through the desktop app, which clears the clipboard later.
-        const response = await sendMessage({ action: "popupCopyItem", id: item.id, field });
-        if (response?.success) {
+        const response = await sendMessage({ action: "popupCopyItem", id: item.id, field, sequence });
+        if (response?.stale) outdated();
+        else if (response?.success) {
             say(response.data || "Copied.");
             flash(button);
         } else say(response?.error || "Could not copy.", true);
@@ -406,7 +541,6 @@ async function openInDesktop(item) {
 let pendingVaultSearch = null;
 async function searchVault() {
     const query = element("vaultQuery").value.trim();
-    const request = ++searchRequest;
     const results = element("vaultResults");
     const empty = element("vaultEmpty");
     if (query.length < 2) {
@@ -415,16 +549,20 @@ async function searchVault() {
         empty.hidden = !query;
         return;
     }
-    const response = await sendMessage({ action: "popupSearch", query });
-    if (request !== searchRequest) return;
+    const number = (vaultLatest = nextNumber());
+    const response = await sendMessage({ action: "popupSearch", query, sequence: number });
+    if (number !== vaultLatest) return;
     results.setAttribute("aria-busy", "false");
+    if (response?.stale) return outdated(false);
     if (!response?.success) {
+        // Whatever the worker kept for it is not shown.
+        vaultLatest = reset("vault");
         results.replaceChildren();
         empty.textContent = response?.error || "Search failed.";
         empty.hidden = false;
         return;
     }
-    results.replaceChildren(...response.items.map(resultRow));
+    results.replaceChildren(...response.items.map(item => resultRow(item, number)));
     empty.textContent = response.items.length
         ? response.total > response.items.length
             ? `Showing ${response.items.length} of ${response.total}. Type more to narrow the results, or open one in the desktop app to browse.`
@@ -434,8 +572,8 @@ async function searchVault() {
 }
 element("vaultQuery")?.addEventListener("input", () => {
     clearTimeout(pendingVaultSearch);
-    // Old results are no longer actionable once the query changes.
-    searchRequest++;
+    // Old results are no longer shown or actionable once the query changes.
+    vaultLatest = reset("vault");
     const results = element("vaultResults");
     results.replaceChildren();
     const query = element("vaultQuery").value.trim();

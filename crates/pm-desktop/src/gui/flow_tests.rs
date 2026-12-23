@@ -92,20 +92,24 @@ impl Flow {
             std::env::var_os(SANDBOX_ENV).is_some(),
             "flows must run sandboxed"
         );
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // The sandbox gives this process its own data directory, and so its
+        // own private endpoint.
+        let endpoint = pm_service::endpoint::service_endpoint();
+        let path = endpoint.clone();
         std::thread::spawn(move || {
             tokio::runtime::Runtime::new()
                 .unwrap()
-                .block_on(pm_service::server::server(port, 10, 0, false))
+                .block_on(pm_service::server::server(path, 10, 0, false))
                 .expect("test server failed");
         });
-        let client = AuthenticatedClient::new(port).persistent();
+        let client = AuthenticatedClient::at(endpoint).persistent();
         let ready = Instant::now() + Duration::from_secs(10);
-        while backend::attach(&client).is_err() {
+        while backend::request(
+            &client,
+            RequestEnvelope::new(pm_service::types::ServerCommand::Status),
+        )
+        .is_err()
+        {
             assert!(Instant::now() < ready, "test server did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -485,7 +489,7 @@ fn an_edit_that_races_another_client_is_kept_for_review() {
             flow.send(Message::Username("bob@example.test".into()));
 
             // Another client (the CLI, the browser) changes the same item meanwhile.
-            let other = AuthenticatedClient::new(flow.app.connection.client.port);
+            let other = AuthenticatedClient::at(flow.app.connection.client.endpoint.clone());
             backend::request(
                 &other,
                 RequestEnvelope::new(ServerCommand::Update(TypedUpdate::from(EntryUpdate {

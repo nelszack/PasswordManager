@@ -57,6 +57,12 @@ pub struct ItemPage {
     pub facets: Option<ListFacets>,
     pub items: Vec<ItemSummary>,
     pub total: usize,
+    /// Some summary shows only a preview of a value (browser listings bound
+    /// each one), so a search over these summaries can miss: search on the
+    /// server instead. Unrelated to `cursor`: a complete listing can be
+    /// truncated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 /// Minimal replacement for a client's already loaded prefix, after one commit.
 #[derive(Debug, Clone, Serialize, Deserialize)]

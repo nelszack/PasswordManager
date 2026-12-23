@@ -264,9 +264,8 @@ pub fn execute_unlocked(
             browser_copy(reply, msg, vault, server_info);
             Deferred::None
         }
-        msg @ (ServerCommand::BrowserAutofill
+        msg @ (ServerCommand::BrowserItems(..)
         | ServerCommand::BrowserDuoItems(..)
-        | ServerCommand::BrowserLogins(..)
         | ServerCommand::BrowserLogin { .. }
         | ServerCommand::BrowserLoginSaveReview { .. }
         | ServerCommand::BrowserAutofillItem(..)) => {
@@ -839,6 +838,7 @@ fn browser_copy(
         }
         _ => unreachable!("dispatched by execute_unlocked"),
     };
+    let timeout = timeout.unwrap_or_else(crate::config::clipboard_timeout);
     match value {
         _ if timeout == 0 => respond_failure(CLIPBOARD_DISABLED, reply),
         Err(message) => respond_not_found(&message, reply),
@@ -854,15 +854,13 @@ fn browser_copy(
 /// Browser-extension summaries and site-bound logins.
 fn browser_command(reply: &mut Option<RpcResponse>, msg: ServerCommand, vault: &mut Vault) {
     match msg {
-        ServerCommand::BrowserAutofill => {
-            respond_ok(ResponsePayload::Summaries(vault.browser_autofill()), reply)
+        ServerCommand::BrowserItems(mut query) => {
+            let page = vault.browser_items(&query);
+            query.zeroize();
+            respond_result(page, ResponsePayload::ItemPage, reply)
         }
         ServerCommand::BrowserDuoItems(origin) => respond_ok(
             ResponsePayload::Summaries(vault.browser_duo_items(&origin)),
-            reply,
-        ),
-        ServerCommand::BrowserLogins(origin) => respond_ok(
-            ResponsePayload::Summaries(vault.browser_logins(&origin)),
             reply,
         ),
         ServerCommand::BrowserLoginSaveReview {

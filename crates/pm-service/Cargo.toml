@@ -6,8 +6,8 @@ publish = false
 
 [features]
 fuzzing = ["pm-core/fuzzing"]
-# This build includes the desktop app: the browser's "open in app" action
-# launches it instead of reporting that the build has no desktop interface.
+# This build includes the desktop app: Duo alerts offer to review in it, and
+# Windows detaches the console when it starts from Explorer.
 desktop = []
 
 [dependencies]

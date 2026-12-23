@@ -1,20 +1,18 @@
 use crate::{
-    file::{TOKEN_FILE, data_dir},
+    endpoint::{LocalStream, service_endpoint},
     protocol::{
-        MAX_STATUS_EVENT_BYTES, ProtocolResponse, RequestEnvelope, ResponseCode, SECURE_HELLO_LEN,
-        SECURE_PREFACE, SECURE_RECORD_HEADER_LEN, TransportKeys, decode_responses, decrypt_record,
-        decrypt_record_stream, encrypt_record, server_addr, stream_record_key, verify_server_hello,
+        FRAME_HEADER_LEN, HELLO_LEN, MAX_STATUS_EVENT_BYTES, PREFACE, PROTOCOL_VERSION,
+        ProtocolResponse, RequestEnvelope, ResponseCode, decode_responses, frame_length,
+        hello_version, request_frame,
     },
     types::*,
 };
 use std::{
-    fs,
     io::{self, Read, Write},
-    net::TcpStream,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// A sent request may have committed even when its reply was lost.
 pub struct RequestFailure {
@@ -24,8 +22,9 @@ pub struct RequestFailure {
 }
 
 /// Where a request failed. Only [`Self::Connect`] proves the server never saw
-/// the request; an authentication failure may mean a different program owns
-/// the port, so callers must not treat it as a stopped server.
+/// the request; an authentication failure means the endpoint belongs to
+/// another user or program (or a service of another version), so callers
+/// must not treat it as a stopped server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestFailureKind {
     Connect(io::ErrorKind),
@@ -56,11 +55,12 @@ impl RequestFailure {
     }
 }
 
-/// An authenticated local connection with explicit resource and timeout limits.
+/// A connection to the service's private local endpoint, which both ends
+/// verify belongs to the same user, with explicit resource and timeout limits.
 #[derive(Clone, Debug)]
 pub struct AuthenticatedClient {
-    pub port: u16,
-    pub token_path: PathBuf,
+    /// The socket path or pipe name (`pm_platform::endpoint`).
+    pub endpoint: PathBuf,
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
     pub max_response: usize,
@@ -70,10 +70,14 @@ pub struct AuthenticatedClient {
     pub persistent: super::Persistent,
 }
 impl AuthenticatedClient {
-    pub fn new(port: u16) -> Self {
+    /// The service for the default data directory.
+    pub fn new() -> Self {
+        Self::at(service_endpoint())
+    }
+    /// The service listening at `endpoint`.
+    pub fn at(endpoint: PathBuf) -> Self {
         Self {
-            port,
-            token_path: data_dir().join(TOKEN_FILE),
+            endpoint,
             connect_timeout: Duration::from_secs(5),
             io_timeout: Duration::from_secs(5),
             // A reply can carry at most one whole vault-sized document.
@@ -89,10 +93,10 @@ impl AuthenticatedClient {
         self.persistent = super::Persistent::enabled();
         self
     }
-    pub fn probe(port: u16) -> Self {
+    /// Short timeouts, for checking whether the service answers.
+    pub fn probe() -> Self {
         Self {
-            port,
-            token_path: data_dir().join(TOKEN_FILE),
+            endpoint: service_endpoint(),
             connect_timeout: Duration::from_millis(500),
             io_timeout: Duration::from_millis(500),
             max_response: 1024 * 1024,
@@ -228,58 +232,22 @@ impl AuthenticatedClient {
         envelope.validate()?;
         let command = &envelope.command;
         let read_timeout = self.reply_timeout(command);
-        let (mut connection, keys) = self.open_secure(read_timeout, kind)?;
+        let mut connection = self.open(read_timeout, kind)?;
         #[cfg(target_os = "windows")]
         let shutdown_wait = if matches!(command, ServerCommand::Kill) {
-            Some(super::shutdown::ShutdownWait::capture(&self.token_path)?)
+            Some(super::shutdown::ShutdownWait::capture(&connection)?)
         } else {
             None
         };
-        let mut data = crate::secret::SecretBuffer::with_capacity(256);
-        rmp_serde::encode::write_named(&mut data, envelope)
-            .map_err(|e| format!("could not encode command: {e}"))?;
-        let mut encrypted_request = encrypt_record(&keys.request, &data)
-            .ok_or_else(|| "could not encrypt command".to_string())?;
-        drop(data);
+        let frame = request_frame(envelope)?;
         *sent = true;
-        let send_result = connection
-            .write_all(&encrypted_request)
+        connection
+            .write_all(&frame)
             .and_then(|_| connection.flush())
-            .map_err(|e| format!("could not send encrypted command: {e}"));
-        encrypted_request.zeroize();
-        send_result?;
-
-        // This holds ciphertext only. Small replies need no 64 KiB heap
-        // allocation; large replies keep the same aggregate response limit.
-        let mut buf = [0u8; 8 * 1024];
-        let mut total = Vec::new();
-        loop {
-            match connection.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if total.len().saturating_add(n) > self.max_response {
-                        total.zeroize();
-                        return Err(format!(
-                            "server response exceeds the {} byte limit",
-                            self.max_response
-                        ));
-                    }
-                    total.extend_from_slice(&buf[..n]);
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Err("server response timed out".to_string());
-                }
-                Err(e) => return Err(format!("could not read server response: {e}")),
-            }
-        }
-        let mut plaintext = decrypt_record_stream(&keys.response, &total, self.max_response)?;
-        total.zeroize();
-        let response = decode_responses(&plaintext).and_then(|response| {
+            .map_err(|e| format!("could not send command: {e}"))?;
+        drop(frame);
+        let response = read_frame(&mut connection, self.max_response).and_then(|body| {
+            let response = decode_responses(&body)?;
             if response
                 .request_id
                 .as_ref()
@@ -290,7 +258,6 @@ impl AuthenticatedClient {
                 Ok(response)
             }
         });
-        plaintext.zeroize();
         #[cfg(target_os = "windows")]
         let response = response.and_then(|response| {
             if response.code == 0
@@ -303,62 +270,94 @@ impl AuthenticatedClient {
         response
     }
 }
+
+/// Read one frame's body (wiped on drop), refusing bodies over `maximum`.
+pub(super) fn read_frame(
+    connection: &mut LocalStream,
+    maximum: usize,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    connection.read_exact(&mut header).map_err(read_error)?;
+    let length = frame_length(header);
+    if length > maximum {
+        return Err(format!("server response exceeds the {maximum} byte limit"));
+    }
+    let mut body = Zeroizing::new(vec![0u8; length]);
+    connection.read_exact(&mut body).map_err(read_error)?;
+    Ok(body)
+}
+
+fn read_error(error: io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            "server response timed out".to_string()
+        }
+        io::ErrorKind::UnexpectedEof => "the server closed the connection".to_string(),
+        _ => format!("could not read server response: {error}"),
+    }
+}
 impl AuthenticatedClient {
-    /// Connect and authenticate the server, returning the connection's keys.
-    pub(super) fn open_secure(
+    /// Connect, verify the endpoint's owner, and check the server's opening.
+    /// Nothing is sent before this succeeds.
+    pub(super) fn open(
         &self,
         read_timeout: Duration,
         kind: &mut RequestFailureKind,
-    ) -> Result<(TcpStream, TransportKeys), String> {
-        let address = server_addr(self.port);
-        let mut connection =
-            TcpStream::connect_timeout(&address, self.connect_timeout).map_err(|e| {
-                *kind = RequestFailureKind::Connect(e.kind());
+    ) -> Result<LocalStream, String> {
+        let mut connection = crate::endpoint::connect(&self.endpoint, self.connect_timeout)
+            .map_err(|e| {
+                *kind = match e.kind() {
+                    io::ErrorKind::PermissionDenied => RequestFailureKind::Authentication,
+                    other => RequestFailureKind::Connect(other),
+                };
                 format!("could not connect to the password manager server: {e}")
             })?;
+        *kind = RequestFailureKind::Authentication;
+        // The opening is answered at once; a slow reply is not worth waiting
+        // the whole reply timeout for.
+        connection
+            .set_read_timeout(Some(self.io_timeout))
+            .and_then(|()| connection.set_write_timeout(Some(self.io_timeout)))
+            .map_err(|e| format!("could not configure server connection: {e}"))?;
+        connection
+            .write_all(PREFACE)
+            .and_then(|_| connection.flush())
+            .map_err(|e| format!("could not start the server handshake: {e}"))?;
+        let mut hello = [0u8; HELLO_LEN];
+        connection
+            .read_exact(&mut hello)
+            .map_err(|e| format!("the password manager server did not answer: {e}"))?;
+        match hello_version(&hello) {
+            Some(PROTOCOL_VERSION) => {}
+            Some(version) => {
+                return Err(format!(
+                    "the running server speaks local protocol {version}, but this program needs \
+                     {PROTOCOL_VERSION}; stop it with the program that started it, then start it \
+                     again"
+                ));
+            }
+            None => return Err("the endpoint is not a password manager server".into()),
+        }
         connection
             .set_read_timeout(Some(read_timeout))
             .map_err(|e| format!("could not configure server connection: {e}"))?;
-        connection
-            .set_write_timeout(Some(self.io_timeout))
-            .map_err(|e| format!("could not configure server connection: {e}"))?;
-        *kind = RequestFailureKind::Authentication;
-        let token = server_token(&self.token_path)?;
-        connection
-            .write_all(SECURE_PREFACE)
-            .and_then(|_| connection.flush())
-            .map_err(|e| format!("could not start secure server handshake: {e}"))?;
-        let mut hello = [0u8; SECURE_HELLO_LEN];
-        connection
-            .read_exact(&mut hello)
-            .map_err(|e| format!("could not authenticate the password manager server: {e}"))?;
-        let keys = verify_server_hello(&token, &hello)
-            .ok_or_else(|| "password manager server authentication failed".to_string())?;
         *kind = RequestFailureKind::Other;
-        Ok((connection, keys))
+        Ok(connection)
     }
 
     /// Subscribe to pushed status records. A server at its subscriber limit
-    /// closes the connection, which surfaces as an error from the first
+    /// answers with a refusal, which surfaces as an error from the first
     /// [`StatusEvents::recv`].
     pub fn status_events(&self) -> Result<StatusEvents, String> {
         let envelope = RequestEnvelope::new(ServerCommand::StatusEvents);
-        let (mut connection, keys) =
-            self.open_secure(STATUS_EVENT_TIMEOUT, &mut RequestFailureKind::Other)?;
-        let mut data = crate::secret::SecretBuffer::with_capacity(256);
-        rmp_serde::encode::write_named(&mut data, &envelope)
-            .map_err(|e| format!("could not encode command: {e}"))?;
-        let request = encrypt_record(&keys.request, &data)
-            .ok_or_else(|| "could not encrypt command".to_string())?;
-        drop(data);
+        let mut connection = self.open(STATUS_EVENT_TIMEOUT, &mut RequestFailureKind::Other)?;
+        let request = request_frame(&envelope)?;
         connection
             .write_all(&request)
             .and_then(|_| connection.flush())
             .map_err(|e| format!("could not subscribe to server status: {e}"))?;
         Ok(StatusEvents {
             connection,
-            response_key: Zeroizing::new(keys.response),
-            sequence: 0,
             request_id: envelope.request_id,
         })
     }
@@ -368,23 +367,19 @@ impl AuthenticatedClient {
 /// means it stopped or the connection broke.
 const STATUS_EVENT_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Authenticated, ordered status records pushed by the server.
+/// Ordered status records pushed by the server.
 pub struct StatusEvents {
-    connection: TcpStream,
-    response_key: Zeroizing<[u8; 32]>,
-    sequence: u64,
+    connection: LocalStream,
     request_id: String,
 }
 
 /// Closes a [`StatusEvents`] connection from another thread, so a blocked
 /// [`StatusEvents::recv`] returns at once instead of at the next heartbeat.
-/// Linux wakes the read directly. Windows does not, but the server ends a
-/// subscription when its client closes the send side, and that close wakes it.
-pub struct StatusEventsShutdown(TcpStream);
+pub struct StatusEventsShutdown(LocalStream);
 
 impl StatusEventsShutdown {
     pub fn shutdown(&self) {
-        let _ = self.0.shutdown(std::net::Shutdown::Both);
+        self.0.shutdown();
     }
 }
 
@@ -399,26 +394,9 @@ impl StatusEvents {
 
     /// Block until the next status record. Any error ends the subscription.
     pub fn recv(&mut self) -> Result<ProtocolResponse, String> {
-        let mut header = [0u8; SECURE_RECORD_HEADER_LEN];
-        self.connection
-            .read_exact(&mut header)
+        let body = read_frame(&mut self.connection, MAX_STATUS_EVENT_BYTES)
             .map_err(|e| format!("status subscription ended: {e}"))?;
-        let length =
-            u32::from_be_bytes(header[24..].try_into().expect("four length bytes")) as usize;
-        if !(16..=MAX_STATUS_EVENT_BYTES + 16).contains(&length) {
-            return Err("server sent an invalid status record".into());
-        }
-        let mut ciphertext = vec![0u8; length];
-        self.connection
-            .read_exact(&mut ciphertext)
-            .map_err(|e| format!("status subscription ended: {e}"))?;
-        let key = stream_record_key(&self.response_key, self.sequence);
-        let plaintext = Zeroizing::new(
-            decrypt_record(&key, &header[..24], &ciphertext)
-                .ok_or_else(|| "server sent an unauthenticated status record".to_string())?,
-        );
-        self.sequence += 1;
-        let response = decode_responses(&plaintext)?;
+        let response = decode_responses(&body)?;
         if response.request_id.as_deref() != Some(self.request_id.as_str()) {
             return Err("status record refers to a different request".into());
         }
@@ -435,43 +413,70 @@ impl StatusEvents {
     }
 }
 
-fn server_token(path: &Path) -> Result<Zeroizing<String>, String> {
-    let contents = Zeroizing::new(
-        fs::read_to_string(path)
-            .map_err(|e| format!("could not read session token at {}: {e}", path.display()))?,
-    );
-    let token = Zeroizing::new(contents.trim().to_string());
-    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format!("invalid session token at {}", path.display()));
+impl Default for AuthenticatedClient {
+    fn default() -> Self {
+        Self::new()
     }
-    Ok(token)
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, unix))]
+pub(super) mod tests {
     use super::*;
     use crate::protocol::{
-        ResponsePayload, RpcResponse, SECURE_RECORD_HEADER_LEN, decrypt_record,
-        encode_rpc_response, server_hello,
+        FRAME_HEADER_LEN, ResponsePayload, RpcResponse, decode_request, frame_length, hello,
+        response_frame,
     };
-    use std::{net::TcpListener, thread};
+    use std::{
+        os::unix::net::{UnixListener, UnixStream},
+        thread,
+    };
+
+    /// A private endpoint directory and a listener in it, like the server's.
+    pub(in crate::client) fn fake_endpoint() -> (tempfile::TempDir, PathBuf, UnixListener) {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("run");
+        crate::endpoint::prepare_private_dir(&directory).unwrap();
+        let endpoint = directory.join("service.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        (root, endpoint, listener)
+    }
+
+    /// Accept one connection and answer its opening like the server does.
+    pub(in crate::client) fn accept(listener: &UnixListener) -> UnixStream {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut preface = [0; 4];
+        stream.read_exact(&mut preface).unwrap();
+        assert_eq!(&preface, PREFACE);
+        stream.write_all(&hello()).unwrap();
+        stream
+    }
+
+    pub(in crate::client) fn read_body(stream: &mut UnixStream) -> Option<Vec<u8>> {
+        let mut header = [0; FRAME_HEADER_LEN];
+        stream.read_exact(&mut header).ok()?;
+        let mut body = vec![0; frame_length(header)];
+        stream.read_exact(&mut body).ok()?;
+        Some(body)
+    }
+
+    pub(in crate::client) fn read_request(stream: &mut UnixStream) -> Option<RequestEnvelope> {
+        read_body(stream).map(|body| decode_request(&body).unwrap())
+    }
 
     #[test]
     fn shutdown_handle_wakes_a_blocked_status_read() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let connection = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        // Like the real server: silent between heartbeats, but it ends the
-        // subscription once the client closes its side.
-        let (mut server, _) = listener.accept().unwrap();
+        let (_root, endpoint, listener) = fake_endpoint();
         let server = thread::spawn(move || {
+            let mut server = accept(&listener);
+            // Like the real server: silent between heartbeats, but it ends
+            // the subscription once the client closes its side.
+            read_request(&mut server).unwrap();
             let _ = server.read(&mut [0u8; 1]);
         });
-        let mut events = StatusEvents {
-            connection,
-            response_key: Zeroizing::new([0; 32]),
-            sequence: 0,
-            request_id: "status".into(),
-        };
+        let mut events = AuthenticatedClient::at(endpoint).status_events().unwrap();
         let handle = events.shutdown_handle().unwrap();
         let reader = thread::spawn(move || events.recv().map(|_| ()));
         thread::sleep(Duration::from_millis(100));
@@ -495,45 +500,24 @@ mod tests {
         thread::JoinHandle<()>,
         tempfile::TempDir,
     ) {
-        let root = tempfile::tempdir().unwrap();
-        let token = "ab".repeat(32);
-        let token_path = root.path().join("token");
-        fs::write(&token_path, &token).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = AuthenticatedClient::new(listener.local_addr().unwrap().port());
-        client.token_path = token_path;
+        let (root, endpoint, listener) = fake_endpoint();
+        let client = AuthenticatedClient::at(endpoint);
         let worker = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut preface = [0; 4];
-            stream.read_exact(&mut preface).unwrap();
-            assert_eq!(&preface, SECURE_PREFACE);
-            let (hello, keys) = server_hello(&token).unwrap();
-            stream.write_all(&hello).unwrap();
-            let mut header = [0; SECURE_RECORD_HEADER_LEN];
-            if stream.read_exact(&mut header).is_err() {
+            let mut stream = accept(&listener);
+            let Some(envelope) = read_request(&mut stream) else {
                 return;
-            }
-            let len = u32::from_be_bytes(header[24..].try_into().unwrap()) as usize;
-            let mut bytes = vec![0; len];
-            stream.read_exact(&mut bytes).unwrap();
-            let plaintext =
-                Zeroizing::new(decrypt_record(&keys.request, &header[..24], &bytes).unwrap());
-            let envelope: RequestEnvelope = rmp_serde::from_slice(&plaintext).unwrap();
+            };
             envelope.validate().unwrap();
             if let Some(response) = reply(&envelope) {
-                let response = encode_rpc_response(&response).unwrap();
                 stream
-                    .write_all(&encrypt_record(&keys.response, &response).unwrap())
+                    .write_all(&response_frame(&response).unwrap())
                     .unwrap();
             }
         });
         (client, worker, root)
     }
     #[test]
-    fn authenticated_exchange_carries_named_envelope_and_exact_typed_secrets() {
+    fn exchange_carries_named_envelope_and_exact_typed_secrets() {
         let (client, worker, _root) = fixture(|envelope| {
             assert!(matches!(
                 envelope.command,
@@ -600,6 +584,81 @@ mod tests {
         assert!(error.message.contains("different request"));
         worker.join().unwrap();
     }
+
+    #[test]
+    fn a_stopped_service_is_a_definite_connect_failure() {
+        let (_root, endpoint, listener) = fake_endpoint();
+        drop(listener);
+        std::fs::remove_file(&endpoint).unwrap();
+        let failure = AuthenticatedClient::at(endpoint)
+            .request_envelope_tracked(RequestEnvelope::new(ServerCommand::Trash))
+            .err()
+            .unwrap();
+        assert!(failure.not_connected(), "{}", failure.message);
+        // No directory at all: no service ever ran in this session.
+        let failure = AuthenticatedClient::at(PathBuf::from("/nonexistent/pm/service.sock"))
+            .request_response_tracked(ServerCommand::Status)
+            .err()
+            .unwrap();
+        assert!(failure.not_connected(), "{}", failure.message);
+    }
+
+    #[test]
+    fn endpoints_in_directories_others_can_enter_are_refused_before_sending() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_root, endpoint, _listener) = fake_endpoint();
+        std::fs::set_permissions(
+            endpoint.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let failure = AuthenticatedClient::at(endpoint)
+            .request_envelope_tracked(RequestEnvelope::new(ServerCommand::Trash))
+            .err()
+            .unwrap();
+        assert!(!failure.sent);
+        assert_eq!(failure.kind, RequestFailureKind::Authentication);
+        assert!(!failure.not_connected());
+    }
+
+    #[test]
+    fn servers_of_another_protocol_or_program_are_refused_before_sending() {
+        for opening in [*b"PMS3\x00\x0b", *b"SSH-2."] {
+            let (_root, endpoint, listener) = fake_endpoint();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut preface = [0; 4];
+                stream.read_exact(&mut preface).unwrap();
+                stream.write_all(&opening).unwrap();
+                // Nothing else may arrive: the client gave up before sending.
+                assert!(read_body(&mut stream).is_none());
+            });
+            let failure = AuthenticatedClient::at(endpoint)
+                .request_envelope_tracked(RequestEnvelope::new(ServerCommand::Trash))
+                .err()
+                .unwrap();
+            assert!(!failure.sent, "{}", failure.message);
+            assert_eq!(failure.kind, RequestFailureKind::Authentication);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn oversized_replies_are_refused_without_reading_them() {
+        let (mut client, worker, _root) = fixture(|envelope| {
+            let mut response = RpcResponse::message(ResponseCode::Success, "x".repeat(4096));
+            response.request_id = Some(envelope.request_id.clone());
+            Some(response)
+        });
+        client.max_response = 1024;
+        let error = client
+            .request_response_tracked(ServerCommand::Status)
+            .err()
+            .unwrap();
+        assert!(error.message.contains("byte limit"), "{}", error.message);
+        worker.join().unwrap();
+    }
+
     #[test]
     fn only_a_sent_mutation_is_uncertain() {
         let failure = |sent| RequestFailure {
@@ -621,184 +680,11 @@ mod tests {
     fn invalid_request_is_rejected_before_connecting() {
         let mut request = RequestEnvelope::new(ServerCommand::Lock(true));
         request.operation_id = None;
-        let error = AuthenticatedClient::new(1)
+        let error = AuthenticatedClient::at(PathBuf::from("/nonexistent"))
             .request_envelope_tracked(request)
             .err()
             .unwrap();
         assert!(!error.sent);
         assert!(error.message.contains("operation identifier"));
-    }
-    #[test]
-    fn session_tokens_validate_without_exposing_contents_in_errors() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("token");
-        fs::write(&path, "  ".to_owned() + &"ab".repeat(32) + "\n").unwrap();
-        assert_eq!(server_token(&path).unwrap().as_str(), "ab".repeat(32));
-        fs::write(&path, "synthetic-secret").unwrap();
-        let error = server_token(&path).unwrap_err();
-        assert!(!error.contains("synthetic-secret"));
-    }
-
-    /// The server half of a persistent channel, driven by a test script.
-    struct FakeChannel {
-        stream: TcpStream,
-        keys: crate::protocol::TransportKeys,
-        sent: u64,
-        received: u64,
-    }
-
-    impl FakeChannel {
-        /// Authenticate and read the client's first request (`OpenChannel`).
-        fn accept(listener: &TcpListener, token: &str) -> (Self, RequestEnvelope) {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut preface = [0; 4];
-            stream.read_exact(&mut preface).unwrap();
-            let (hello, keys) = server_hello(token).unwrap();
-            stream.write_all(&hello).unwrap();
-            let first = read_plain(&mut stream, &keys.request);
-            (
-                Self {
-                    stream,
-                    keys,
-                    sent: 0,
-                    received: 0,
-                },
-                first,
-            )
-        }
-        fn send(&mut self, frame: &crate::protocol::channel::ChannelFrame) {
-            use crate::protocol::channel::{Direction, channel_record_key, encode_channel_frame};
-            let key = channel_record_key(&self.keys.response, Direction::Response, self.sent);
-            self.sent += 1;
-            let record = encrypt_record(&key, &encode_channel_frame(frame).unwrap()).unwrap();
-            self.stream.write_all(&record).unwrap();
-        }
-        fn open(&mut self) {
-            self.send(&crate::protocol::channel::ChannelFrame::Opened(
-                crate::protocol::channel::ChannelOpened {
-                    max_in_flight: 8,
-                    idle_timeout_seconds: 60,
-                },
-            ));
-        }
-        fn request(&mut self) -> RequestEnvelope {
-            use crate::protocol::channel::{Direction, channel_record_key};
-            let key = channel_record_key(&self.keys.request, Direction::Request, self.received);
-            self.received += 1;
-            read_plain(&mut self.stream, &key)
-        }
-        fn close(&mut self, accepted: u64) {
-            self.send(&crate::protocol::channel::ChannelFrame::Closed(
-                crate::protocol::channel::ChannelClosed {
-                    accepted,
-                    reason: "The vault was locked".into(),
-                },
-            ));
-            let _ = self.stream.shutdown(std::net::Shutdown::Write);
-            let _ = self.stream.read_to_end(&mut Vec::new());
-        }
-    }
-
-    fn read_plain(stream: &mut TcpStream, key: &[u8; 32]) -> RequestEnvelope {
-        let mut header = [0; SECURE_RECORD_HEADER_LEN];
-        stream.read_exact(&mut header).unwrap();
-        let len = u32::from_be_bytes(header[24..].try_into().unwrap()) as usize;
-        let mut bytes = vec![0; len];
-        stream.read_exact(&mut bytes).unwrap();
-        let plaintext = Zeroizing::new(decrypt_record(key, &header[..24], &bytes).unwrap());
-        rmp_serde::from_slice(&plaintext).unwrap()
-    }
-
-    fn persistent_client() -> (AuthenticatedClient, TcpListener, String, tempfile::TempDir) {
-        let root = tempfile::tempdir().unwrap();
-        let token = "ab".repeat(32);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client =
-            AuthenticatedClient::new(listener.local_addr().unwrap().port()).persistent();
-        client.token_path = root.path().join("token");
-        fs::write(&client.token_path, &token).unwrap();
-        (client, listener, token, root)
-    }
-
-    #[test]
-    fn requests_the_server_never_accepted_are_sent_again_on_a_new_channel() {
-        let (client, listener, token, _root) = persistent_client();
-        let server = thread::spawn(move || {
-            let (mut first, open) = FakeChannel::accept(&listener, &token);
-            assert!(matches!(open.command, ServerCommand::OpenChannel));
-            first.open();
-            let refused = first.request();
-            first.close(0);
-            let (mut second, _) = FakeChannel::accept(&listener, &token);
-            second.open();
-            let resent = second.request();
-            assert_eq!(resent.request_id, refused.request_id);
-            assert_eq!(resent.operation_id, refused.operation_id);
-            let mut response = RpcResponse::message(ResponseCode::Success, "done");
-            response.request_id = Some(resent.request_id);
-            second.send(&crate::protocol::channel::ChannelFrame::Response(Box::new(
-                response,
-            )));
-            second
-        });
-        let envelope = RequestEnvelope::new(ServerCommand::Lock(false));
-        // Session commands never use the channel; use a mutation that does.
-        assert!(envelope.command.needs_own_connection());
-        let envelope = RequestEnvelope::new(ServerCommand::Trash);
-        assert_eq!(
-            client.request_envelope_tracked(envelope).ok().unwrap().code,
-            0
-        );
-        drop(server.join().unwrap());
-    }
-
-    #[test]
-    fn accepted_requests_without_a_reply_are_uncertain_and_never_resent() {
-        let (client, listener, token, _root) = persistent_client();
-        let server = thread::spawn(move || {
-            let (mut channel, _) = FakeChannel::accept(&listener, &token);
-            channel.open();
-            channel.request();
-            channel.close(1);
-            listener.set_nonblocking(true).unwrap();
-            assert!(listener.accept().is_err(), "the mutation was not resent");
-        });
-        let envelope = RequestEnvelope::new(ServerCommand::Duo(DuoCommand::Remove {
-            target: Target::Id(9),
-        }));
-        let operation = envelope.operation_id.clone();
-        let failure = client.request_envelope_tracked(envelope).err().unwrap();
-        assert!(failure.sent);
-        assert_eq!(
-            failure.uncertain_operation(operation.as_deref()),
-            operation.as_deref()
-        );
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn servers_that_refuse_channels_get_one_shot_requests() {
-        let (client, listener, token, _root) = persistent_client();
-        let server = thread::spawn(move || {
-            // Refuses OpenChannel: closes the connection.
-            let (old, _) = FakeChannel::accept(&listener, &token);
-            drop(old);
-            let (mut one_shot, request) = FakeChannel::accept(&listener, &token);
-            let mut response = RpcResponse::message(ResponseCode::Success, "ok");
-            response.request_id = Some(request.request_id);
-            let encoded = encode_rpc_response(&response).unwrap();
-            one_shot
-                .stream
-                .write_all(&encrypt_record(&one_shot.keys.response, &encoded).unwrap())
-                .unwrap();
-        });
-        assert_eq!(
-            client.request_response(ServerCommand::Status).unwrap().code,
-            0
-        );
-        server.join().unwrap();
     }
 }

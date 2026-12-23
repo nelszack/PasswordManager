@@ -20,7 +20,6 @@ password_history_limit = 10
 trash_retention_days = 0
 
 [server]
-port = 7878
 ssh_agent = false
 
 [desktop]
@@ -52,7 +51,6 @@ password_history_limit = 10
 trash_retention_days = 0
 
 [server]
-port = 7878
 ssh_agent = false
 
 [desktop]
@@ -94,7 +92,6 @@ password_history_limit = 10
 trash_retention_days = 0
 
 [server]
-port = 7878
 ssh_agent = false
 
 [desktop]
@@ -127,7 +124,6 @@ password_history_limit = 10
 trash_retention_days = 0
 
 [server]
-port = 7878
 ssh_agent = false
 
 [desktop]
@@ -160,7 +156,6 @@ password_history_limit = 10
 trash_retention_days = 0
 
 [server]
-port = 7878
 ssh_agent = false
 
 [desktop]

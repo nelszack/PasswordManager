@@ -9,7 +9,7 @@ function environment(username = "alice", kind = "login") {
     const deliveries = [], removed = [], timers = [], cleared = new Set(), calls = [], logins = [], requests = [];
     let sessionId = "a".repeat(64), revision = 1, omitSession = false;
     let heldTab, releaseTab, heldWindow, releaseWindow, heldDelivery, releaseDelivery, heldNative, releaseNative, heldList, releaseList;
-    let topUrl = "https://example.com", closed = false, destinationRead = 0, invalidateAtRead;
+    let topUrl = "https://example.com", closed = false, destinationRead = 0, invalidateAtRead, listing;
     let delivered;
     const delivery = new Promise(resolve => { delivered = resolve; });
     const chrome = {
@@ -47,6 +47,7 @@ function environment(username = "alice", kind = "login") {
                 return { success: true, sessionId, data: action === "getTotp" ? { code: "123456" } : { username, password: "synthetic-secret" } };
             }
             if (heldList) await new Promise(resolve => { releaseList = resolve; });
+            if (listing) return listing(fields);
             return { success: true, sessionId: omitSession ? undefined : sessionId, data: [{id:1,revision,name:"Example",kind,has_totp:true}] };
         }
     });
@@ -62,7 +63,9 @@ function environment(username = "alice", kind = "login") {
         closeTab() { closed = true; },
         invalidateAtDestinationRead(number) { invalidateAtRead = number; },
         holdNative() { heldNative = true; }, releaseNative() { releaseNative(); },
-        holdList() { heldList = true; }, releaseList() { releaseList(); }
+        holdList() { heldList = true; }, releaseList() { releaseList(); },
+        // Answer listing requests with `answer(fields)` instead of one fixed item.
+        setListing(answer) { listing = answer; }
     };
 }
 
@@ -228,4 +231,119 @@ test("picker retry reloads summaries only and rejects untrusted requests", async
     assert.equal(env.calls.includes("getLoginItem"), false);
     env.service.invalidate();
     assert.equal(env.service.data({token,retry:true}, env.popup).success, false);
+});
+
+// Listing pages as the bridge sends them, two items each; a cursor is the
+// next offset. `changed()` makes the next cursor stale once.
+function pagedListing(env, count = 5) {
+    const summaries = Array.from({ length: count }, (_, i) => ({ id: i + 1, revision: 1, name: `Item ${i + 1}`, kind: "login" }));
+    let stale = false;
+    const gates = new Map();
+    env.setListing(async fields => {
+        if (gates.has(fields.query)) await gates.get(fields.query).promise;
+        if (fields.query === "locked") return { success: false, error: "Vault is locked" };
+        if (stale && fields.cursor) {
+            stale = false;
+            return { success: false, code: 4, error: "The vault changed since this list was loaded; load it again" };
+        }
+        const matching = summaries.filter(item => !fields.query || item.name.includes(fields.query));
+        const offset = fields.cursor ? parseInt(fields.cursor, 16) : 0;
+        const items = matching.slice(offset, offset + 2);
+        const end = offset + items.length;
+        const cursor = end < matching.length ? { cursor: `${end.toString(16)}.${"0".repeat(32)}` } : {};
+        return { success: true, sessionId: "a".repeat(64), data: { items, total: matching.length, ...cursor } };
+    });
+    return {
+        changed() { stale = true; },
+        hold(query) {
+            let resolve;
+            const promise = new Promise(done => { resolve = done; });
+            gates.set(query, { promise });
+            return resolve;
+        },
+    };
+}
+
+test("a picker pages and searches its listing on the server, restarting one the vault changed", async () => {
+    const env = environment();
+    const listing = pagedListing(env);
+    const { token } = await env.open(); await flush();
+    const ids = data => data.items.map(item => item.id);
+    let data = env.service.data({ token }, env.popup);
+    assert.deepEqual([ids(data), data.total, data.complete, data.query], [[1, 2], 5, false, ""]);
+    assert.deepEqual(env.requests[0], { action: "getLoginItems", domain: "https://example.com", fields: ["username"] });
+
+    data = await env.service.search({ token, more: true }, env.popup);
+    assert.deepEqual(ids(data), [1, 2, 3, 4]);
+    assert.equal(env.requests.at(-1).cursor, `2.${"0".repeat(32)}`);
+    listing.changed();
+    data = await env.service.search({ token, more: true }, env.popup);
+    assert.deepEqual(ids(data), [1, 2], "a listing the vault changed starts again");
+
+    data = await env.service.search({ token, query: " Item 5 " }, env.popup);
+    assert.deepEqual([ids(data), data.total, data.complete, data.query], [[5], 1, true, "Item 5"]);
+    assert.equal(env.requests.at(-1).query, "Item 5");
+    const asked = env.requests.length;
+    await env.service.search({ token, query: "Item 5", more: true }, env.popup);
+    await env.service.search({ token, query: "Item", more: true }, env.popup);
+    assert.equal(env.requests.length, asked, "nothing more to load, or another search: no request");
+
+    assert.match((await env.service.search({ token, query: "x".repeat(257) }, env.popup)).error, /too long/);
+    assert.match((await env.service.search({ token, query: "locked" }, env.popup)).error, /locked/);
+    assert.equal((await env.service.search({ token, query: "" }, env.sender)).success, false);
+    assert.match((await env.service.search({ token: "other", query: "" }, env.popup)).error, /expired/);
+
+    // A slow search cannot replace a newer one's results.
+    const release = listing.hold("Item 1");
+    const slow = env.service.search({ token, query: "Item 1" }, env.popup);
+    await flush();
+    data = await env.service.search({ token, query: "Item 3" }, env.popup);
+    release();
+    data = await slow;
+    assert.deepEqual([ids(data), data.query], [[3], "Item 3"]);
+
+    // Selection is from the latest listing, which the earlier one does not extend.
+    await assert.rejects(env.service.complete({ token, id: 1 }, env.popup), /selection is unavailable/);
+    assert.deepEqual(await env.service.complete({ token, id: 3 }, env.popup), { success: true });
+});
+
+test("a picker listing of previews is marked unsearchable, so the page searches on the server", async () => {
+    const env = environment();
+    env.setListing(async fields => ({ success: true, sessionId: "a".repeat(64), data: {
+        items: [{ id: 1, revision: 1, name: "Alpha", kind: "login" }, { id: 2, revision: 1, name: "B…", kind: "login" }],
+        total: 2,
+        ...(fields.query ? {} : { truncated: true }),
+    } }));
+    const { token } = await env.open(); await flush();
+    let data = env.service.data({ token }, env.popup);
+    assert.deepEqual([data.complete, data.searchable], [true, false], "complete, but previews");
+    data = await env.service.search({ token, query: "suffix" }, env.popup);
+    assert.deepEqual([data.searchable, data.query], [true, "suffix"]);
+});
+
+test("picker listings filter by kind and one-time code on the server, and searches wait for the first page", async () => {
+    for (const [kind, expected] of [
+        ["totp", { action: "getLoginItems", domain: "https://example.com", authenticator: true, fields: ["username"] }],
+        ["payment-card", { action: "getAutofillItems", kind: "payment-card", fields: ["username"] }],
+        ["identity", { action: "getAutofillItems", kind: "identity", fields: ["username"] }],
+    ]) {
+        const env = environment("alice", kind);
+        env.holdList();
+        const { token } = await env.open(); await flush();
+        assert.deepEqual(env.requests[0], expected, kind);
+        const search = env.service.search({ token, query: "Ex" }, env.popup);
+        await flush();
+        assert.equal(env.requests.length, 1, "a search waits for the first page");
+        env.releaseList(); await flush();
+        env.releaseList();
+        const data = await search;
+        assert.equal(data.query, "Ex");
+        assert.deepEqual(env.requests[1], { ...expected, query: "Ex" }, kind);
+    }
+    const env = environment();
+    env.setListing(async () => ({ success: false, error: "Vault is locked" }));
+    const { token } = await env.open(); await flush();
+    const data = await env.service.search({ token, query: "Ex" }, env.popup);
+    assert.match(data.error, /locked/, "a listing that failed answers with its error");
+    assert.equal(env.requests.length, 1);
 });

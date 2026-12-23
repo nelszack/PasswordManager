@@ -942,12 +942,6 @@ impl App {
             }
             Navigate::Close => Task::none(),
             Navigate::Refresh => self.load_items(),
-            Navigate::Connect(port) => {
-                self.reset_connection(port);
-                self.notice = format!("Connecting to port {port}…").into();
-                let client = self.connection.client.clone();
-                self.launch(Job::Attach, move || backend::attach(&client))
-            }
         }
     }
 }

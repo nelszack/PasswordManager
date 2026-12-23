@@ -2,7 +2,6 @@ use super::*;
 
 pub(super) struct State {
     pub(super) client: AuthenticatedClient,
-    pub(super) connection_port: String,
     pub(super) running: bool,
     pub(super) session: Option<String>,
     pub(super) vaults: Vec<String>,
@@ -107,15 +106,6 @@ impl StatusRecord {
     }
 }
 
-fn parse_connection_port(value: &str) -> Result<u16, &'static str> {
-    value
-        .trim()
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port > 0)
-        .ok_or("Connection port must be between 1 and 65535.")
-}
-
 impl App {
     pub(super) fn refresh_vaults(&mut self) -> Task<Message> {
         self.launch(
@@ -173,8 +163,6 @@ impl App {
             self.generation.length = conf.genpass.length.to_string();
         }
         self.refresh_generator_stats(&conf);
-        // A configured-port change is a preference, not permission to replace
-        // the active connection or start a server on a different port.
         self.conf = conf;
         self.confirm_reset_settings = false;
         self.ui.restart_needed |= restart_required;
@@ -184,33 +172,6 @@ impl App {
             Notice::tagged(NoticeKind::SettingsReloaded, "Settings reloaded.")
         };
     }
-
-    /// Invalidate the old endpoint's UI state, retaining its journal on disk.
-    /// That journal is recovered when the user explicitly reconnects to it.
-    pub(super) fn reset_connection(&mut self, port: u16) {
-        // Replies from the old endpoint, and their follow-ups, are dropped.
-        self.cancel_if(|_| true);
-        self.stop_tool_watches();
-        self.clear_vault();
-        self.recovery = Recovery::Clear;
-
-        self.warning = None;
-        self.service_stopped();
-        self.connection.client.port = port;
-        self.connection.connection_port = port.to_string();
-        self.connection.last_status = Instant::now();
-    }
-
-    pub(super) fn use_connection_port(&mut self) -> Task<Message> {
-        let port = match parse_connection_port(&self.connection.connection_port) {
-            Ok(port) => port,
-            Err(error) => {
-                self.report_error(error);
-                return Task::none();
-            }
-        };
-        self.navigate(Navigate::Connect(port))
-    }
 }
 
 impl App {
@@ -219,8 +180,6 @@ impl App {
             Message::Connect => return self.connect(),
             Message::RefreshVaults => return self.refresh_vaults(),
             Message::ReloadSettings => return self.reload_settings(),
-            Message::ConnectionPort(value) => self.connection.connection_port = value,
-            Message::UseConnectionPort => return self.use_connection_port(),
             Message::Vault(vault) => {
                 self.ui.vault_name = self.names.label(&vault, &self.connection.vaults);
                 self.connection.master.zeroize();
@@ -410,7 +369,7 @@ impl App {
         vaults: Vec<String>,
     ) -> Task<Message> {
         if let ResponsePayload::Status(status) = response.payload {
-            if matches!(job, Job::Connect | Job::Attach) {
+            if matches!(job, Job::Connect) {
                 self.notice.clear();
             }
             self.connection.running = true;
@@ -453,7 +412,7 @@ impl App {
                 {
                     self.connection.vault = self.connection.vaults.first().cloned();
                 }
-                if matches!(job, Job::Connect | Job::Attach) {
+                if matches!(job, Job::Connect) {
                     self.notice.clear();
                 }
             } else {
@@ -487,97 +446,6 @@ mod tests {
     use crate::gui::tests::app;
 
     #[test]
-    fn connection_ports_require_a_nonzero_u16() {
-        for value in ["", "0", "65536", "-1", "abc", "12.5"] {
-            assert!(parse_connection_port(value).is_err(), "{value}");
-        }
-        assert_eq!(parse_connection_port(" 65535 "), Ok(65535));
-        assert_eq!(parse_connection_port("1"), Ok(1));
-    }
-
-    #[test]
-    fn invalid_port_leaves_existing_connection_and_draft_intact() {
-        let mut app = app();
-        app.connection.session = Some("old-session".into());
-        app.connection.master = "unsaved input".into();
-        app.connection.connection_port = "0".into();
-        let serial = app.serial;
-        let _ = app.use_connection_port();
-        assert_eq!(app.connection.client.port, 7878);
-        assert_eq!(app.connection.session.as_deref(), Some("old-session"));
-        assert_eq!(app.connection.master.expose(), "unsaved input");
-        assert_eq!(app.serial, serial);
-    }
-
-    #[test]
-    fn changing_connection_clears_old_session_and_journal_ui_without_saving_config() {
-        let mut app = app();
-        let conf = app.conf.clone();
-        app.connection.running = true;
-        app.connection.session = Some("old-session".into());
-        app.recovery = Recovery::AwaitingAcknowledgement(pm_service::protocol::OperationReceipt {
-            operation_id: "old-operation".into(),
-            state: pm_service::protocol::OperationState::Unknown,
-            revision: None,
-        });
-        app.warning = Some("old-warning".into());
-        app.connection.master = "secret".into();
-        app.generation.value = "generated".into();
-        app.workspace.watch = workflows::ActiveWatch::otp(workflows::WatchTarget {
-            choice: workflows::Choice {
-                id: 1,
-                label: "Old item".into(),
-            },
-            session: "old-session".into(),
-            revision: 1,
-        });
-        app.workspace.watch = workflows::ActiveWatch::duo(workflows::WatchTarget {
-            choice: workflows::Choice {
-                id: 1,
-                label: "Old item".into(),
-            },
-            session: "old-session".into(),
-            revision: 1,
-        });
-        app.request_state = RequestState::Polling;
-        let serial = app.serial;
-        // Merely construct the Task. Do not execute an actual server request.
-        app.connection.connection_port = "8787".into();
-        let _ = app.use_connection_port();
-        assert_eq!(app.connection.client.port, 8787);
-        assert_eq!(app.conf, conf);
-        assert_eq!(app.settings.server_port, conf.server.port.to_string());
-        assert!(app.serial > serial);
-        assert!(app.connection.session.is_none());
-        assert!(app.recovery.id().is_none());
-        assert!(!app.recovery.reviewed());
-        assert!(app.warning.is_none());
-        assert!(!app.connection.running);
-        assert!(app.connection.master.is_empty());
-        assert!(app.generation.value.is_empty());
-        assert!(app.workspace.watch.otp_target().is_none());
-        assert!(app.workspace.watch.duo_target().is_none());
-
-        let mut response = pm_service::protocol::RpcResponse::success(ResponsePayload::Status(
-            pm_service::protocol::ServerStatus::new(false, None),
-        ));
-        response.session_id = Some("stale-session".into());
-        let _ = app.update(Message::Finished(
-            serial,
-            Job::Status,
-            Arc::new(Ok(Reply::Server {
-                response: Box::new(response),
-                vaults: vec!["stale.enc".into()],
-                pending: vec!["old-operation".into()],
-            })),
-        ));
-        assert!(app.connection.session.is_none());
-        assert!(app.recovery.id().is_none());
-        assert!(app.connection.vaults.is_empty());
-        assert_eq!(app.connection.client.port, 8787);
-    }
-
-    #[test]
     fn discovery_preserves_selection_and_uses_configured_default_when_needed() {
         let mut app = app();
         app.conf.unlock.vault_id = Some("z.enc".into());
@@ -600,13 +468,11 @@ mod tests {
         app.connection.unlock_timeout = "7m".into();
         app.generation.length = "35".into();
         app.connection.vault = Some("selected.enc".into());
-        app.connection.connection_port = "8787".into();
         let mut external = app.conf.clone();
         external.genpass.length = 42;
         external.copy.passwords = false;
         external.unlock.timeout = 300;
         external.unlock.vault_id = Some("external.enc".into());
-        external.server.port = 9898;
         app.apply_configuration(external.clone());
         assert_eq!(app.conf, external);
         assert_eq!(app.settings.length, "invalid draft");
@@ -614,8 +480,6 @@ mod tests {
         assert_eq!(app.connection.unlock_timeout, "7m");
         assert_eq!(app.generation.length, "35");
         assert_eq!(app.connection.vault.as_deref(), Some("selected.enc"));
-        assert_eq!(app.connection.client.port, 7878);
-        assert_eq!(app.connection.connection_port, "8787");
     }
 
     #[test]

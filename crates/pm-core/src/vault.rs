@@ -467,6 +467,9 @@ pub struct VaultMetadata {
     pub filename: String,
     pub(crate) duo_session: Option<[u8; 32]>,
     pub(crate) changes: Option<(u64, u64, Vec<usize>)>,
+    /// Signs browser listing cursors (`browser.rs`). Random for each loaded
+    /// vault, so a cursor dies with the unlock session that issued it.
+    pub(crate) listing_key: Option<[u8; 32]>,
 }
 impl PartialEq for VaultMetadata {
     fn eq(&self, other: &Self) -> bool {
@@ -485,6 +488,7 @@ impl Zeroize for VaultMetadata {
         self.filename.zeroize();
         self.duo_session.zeroize();
         self.changes = None;
+        self.listing_key.zeroize();
     }
 }
 impl Drop for VaultMetadata {
@@ -526,6 +530,7 @@ impl Vault {
                 filename: filename.to_owned(),
                 duo_session: None,
                 changes: None,
+                listing_key: None,
             },
         }
     }

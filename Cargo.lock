@@ -2969,6 +2969,7 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "password_manager",
+ "pm-bridge",
  "zeroize",
 ]
 
@@ -2981,6 +2982,7 @@ dependencies = [
  "clap_complete",
  "csv",
  "jiff",
+ "pm-bridge",
  "pm-cli",
  "pm-desktop",
  "pm-service",
@@ -3118,6 +3120,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
+name = "pm-bridge"
+version = "0.1.0"
+dependencies = [
+ "pm-client",
+ "pm-contracts",
+ "pm-platform",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "pm-cli"
 version = "0.1.0"
 dependencies = [
@@ -3154,8 +3170,6 @@ dependencies = [
 name = "pm-contracts"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "chacha20poly1305",
  "clap",
  "hex",
  "proptest",
@@ -3163,7 +3177,6 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_json",
- "subtle",
  "zeroize",
 ]
 
@@ -3247,6 +3260,7 @@ name = "pm-platform"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "blake3",
  "directories",
  "libc",
  "rustix 1.1.6",

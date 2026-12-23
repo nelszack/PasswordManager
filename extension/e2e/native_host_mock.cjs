@@ -11,7 +11,24 @@ const autofillItems = JSON.parse(process.env.PM_E2E_NATIVE_AUTOFILL_ITEMS || "[]
 const contract = require("../command_contract.js");
 const statePath = logPath ? `${logPath}.state.json` : null;
 let activeRequest, outcomes = {};
+// Plays pm-bridge's per-request deadline, shortened so failure tests stay quick.
+const DEADLINE_MS = 1000;
 let duoRequests = JSON.parse(process.env.PM_E2E_NATIVE_DUO_REQUESTS || "[]");
+// Listing pages, as the bridge's ItemPage: filtered by one-time code and search
+// text, then cut into pages. The real host bounds pages by bytes and signs its
+// cursors; here a cursor is the next offset with a dummy signature.
+const PAGE_ITEMS = Number(process.env.PM_E2E_NATIVE_PAGE_ITEMS || 500);
+function listingPage(request, items) {
+    const needle = String(request.query || "").trim().toLowerCase();
+    const matching = items.filter(item => (!request.authenticator || item.has_totp)
+        && (!needle || [item.name, item.username, ...(item.urls || [])]
+            .some(value => value && String(value).toLowerCase().includes(needle))));
+    const offset = request.cursor ? parseInt(request.cursor.split(".")[0], 16) : 0;
+    const page = matching.slice(offset, offset + PAGE_ITEMS);
+    const end = offset + page.length;
+    return { items: page, total: matching.length,
+        ...(end < matching.length ? { cursor: `${end.toString(16)}.${"0".repeat(32)}` } : {}) };
+}
 
 function write(response) {
     // "protocol-mismatch" plays a host from another release: reachable but incompatible.
@@ -23,12 +40,31 @@ function write(response) {
         outcomes[operationId] = outcome;
         response.operation = outcome;
         if (statePath) fs.writeFileSync(statePath, JSON.stringify({ locked, accounts, duoRequests, outcomes }));
-        if (mode === "lost-save" && activeRequest.action === "saveCredentials") return;
+        if (mode === "lost-save" && activeRequest.action === "saveCredentials") {
+            // The service committed but its reply never came: the bridge answers
+            // at the deadline that the change may have completed.
+            const { id } = activeRequest;
+            setTimeout(() => send({ id, success: false, uncertain: true, operationId, protocolVersion: response.protocolVersion,
+                error: "The password manager did not answer in time. The change may have completed; review the operation outcome before retrying." }), DEADLINE_MS);
+            return;
+        }
     }
+    send(response);
+}
+
+function send(response) {
     const payload = Buffer.from(JSON.stringify(response));
     const length = Buffer.alloc(4);
     length.writeUInt32LE(payload.length);
     process.stdout.write(Buffer.concat([length, payload]));
+}
+
+// What the bridge answers when the service never replies.
+function timedOut(request) {
+    setTimeout(() => {
+        activeRequest = null;
+        write({ id: request.id, success: false, error: "The password manager did not answer in time." });
+    }, DEADLINE_MS);
 }
 
 function handle(request) {
@@ -39,7 +75,9 @@ function handle(request) {
     if (logPath) {
         fs.appendFileSync(logPath, `${JSON.stringify(request)}\n`);
     }
-    if (request.action === "operationStatus") {
+    if (request.action === "cancel") {
+        write({ id: request.id, success: true, data: "Status updates stopped." });
+    } else if (request.action === "operationStatus") {
         write({ id: request.id, success: true, data: outcomes[request.operationId] || { operationId: request.operationId, state: "unknown", revision: null } });
     } else if (request.action === "statusEvents" && process.env.PM_E2E_NATIVE_STATUS_EVENTS === "1") {
         // Opt-in, as a current host: the subscription's first record is the status.
@@ -52,7 +90,7 @@ function handle(request) {
             data: { locked, version: "0.1.0", warning: null }
         });
     } else if (["getLoginItems", "getLoginItem", "getDuoItems"].includes(request.action)) {
-        if (mode === "timeout") return;
+        if (mode === "timeout") return timedOut(request);
         if (locked) {
             write({ id: request.id, success: false, error: "Vault is locked" });
             return;
@@ -61,14 +99,16 @@ function handle(request) {
             ? accounts.filter(account => account.has_duo === true && account.duo_origin === request.domain)
                 .map(({ password, ...summary }) => summary)
             : accounts.filter(account => !account.domain || account.domain === request.domain);
-        if (request.action === "getLoginItems") matches = matches.map(({ password, ...summary }) => summary);
+        if (request.action === "getLoginItems") matches = matches.map(({ password, domain, duo_origin, ...summary }) => ({
+            ...summary, urls: summary.urls?.length ? summary.urls : domain ? [domain] : [] }));
         if (request.action === "getLoginItem") {
             matches = matches.filter(account => account.id === request.entryId);
             write(matches.length ? { id: request.id, success: true, data: matches[0] }
                 : { id: request.id, success: false, error: "Not found." });
         } else {
             // As the real host: a site with nothing saved is an empty list, never an error.
-            write({ id: request.id, success: true, data: matches });
+            write({ id: request.id, success: true,
+                data: request.action === "getLoginItems" ? listingPage(request, matches) : matches });
         }
     } else if (request.action === "searchItems") {
         if (locked) {
@@ -85,7 +125,7 @@ function handle(request) {
             }));
         write({ id: request.id, success: true, data: { items, total: items.length } });
     } else if (request.action === "reviewLoginSave") {
-        if (mode === "timeout") return;
+        if (mode === "timeout") return timedOut(request);
         if (locked) {
             write({ id: request.id, success: false, error: "Vault is locked" });
             return;
@@ -118,9 +158,9 @@ function handle(request) {
         duoRequests = duoRequests.filter(r => r.id !== request.requestId || r.entryId !== request.entryId);
         write({ id: request.id, success: true, data: request.approve ? "Approved" : "Denied" });
     } else if (request.action === "getAutofillItems") {
-        write({ id: request.id, success: true, data:
-            autofillItems.map(({ id, name, kind, username }) => ({ id, revision: 1, name, kind, username: username || null, urls: [], has_totp: false, has_duo: false }))
-         });
+        const items = autofillItems.filter(item => item.kind === request.kind)
+            .map(({ id, name, kind, username }) => ({ id, revision: 1, name, kind, username: username || null, urls: [], has_totp: false, has_duo: false }));
+        write({ id: request.id, success: true, data: listingPage(request, items) });
     } else if (request.action === "getAutofillItem") {
         const item = autofillItems.find(item => item.id === request.entryId);
         write(item ? { id: request.id, success: true, data: { revision: 1, username: null, values: {}, ...item } }

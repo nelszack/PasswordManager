@@ -20,7 +20,8 @@
 - `crates/pm-service/src/server.rs` and `crates/pm-service/src/server/` - Authenticated connections, a bounded vault worker, command handling, and external effects
 - `crates/pm-client/src/client.rs` and `crates/pm-client/src/client/transport.rs` - Authenticated Result-returning client with explicit connection settings
 - `crates/pm-client/src/client/presentation.rs` - Human-readable rendering of typed response records
-- `crates/pm-service/src/native_messaging.rs` - Chrome native host protocol and registration
+- `crates/pm-bridge/` - `pm-bridge`, the browser's native-messaging host: one process per extension multiplexing every request and pushed status (see "Native bridge")
+- `crates/pm-service/src/native_messaging.rs` - Browser registration of the bridge (manifests, Windows registry, the host link or copy)
 - `crates/pm-core/src/vault.rs` and `crates/pm-core/src/vault/` - Complete item aggregates, staged mutations, import/export, and versioned document storage
 - `crates/pm-core/src/vault/mobile.rs` and `mobile_tools.rs` - In-process mobile operations, settings, sync, recovery, and byte-based document workflows
 - `crates/pm-core/src/passkey.rs` - ES256 WebAuthn construction and encrypted passkey-field validation
@@ -55,11 +56,12 @@ listing with the status request unless the vault is already known to be
 unavailable, and each listing stays bound to the session that answered it. A view
 that starts the `statusEvents` subscription takes its first record as the status
 instead of sending a separate request. After the last extension view closes, the
-native lanes and subscription stay open for 10 seconds (each idle `pm-native-host`
-is about 3 MB proportional set size); idle lanes send nothing, so they never extend
+native port and subscription stay open for 10 seconds (one idle `pm-bridge`
+process per extension instance); an idle port sends nothing, so it never extends
 the vault's inactivity timeout. The picker ranks with keys prepared once per
 listing and renders only the rows near its visible part (`picker_state.js`
-geometry); long popup site lists show 50 logins at a time.
+geometry); long popup site lists show 50 logins at a time. Browser listings
+are paged on the server (see [Browser listings](#browser-listings)).
 
 [Simplified boundaries](#simplified-boundaries) summarizes how the domain,
 protocol, and session layers divide responsibilities.
@@ -111,7 +113,7 @@ The Rust workspace separates reusable contracts and client infrastructure:
   the service's tests build vaults directly and inject write faults; `cargo
   build` never enables it, so shipped binaries do not contain them.
 - `pm-service` is the desktop service: the authenticated local server and vault
-  owner, the browser native host, Clap command definitions, the command
+  owner, browser bridge registration, Clap command definitions, the command
   reference, and desktop integration shared by the CLI and the app (launcher
   installation, Duo alerts). It re-exports the `pm-core` modules, so
   `pm_service::vault` is `pm_core::vault`, and `pm-client` as `client`.
@@ -185,8 +187,7 @@ event loop instead of three; the rest of the list follows in the background as
 before. A running server pushes status over an authenticated `StatusEvents`
 subscription: each record (lock state, session, revision, warnings; never item
 data) triggers the ordinary status request, and polling drops to a 30-second
-safety check. Record `n` is encrypted under a key derived from the connection's
-response key and `n`, so replayed, dropped, or reordered records fail. Each
+safety check. Each
 server accepts eight subscribers; older or busy servers refuse and the GUI keeps
 two-second polling. Neither pushed nor polled status extends inactivity; session
 changes clear selections and editor state. Reads, copies, and edits bind to the
@@ -194,15 +195,14 @@ selected unlock session, and item writes include the reviewed revision. Late
 responses from before an explicit lock are ignored. Mutation IDs are recorded
 privately under `desktop-operations/` before sending; uncertain outcomes block
 further mutations until reviewed, including after GUI restart. Journal records
-contain only port numbers and random operation IDs.
+contain only random operation IDs.
 
 The GUI workflows module prepares typed requests, confirmation snapshots, and
 reports for recovery, file operations, authenticators, search, and browser
 integration. Offline discovery and read-only settings refresh are independent of
 server status. Three-way settings refresh preserves dirty form fields; operations
 that use clipboard/default generation policy reread configuration before dispatch.
-Temporary connection changes invalidate prior replies and keep per-port journals
-on disk. Confirmation snapshots retain the reviewed command, session, and
+Confirmation snapshots retain the reviewed command, session, and
 item revision; input edits cancel them and dropped snapshots wipe command
 secrets. TOTP/Duo refresh yields to status polling and never extends unlock.
 TOTP stops on focus loss; passive Duo request polling continues while switching
@@ -249,8 +249,9 @@ node --test extension/background_native.test.js
 ```
 
 The application's crates are `pm-core` (vault, crypto, sync, configuration),
-`pm-service` (local server, native host, CLI definitions), `pm-cli` (CLI
-dispatch), `pm-desktop` (Iced app), and the root package (the `pm` executable).
+`pm-service` (local server, bridge registration, CLI definitions), `pm-cli` (CLI
+dispatch), `pm-desktop` (Iced app), `pm-bridge` (the browser's native host), and
+the root package (the `pm` and `pm-bridge` executables).
 The CLI and the GUI do not depend on each other, so a GUI edit rebuilds only
 `pm-desktop` and relinks `pm`. The root package is the only default workspace
 member, so `cargo test` alone runs just
@@ -314,9 +315,9 @@ including deletions and both sides of renames:
 `npm run validate -- extension` once on Linux. The Linux leg sets
 `PM_RUST_COVERAGE_LCOV` so its all-features test run is instrumented and
 enforces the Rust coverage gate in the same build; the macOS leg also checks the
-Intel target. One job builds the CLI/native host with `--no-default-features`
-(without the desktop renderer) and hands `target/debug/pm` to the cloud-sync
-and browser integration jobs.
+Intel target. One job builds the CLI and bridge with `--no-default-features`
+(without the desktop renderer) and hands `target/debug/pm` and
+`target/debug/pm-bridge` to the cloud-sync and browser integration jobs.
 
 The planner checks out only the commit and its parents: for a PR it diffs
 GitHub's test merge against the base parent, and for a push it fetches the
@@ -446,7 +447,7 @@ is one vault, `pm unlock` selects it. With multiple vaults, use `--vault-file ID
 or set `pm config --default-vault ID`. Independent vaults can share a credential.
 The internal protocol and vault document formats changed during development;
 older binaries and vault files need a verified portable export/import using the
-original binary. Upgrade the CLI, native host and extension together. Future
+original binary. Upgrade the CLI, bridge and extension together. Future
 runtime compatibility uses protocol versions rather than matching package versions.
 
 ### Patched dependencies
@@ -507,8 +508,8 @@ services, including native request and pending-credential lifecycles.
 
 Browser tests run headlessly by default, so they do not open desktop windows or
 take focus and do not require a graphical session. The
-real native-host/server integration test runs on Linux and requires the binary
-at `target/debug/pm`; it is skipped if the binary is missing. Set up and run on
+real bridge/server integration test runs on Linux and requires the binaries
+at `target/debug/pm` and `target/debug/pm-bridge`; it is skipped if either is missing. Set up and run on
 Linux with:
 
 ```bash
@@ -561,7 +562,8 @@ cargo run -- generate-command-reference
 cargo run -- generate-command-reference --check
 ```
 
-The suite covers authenticated encrypted transport, native-message validation,
+The suite covers the private local endpoint (peer checks, permissions, framing),
+native-message validation,
 encrypted backup recovery and tamper detection, hostile encryption parameters,
 secret redaction, vault recovery state, TOTP vectors, URL matching, and
 plaintext import/export compatibility. GitHub Actions runs the full test and
@@ -781,7 +783,7 @@ clipboard and file dialogs, Clap, HTTP/TLS framing (bulk encryption stays in
 aws-lc at the default level), configuration parsing, and the SSH-key, TOTP and
 SHA-1 crates. Those last three run once per key load, one-time code or password
 revision (audit verifiers are cached per revision), not per byte of vault data.
-The workspace crates, vault and transport encryption, key derivation,
+The workspace crates, vault encryption, key derivation,
 serialization, search, strength scoring, Tokio, text shaping and rasterization
 keep opt-level 3. Add a crate to the
 `opt-level = "s"` list only when it is not on a measured hot path; `npm run
@@ -850,34 +852,283 @@ its material on drop. It prioritizes lock/shutdown control work,
 uses one inactivity deadline, and publishes nonsecret status independently of
 long operations. A filesystem commit already in progress must finish at its safe
 boundary before locking. Duo and breach network waits run outside the owner;
-Duo finalization rechecks the unlock session and item revision. Connections carry
-an explicit response encryption key, with no plaintext-response fallback.
+Duo finalization rechecks the unlock session and item revision.
+
+#### Local endpoint
+
+The service listens on a private OS-local endpoint, never on a network port
+(`crates/pm-platform/src/endpoint.rs`, `crates/pm-service/src/server/listener.rs`):
+
+- **Unix:** a socket `<tag>.sock` in `$XDG_RUNTIME_DIR/pm/`, or, without a
+  runtime directory, in `<temp>/pm-<uid>/`. The directory is created `0700`; an
+  existing one must be a real directory (not a symlink) owned by this user, and
+  is tightened to `0700` by the server. The socket itself is `0600`. The server
+  checks every accepted connection's peer UID (`SO_PEERCRED`, `getpeereid` on
+  macOS/BSD) and closes a connection from anyone else before reading a byte or
+  spending a connection slot on it. The client refuses an endpoint whose
+  directory is not private to it, or whose peer is another user, before it
+  sends anything.
+- **Windows:** a named pipe `\\.\pipe\password-manager-<tag>`, created with an
+  owner-only DACL, `PIPE_REJECT_REMOTE_CLIENTS` and `FILE_FLAG_FIRST_PIPE_INSTANCE`
+  for its first instance (so the service never shares a name another process
+  created first). The server compares each client process's user SID with its
+  own; the client opens the pipe at identification impersonation level and
+  checks the server process's SID the same way.
+  A pipe name stays taken while any end of any instance is open, so clients
+  close a channel's handles as soon as it ends, and a starting service waits
+  up to 3 seconds for the name of the one it replaces.
+- **One endpoint per data directory.** `<tag>` is the first 16 hex digits of
+  BLAKE3 over the data-directory path, so test and portable profiles (different
+  `PM_DATA_DIR`) never meet and there is no port to configure or collide on.
+  The server binds only after taking the data directory's lock; a stale socket
+  left by a crash is replaced, and a server removes the socket on exit only if
+  it is still the one it created.
+- **Stopping closes the endpoint first.** The stop request itself removes
+  the socket file on Unix (only if it is still the one this server created),
+  so new clients find no server even if the accept loop is held up. The accept
+  loop then stops listening and answers the connections that had already
+  arrived as a stopping server. The stop request reports success only once
+  the endpoint is closed; if that takes more than 2 seconds, it reports that
+  the server is still stopping (an error, exit code 1), and the server
+  stops anyway. The shutdown work (cancelling cloud sync, locking the vault
+  and clearing the clipboard) follows while the server still holds the data
+  directory's lock, and the server exits only after the stop reply is written.
+  A command right after `pm kill` therefore finds no server, never one that
+  has stopped accepting. A server starting meanwhile waits up to 10 seconds
+  for that lock while its owner no longer answers. Server diagnostics go to
+  stderr through one thread and are dropped when stderr is a pipe nobody
+  reads, so logging never blocks the accept loop.
+
+The wire protocol (`PROTOCOL_VERSION` 12) is plain framing: the client opens
+with the 4-byte preface `PMS3`, the server answers `PMS3` plus its protocol
+version (big-endian `u16`) and nothing else, and then each request and reply is
+a 4-byte big-endian length followed by a MessagePack body (16 MiB limit,
+taken from the shared request memory budget before the body is read). A client
+of another protocol version stops at the greeting with an error naming both
+versions; an older client's preface (`PMS2`) is closed without an answer.
+
+Protocol 11 used loopback TCP with a token file and per-record
+XChaCha20-Poly1305. That layer is gone: the token was readable by every process
+of the same user, which is exactly the set of principals the OS now admits, and
+nothing else can reach a socket in a private directory or an owner-only pipe.
+With no network path, the AEAD only protected against attackers who could
+already read the token, and kernel stream ordering makes per-record sequencing
+pointless. Removing it removes the token lifecycle, the pre-authentication
+handshake slots and a copy of every message. Same-user processes are not
+separated from the vault service, as before.
 
 The accept loop never waits: it refuses connections beyond the
-handshake limit, and an authenticated request then takes a permit from its class
+connection limit, and a request then takes a permit from its class
 (ordinary requests; lock/stop/operation-status control; person or network waits
 such as passkey confirmation, Duo, cloud sync and audits) or gets an immediate
 busy reply. Status subscriptions have their own limit.
 
+#### Request admission
+
+Memory is admitted per request and held for the request's whole life
+(`crates/pm-service/src/server/admission.rs`), not just while its frame is
+decoded:
+
+- **Requests.** Before a request body is read, the server admits twice the
+  frame's announced length (the frame and its decoded form) from a 64 MiB
+  request budget. The admission travels with the request through the class
+  permit, the vault worker's queue and execution, and is returned only after
+  the reply has been written (on a channel, the reply carries it back to the
+  writer). A frame that cannot be admitted waits up to 10 seconds for running
+  work to return memory; the socket's buffers hold the unread body meanwhile.
+- **Replies.** A reply's encoded size is measured without allocating it, then
+  admitted from a separate 64 MiB reply budget before it is encoded, and
+  written in 256 KiB pieces, each of which must make progress within two
+  seconds (a large reply to a slow reader is not cut off by a deadline sized
+  for a small one). A reply that cannot be admitted in time is not written: the
+  client sees a lost reply, which for a mutation is uncertain and reviewable,
+  exactly as for a failed write.
+- **Reserved capacity.** 2 MiB of each budget is held back. Only a frame of at
+  most 64 KiB may take from the reserve, and once decoded only control work
+  (`Lock`, `Kill`, `Status`, `OperationStatus`) keeps it; anything else must
+  trade it for general memory or get a busy reply naming its request ID (it
+  never ran, so it may be sent again). A reply knows its request, so only a
+  control request's reply (and a channel's `opened` and `closed` records) may
+  take reply reserve: stalled bulk replies, however small, cannot use it up.
+  The request reserve has no per-connection share: requests are admitted
+  before their command is known, so many connections announcing small frames
+  can hold it while general memory is full. Only processes of the same user
+  can connect, and they can already stop the service, so this is accepted. Eight connection slots beyond the 128
+  ordinary ones likewise accept only control requests. Lock, stop and status
+  therefore stay admissible however much bulk work is queued.
+
+#### Native bridge
+
+Browsers start the native-messaging host named in the manifest that
+`pm native-host install` writes: `pm-bridge`, a separate executable installed
+beside `pm` (linked from the data directory on Unix; copied there on Windows,
+with `desktop-executable.json` naming the `pm` it opens for `openDesktop`, so
+updating `pm` never fights a running bridge). It is built from
+`crates/pm-bridge`, which depends only on `pm-contracts`, `pm-client` and
+`pm-platform` (`scripts/check_dependency_boundaries.py`), so it carries no
+vault, service, async runtime or renderer.
+
+The extension keeps one port, so each extension instance runs one bridge
+process. On that port:
+
+```text
+ extension                 pm-bridge (one process per extension)            pm run
+ one native port      ┌─────────────────────────────────────────┐
+ requests by ID  ───▶ │ reader ─┬▶ control lane  2 workers ─┐  │
+                      │         ├▶ long lane     2 workers ─┼──┼─▶ persistent channel
+                      │         └▶ bulk lane     4 workers ─┘  │   (8 in flight)
+ replies by ID   ◀─── │ status thread (≤ 2) ───────────────────┼─▶ status connection
+ status records       │ watchdog: answers each request by its  │
+                      │ deadline; cancel handled by the reader │
+                      │ writer thread: queued answers, control │
+                      │ ones first; nothing else blocks on it  │
+                      └─────────────────────────────────────────┘
+```
+
+- **IDs.** Requests carry IDs (positive, at most 2^53 - 1); the bridge answers
+  each exactly once, in any order. An ID already pending, or a frame that is
+  not a valid request, is answered with ID 0 and never runs.
+- **Lanes.** Each action's contract `lane` picks a lane with its own workers
+  and bounded queue: control (status, lock, operation status, open desktop:
+  2 workers, 16 waiting), long (Duo and passkey user verification: 2/8) and
+  bulk (everything else: 4/32). The eight workers equal the persistent
+  channel's in-flight limit. Lock and status therefore never wait behind bulk
+  reads or a Duo wait, and a full lane answers "busy" at once without sending.
+- **Deadlines.** Each request is answered by its policy `timeoutMs`, counted
+  from when the bridge reads it. A request still queued then was never sent
+  (a worker checks the deadline as it takes the request, under the same lock);
+  one already running is answered as timed out (uncertain, with its operation
+  ID, when it mutates) and its late reply is discarded. The extension expects
+  every answer by the deadline plus five seconds; only a port silent past that
+  is closed, settling everything sent on it.
+- **Cancel.** `cancel` with a `target` ID withdraws a queued request (answered
+  as cancelled before it was sent) or ends a status subscription. A running
+  request completes and is answered.
+- **Status.** `statusEvents` streams the server's pushed records under its
+  request ID from a thread of its own (at most two per port), on its own
+  service connection; the server's limit refusal ends it with an error under
+  that ID, and the extension falls back to polling.
+- **Output.** Answers are encoded where they are produced and queued for one
+  writer thread, which writes control answers (and status records) ahead of
+  bulk ones, but at most eight in a row while a bulk answer waits, so a stream
+  of status records cannot hold one back; nothing writes to the browser under
+  a lock. A browser that stops
+  reading therefore blocks only that thread: requests are still read, run,
+  cancelled and expired. If one write stays blocked for 30 seconds, or more
+  than 16 MiB of answers wait, the bridge drops every request and exits, and
+  the browser sees the port close and reconnects.
+- **Receipts.** Mutation receipts, durability uncertainty and the 1 MiB reply
+  fallback are unchanged (`request.rs`, `frame.rs`). The extension still runs
+  mutations other than lock one at a time and persists their identities first.
+
+A browser registered before the bridge still starts `pm` as `pm-native-host`;
+`pm` then answers its first request with an error asking for
+`pm native-host install` and exits.
+
+#### Browser listings
+
+`getLoginItems` (a site's logins) and `getAutofillItems` (payment cards or
+identities, by `kind`) both become `ServerCommand::BrowserItems` and answer an
+`ItemPage` (`Vault::browser_items` in `crates/pm-core/src/vault/browser.rs`):
+
+- **Filters.** `query` searches names, usernames and addresses (case ignored,
+  at most 256 bytes) over every match, not a loaded page; `authenticator`
+  keeps logins with a one-time code; `fields` (`username`, `urls`, `tags`)
+  keeps only those optional summary fields.
+- **Pages.** A page holds at most 500 summaries and 256 KiB of them, and always
+  at least one; `total` counts every match and `cursor` names the next page
+  (absent on the last). A summary shows at most 256 characters of each name,
+  username, address and tag (then "…"), and at most 16 addresses and tags, so
+  one item never outgrows a page whatever was imported; IDs and revisions are
+  exact, and searches still read the whole values. A page with such a preview
+  says `truncated`: a search over its summaries can miss, so clients search on
+  the server even when they hold the whole listing.
+- **Cursors.** A cursor is the next offset with a keyed BLAKE3 tag over the vault
+  ID, revision, offset and query. Its key is random per unlocked vault, so a
+  cursor from another unlock session, another query, or before any vault
+  change is refused as a conflict ("The vault changed since this list was
+  loaded"), never misread as a page of a different listing.
+
+The popup and Duo follow cursors to the end (`vault_items.listAll`), starting
+again when the vault changes in between. The picker loads one page, shows
+"Showing N of M" with **Load more**, and filters locally only while it holds
+the whole listing and none of it is truncated; otherwise each search goes to
+the server (`searchSecurePicker`), and only the latest answer applies. The
+popup's site search likewise asks the worker (`popupSiteSearch`) for a
+truncated listing, runs again whenever the listing reloads with text still in
+the box, and may fill or copy what it found (a login added or changed since
+the listing included) at the revision it read, for the same tab, site and
+unlock session. A search follows every page of its matches, one bounded page
+per request; matches are a single site's logins, so this is not capped.
+
+What the popup may fill or copy is exactly what it shows. It shows up to
+three result sets, each held by the worker per popup document: the site
+listing, the site search's results and the vault-wide search's results
+(`popupSearch`). Each popup document sends a random instance ID with its popup
+actions and numbers every listing load, search and reset from one counter
+that only grows. For each kind the worker keeps the latest number it has heard
+and the set shown for it: a newer number empties the set (a listing stays
+usable until the next one is recorded), an older one is refused, and an
+answer is recorded only while its number is still the latest, so a superseded
+search, or one sent against a listing since replaced, records nothing. A new
+listing drops the site search's results. Whenever the popup stops showing a
+set (the search text is edited or cleared, a search or listing fails) it sends
+`popupReset` for that kind, and the worker drops the set. The popup also
+reports which site rows it renders (`popupView`), as a numbered view of the
+listing or the site search's results. The view covers the rows left after its
+own filtering, the worker's search and its 50-row limit, and the popup reports
+it again whenever those rows change. A login is filled or copied only through
+the latest view that holds it. A listing row hidden by a search, or one past
+the row limit, is not usable until it is shown. "Show more" adds 50 rows at a
+time, up to `SITE_ROWS` (10,000, in `popup_state.js`). That is also the most a
+view may name, so every rendered row is usable; past it, the popup asks for a
+narrower search. Copy item names the vault
+set's number, and Save names the listing's (`listing`).
+
+When the worker does not hold that set (it forgot the popup: at most eight
+popups are kept, the least recently used going first, and a lock forgets them
+all; or the number does not match; or the listed page changed), it answers
+`{ success: false, stale: true }`. The popup then clears its rows, lists the
+site again and reruns its vault search. It does not repeat the action: the
+user clicks again. When the vault locks, the popup also cancels searches still
+waiting for their typing delay. `ui_runtime.test.js` drives two real popup
+pages against the real popup service over a vault whose answers are held or
+fail as a script says, both through the reviewed interleavings and through
+seeded random ones (`PM_INTERLEAVING_SEEDS` runs more). After every step it
+checks that each row shown fills and copies its own item: the fake page claims
+every fill token, and the fake vault refuses another revision or unlock
+session. It also checks that no item left unshown (the listing's, either site
+set's, the vault search's) can be filled or copied with any number the popup
+sent, or none. Runs alternate between a truncated listing, which the worker
+searches, and a complete one, which the popup filters itself.
+
+Popup actions (`popup*`) accept only the action popup itself: a sender from
+this extension whose URL is exactly `popup.html`, with no `sender.tab`. Chromium
+gives the action popup exactly that. A `popup.html` opened in a tab, or with a
+query or fragment, is refused, and its popup actions answer "Invalid popup
+request". Such a page still gets status, Lock and Open desktop app through the
+router's page role, which is how the Playwright suites use it: Playwright
+cannot reach an action popup's page. `extended_flows.spec.cjs` opens the real
+action popup with `chrome.action.openPopup()` and sees its opening listing
+request accepted, then sees `popup.html` in a tab refused. Firefox documents
+the same `MessageSender` fields (`url` is the sending page, and `tab` is
+present only for senders in a tab), but the generated Firefox build is not
+covered by browser tests.
+
 #### Persistent channels
 
-The desktop app and the native host keep one authenticated connection open
-and send many requests over it (`ServerCommand::OpenChannel`, protocol 11);
-one-shot CLI commands still use a connection per request. A channel starts
-with the unchanged handshake: the server proves knowledge of the token over its
-fresh random challenge, both sides derive the connection's request and response
-keys, and the client's first record (`OpenChannel`, under the request key) shows
-it holds the token too. The server answers with an `opened` record and from then
-on:
+The desktop app and the browser bridge keep one connection open and send many
+requests over it (`ServerCommand::OpenChannel`); one-shot CLI commands still
+use a connection per request. A channel is an ordinary connection whose first
+request is `OpenChannel`. The server answers with an `opened` frame and from
+then on:
 
-- **Per-direction sequences.** Request record `n` is encrypted under
-  `BLAKE3-keyed(request key, "password-manager-channel-request-v1" ‖ n)` and
-  response record `n` under the response key with the `…-response-v1` label.
-  A replayed, reordered, dropped, or reflected record (or one from another
-  connection or the status stream) fails authentication, and the first record
-  that fails closes the channel. Records keep the 16 MiB size limit and the
-  shared request memory budget, and a started record must arrive completely
-  within 10 seconds.
+- **Frames.** Requests keep the 16 MiB size limit and the shared request
+  memory budget (each request's admission is held until its reply is written),
+  and a started frame must arrive completely within 10 seconds.
+  The first frame that is not a valid request closes the channel. Replies carry
+  their request ID; the client delivers each only to the request waiting for
+  that ID and drops any other.
 - **Session binding.** The channel is bound to the unlock session current when
   it opened (or to the locked state). A lock, inactivity or OS lock, another
   unlock, a vault switch, or a server stop closes every channel bound to the
@@ -887,21 +1138,27 @@ on:
   authoritative), but their replies are dropped. Commands that start, end, or
   replace the session (`Unlock`, `New`, `CreateAndOpen`, `Lock`, `Kill`,
   vault deletion, new-vault import) and `StatusEvents` are refused on a channel;
-  clients send them on their own connection. A server restart ends the TCP
-  connection, and the new server's token is read when reconnecting.
+  clients send them on their own connection. A server restart ends the
+  connection, and the client reconnects to the new server.
 - **Closing.** The server's last record is `closed`, naming how many request
   records it accepted. Later records were never executed, so the client sends
   them again on a new connection, exactly as if the connection had failed
   before sending. A request that was accepted but got no reply is uncertain,
   like a lost one-shot reply: a mutation is never resent and stays reviewable
   through its operation ID. A connection that ends without a `closed` record
-  makes every request in flight uncertain.
+  makes every request in flight uncertain. A request whose write fails is
+  sent again only when the write provably never started: no byte of it was
+  written and the OS refused the write before accepting it (a failed Unix
+  socket write moves nothing; on Windows, `WriteFile` failed at once). A
+  Windows pipe write the OS accepted and that then failed or was cancelled
+  is possibly delivered whatever byte count it reports (a cancelled write can
+  report none after the reader took a prefix), so that request is uncertain
+  too (`pm_platform::endpoint::possibly_delivered`).
 - **Limits.** At most 16 channels per server (more are refused; the client then
   uses one-shot connections for 30 seconds), 8 requests in flight per channel
   (more get a busy reply; the client never sends them), and a 60-second idle
   timeout with nothing in flight. Every request still takes a permit from its
-  class budget, shared with one-shot requests. A channel holds no handshake
-  permit after authentication. Status subscriptions remain separate
+  class budget, shared with one-shot requests. Status subscriptions remain separate
   connections with their own limit; a channel carries no pushed status.
 - **Refusal.** A server that refuses `OpenChannel` closes the connection
   before `opened`, so the client sends that request one-shot.
@@ -922,7 +1179,7 @@ commands use a single-threaded Tokio runtime; only `pm run` uses worker threads.
 
 The protocol uses versioned envelopes, explicit operation tags and named fields.
 Domain reads return records; `crates/pm-client/src/client/presentation.rs` formats human output,
-and the native host only adapts browser framing and validated operations. CLI
+and the bridge only adapts browser framing and validated operations. CLI
 output settings are explicit values in the executable; reusable clients return
 results instead of terminating the process.
 
@@ -948,8 +1205,8 @@ Status is checked when an extension view opens (popup, picker, prompts), which
 subscribes to pushed status until ten seconds after the last view closes (with
 two-second polling if the subscription is refused), and when a page flow needs
 it (passkeys, Duo, saves). While nothing follows it, the badge keeps the last
-known state in grey. Native lanes close when idle and reconnect after a bounded
-silent-port deadline.
+known state in grey. The native port closes when idle and reconnects after a
+bounded silent-port deadline.
 
 Each extension rule has one home. `background_windows.js` registers every
 extension page with its command-contract sender role (the router enforces the
@@ -1002,10 +1259,11 @@ an unknown operation plus explicit inspection; it never replays the original wri
 retired editor operations remain reviewable after an extension upgrade.
 
 CLI `list` and `search` and desktop search translate into one `List(SearchFilter)`
-RPC. The current local protocol version is **12** (12 replaced the storage
+RPC. The current local protocol version is **12** (12 replaced loopback TCP,
+its token and channel encryption with private local IPC, and the storage
 migration commands with data-key rotation), defined by
 `crates/pm-contracts/src/protocol.rs`; older contracts are rejected. Stop the
-daemon with the previous build before replacing it, then update the native host (`pm native-host update`),
+daemon with the previous build before replacing it, then register the bridge again (`pm native-host install`),
 reload the extension, and start the new daemon. An older daemon cannot accept a
 current-protocol stop command. Local protocol versions, encrypted document schema,
 cloud HTTP API, and Android APK versions are independent.
@@ -1022,8 +1280,8 @@ longer embeds Go source, installer scripts, SSH state, or remote-update logic.
 
 ### Performance boundaries
 
-Desktop status reads cache vault and pending-operation directory listings by path,
-server port where relevant, and directory metadata. Local mutations invalidate the
+Desktop status reads cache vault and pending-operation directory listings by path
+and directory metadata. Local mutations invalidate the
 appropriate cache, explicit vault refresh bypasses it, and a short expiry bounds
 staleness on filesystems with coarse directory timestamps. Operation journal writes
 still sync the file and parent before sending a mutation.
@@ -1140,23 +1398,20 @@ Controls are positioned only while their field is near the viewport
 changed, or something changed within three levels of it (not past its form);
 window resizes and unknown layout changes still repeat it for every field.
 
-Authenticated RPC records are encrypted in place inside the outgoing record
-(`encrypt_record`); the plaintext is copied once into a buffer that is wiped on
-failure and overwritten by the ciphertext on success. A reply that fits one
-record is returned as its decrypted buffer instead of being copied again, and
-callers drop their plaintext before waiting on the socket. Tests compare the
-records byte for byte with the plain AEAD output and cover tampered, split and
-oversized records.
+Requests and replies are serialized straight into their outgoing frame
+(`protocol::framed`), a wiped buffer with the length header reserved in front,
+so a message is never copied between encoding and the socket. Replies are read
+into one wiped buffer of the announced length, after checking it against the
+client's response limit. Tests cover split, oversized and trailing-data frames.
 
 `pm` resolves a few exact argument shapes without building the full Clap command
 tree (`crates/pm-service/src/cli/fast.rs`): `status`, `run`, `list`,
-`get --id <digits>` and `native-host run`, each optionally after one
-`--port <digits>`, plus `--version`/`-V`. Anything else, including help, other
+`get --id <digits>`, plus `--version`/`-V`. Anything else, including help, other
 flags, option terminators and invalid input, goes through the full parser.
 Unit tests compare each accepted shape with Clap's result and each rejected one
 with Clap's errors, so the fast path cannot change behavior. Shell-completion
-setup runs only when the `COMPLETE` variable is set, and `native-host run`
-starts no async runtime.
+setup runs only when the `COMPLETE` variable is set. The browser bridge is its
+own executable with no async runtime or command parser.
 
 The desktop draws its interface in the bundled Fira Sans
 (`assets/FiraSans-Regular.ttf`, SIL Open Font License) plus the Material Icons
@@ -1406,13 +1661,14 @@ node scripts/benchmark_ipc.cjs --samples 15 --output test-results/benchmarks/ipc
 
 It reports `pm start` until ready, `pm new` until the vault is open and `pm unlock`
 (both with production Argon2id parameters), whole `pm status`/`list`/`get`
-processes, warm native-host `status` and `getAutofillItems` messages (one host
-process each), and raw authenticated request round trips from one and four
+processes, warm `status` and `getAutofillItems` messages through one `pm-bridge`
+process, `status` while four `getAutofillItems` keep the bridge's bulk lane busy
+(`native_status_during_bulk`), and raw authenticated request round trips from one and four
 client threads (`examples/ipc_latency.rs`), both one-shot (`rpc_mixed_N_lanes`)
 and over one persistent channel per thread (`rpc_mixed_N_lanes_persistent`).
 CLI timings include process creation and output collection. Rows hold
 individual sample latencies (median, p95, p99), unlike the batch means above.
-`--bin-dir DIR` measures prebuilt `pm` and `examples/ipc_latency` binaries
+`--bin-dir DIR` measures prebuilt `pm`, `pm-bridge` and `examples/ipc_latency` binaries
 without building, so two builds can be run in alternating rounds; on a shared or
 throttling machine, compare only interleaved runs. Starting the server runs with
 ignored output: on Windows the detached server inherits `pm start`'s

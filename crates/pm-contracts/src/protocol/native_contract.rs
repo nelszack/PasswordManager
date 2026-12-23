@@ -28,8 +28,12 @@ pub enum NativeAction {
     CopyItem,
     ReviewLoginSave,
     /// A stream, not a request: one status message per pushed server record,
-    /// on a port of its own, until either side closes it.
+    /// under the subscription's request ID, until it is cancelled, the server
+    /// ends it, or the port closes.
     StatusEvents,
+    /// Withdraw request `target`: a queued request is answered as never sent,
+    /// a status subscription ends; a request already running completes.
+    Cancel,
 }
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,7 +47,7 @@ pub struct NativePolicy {
     pub result_shape: &'static str,
 }
 impl NativeAction {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Status,
         Self::Lock,
         Self::OpenDesktop,
@@ -68,6 +72,7 @@ impl NativeAction {
         Self::CopyItem,
         Self::ReviewLoginSave,
         Self::StatusEvents,
+        Self::Cancel,
     ];
     /// The wire name, as serde writes it, so it cannot drift from parsing.
     pub fn name(self) -> String {
@@ -87,11 +92,16 @@ impl NativeAction {
                 | Self::CreatePasskey
         );
         let lane = match self {
-            Self::Status | Self::Lock | Self::OpenDesktop | Self::OperationStatus => "control",
+            // The bridge keeps workers for these that bulk work never takes.
+            Self::Status
+            | Self::Lock
+            | Self::OpenDesktop
+            | Self::OperationStatus
+            | Self::Cancel => "control",
             Self::DuoRequests | Self::DuoRespond | Self::GetDuoItems => "duo",
             // Waits for the person in the desktop app; never blocks other lanes.
             Self::VerifyPasskeyUser => "approval",
-            // Long-lived subscription port, separate from request lanes.
+            // A long-lived subscription on the same port, outside the lanes.
             Self::StatusEvents => "events",
             _ => "work",
         };
@@ -109,6 +119,7 @@ impl NativeAction {
         let (required_fields, optional_fields, result_shape): (&[&str], &[&str], &str) = match self
         {
             Self::Status | Self::StatusEvents => (&[], &[], "status"),
+            Self::Cancel => (&["target"], &[], "message"),
             Self::Lock => (&[], &[], "message"),
             // With an item ID, the desktop app opens showing that item.
             Self::OpenDesktop => (&[], &["entryId"], "message"),
@@ -124,8 +135,15 @@ impl NativeAction {
                 &["verificationCode"],
                 "message",
             ),
-            Self::GetAutofillItems => (&[], &[], "summaryArray"),
-            Self::GetLoginItems | Self::GetDuoItems => (&["domain"], &[], "summaryArray"),
+            // Paged listings (`BrowserItemQuery`): `cursor` continues from the
+            // page that returned it; `query` searches every matching item.
+            Self::GetAutofillItems => (&["kind"], &["query", "fields", "cursor"], "itemPage"),
+            Self::GetLoginItems => (
+                &["domain"],
+                &["query", "fields", "cursor", "authenticator"],
+                "itemPage",
+            ),
+            Self::GetDuoItems => (&["domain"], &[], "summaryArray"),
             Self::GetLoginItem => (
                 &["domain", "entryId", "expectedRevision", "expectedSession"],
                 &[],
@@ -216,6 +234,7 @@ impl NativeAction {
             optional_fields,
             result_shape,
             timeout_ms: match self {
+                Self::Cancel => 5_000,
                 Self::DuoRequests | Self::DuoRespond => 65_000,
                 // The service waits up to 90 seconds for the person.
                 Self::VerifyPasskeyUser => 100_000,
@@ -370,8 +389,10 @@ pub fn browser_shared_rules() -> String {
 }
 fn typescript_field(field: &str) -> &'static str {
     match field {
-        "entryId" | "expectedRevision" => "number",
-        "approve" | "addDomain" | "logins" => "boolean",
+        "entryId" | "expectedRevision" | "target" => "number",
+        "approve" | "addDomain" | "logins" | "authenticator" => "boolean",
+        "kind" => "\"payment-card\" | \"identity\"",
+        "fields" => "Array<\"username\" | \"urls\" | \"tags\">",
         _ => "string",
     }
 }

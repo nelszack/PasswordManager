@@ -1,6 +1,6 @@
 use clap::CommandFactory;
 use password_manager::{
-    cli::{Cli, CliCommands, DuoCommands, NativeHostCommands, cli_parse},
+    cli::{Cli, CliCommands, DuoCommands, cli_parse},
     client, clipboard,
     config::try_read_config,
     desktop,
@@ -19,19 +19,24 @@ fn main() {
         eprintln!("Error: {message}");
         // A GUI launch has no terminal; the native host and helpers keep stderr.
         #[cfg(target_os = "windows")]
-        if !native_messaging::invoked_directly() && desktop::opens_desktop_app(std::env::args_os())
+        if !native_messaging::invoked_as_legacy_host()
+            && desktop::opens_desktop_app(std::env::args_os())
         {
             desktop::show_startup_error(&format!("Password Manager cannot start: {message}"));
         }
         std::process::exit(1);
     }
-    let invoked_as_native_host = native_messaging::invoked_directly();
-    if !invoked_as_native_host && std::env::var_os("COMPLETE").is_some() {
+    if native_messaging::invoked_as_legacy_host() {
+        // A browser registered before pm-bridge existed: say how to fix it.
+        pm_bridge::refuse_legacy_registration();
+        return;
+    }
+    if std::env::var_os("COMPLETE").is_some() {
         // CompleteEnv modifies its activation environment. Run it while the
         // process is single-threaded, before Tokio or vault/config startup.
         clap_complete::CompleteEnv::with_factory(Cli::command).complete();
     }
-    run(invoked_as_native_host);
+    run();
 }
 
 fn output_error(cli: &Cli) -> Option<&'static str> {
@@ -52,11 +57,9 @@ fn output_error(cli: &Cli) -> Option<&'static str> {
     }
 }
 
-fn run(invoked_as_native_host: bool) {
-    let cli = (!invoked_as_native_host).then(cli_parse);
-    if let Some(CliCommands::ClipboardHelper { timeout }) =
-        cli.as_ref().and_then(|cli| cli.command.as_ref())
-    {
+fn run() {
+    let cli = cli_parse();
+    if let Some(CliCommands::ClipboardHelper { timeout }) = cli.command.as_ref() {
         if let Err(error) = clipboard::run_helper(*timeout) {
             eprintln!("Clipboard helper failed: {error}");
             std::process::exit(1);
@@ -70,31 +73,9 @@ fn run(invoked_as_native_host: bool) {
     {
         let message = format!("could not create application directories: {error}");
         // Scripts using --json get the same machine-readable failure as elsewhere.
-        match cli.as_ref() {
-            Some(cli) => Output::new(cli.json, cli.quiet).exit_error(&message, 1),
-            None => {
-                eprintln!("Error: {message}");
-                std::process::exit(1);
-            }
-        }
+        Output::new(cli.json, cli.quiet).exit_error(&message, 1);
     }
     let config_file = config_path.join("config.toml");
-    if invoked_as_native_host {
-        let conf = match try_read_config(&config_file) {
-            Ok(config) => config,
-            Err(error) => {
-                eprintln!("Native messaging host error: {error}");
-                std::process::exit(1);
-            }
-        };
-        let client = client::AuthenticatedClient::new(conf.server.port);
-        if let Err(error) = native_messaging::run(&client) {
-            eprintln!("Native messaging host error: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    let cli = cli.expect("native host returned before CLI dispatch");
     let output = Output::new(cli.json, cli.quiet);
     pm_cli::prompt::use_stdin(cli.password_stdin);
     if let Some(error) = output_error(&cli) {
@@ -137,16 +118,13 @@ fn run(invoked_as_native_host: bool) {
         {
             let conf =
                 try_read_config(&config_file).unwrap_or_else(|error| output.exit_error(&error, 1));
-            let port = cli.port.unwrap_or(conf.server.port);
             let open = match &cli.command {
                 Some(CliCommands::Gui { open, .. }) => *open,
                 _ => None,
             };
-            if let Err(error) = gui::run(
-                conf,
-                client::AuthenticatedClient::new(port).persistent(),
-                open,
-            ) {
+            if let Err(error) =
+                gui::run(conf, client::AuthenticatedClient::new().persistent(), open)
+            {
                 output.exit_error(&error, 1);
             }
             return;
@@ -156,27 +134,11 @@ fn run(invoked_as_native_host: bool) {
         Ok(config) => config,
         Err(error) => output.exit_error(&error, 1),
     };
-    let port = cli.port.unwrap_or(conf.server.port);
-    let mut client = client::AuthenticatedClient::new(port);
-    // Commands no longer probe first, so a stopped server surfaces as a failed
-    // connect. Windows retries refused loopback connects for about two
-    // seconds; keep the former probe's bound on that wait.
-    client.connect_timeout = client::AuthenticatedClient::probe(port).connect_timeout;
+    let mut client = client::AuthenticatedClient::new();
+    // Commands do not probe first, so a stopped server surfaces as a failed
+    // connect; a busy pipe waits no longer than a probe would.
+    client.connect_timeout = client::AuthenticatedClient::probe().connect_timeout;
     let command = cli.command.expect("GUI dispatch handles a missing command");
-    // Native messaging uses the blocking authenticated client and its own
-    // reader thread. Like an installed native-host entry point, it needs no
-    // async runtime or reactor for the lifetime of the browser lane.
-    if matches!(
-        command,
-        CliCommands::NativeHost {
-            command: NativeHostCommands::Run
-        }
-    ) {
-        if let Err(error) = native_messaging::run(&client) {
-            output.exit_error(&format!("Native messaging host error: {error}"), 1);
-        }
-        return;
-    }
     // Only the server needs worker threads; a one-request CLI process would
     // otherwise start (and tear down) a thread per core.
     let mut runtime = if matches!(command, CliCommands::Run) {

@@ -66,38 +66,98 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
 
     const pickerSenderAllowed = pickers.owns;
 
-    async function loadSecurePickerItems(kind, domain) {
-        let items, response;
-        if (kind === "login" || kind === "totp") {
-            response = await nativeRequest("getLoginItems", { domain });
-            items = vaultItems.list(response);
-            if (kind === "totp") items = items.filter(item => item.hasTotp);
-        } else {
-            response = await nativeRequest("getAutofillItems");
-            items = vaultItems.list(response).filter(item => item.kind === kind);
+    // The search text the command contract allows in a listing request.
+    const SEARCH_BYTES = 256;
+
+    // One page of the picker's listing, filtered by the server: the site's
+    // logins (with a one-time code for "totp"), or cards or identities. The
+    // picker shows names and usernames only.
+    function listingPage(pending, query, cursor) {
+        const fields = { fields: ["username"], ...(query ? { query } : {}), ...(cursor ? { cursor } : {}) };
+        if (pending.kind === "login" || pending.kind === "totp") {
+            const authenticator = pending.kind === "totp" ? { authenticator: true } : {};
+            return nativeRequest("getLoginItems", { domain: pending.domain, ...authenticator, ...fields });
         }
-        return { items, sessionId: protocol.sessionId(response) };
+        return nativeRequest("getAutofillItems", { kind: pending.kind, ...fields });
+    }
+
+    // The first page for `query`, or with `more` the next page of the current
+    // listing. A next page the vault changed under starts the listing again.
+    async function loadSecurePickerItems(pending, query = "", more = false) {
+        let response = await listingPage(pending, query, more ? pending.cursor : null);
+        if (more && vaultItems.listingChanged(response)) {
+            more = false;
+            response = await listingPage(pending, query, null);
+        }
+        const page = vaultItems.page(response);
+        // Pages of one listing share its unlock session; revisions bind to it.
+        const append = more && page.sessionId === pending.sessionId;
+        return {
+            items: append ? pending.items.concat(page.items) : page.items,
+            total: page.total,
+            cursor: page.cursor,
+            truncated: (append && pending.truncated) || page.truncated,
+            query,
+            sessionId: page.sessionId,
+        };
     }
 
     // Fetch account metadata into the pending picker. The returned promise
     // always settles without rejecting, and a result for a picker that was
     // discarded or replaced in the meantime is ignored.
     function startLoading(token, pending, before = Promise.resolve()) {
-        Object.assign(pending, { loading: true, error: null, items: [], sessionId: null });
-        const current = () => pickers.current(token) === pending;
+        const listing = (pending.listing = (pending.listing || 0) + 1);
+        Object.assign(pending, {
+            loading: true,
+            error: null,
+            items: [],
+            sessionId: null,
+            cursor: null,
+            truncated: false,
+            query: "",
+        });
+        const current = () => pickers.current(token) === pending && pending.listing === listing;
         pending.load = before
-            .then(() => loadSecurePickerItems(pending.kind, pending.domain))
+            .then(() => loadSecurePickerItems(pending))
             .then(
                 result => {
                     if (current()) Object.assign(pending, result, { loading: false });
                 },
                 error => {
-                    if (pickers.get(token) !== pending) return;
+                    if (pickers.get(token) !== pending || pending.listing !== listing) return;
                     pending.loading = false;
                     pending.error = error.message || "Vault items unavailable";
                 }
             );
         return pending.load;
+    }
+
+    // Search the whole matching set on the server, or load the next page of
+    // the current search. Results replace the listing only while they are the
+    // latest request, so a slow search cannot overwrite a newer one. The items
+    // shown stay selectable while a search runs.
+    async function searchSecurePicker(request, sender) {
+        if (!pickerSenderAllowed(sender)) return { success: false, error: "Invalid picker sender" };
+        const pending = pickers.current(request?.token);
+        if (!pending) return { success: false, error: "Secure picker expired" };
+        if (pending.loading) await pending.load;
+        if (pickers.current(request.token) !== pending) return { success: false, error: "Secure picker expired" };
+        if (pending.error) return data({ token: request.token }, sender);
+        const query = typeof request.query === "string" ? request.query.trim() : "";
+        if (new TextEncoder().encode(query).length > SEARCH_BYTES) return { success: false, error: "Search is too long" };
+        const more = request.more === true;
+        // Nothing to add: the listing is complete, or belongs to another search.
+        if (more && (!pending.cursor || pending.query !== query)) return data({ token: request.token }, sender);
+        const listing = (pending.listing = (pending.listing || 0) + 1);
+        let result;
+        try {
+            result = await loadSecurePickerItems(pending, query, more);
+        } catch (error) {
+            return { success: false, error: error.message || "Search failed" };
+        }
+        if (pickers.current(request.token) !== pending) return { success: false, error: "Secure picker expired" };
+        if (pending.listing === listing) Object.assign(pending, result);
+        return data({ token: request.token }, sender);
     }
 
     function discardPicker(token) {
@@ -284,6 +344,12 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
                   topOrigin: pending.topOrigin,
                   crossOrigin: pending.crossOrigin,
                   items: pending.items.map(vaultItems.forPage),
+                  // The items are all of `total` matches once nothing is left to load.
+                  total: pending.total ?? pending.items.length,
+                  complete: !pending.cursor,
+                  // Previews cannot be searched here: the page asks the worker.
+                  searchable: !pending.truncated,
+                  query: pending.query || "",
                   loading: pending.loading,
                   error: pending.error,
               }
@@ -306,6 +372,7 @@ module.exports.create = function create({ chrome, security, protocol, nativeRequ
         invalidate: invalidateSecurePickers,
         data,
         dataWhenLoaded,
+        search: searchSecurePicker,
         windowRemoved,
         matchesFilledLogin,
         rememberFilled,

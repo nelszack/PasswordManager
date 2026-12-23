@@ -4,7 +4,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const net = require("node:net");
 const { spawn, spawnSync, execFileSync } = require("node:child_process");
 const root = path.resolve(__dirname, "..");
 const args = process.argv.slice(2);
@@ -18,7 +17,7 @@ if (fs.readdirSync(output).length) throw Error("Choose a fresh output directory"
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "pm-ipc-bench-"));
 const env = { ...process.env, PM_DATA_DIR: path.join(sandbox, "data"), PM_CONFIG_DIR: path.join(sandbox, "config"), NO_COLOR: "1" };
 delete env.COMPLETE;
-// --bin-dir runs prebuilt binaries (pm and examples/ipc_latency) without building,
+// --bin-dir runs prebuilt binaries (pm, pm-bridge and examples/ipc_latency) without building,
 // so builds of two revisions can be measured in alternating rounds.
 const binDir = option("--bin-dir");
 const binary = path.join(binDir ? path.resolve(binDir) : path.join(root, "target", profile === "dev" ? "debug" : profile), process.platform === "win32" ? "pm.exe" : "pm");
@@ -36,61 +35,80 @@ function run(command, argv, input = "", stdio = "pipe", timeout = 300000) {
     if (result.error || result.status !== 0) throw Error(`${path.basename(command)} ${argv.join(" ")} failed: ${result.error || result.stderr || result.stdout}`);
     return result.stdout;
 }
-let port;
-const pm = (argv, input) => run(binary, ["--port", String(port), ...argv], input);
+const pm = (argv, input) => run(binary, argv, input);
 // On Windows the detached server inherits every inheritable handle of `pm start`,
 // including captured output pipes, which would keep spawnSync waiting after exit.
-const startServer = () => run(binary, ["--port", String(port), "start"], "", "ignore");
-async function unusedPort() {
-    const listener = net.createServer();
-    await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
-    const value = listener.address().port;
-    await new Promise(resolve => listener.close(resolve));
-    return value;
-}
-async function nativeSamples(action) {
-    const host = spawn(binary, ["--port", String(port), "native-host", "run"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
-    let buffered = Buffer.alloc(0), pending;
-    const fail = error => { if (pending) { pending.reject(error); pending = null; } };
-    host.on("error", fail);
-    host.on("exit", code => fail(Error(`native host exited: ${code}`)));
+const startServer = () => run(binary, ["start"], "", "ignore");
+const bridgeBinary = path.join(path.dirname(binary), process.platform === "win32" ? "pm-bridge.exe" : "pm-bridge");
+// One bridge process, as one extension instance has; requests share its port.
+function openBridge() {
+    const host = spawn(bridgeBinary, [], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
+    let buffered = Buffer.alloc(0), nextId = 1;
+    const pending = new Map();
+    const failAll = error => { for (const done of pending.values()) done.reject(error); pending.clear(); };
+    host.on("error", failAll);
+    host.on("exit", code => failAll(Error(`bridge exited: ${code}`)));
     host.stderr.resume();
     host.stdout.on("data", bytes => {
         buffered = Buffer.concat([buffered, bytes]);
         while (buffered.length >= 4) {
             const length = os.endianness() === "LE" ? buffered.readUInt32LE(0) : buffered.readUInt32BE(0);
-            if (length > 1024 * 1024) return fail(Error("oversized native response"));
+            if (length > 1024 * 1024) return failAll(Error("oversized native response"));
             if (buffered.length < 4 + length) break;
             const response = JSON.parse(buffered.subarray(4, 4 + length));
             buffered = buffered.subarray(4 + length);
-            const done = pending; pending = null;
-            if (!done) throw Error("unexpected native response");
+            const done = pending.get(response.id);
+            if (!done) throw Error(`unexpected native response ${response.id}`);
+            pending.delete(response.id);
             if (!response.success) done.reject(Error(response.error)); else done.resolve();
         }
     });
+    const request = (action, fields = {}) => new Promise((resolve, reject) => {
+        const id = nextId++;
+        const body = Buffer.from(JSON.stringify({ ...fields, id, action }));
+        const header = Buffer.alloc(4);
+        if (os.endianness() === "LE") header.writeUInt32LE(body.length); else header.writeUInt32BE(body.length);
+        const timer = setTimeout(() => reject(Error("native response timed out")), 10000);
+        pending.set(id, { resolve: () => { clearTimeout(timer); resolve(); }, reject: error => { clearTimeout(timer); reject(error); } });
+        host.stdin.write(Buffer.concat([header, body]));
+    });
+    return { request, close: () => { host.stdin.end(); host.kill(); } };
+}
+// A listing needs its filter: the vault's payment cards (none here, so one small page).
+const CARDS = { kind: "payment-card" };
+async function nativeSamples(action, fields) {
+    const bridge = openBridge();
     try {
         const times = [];
-        // Native request IDs start at 1; the first exchange is an untimed warmup.
-        for (let id = 1; id <= samples + 1; id++) {
-            const body = Buffer.from(JSON.stringify({ id, action }));
-            const header = Buffer.alloc(4);
-            if (os.endianness() === "LE") header.writeUInt32LE(body.length); else header.writeUInt32BE(body.length);
+        // The first exchange is an untimed warmup.
+        for (let i = 0; i <= samples; i++) {
             const started = now();
-            await new Promise((resolve, reject) => {
-                const timer = setTimeout(() => fail(Error("native response timed out")), 10000);
-                pending = { resolve: () => { clearTimeout(timer); resolve(); }, reject: error => { clearTimeout(timer); reject(error); } };
-                host.stdin.write(Buffer.concat([header, body]));
-            });
-            if (id > 1) times.push(Number(now() - started));
+            await bridge.request(action, fields);
+            if (i > 0) times.push(Number(now() - started));
         }
         record(action === "status" ? "native_status_warm" : `native_${action}_warm`, times);
-    } finally { host.stdin.end(); host.kill(); }
+    } finally { bridge.close(); }
+}
+// Status while the bulk lane stays busy: the bridge's control lane keeps it fast.
+async function nativeStatusUnderLoad() {
+    const bridge = openBridge();
+    let running = true;
+    const bulk = Array.from({ length: 4 }, async () => { while (running) await bridge.request("getAutofillItems", CARDS); });
+    try {
+        await bridge.request("status");
+        const times = [];
+        for (let i = 0; i < samples; i++) {
+            const started = now();
+            await bridge.request("status");
+            times.push(Number(now() - started));
+        }
+        record("native_status_during_bulk", times);
+    } finally { running = false; await Promise.allSettled(bulk); bridge.close(); }
 }
 (async () => {
     let serverStarted = false;
     try {
-        if (!binDir) run("cargo", ["build", "--locked", "--no-default-features", ...(profile === "release" ? ["--release"] : []), "--bin", "pm", "--example", "ipc_latency"], "", "pipe", 3600000);
-        port = await unusedPort();
+        if (!binDir) run("cargo", ["build", "--locked", "--no-default-features", ...(profile === "release" ? ["--release"] : []), "--bin", "pm", "--bin", "pm-bridge", "--example", "ipc_latency"], "", "pipe", 3600000);
         const starts = [];
         for (let i = 0; i < samples; i++) {
             const started = now(); startServer(); serverStarted = true;
@@ -120,10 +138,10 @@ async function nativeSamples(action) {
             for (let i = 0; i < samples; i++) { const started = now(); pm(argv); times.push(Number(now() - started)); }
             record(`cli_${name}_process`, times);
         }
-        // One host process per action, like one extension lane.
         await nativeSamples("status");
-        await nativeSamples("getAutofillItems");
-        const raw = JSON.parse(run(driver, [String(port), String(samples * 40), path.join(env.PM_DATA_DIR, file), password]));
+        await nativeSamples("getAutofillItems", CARDS);
+        await nativeStatusUnderLoad();
+        const raw = JSON.parse(run(driver, [String(samples * 40), path.join(env.PM_DATA_DIR, file), password]));
         records.push(...raw);
         const summary = { schema_version: 1, workload_version: 1, profile, samples, machine: { platform: process.platform, release: os.release(), cpu: os.cpus()[0]?.model }, revision: binDir ? `prebuilt:${path.resolve(binDir)}` : execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(), kdf: "Production parameters read from the synthetic vault header; pure Argon2id timed separately. CLI timings include process creation and output collection.", records };
         fs.writeFileSync(path.join(output, "summary.json"), JSON.stringify(summary, null, 2) + "\n");

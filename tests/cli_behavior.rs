@@ -100,19 +100,18 @@ fn isolated_pm(root: &Path) -> Command {
     command
 }
 
-fn run(root: &Path, port: u16, args: &[&str]) -> Output {
+fn run(root: &Path, args: &[&str]) -> Output {
     isolated_pm(root)
-        .args(["--port", &port.to_string()])
         .args(args)
         .output_timeout(&format!("pm {}", args.join(" ")))
 }
 
-fn unused_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Whether a server ever ran for this profile: it creates the lock file
+/// before it binds its endpoint.
+fn server_started(root: &Path) -> bool {
+    root.join("data")
+        .join(pm_service::file::SERVER_LOCK_FILE)
+        .exists()
 }
 
 #[test]
@@ -183,13 +182,12 @@ fn json_argument_errors_are_structured_without_echoing_rejected_values() {
 #[test]
 fn desktop_dispatch_rejects_script_output_flags_without_starting_a_server() {
     let root = tempfile::tempdir().unwrap();
-    let port = unused_port();
     for args in [
         &["--json"][..],
         &["--json", "gui"][..],
         &["--quiet", "gui"][..],
     ] {
-        let output = run(root.path(), port, args);
+        let output = run(root.path(), args);
         assert_eq!(output.status.code(), Some(2));
         let message = if args[0] == "--json" {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -199,8 +197,7 @@ fn desktop_dispatch_rejects_script_output_flags_without_starting_a_server() {
         };
         assert!(message.contains("desktop interface"), "{message}");
     }
-    assert!(!root.path().join("data/session.key").exists());
-    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert!(!server_started(root.path()));
 }
 
 #[cfg(target_os = "linux")]
@@ -250,20 +247,19 @@ fn desktop_shortcut_targets_the_same_binary_and_never_starts_the_server() {
     );
     assert!(launcher.contains("Exec=\""));
     assert!(launcher.contains("pm\"\n"));
-    assert!(!root.path().join("data/session.key").exists());
+    assert!(!server_started(root.path()));
 }
 
 #[test]
 fn duo_interaction_requires_a_terminal_and_visible_request_review() {
     let root = tempfile::tempdir().unwrap();
-    let port = unused_port();
     for args in [
         &["--json", "duo", "watch", "--id", "1", "--interactive"][..],
         &["--quiet", "duo", "watch", "--id", "1", "--interactive"][..],
         &["--quiet", "duo", "approve", "--id", "1"][..],
         &["--quiet", "duo", "deny", "--id", "1"][..],
     ] {
-        let output = run(root.path(), port, args);
+        let output = run(root.path(), args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         let message = if args[0] == "--json" {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -276,7 +272,7 @@ fn duo_interaction_requires_a_terminal_and_visible_request_review() {
             "{args:?}: {message}"
         );
     }
-    let _server = ServerGuard::start(root.path(), port);
+    let _server = ServerGuard::start(root.path());
     // A successful start already verifies the authenticated server is ready.
     for args in [
         vec!["duo", "watch", "--id", "1", "--interactive"],
@@ -285,7 +281,7 @@ fn duo_interaction_requires_a_terminal_and_visible_request_review() {
         vec!["--json", "duo", "approve", "--id", "1"],
         vec!["--json", "duo", "deny", "--id", "1"],
     ] {
-        let output = run(root.path(), port, &args);
+        let output = run(root.path(), &args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         let error = if args[0] == "--json" {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -296,11 +292,7 @@ fn duo_interaction_requires_a_terminal_and_visible_request_review() {
         assert!(error.contains("terminal"), "{args:?}: {error}");
         assert!(!error.contains("connect"), "{args:?}: {error}");
     }
-    let requests = run(
-        root.path(),
-        port,
-        &["--quiet", "duo", "requests", "--id", "1"],
-    );
+    let requests = run(root.path(), &["--quiet", "duo", "requests", "--id", "1"]);
     assert_eq!(requests.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&requests.stderr).contains("pm unlock"));
 }
@@ -461,20 +453,22 @@ fn disabled_dynamic_completion_preserves_normal_cli_help() {
     }
 }
 
+/// The browser's registered native host: the bridge, not `pm`.
+const BRIDGE: &str = if cfg!(windows) {
+    "pm-bridge.exe"
+} else {
+    "pm-bridge"
+};
+
 #[test]
 fn native_host_updates_are_explicit_and_preserve_browser_manifests() {
     let root = tempfile::tempdir().unwrap();
-    let port = unused_port();
-    let missing = run(root.path(), port, &["native-host", "update"]);
+    let missing = run(root.path(), &["native-host", "update"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("install first"));
     let host_dir = root.path().join("data/native-messaging");
     std::fs::create_dir_all(&host_dir).unwrap();
-    let host = host_dir.join(if cfg!(windows) {
-        "pm-native-host.exe"
-    } else {
-        "pm-native-host"
-    });
+    let host = host_dir.join(BRIDGE);
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.path().join("old-pm"), &host).unwrap();
     #[cfg(windows)]
@@ -483,19 +477,20 @@ fn native_host_updates_are_explicit_and_preserve_browser_manifests() {
     let original = br#"{"allowed_origins":["chrome-extension://abcdefghijklmnopabcdefghijklmnop/"],"path":"existing-host"}"#;
     std::fs::write(&manifest, original).unwrap();
     for _ in 0..2 {
-        let output = run(root.path(), port, &["native-host", "update"]);
+        let output = run(root.path(), &["native-host", "update"]);
         assert_success(&output);
         assert_eq!(std::fs::read(&manifest).unwrap(), original);
+        // The registration names the bridge built beside this pm.
         #[cfg(unix)]
         assert_eq!(
             std::fs::read_link(&host).unwrap(),
-            std::fs::canonicalize(env!("CARGO_BIN_EXE_pm")).unwrap()
+            std::fs::canonicalize(env!("CARGO_BIN_EXE_pm-bridge")).unwrap()
         );
         #[cfg(windows)]
         {
             assert_eq!(
                 std::fs::read(&host).unwrap(),
-                std::fs::read(env!("CARGO_BIN_EXE_pm")).unwrap()
+                std::fs::read(env!("CARGO_BIN_EXE_pm-bridge")).unwrap()
             );
             let desktop: std::path::PathBuf = serde_json::from_slice(
                 &std::fs::read(host_dir.join("desktop-executable.json")).unwrap(),
@@ -512,7 +507,7 @@ fn native_host_updates_are_explicit_and_preserve_browser_manifests() {
         std::fs::remove_file(&host).unwrap();
         std::fs::write(&host, b"unrelated executable").unwrap();
         assert!(
-            !run(root.path(), port, &["native-host", "update"])
+            !run(root.path(), &["native-host", "update"])
                 .status
                 .success()
         );
@@ -521,7 +516,7 @@ fn native_host_updates_are_explicit_and_preserve_browser_manifests() {
 }
 
 #[test]
-fn running_native_host_does_not_lock_the_build_executable() {
+fn running_native_host_does_not_lock_the_build_executables() {
     use std::io::Write;
 
     let root = tempfile::tempdir().unwrap();
@@ -529,13 +524,12 @@ fn running_native_host_does_not_lock_the_build_executable() {
         .path()
         .join(if cfg!(windows) { "pm.exe" } else { "pm" });
     std::fs::copy(env!("CARGO_BIN_EXE_pm"), &build_binary).unwrap();
+    // `pm native-host update` registers the bridge built beside it.
+    let build_bridge = root.path().join(BRIDGE);
+    std::fs::copy(env!("CARGO_BIN_EXE_pm-bridge"), &build_bridge).unwrap();
     let host_dir = root.path().join("data/native-messaging");
     std::fs::create_dir_all(&host_dir).unwrap();
-    let host = host_dir.join(if cfg!(windows) {
-        "pm-native-host.exe"
-    } else {
-        "pm-native-host"
-    });
+    let host = host_dir.join(BRIDGE);
     #[cfg(windows)]
     std::fs::write(&host, b"old launcher").unwrap();
     #[cfg(unix)]
@@ -580,8 +574,11 @@ fn running_native_host_does_not_lock_the_build_executable() {
         .write_all(&(request.len() as u32).to_ne_bytes())
         .and_then(|_| child.stdin.as_mut().unwrap().write_all(request));
     let response = receiver.recv_timeout(Duration::from_secs(10));
+    // Rebuilding replaces both executables while the browser's bridge runs.
     let rebuilt = std::fs::remove_file(&build_binary)
-        .and_then(|_| std::fs::copy(env!("CARGO_BIN_EXE_pm"), &build_binary));
+        .and_then(|_| std::fs::copy(env!("CARGO_BIN_EXE_pm"), &build_binary))
+        .and_then(|_| std::fs::remove_file(&build_bridge))
+        .and_then(|_| std::fs::copy(env!("CARGO_BIN_EXE_pm-bridge"), &build_bridge));
     let still_running = child.try_wait();
     let _ = child.kill();
     let _ = child.wait();
@@ -592,22 +589,20 @@ fn running_native_host_does_not_lock_the_build_executable() {
     assert_eq!(response["id"], 1);
     assert_eq!(response["success"], false);
     assert!(still_running.unwrap().is_none());
-    rebuilt.expect("running browser host must allow replacing the build executable");
+    rebuilt.expect("a running browser bridge must allow replacing the build executables");
 }
 
 struct ServerGuard {
     root: PathBuf,
-    port: u16,
     active: bool,
 }
 
 impl ServerGuard {
-    fn start(root: &Path, port: u16) -> Self {
-        let output = run(root, port, &["start"]);
+    fn start(root: &Path) -> Self {
+        let output = run(root, &["start"]);
         assert!(output.status.success(), "pm start failed: {output:?}");
         Self {
             root: root.into(),
-            port,
             active: true,
         }
     }
@@ -615,11 +610,11 @@ impl ServerGuard {
 
 // Each caller still owns its temporary home and server guard. A setup failure
 // therefore stops that server before the caller's temporary directory is removed.
-fn create_unlocked_key_vault(root: &Path, port: u16, timeout: Option<u64>) -> PathBuf {
+fn create_unlocked_key_vault(root: &Path, timeout: Option<u64>) -> PathBuf {
     let key = root.join("vault.key");
     for action in ["new", "unlock"] {
         let mut command = isolated_pm(root);
-        command.args(["--port", &port.to_string(), action]);
+        command.args([action]);
         if action == "new" {
             command.arg("--locked");
         }
@@ -662,8 +657,7 @@ fn kill_exits_during_stalled_cloud_headers_and_body() {
     }
     for partial_body in [false, true] {
         let root = tempfile::tempdir().unwrap();
-        let port = unused_port();
-        assert!(run(root.path(), port, &["config"]).status.success());
+        assert!(run(root.path(), &["config"]).status.success());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -729,19 +723,19 @@ fn kill_exits_during_stalled_cloud_headers_and_body() {
         });
         let mut server = Process(
             isolated_pm(root.path())
-                .args(["--port", &port.to_string(), "run"])
+                .args(["run"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn_timeout("test server"),
         );
         let ready = Instant::now() + Duration::from_secs(10);
-        while !run(root.path(), port, &["status"]).status.success() {
+        while !run(root.path(), &["status"]).status.success() {
             assert!(Instant::now() < ready, "server startup timed out");
             thread::sleep(Duration::from_millis(25));
         }
         let mut sync = Process(
             isolated_pm(root.path())
-                .args(["--port", &port.to_string(), "sync", "vaults"])
+                .args(["sync", "vaults"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn_timeout("stalled sync"),
@@ -750,7 +744,7 @@ fn kill_exits_during_stalled_cloud_headers_and_body() {
             .recv_timeout(Duration::from_secs(10))
             .expect("cloud request did not start");
         let before_kill = Instant::now();
-        let killed = run(root.path(), port, &["kill"]);
+        let killed = run(root.path(), &["kill"]);
         assert_success(&killed);
         #[cfg(target_os = "windows")]
         assert!(
@@ -773,33 +767,23 @@ fn kill_exits_during_stalled_cloud_headers_and_body() {
 }
 
 #[test]
-fn servers_on_different_ports_cannot_share_a_data_directory() {
+fn a_second_server_cannot_share_a_data_directory_or_its_endpoint() {
     let root = tempfile::tempdir().unwrap();
-    let first_port = unused_port();
-    let _first = ServerGuard::start(root.path(), first_port);
-    let token_path = root.path().join("data/session.key");
-    let token = std::fs::read(&token_path).unwrap();
-    assert!(run(root.path(), first_port, &["start"]).status.success());
+    let _first = ServerGuard::start(root.path());
+    // Starting again finds the running server; a second `run` cannot take
+    // the directory lock (`instance_lock.rs`) and says one is running.
+    assert!(run(root.path(), &["start"]).status.success());
+    let second = run(root.path(), &["run"]);
+    assert!(second.status.success(), "{second:?}");
+    assert!(String::from_utf8_lossy(&second.stdout).contains("already running"));
+    // The refused server never touched the endpoint the first one serves.
+    assert!(run(root.path(), &["status"]).status.success());
 
-    let second_port = unused_port();
-    for command in ["start", "run"] {
-        let rejected = run(root.path(), second_port, &[command]);
-        assert!(!rejected.status.success(), "{rejected:?}");
-        assert!(
-            String::from_utf8_lossy(&rejected.stderr).contains("already owns this data directory")
-        );
-        assert_eq!(std::fs::read(&token_path).unwrap(), token);
-        assert!(run(root.path(), first_port, &["status"]).status.success());
-    }
-
+    // Another data directory has its own endpoint, so both run at once.
     let independent = tempfile::tempdir().unwrap();
-    let _second = ServerGuard::start(independent.path(), second_port);
-    assert!(
-        run(independent.path(), second_port, &["status"])
-            .status
-            .success()
-    );
-    assert!(run(root.path(), first_port, &["status"]).status.success());
+    let _second = ServerGuard::start(independent.path());
+    assert!(run(independent.path(), &["status"]).status.success());
+    assert!(run(root.path(), &["status"]).status.success());
 }
 
 #[test]
@@ -809,24 +793,21 @@ fn file_commands_resolve_client_paths_and_preserve_application_files() {
     let client_directory = root.path().join("client");
     std::fs::create_dir(&server_directory).unwrap();
     std::fs::create_dir(&client_directory).unwrap();
-    let port = unused_port();
     let started = isolated_pm(root.path())
         .current_dir(&server_directory)
-        .args(["--port", &port.to_string(), "start"])
+        .args(["start"])
         .output_timeout("start in another directory");
     assert_success(&started);
     let _server = ServerGuard {
         root: root.path().into(),
-        port,
         active: true,
     };
-    let key = create_unlocked_key_vault(root.path(), port, None);
+    let key = create_unlocked_key_vault(root.path(), None);
     std::fs::write(client_directory.join("import.json"),
         r#"[{"name":"Synthetic account","username":"alice","password":"synthetic-secret","url":"https://example.com"}]"#).unwrap();
     let from_client = |args: &[&str]| {
         isolated_pm(root.path())
             .current_dir(&client_directory)
-            .args(["--port", &port.to_string()])
             .args(args)
             .output_timeout("client file command")
     };
@@ -854,8 +835,8 @@ fn file_commands_resolve_client_paths_and_preserve_application_files() {
     assert!(client_directory.join("vault.pmbackup").is_file());
     assert!(!server_directory.join("export.json").exists());
     assert!(!server_directory.join("vault.pmbackup").exists());
-    assert_protected_output_destinations(root.path(), port, &key);
-    assert!(run(root.path(), port, &["lock"]).status.success());
+    assert_protected_output_destinations(root.path(), &key);
+    assert!(run(root.path(), &["lock"]).status.success());
     let restored = from_client(&[
         "--json",
         "backup",
@@ -871,7 +852,6 @@ fn file_commands_resolve_client_paths_and_preserve_application_files() {
     assert!(
         run(
             root.path(),
-            port,
             &[
                 "unlock",
                 "--vault-file",
@@ -883,7 +863,7 @@ fn file_commands_resolve_client_paths_and_preserve_application_files() {
         .status
         .success()
     );
-    let secret = run(root.path(), port, &["get", "--id", "1", "--password-only"]);
+    let secret = run(root.path(), &["get", "--id", "1", "--password-only"]);
     assert_success(&secret);
     assert_eq!(
         String::from_utf8_lossy(&secret.stdout).trim(),
@@ -891,7 +871,7 @@ fn file_commands_resolve_client_paths_and_preserve_application_files() {
     );
 }
 
-fn assert_protected_output_destinations(root: &Path, port: u16, key: &Path) {
+fn assert_protected_output_destinations(root: &Path, key: &Path) {
     let vault = std::fs::read_dir(root.join("data"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -902,7 +882,6 @@ fn assert_protected_output_destinations(root: &Path, port: u16, key: &Path) {
     let destinations = vec![
         vault.clone(),
         other_vault,
-        root.join("data/session.key"),
         root.join("data/server.lock"),
         root.join("config/config.toml"),
     ];
@@ -915,7 +894,7 @@ fn assert_protected_output_destinations(root: &Path, port: u16, key: &Path) {
         destinations.push(alias);
         let linked_directory = root.join("linked-data");
         symlink(root.join("data"), &linked_directory).unwrap();
-        destinations.push(linked_directory.join("session.key"));
+        destinations.push(linked_directory.join(pm_service::file::SERVER_LOCK_FILE));
         destinations
     };
     for path in destinations {
@@ -928,31 +907,26 @@ fn assert_protected_output_destinations(root: &Path, port: u16, key: &Path) {
             if args[0] == "backup" {
                 args.extend(["--key", key.to_str().unwrap()]);
             }
-            let result = run(root, port, &args);
+            let result = run(root, &args);
             assert!(!result.status.success(), "{args:?}: {result:?}");
             assert_eq!(std::fs::metadata(&path).unwrap().len(), original_size);
             if let Some(original) = &original {
                 assert_eq!(std::fs::read(&path).unwrap(), *original);
             }
-            assert!(run(root, port, &["status"]).status.success());
+            assert!(run(root, &["status"]).status.success());
         }
     }
     for path in [
         root.join("data/new-export.json"),
         root.join("config/new-export.json"),
     ] {
-        let result = run(
-            root,
-            port,
-            &["export", "--yes", "--path", path.to_str().unwrap()],
-        );
+        let result = run(root, &["export", "--yes", "--path", path.to_str().unwrap()]);
         assert!(!result.status.success(), "{result:?}");
         assert!(!path.exists());
     }
-    assert!(run(root, port, &["lock"]).status.success());
+    assert!(run(root, &["lock"]).status.success());
     let result = run(
         root,
-        port,
         &[
             "unlock",
             "--key",
@@ -967,9 +941,8 @@ fn assert_protected_output_destinations(root: &Path, port: u16, key: &Path) {
 #[test]
 fn imported_terminal_controls_are_escaped_without_changing_secrets_or_exports() {
     let root = tempfile::tempdir().unwrap();
-    let port = unused_port();
-    let _server = ServerGuard::start(root.path(), port);
-    let _key = create_unlocked_key_vault(root.path(), port, Some(0));
+    let _server = ServerGuard::start(root.path());
+    let _key = create_unlocked_key_vault(root.path(), Some(0));
     let name = "Synthetic\x1b]52;c;c3ludGhldGlj\x07\nForged row";
     let secret = "raw\x1b[2Jsecret";
     let path = root.path().join("import.csv");
@@ -982,20 +955,16 @@ fn imported_terminal_controls_are_escaped_without_changing_secrets_or_exports() 
         .unwrap();
     writer.flush().unwrap();
     assert!(
-        run(
-            root.path(),
-            port,
-            &["import", "--path", path.to_str().unwrap()]
-        )
-        .status
-        .success()
+        run(root.path(), &["import", "--path", path.to_str().unwrap()])
+            .status
+            .success()
     );
     for args in [
         vec!["view"],
         vec!["search", "--name", "Synthetic"],
         vec!["audit", "--require-totp"],
     ] {
-        let result = run(root.path(), port, &args);
+        let result = run(root.path(), &args);
         assert_success(&result);
         let text = String::from_utf8(result.stdout).unwrap();
         assert!(!text.contains(['\x1b', '\x07', '\u{009b}']));
@@ -1015,14 +984,13 @@ fn imported_terminal_controls_are_escaped_without_changing_secrets_or_exports() 
             );
         }
     }
-    let result = run(root.path(), port, &["get", "--id", "1", "--password-only"]);
+    let result = run(root.path(), &["get", "--id", "1", "--password-only"]);
     assert_success(&result);
     assert_eq!(result.stdout, secret.as_bytes());
     let export = root.path().join("export.csv");
     assert!(
         run(
             root.path(),
-            port,
             &["export", "--yes", "--path", export.to_str().unwrap()]
         )
         .status
@@ -1040,7 +1008,7 @@ fn imported_terminal_controls_are_escaped_without_changing_secrets_or_exports() 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = run(&self.root, self.port, &["kill"]);
+            let _ = run(&self.root, &["kill"]);
         }
     }
 }
@@ -1049,15 +1017,7 @@ impl Drop for ServerGuard {
 fn config_and_completion_commands_persist_in_an_isolated_home() {
     let root = tempfile::tempdir().unwrap();
     let updated = isolated_pm(root.path())
-        .args([
-            "config",
-            "--length",
-            "24",
-            "--copy",
-            "false",
-            "--server-port",
-            "49123",
-        ])
+        .args(["config", "--length", "24", "--copy", "false"])
         .output()
         .unwrap();
     assert_success(&updated);
@@ -1070,7 +1030,7 @@ fn config_and_completion_commands_persist_in_an_isolated_home() {
     let json: serde_json::Value = serde_json::from_slice(&displayed.stdout).unwrap();
     assert_eq!(json["data"]["genpass"]["length"], 24);
     assert_eq!(json["data"]["genpass"]["copy"], false);
-    assert_eq!(json["data"]["server"]["port"], 49123);
+    assert!(json["data"]["server"].get("port").is_none());
 
     let completion = root.path().join("pm.bash");
     let generated = isolated_pm(root.path())
@@ -1090,9 +1050,8 @@ fn config_and_completion_commands_persist_in_an_isolated_home() {
 #[test]
 fn machine_readable_secrets_preserve_whitespace_empty_values_and_unicode() {
     let root = tempfile::tempdir().unwrap();
-    let port = unused_port();
-    let _server = ServerGuard::start(root.path(), port);
-    let _key = create_unlocked_key_vault(root.path(), port, None);
+    let _server = ServerGuard::start(root.path());
+    let _key = create_unlocked_key_vault(root.path(), None);
     let secrets = ["  padded  ", "", "\n\n", "private key\r\n\r\n", "🔐\t\0 "];
     let items = secrets
         .iter()
@@ -1106,22 +1065,18 @@ fn machine_readable_secrets_preserve_whitespace_empty_values_and_unicode() {
         .collect::<Vec<_>>();
     let input = root.path().join("secrets.json");
     std::fs::write(&input, serde_json::to_vec(&items).unwrap()).unwrap();
-    let imported = run(
-        root.path(),
-        port,
-        &["import", "--path", input.to_str().unwrap()],
-    );
+    let imported = run(root.path(), &["import", "--path", input.to_str().unwrap()]);
     assert_success(&imported);
     for (index, secret) in secrets.iter().enumerate() {
         let id = (index + 1).to_string();
         for selector in [vec!["--password-only"], vec!["--field", "payload"]] {
             let mut args = vec!["get", "--id", &id];
             args.extend(selector);
-            let raw = run(root.path(), port, &args);
+            let raw = run(root.path(), &args);
             assert_success(&raw);
             assert_eq!(raw.stdout, secret.as_bytes());
             args.insert(0, "--json");
-            let structured = run(root.path(), port, &args);
+            let structured = run(root.path(), &args);
             assert_success(&structured);
             let data: serde_json::Value = serde_json::from_slice(&structured.stdout).unwrap();
             assert_eq!(data["data"], *secret);
@@ -1132,9 +1087,8 @@ fn machine_readable_secrets_preserve_whitespace_empty_values_and_unicode() {
 #[test]
 fn totp_watch_refreshes_codes_and_stops_when_the_vault_locks() {
     let root = tempfile::tempdir().unwrap();
-    let port = unused_port();
-    let _server = ServerGuard::start(root.path(), port);
-    create_unlocked_key_vault(root.path(), port, None);
+    let _server = ServerGuard::start(root.path());
+    create_unlocked_key_vault(root.path(), None);
     let input = root.path().join("otp.json");
     std::fs::write(
         &input,
@@ -1147,13 +1101,9 @@ fn totp_watch_refreshes_codes_and_stops_when_the_vault_locks() {
     )
     .unwrap();
     assert!(
-        run(
-            root.path(),
-            port,
-            &["import", "--path", input.to_str().unwrap()]
-        )
-        .status
-        .success()
+        run(root.path(), &["import", "--path", input.to_str().unwrap()])
+            .status
+            .success()
     );
 
     // Watch in human and JSON modes at once: both must refresh, then stop on one lock.
@@ -1164,7 +1114,6 @@ fn totp_watch_refreshes_codes_and_stops_when_the_vault_locks() {
             let stdout = stdout_file.reopen().unwrap();
             let stderr = tempfile::tempfile().unwrap();
             let mut command = isolated_pm(root.path());
-            command.args(["--port", &port.to_string()]);
             if json {
                 command.arg("--json");
             }
@@ -1199,7 +1148,7 @@ fn totp_watch_refreshes_codes_and_stops_when_the_vault_locks() {
             (json, watcher, file, stdout, stderr, output)
         })
         .collect();
-    let locked = run(root.path(), port, &["lock"]);
+    let locked = run(root.path(), &["lock"]);
     assert_success(&locked);
     let deadline = Instant::now() + Duration::from_secs(3);
     for (json, watcher, _file, stdout, stderr, output) in &mut watchers {
@@ -1260,19 +1209,18 @@ fn totp_watch_refreshes_codes_and_stops_when_the_vault_locks() {
 #[test]
 fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
     let root = tempfile::tempdir().unwrap();
-    let port = unused_port();
     let key = root.path().join("vault.key");
 
-    let mut server = ServerGuard::start(root.path(), port);
+    let mut server = ServerGuard::start(root.path());
 
     let created = isolated_pm(root.path())
-        .args(["--port", &port.to_string(), "new", "--locked", "--key"])
+        .args(["new", "--locked", "--key"])
         .arg(&key)
         .output_timeout("pm new --key");
     assert_success(&created);
 
     let unlocked = isolated_pm(root.path())
-        .args(["--port", &port.to_string(), "unlock", "--key"])
+        .args(["unlock", "--key"])
         .arg(&key)
         .args(["--timeout", "0"])
         .output_timeout("pm unlock --key");
@@ -1280,7 +1228,6 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
 
     let added = run(
         root.path(),
-        port,
         &[
             "add",
             "--name",
@@ -1295,17 +1242,16 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
     );
     assert_success(&added);
 
-    let viewed = run(root.path(), port, &["view"]);
+    let viewed = run(root.path(), &["view"]);
     assert_success(&viewed);
     assert!(String::from_utf8_lossy(&viewed.stdout).contains("example"));
 
-    let secret = run(root.path(), port, &["get", "example", "--password-only"]);
+    let secret = run(root.path(), &["get", "example", "--password-only"]);
     assert_success(&secret);
     assert!(!secret.stdout.is_empty());
 
     let updated = run(
         root.path(),
-        port,
         &[
             "update",
             "example",
@@ -1319,7 +1265,7 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
     );
     assert_success(&updated);
 
-    let history = run(root.path(), port, &["--json", "history", "example"]);
+    let history = run(root.path(), &["--json", "history", "example"]);
     assert_success(&history);
     let history: serde_json::Value = serde_json::from_slice(&history.stdout).unwrap();
     assert_eq!(history["ok"], true);
@@ -1335,7 +1281,7 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
     let json_export = root.path().join("vault.json");
     // Generated passwords can start with characters that CSV deliberately rejects.
     let exported = isolated_pm(root.path())
-        .args(["--port", &port.to_string(), "export", "--yes", "--path"])
+        .args(["export", "--yes", "--path"])
         .arg(&json_export)
         .output_timeout("pm export");
     assert_success(&exported);
@@ -1354,19 +1300,15 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
     std::fs::write(&json_export, serde_json::to_vec(&portable).unwrap()).unwrap();
 
     let previewed = isolated_pm(root.path())
-        .args(["--port", &port.to_string(), "import", "--path"])
+        .args(["import", "--path"])
         .arg(&json_export)
         .arg("--preview")
         .output_timeout("pm import --preview");
     assert_success(&previewed);
 
-    assert!(
-        run(root.path(), port, &["delete", "example"])
-            .status
-            .success()
-    );
-    assert!(run(root.path(), port, &["trash"]).status.success());
-    let trash = run(root.path(), port, &["--json", "trash"]);
+    assert!(run(root.path(), &["delete", "example"]).status.success());
+    assert!(run(root.path(), &["trash"]).status.success());
+    let trash = run(root.path(), &["--json", "trash"]);
     assert_success(&trash);
     let trash: serde_json::Value = serde_json::from_slice(&trash.stdout).unwrap();
     assert_eq!(trash["ok"], true);
@@ -1378,23 +1320,23 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
     assert!(trash["data"]["trash"][0].get("notes").is_none());
 
     let imported = isolated_pm(root.path())
-        .args(["--port", &port.to_string(), "import", "--path"])
+        .args(["import", "--path"])
         .arg(&json_export)
         .output_timeout("pm import");
     assert_success(&imported);
-    assert!(String::from_utf8_lossy(&run(root.path(), port, &["view"]).stdout).contains("bob"));
+    assert!(String::from_utf8_lossy(&run(root.path(), &["view"]).stdout).contains("bob"));
 
-    let hotp_watch = run(root.path(), port, &["totp", "show", "example", "--watch"]);
+    let hotp_watch = run(root.path(), &["totp", "show", "example", "--watch"]);
     assert!(!hotp_watch.status.success());
     assert!(String::from_utf8_lossy(&hotp_watch.stderr).contains("time-based authenticator"));
-    let hotp = run(root.path(), port, &["totp", "show", "example"]);
+    let hotp = run(root.path(), &["totp", "show", "example"]);
     assert_success(&hotp);
     // In a pipe, only the code is printed; the counter note goes to stderr.
     assert_eq!(String::from_utf8_lossy(&hotp.stdout), "755224\n");
     assert!(String::from_utf8_lossy(&hotp.stderr).contains("counter 0"));
 
     assert!(
-        run(root.path(), port, &["config", "--clipboard-timeout", "0"])
+        run(root.path(), &["config", "--clipboard-timeout", "0"])
             .status
             .success()
     );
@@ -1407,7 +1349,7 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
             .into_iter()
             .chain(flags)
             .collect();
-        let result = run(root.path(), port, &args);
+        let result = run(root.path(), &args);
         assert_success(&result);
         let output: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(
@@ -1422,11 +1364,7 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
                 .contains(&String::from_utf8_lossy(&secret.stdout).to_string())
         );
     }
-    let public = run(
-        root.path(),
-        port,
-        &["get", "example", "--field", "environment"],
-    );
+    let public = run(root.path(), &["get", "example", "--field", "environment"]);
     assert_success(&public);
     assert_eq!(String::from_utf8_lossy(&public.stdout).trim(), "production");
     for args in [
@@ -1440,7 +1378,7 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
             "--copy",
         ],
     ] {
-        let result = run(root.path(), port, &args);
+        let result = run(root.path(), &args);
         assert!(!result.status.success());
         let output: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(output["ok"], false);
@@ -1449,7 +1387,7 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
 
     let backup = root.path().join("vault.pmbackup");
     let backed_up = isolated_pm(root.path())
-        .args(["--port", &port.to_string(), "backup", "create", "--path"])
+        .args(["backup", "create", "--path"])
         .arg(&backup)
         .arg("--key")
         .arg(&key)
@@ -1457,16 +1395,9 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
     assert_success(&backed_up);
     assert!(backup.is_file());
 
-    assert!(run(root.path(), port, &["lock"]).status.success());
+    assert!(run(root.path(), &["lock"]).status.success());
     let restored = isolated_pm(root.path())
-        .args([
-            "--json",
-            "--port",
-            &port.to_string(),
-            "backup",
-            "restore",
-            "--path",
-        ])
+        .args(["--json", "backup", "restore", "--path"])
         .arg(&backup)
         .arg("--key")
         .arg(&key)
@@ -1475,34 +1406,26 @@ fn executable_drives_a_key_vault_through_a_complete_lifecycle() {
     let receipt: serde_json::Value = serde_json::from_slice(&restored.stdout).unwrap();
     let restored_id = receipt["data"]["vaultFile"].as_str().unwrap();
     let unlocked = isolated_pm(root.path())
-        .args([
-            "--port",
-            &port.to_string(),
-            "unlock",
-            "--vault-file",
-            restored_id,
-            "--key",
-        ])
+        .args(["unlock", "--vault-file", restored_id, "--key"])
         .arg(&key)
         .args(["--timeout", "0"])
         .output_timeout("pm unlock restored backup");
     assert_success(&unlocked);
-    assert!(String::from_utf8_lossy(&run(root.path(), port, &["view"]).stdout).contains("example"));
+    assert!(String::from_utf8_lossy(&run(root.path(), &["view"]).stdout).contains("example"));
 
-    let hotp = run(root.path(), port, &["totp", "show", "example"]);
+    let hotp = run(root.path(), &["totp", "show", "example"]);
     assert_success(&hotp);
     assert_eq!(String::from_utf8_lossy(&hotp.stdout), "287082\n");
     assert!(String::from_utf8_lossy(&hotp.stderr).contains("counter 1"));
 
-    assert!(run(root.path(), port, &["kill"]).status.success());
+    assert!(run(root.path(), &["kill"]).status.success());
     server.active = false;
 }
 
 #[test]
 fn deleting_a_selected_or_default_vault_preserves_other_vaults_and_shared_keys() {
     let root = tempfile::tempdir().unwrap();
-    let port = unused_port();
-    let _guard = ServerGuard::start(root.path(), port);
+    let _guard = ServerGuard::start(root.path());
     let keys: Vec<_> = (0..3)
         .map(|i| root.path().join(format!("vault-{i}.key")))
         .collect();
@@ -1511,13 +1434,12 @@ fn deleting_a_selected_or_default_vault_preserves_other_vaults_and_shared_keys()
         assert!(
             run(
                 root.path(),
-                port,
                 &["new", "--locked", "--key", key.to_str().unwrap()]
             )
             .status
             .success()
         );
-        let listed = run(root.path(), port, &["--json", "vaults"]);
+        let listed = run(root.path(), &["--json", "vaults"]);
         let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
         let added = listed["data"]
             .as_array()
@@ -1530,7 +1452,7 @@ fn deleting_a_selected_or_default_vault_preserves_other_vaults_and_shared_keys()
         ids.push(added);
     }
     assert!(
-        run(root.path(), port, &["config", "--default-vault", &ids[0]])
+        run(root.path(), &["config", "--default-vault", &ids[0]])
             .status
             .success()
     );
@@ -1538,7 +1460,6 @@ fn deleting_a_selected_or_default_vault_preserves_other_vaults_and_shared_keys()
     // a different vault or remove its key file on failure.
     let wrong_key = run(
         root.path(),
-        port,
         &[
             "vaults",
             "delete",
@@ -1556,7 +1477,6 @@ fn deleting_a_selected_or_default_vault_preserves_other_vaults_and_shared_keys()
     );
     let deleted = run(
         root.path(),
-        port,
         &[
             "vaults",
             "delete",
@@ -1574,7 +1494,6 @@ fn deleting_a_selected_or_default_vault_preserves_other_vaults_and_shared_keys()
     // The configured default still selects the right file with two vaults left.
     let deleted = run(
         root.path(),
-        port,
         &[
             "vaults",
             "delete",
@@ -1593,7 +1512,6 @@ fn deleting_a_selected_or_default_vault_preserves_other_vaults_and_shared_keys()
 #[test]
 fn explicit_vault_selection_and_rekey_preserve_the_vault_id() {
     let root = tempfile::tempdir().unwrap();
-    let port = unused_port();
     let first_key = root.path().join("first.key").display().to_string();
     let second_key = root.path().join("second.key").display().to_string();
     let replacement_key = root.path().join("replacement.key").display().to_string();
@@ -1606,13 +1524,13 @@ fn explicit_vault_selection_and_rekey_preserve_the_vault_id() {
         serde_json::json!([])
     );
 
-    let _guard = ServerGuard::start(root.path(), port);
+    let _guard = ServerGuard::start(root.path());
     assert!(
-        run(root.path(), port, &["new", "--locked", "--key", &first_key])
+        run(root.path(), &["new", "--locked", "--key", &first_key])
             .status
             .success()
     );
-    let listed = run(root.path(), port, &["--json", "vaults"]);
+    let listed = run(root.path(), &["--json", "vaults"]);
     let first_id = serde_json::from_slice::<serde_json::Value>(&listed.stdout).unwrap()["data"][0]
         ["file"]
         .as_str()
@@ -1620,24 +1538,18 @@ fn explicit_vault_selection_and_rekey_preserve_the_vault_id() {
         .to_owned();
     assert!(first_id.ends_with(".enc"));
     assert!(
-        run(
-            root.path(),
-            port,
-            &["new", "--locked", "--key", &second_key]
-        )
-        .status
-        .success()
+        run(root.path(), &["new", "--locked", "--key", &second_key])
+            .status
+            .success()
     );
 
     let missing = run(
         root.path(),
-        port,
         &["unlock", "--vault-file", "missing.enc", "--key", &first_key],
     );
     assert_eq!(missing.status.code(), Some(3));
     let traversal = run(
         root.path(),
-        port,
         &[
             "unlock",
             "--vault-file",
@@ -1650,14 +1562,12 @@ fn explicit_vault_selection_and_rekey_preserve_the_vault_id() {
     let missing_key = root.path().join("absent.key").display().to_string();
     let unreadable = run(
         root.path(),
-        port,
         &["unlock", "--vault-file", &first_id, "--key", &missing_key],
     );
     assert_eq!(unreadable.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&unreadable.stderr).contains("could not read key file"));
     let wrong_key = run(
         root.path(),
-        port,
         &["unlock", "--vault-file", &first_id, "--key", &second_key],
     );
     assert_eq!(wrong_key.status.code(), Some(2));
@@ -1668,22 +1578,20 @@ fn explicit_vault_selection_and_rekey_preserve_the_vault_id() {
     assert!(
         run(
             root.path(),
-            port,
             &["unlock", "--vault-file", &first_id, "--key", &first_key]
         )
         .status
         .success()
     );
     assert!(
-        run(root.path(), port, &["rekey", "--key", &replacement_key])
+        run(root.path(), &["rekey", "--key", &replacement_key])
             .status
             .success()
     );
-    assert!(run(root.path(), port, &["lock"]).status.success());
+    assert!(run(root.path(), &["lock"]).status.success());
     assert_eq!(
         run(
             root.path(),
-            port,
             &["unlock", "--vault-file", &first_id, "--key", &first_key]
         )
         .status
@@ -1693,7 +1601,6 @@ fn explicit_vault_selection_and_rekey_preserve_the_vault_id() {
     assert!(
         run(
             root.path(),
-            port,
             &[
                 "unlock",
                 "--vault-file",
@@ -1705,12 +1612,11 @@ fn explicit_vault_selection_and_rekey_preserve_the_vault_id() {
         .status
         .success()
     );
-    assert!(run(root.path(), port, &["lock"]).status.success());
+    assert!(run(root.path(), &["lock"]).status.success());
     // Corrupting one vault does not block selecting an unrelated healthy vault.
     std::fs::write(root.path().join("data").join(&first_id), b"invalid header").unwrap();
     let damaged = run(
         root.path(),
-        port,
         &[
             "unlock",
             "--vault-file",
@@ -1721,7 +1627,7 @@ fn explicit_vault_selection_and_rekey_preserve_the_vault_id() {
     );
     assert_eq!(damaged.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&damaged.stderr).contains("truncated encrypted vault header"));
-    let vaults = run(root.path(), port, &["--json", "vaults"]);
+    let vaults = run(root.path(), &["--json", "vaults"]);
     let vaults: serde_json::Value = serde_json::from_slice(&vaults.stdout).unwrap();
     let second_id = vaults["data"]
         .as_array()
@@ -1731,16 +1637,16 @@ fn explicit_vault_selection_and_rekey_preserve_the_vault_id() {
         .find(|id| *id != first_id)
         .unwrap();
     // A key file opens exactly one vault, so it is found without a selection.
-    let found = run(root.path(), port, &["unlock", "--key", &second_key]);
+    let found = run(root.path(), &["unlock", "--key", &second_key]);
     assert_success(&found);
-    assert!(run(root.path(), port, &["lock"]).status.success());
+    assert!(run(root.path(), &["lock"]).status.success());
     assert!(
-        run(root.path(), port, &["config", "--default-vault", second_id])
+        run(root.path(), &["config", "--default-vault", second_id])
             .status
             .success()
     );
     assert!(
-        run(root.path(), port, &["unlock", "--key", &second_key])
+        run(root.path(), &["unlock", "--key", &second_key])
             .status
             .success()
     );
@@ -1839,13 +1745,11 @@ fn output_capture_returns_when_launcher_exits_while_descendant_holds_handles() {
 #[test]
 fn permanent_deletion_requires_explicit_noninteractive_confirmation() {
     let root = tempfile::tempdir().unwrap();
-    let port = unused_port();
-    let _guard = ServerGuard::start(root.path(), port);
-    let key = create_unlocked_key_vault(root.path(), port, None);
+    let _guard = ServerGuard::start(root.path());
+    let key = create_unlocked_key_vault(root.path(), None);
     assert!(
         run(
             root.path(),
-            port,
             &[
                 "add",
                 "--name",
@@ -1857,29 +1761,24 @@ fn permanent_deletion_requires_explicit_noninteractive_confirmation() {
         .status
         .success()
     );
-    assert!(
-        run(root.path(), port, &["delete", "--id", "1"])
-            .status
-            .success()
-    );
+    assert!(run(root.path(), &["delete", "--id", "1"]).status.success());
     for args in [
         vec!["purge", "--all"],
         vec!["vaults", "delete", "--key", key.to_str().unwrap()],
     ] {
-        let refused = run(root.path(), port, &args);
+        let refused = run(root.path(), &args);
         assert_eq!(refused.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&refused.stderr).contains("--yes"));
         assert!(key.exists());
     }
     assert!(
-        run(root.path(), port, &["purge", "--all", "--yes"])
+        run(root.path(), &["purge", "--all", "--yes"])
             .status
             .success()
     );
     assert!(
         run(
             root.path(),
-            port,
             &["vaults", "delete", "--key", key.to_str().unwrap(), "--yes"]
         )
         .status
@@ -1888,33 +1787,22 @@ fn permanent_deletion_requires_explicit_noninteractive_confirmation() {
     assert!(!key.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn lost_mutation_replies_report_the_operation_id_without_suggesting_blind_retry() {
     use password_manager::protocol::{
-        RequestEnvelope, ResponsePayload, RpcResponse, SECURE_PREFACE, SECURE_RECORD_HEADER_LEN,
-        ServerStatus, decrypt_record, encode_rpc_response, encrypt_record, server_hello,
+        FRAME_HEADER_LEN, PREFACE, ResponsePayload, RpcResponse, ServerStatus, decode_request,
+        frame_length, hello, response_frame,
     };
     use std::io::Write;
     let root = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let token = "a".repeat(64);
     std::fs::create_dir_all(root.path().join("data")).unwrap();
     std::fs::create_dir_all(root.path().join("config")).unwrap();
-    std::fs::write(
-        root.path()
-            .join("data")
-            .join(password_manager::file::TOKEN_FILE),
-        &token,
-    )
-    .unwrap();
-    let mut conf = password_manager::config::Config::default();
-    conf.server.port = port;
-    std::fs::write(
-        root.path().join("config/config.toml"),
-        toml::to_string(&conf).unwrap(),
-    )
-    .unwrap();
+    // A stand-in server at this profile's endpoint.
+    let endpoint = password_manager::endpoint::service_endpoint_for(&root.path().join("data"));
+    password_manager::endpoint::prepare_private_dir(endpoint.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&endpoint);
+    let listener = std::os::unix::net::UnixListener::bind(&endpoint).unwrap();
     let server = thread::spawn(move || {
         let mut operation = None;
         // Lookups before the mutation get a status reply; the mutation's is lost.
@@ -1923,28 +1811,22 @@ fn lost_mutation_replies_report_the_operation_id_without_suggesting_blind_retry(
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let mut preface = [0; 4];
+            let mut preface = [0; PREFACE.len()];
             stream.read_exact(&mut preface).unwrap();
-            assert_eq!(&preface, SECURE_PREFACE);
-            let (hello, keys) = server_hello(&token).unwrap();
-            stream.write_all(&hello).unwrap();
-            let mut header = [0; SECURE_RECORD_HEADER_LEN];
+            assert_eq!(&preface, PREFACE);
+            stream.write_all(&hello()).unwrap();
+            let mut header = [0; FRAME_HEADER_LEN];
             stream.read_exact(&mut header).unwrap();
-            let len = u32::from_be_bytes(header[24..].try_into().unwrap()) as usize;
-            let mut payload = vec![0; len];
+            let mut payload = vec![0; frame_length(header)];
             stream.read_exact(&mut payload).unwrap();
-            let plain = decrypt_record(&keys.request, &header[..24], &payload).unwrap();
-            let envelope: RequestEnvelope = rmp_serde::from_slice(&plain).unwrap();
+            let envelope = decode_request(&payload).unwrap();
             if let Some(id) = envelope.operation_id {
                 operation = Some(id);
             } else {
                 let response =
                     RpcResponse::success(ResponsePayload::Status(ServerStatus::new(false, None)));
                 stream
-                    .write_all(
-                        &encrypt_record(&keys.response, &encode_rpc_response(&response).unwrap())
-                            .unwrap(),
-                    )
+                    .write_all(&response_frame(&response).unwrap())
                     .unwrap();
             }
         }
@@ -1952,7 +1834,6 @@ fn lost_mutation_replies_report_the_operation_id_without_suggesting_blind_retry(
     });
     let output = run(
         root.path(),
-        port,
         &[
             "--json",
             "add",
@@ -1963,6 +1844,7 @@ fn lost_mutation_replies_report_the_operation_id_without_suggesting_blind_retry(
         ],
     );
     let id = server.join().unwrap();
+    let _ = std::fs::remove_file(&endpoint);
     assert_eq!(output.status.code(), Some(1));
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["uncertain"], true);
@@ -1978,15 +1860,14 @@ fn lost_mutation_replies_report_the_operation_id_without_suggesting_blind_retry(
 #[test]
 fn operation_inspection_and_empty_audits_have_clear_outcomes() {
     let root = tempfile::tempdir().unwrap();
-    let port = unused_port();
-    let _guard = ServerGuard::start(root.path(), port);
-    let _key = create_unlocked_key_vault(root.path(), port, None);
-    let report = run(root.path(), port, &["audit"]);
+    let _guard = ServerGuard::start(root.path());
+    let _key = create_unlocked_key_vault(root.path(), None);
+    let report = run(root.path(), &["audit"]);
     assert_success(&report);
     let text = String::from_utf8(report.stdout).unwrap();
     assert!(text.contains("No passwords to assess"));
     assert!(!text.contains("100/100"));
-    let outcome = run(root.path(), port, &["operation", "--id", &"a".repeat(32)]);
+    let outcome = run(root.path(), &["operation", "--id", &"a".repeat(32)]);
     assert_success(&outcome);
     assert!(String::from_utf8_lossy(&outcome.stdout).contains("Inspect the vault"));
 }

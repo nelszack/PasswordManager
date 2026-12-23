@@ -2,7 +2,8 @@
 
 Each `.txt` file is a script of `pm` commands with their expected exit code and
 output, run by `tests/cli_transcripts.rs`. Every file gets its own temporary
-home, config, data directory and server port, and its server is stopped
+home, config and data directory (and so its own server endpoint), and its
+server is stopped
 afterwards. Files run in parallel.
 
 ```
@@ -20,11 +21,10 @@ Added "Example" ...         <- expected stdout
 - **Wildcards:** `[..]` matches any text within a line, and a line containing
   only `...` matches any number of lines. Use them for generated passwords,
   codes, IDs and times.
-- **Placeholders:** `{root}` is the sandbox directory and `{port}` is the server
-  port. Both are substituted in commands and normalized in output, so
-  transcripts are the same on every machine and OS.
-- **Sandbox:** every command already runs with `--port {port}` and the
-  sandbox's environment.
+- **Placeholders:** `{root}` is the sandbox directory. It is substituted in
+  commands and normalized in output, so transcripts are the same on every
+  machine and OS.
+- **Sandbox:** every command already runs in the sandbox's environment.
 - **Updating expectations:** write the commands, then run
   `PM_BLESS=1 cargo test --test cli_transcripts`. It records the actual output
   for every step that doesn't match, and rewrites `UNCOVERED`. Review the diff,

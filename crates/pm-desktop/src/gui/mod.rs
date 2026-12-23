@@ -131,7 +131,6 @@ struct FieldTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Job {
     Connect,
-    Attach,
     /// List the vault files; `then_connect` starts or attaches to the service next.
     DiscoverVaults {
         then_connect: bool,
@@ -204,7 +203,6 @@ impl Job {
         !matches!(
             self,
             Job::Connect
-                | Job::Attach
                 | Job::Status
                 | Job::Lock { .. }
                 | Job::Unlock
@@ -223,10 +221,7 @@ impl Job {
     /// Lifecycle work that may replace a request in flight; any other job
     /// waits until the current one finishes.
     fn supersedes_busy(self) -> bool {
-        matches!(
-            self,
-            Job::Lock { .. } | Job::Stop { .. } | Job::Connect | Job::Attach
-        )
+        matches!(self, Job::Lock { .. } | Job::Stop { .. } | Job::Connect)
     }
 }
 
@@ -318,7 +313,6 @@ enum Navigate {
     New,
     Close,
     Refresh,
-    Connect(u16),
 }
 
 #[derive(Clone)]
@@ -353,8 +347,6 @@ enum Message {
     Connect,
     RefreshVaults,
     ReloadSettings,
-    ConnectionPort(String),
-    UseConnectionPort,
     Tab(Tab),
     Search(String),
     Navigate(Navigate),
@@ -667,7 +659,6 @@ impl App {
     fn new(conf: Config, client: AuthenticatedClient) -> Self {
         Self {
             connection: connection::State {
-                connection_port: client.port.to_string(),
                 client,
                 running: false,
                 session: None,
@@ -884,8 +875,7 @@ impl App {
         Subscription::run_with(
             backend::EventSource {
                 endpoint: self.connection.endpoint,
-                port: self.connection.client.port,
-                token_path: self.connection.client.token_path.clone(),
+                path: self.connection.client.endpoint.clone(),
             },
             backend::status_events,
         )
@@ -999,7 +989,7 @@ impl App {
                 "Copying with timed clipboard cleanup…".into()
             }
             Job::Workflow(action) => format!("{}…", action.confirm_label()),
-            Job::Connect | Job::Attach => "Connecting to the local vault service…".into(),
+            Job::Connect => "Connecting to the local vault service…".into(),
             _ => "Working…".into(),
         }
     }
@@ -1393,8 +1383,6 @@ impl App {
             message @ (Message::Connect
             | Message::RefreshVaults
             | Message::ReloadSettings
-            | Message::ConnectionPort(..)
-            | Message::UseConnectionPort
             | Message::Vault(..)
             | Message::Master(..)
             | Message::ConfirmMaster(..)
@@ -1488,9 +1476,7 @@ impl App {
             }
             Message::Acknowledge if self.recovery.reviewed() => {
                 if let Some(id) = self.recovery.id().cloned() {
-                    let client = self.connection.client.clone();
-                    return self
-                        .launch(Job::Acknowledge, move || backend::acknowledge(&client, &id));
+                    return self.launch(Job::Acknowledge, move || backend::acknowledge(&id));
                 }
             }
             _ => {}
@@ -1622,7 +1608,7 @@ impl App {
             self.vault.editor = Editor::Closed;
             self.hide_secrets();
         }
-        if matches!(job, Job::Connect | Job::Attach | Job::Status) {
+        if matches!(job, Job::Connect | Job::Status) {
             self.service_stopped();
             self.clear_vault();
         }
@@ -1933,12 +1919,6 @@ impl App {
                 } => {
                     let restart_required = restart_required
                         || self.connection.running && self.conf.restart_required_by(&conf);
-                    if !self.connection.running
-                        && conf.server.port != self.conf.server.port
-                        && self.connection.client.port == self.conf.server.port
-                    {
-                        self.reset_connection(conf.server.port);
-                    }
                     if self.connection.session.is_none()
                         && conf.unlock.vault_id != self.conf.unlock.vault_id
                     {
@@ -2089,7 +2069,7 @@ impl App {
                         .push_str(" The session changed. Unlock the vault again.");
                 }
             }
-            if matches!(job, Job::Connect | Job::Attach | Job::Status) {
+            if matches!(job, Job::Connect | Job::Status) {
                 self.service_stopped();
                 self.clear_vault();
                 return Task::none();
@@ -2102,7 +2082,7 @@ impl App {
             }
             return self.status();
         }
-        if matches!(job, Job::Connect | Job::Attach | Job::Status) {
+        if matches!(job, Job::Connect | Job::Status) {
             // This status is newer than any record pushed while it ran.
             self.connection.feed.settle();
             let record = connection::StatusRecord::new(&response, &vaults, &pending);

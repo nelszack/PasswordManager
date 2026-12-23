@@ -1,7 +1,7 @@
 //! Desktop launchers point at the same executable used by the CLI and server.
 use std::path::PathBuf;
 
-/// Keep the console subsystem for CLI/native-host I/O, but release the console
+/// Keep the console subsystem for CLI I/O, but release the console
 /// Windows creates when the GUI executable is launched directly from Explorer.
 #[cfg(all(feature = "desktop", target_os = "windows"))]
 pub fn detach_private_console() {
@@ -175,7 +175,6 @@ mod launch_tests {
         assert!(opens(&[]));
         assert!(opens(&["gui", "--search"]));
         assert!(opens(&["gui", "--open", "3"]));
-        assert!(opens(&["--port", "9000", "gui"]));
         assert!(opens(&["--password-stdin"]));
         // Help, version and errors print to the terminal.
         for args in [
@@ -194,9 +193,12 @@ mod launch_tests {
         assert!(!opens(&["gui", "--install-shortcut"]));
         assert!(!opens(&["--json"]));
         assert!(!opens(&["--quiet", "gui"]));
-        assert!(!opens(&["--port", "9000", "list"]));
+        assert!(
+            !opens(&["--port", "9000", "gui"]),
+            "a removed option is an error"
+        );
         assert!(!opens(&["--json", "status"]));
-        assert!(!opens(&["native-host", "run"]));
+        assert!(!opens(&["native-host", "install"]));
         assert!(!opens(&["clipboard-helper", "--timeout", "30"]));
     }
 }

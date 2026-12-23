@@ -44,7 +44,6 @@ const pendingCredentials = PasswordManagerBackgroundPending.create({
 const duo = PasswordManagerBackgroundDuo.create({
     chrome,
     security: PasswordManagerSecurity,
-    protocol: PasswordManagerNativeProtocol,
     detection: PasswordManagerDuoDetection,
     nativeRequest: native.request,
     // Duo pages report challenges every few seconds; reuse a recent status.

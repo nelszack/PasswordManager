@@ -3,6 +3,19 @@ module.exports = (function () {
     "use strict";
     const protocolVersion = 12;
     const operations = Object.freeze({
+  "cancel": {
+    "mutates": false,
+    "lane": "control",
+    "timeoutMs": 5000,
+    "allowedSenders": [
+      "background"
+    ],
+    "requiredFields": [
+      "target"
+    ],
+    "optionalFields": [],
+    "resultShape": "message"
+  },
   "copyGenerated": {
     "mutates": false,
     "lane": "work",
@@ -121,9 +134,15 @@ module.exports = (function () {
     "allowedSenders": [
       "background"
     ],
-    "requiredFields": [],
-    "optionalFields": [],
-    "resultShape": "summaryArray"
+    "requiredFields": [
+      "kind"
+    ],
+    "optionalFields": [
+      "query",
+      "fields",
+      "cursor"
+    ],
+    "resultShape": "itemPage"
   },
   "getDuoItems": {
     "mutates": false,
@@ -164,8 +183,13 @@ module.exports = (function () {
     "requiredFields": [
       "domain"
     ],
-    "optionalFields": [],
-    "resultShape": "summaryArray"
+    "optionalFields": [
+      "query",
+      "fields",
+      "cursor",
+      "authenticator"
+    ],
+    "resultShape": "itemPage"
   },
   "getPasskeyAssertion": {
     "mutates": false,
@@ -461,7 +485,12 @@ module.exports = (function () {
                 case "expectedSession": valid = text(value) && /^[a-fA-F0-9]{64}$/.test(value); break;
                 case "entryId": valid = positive(value); break;
                 case "expectedRevision": valid = integer(value); break;
-                case "approve": case "addDomain": case "logins": valid = typeof value === "boolean"; break;
+                case "approve": case "addDomain": case "logins": case "authenticator": valid = typeof value === "boolean"; break;
+                case "target": valid = positive(value); break;
+                case "kind": valid = ["payment-card", "identity"].includes(value); break;
+                case "fields": valid = Array.isArray(value) && value.length <= 3 && new Set(value).size === value.length
+                    && value.every(field => ["username", "urls", "tags"].includes(field)); break;
+                case "cursor": valid = text(value) && /^[0-9a-f]{1,8}\.[0-9a-f]{32}$/.test(value); break;
                 case "domain": valid = bounded(value, 2048, true) && value.length > 0; break;
                 case "password": valid = bounded(value, 65536); break;
                 case "username": case "name": valid = bounded(value, 4096, true); break;
@@ -518,7 +547,9 @@ module.exports = (function () {
             case "receipt": valid = receipt(data); break;
             case "passkeyArray": valid = Array.isArray(data) && data.every(choice => object(choice) && positive(choice.id) && integer(choice.revision) && text(choice.rp_id) && typeof choice.user_name === "string" && typeof choice.display_name === "string"); break;
             case "loginSaveReview": valid = object(data) && (data.alreadySaved === null || summary(data.alreadySaved)) && Array.isArray(data.candidates) && data.candidates.every(summary) && Array.isArray(data.usernameMatches) && data.usernameMatches.every(positive) && (data.target === null || summary(data.target)) && typeof data.preferUpdate === "boolean"; break;
-            case "itemPage": valid = object(data) && Array.isArray(data.items) && data.items.every(summary) && integer(data.total); break;
+            case "itemPage": valid = object(data) && Array.isArray(data.items) && data.items.every(summary) && integer(data.total)
+                && (data.cursor === undefined || data.cursor === null || text(data.cursor))
+                && (data.truncated === undefined || typeof data.truncated === "boolean"); break;
             case "passkeyCredential": valid = object(data) && text(data.id) && data.rawId === data.id && data.type === "public-key" && object(data.response) && text(data.response.clientDataJSON) && object(data.clientExtensionResults); break;
         }
         if (!valid) fail("Invalid native operation result");

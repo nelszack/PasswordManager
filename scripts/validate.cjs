@@ -133,7 +133,7 @@ async function main() {
             run(python, ["scripts/check_dependency_boundaries.py"]);
             // The patched crates under vendor/ are upstream releases + vendor/patches.
             run(python, ["scripts/vendor_crates.py", "check"]);
-            run("cargo", ["clippy", "--locked", ...appPackages, "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform", "--all-targets", "--all-features", "--", "-D", "warnings"]);
+            run("cargo", ["clippy", "--locked", ...appPackages, "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform", "-p", "pm-bridge", "--all-targets", "--all-features", "--", "-D", "warnings"]);
             // The CLI/server build without the desktop crate or its renderer.
             run("cargo", ["check", "--locked", "--no-default-features", "--all-targets", ...cliPackages]);
         }
@@ -141,14 +141,14 @@ async function main() {
         // PM_RUST_COVERAGE_LCOV=PATH runs the same tests instrumented, writes an lcov
         // report to PATH, and enforces the line-coverage gate (CI's Linux leg).
         const coverageReport = process.env.PM_RUST_COVERAGE_LCOV;
-        const coveredPackages = [...appPackages, "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform"];
+        const coveredPackages = [...appPackages, "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform", "-p", "pm-bridge"];
         const testEnv = coverageReport ? coverageEnvironment() : process.env;
         // Drop earlier counters and workspace test binaries so the report covers only this run.
         if (coverageReport) run("cargo", ["llvm-cov", "clean", "--workspace"], true, null, testEnv);
         const artifacts = [];
         // Exercise the small components independently of the application: their
         // tests must not accidentally rely on features enabled by the full build.
-        run("cargo", ["test", "--locked", "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform",
+        run("cargo", ["test", "--locked", "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform", "-p", "pm-bridge",
             "--features", "pm-platform/clipboard"], true, null, testEnv);
         // These desktop packages share the same resolved dependency features. Build and
         // run their harnesses together rather than resolving the graph for each one.

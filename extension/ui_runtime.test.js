@@ -102,7 +102,12 @@ function environment(ids, responses, search = "") {
                 onMessage: { addListener(listener) { runtimeListener = listener; } },
                 sendMessage(message, callback) {
                     messages.push(message);
-                    callback(responses[message.action]);
+                    // A response may depend on the message.
+                    const response = responses[message.action];
+                    const value = typeof response === "function" ? response(message) : response;
+                    // A promise answers later, in the order the test settles them.
+                    if (typeof value?.then === "function") value.then(callback);
+                    else callback(value);
                 }
             },
             storage: {
@@ -132,7 +137,8 @@ function execute(name, context) {
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-async function popupEnvironment(responses) {
+// `timers`, when given, replaces the page's setTimeout and clearTimeout.
+async function popupEnvironment(responses, timers = null) {
     const env = environment([
         "statusDot", "statusText", "lockBtn", "openDesktopBtn", "output", "nativeHint", "recovery", "operation",
         "reviewOperation", "unknownReview", "inspected", "acknowledgeOperation", "genValue", "genNew", "genCopy",
@@ -144,6 +150,7 @@ async function popupEnvironment(responses) {
         "vaultSearch", "vaultQuery", "vaultResults", "vaultEmpty", "reconnectBtn",
         "addOwn", "addOwnPassword", "addOwnRow", "addGeneratedRow", "siteMore", "duoCheck"
     ], responses);
+    if (timers) Object.assign(env.context, timers);
     env.page = execute("popup.js", env.context);
     env.documentListeners.get("DOMContentLoaded")();
     await settle();
@@ -180,11 +187,12 @@ test("popup runtime renders cached/live status and performs an explicit lock", a
 async function pickerEnvironment(items, data = {}, search = "?token=picker-token") {
     const env = environment([
         "items", "status", "title", "cancel", "destination", "crossOriginWarning", "confirmCrossOrigin",
-        "crossOriginText", "search", "recovery", "retry", "openDesktop"
+        "crossOriginText", "search", "recovery", "retry", "openDesktop", "more"
     ], {
         getSecurePickerData: { success: true, kind: "login", origin: "https://example.com",
             topOrigin: "https://example.com", items, ...data },
-        completeSecurePicker: { success: true }
+        completeSecurePicker: { success: true },
+        ...(data.searchSecurePicker ? { searchSecurePicker: data.searchSecurePicker } : {})
     }, search);
     execute("picker.js", env.context);
     await settle();
@@ -524,6 +532,77 @@ test("picker supports search, arrow keys, Enter, and Escape", async () => {
     assert.equal(env.messages.at(-1).cancel, true);
 });
 
+test("a partial picker listing loads more and searches every match through the worker", async () => {
+    const account = (id, name, username = "") => ({ id, name, username });
+    const first = [account(1, "Alpha"), account(2, "Beta")];
+    const listing = { success: true, kind: "login", origin: "https://example.com", topOrigin: "https://example.com" };
+    const env = await pickerEnvironment(first, {
+        total: 5, complete: false, query: "",
+        searchSecurePicker: message => message.more
+            ? { ...listing, items: [...first, account(3, "Gamma"), account(4, "Delta")], total: 5, complete: false, query: "" }
+            // The worker matched "Team" by its saved address.
+            : { ...listing, items: [account(5, "Team", "t")], total: 1, complete: true, query: message.query },
+    });
+    const { items, search, status, more } = env.elements;
+    assert.equal(search.hidden, false, "five matches can be searched");
+    assert.equal(items.children.length, 2);
+    assert.match(status.textContent, /^Showing 2 of 5\./);
+    assert.equal(more.hidden, false);
+    more.dispatch("click");
+    await settle();
+    assert.equal(env.messages.length, 1, "an untrusted click loads nothing");
+    more.dispatch("click", { isTrusted: true });
+    await settle();
+    assert.deepEqual({ ...env.messages.at(-1) }, { action: "searchSecurePicker", query: "", more: true, token: "picker-token" });
+    assert.equal(items.children.length, 4);
+    assert.match(status.textContent, /^Showing 4 of 5\./);
+
+    // Not every match is here: typing narrows what is loaded, then asks the worker.
+    search.value = "quokka";
+    search.dispatch("input");
+    assert.equal(status.textContent, "Searching…");
+    assert.equal(more.hidden, true);
+    assert.equal(items.children.length, 0);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    await settle();
+    assert.deepEqual({ ...env.messages.at(-1) }, { action: "searchSecurePicker", query: "quokka", token: "picker-token" });
+    assert.equal(items.children.length, 1, "an address match the page cannot see is kept");
+    assert.match(status.textContent, /click an item/);
+    assert.equal(more.hidden, true);
+    // The complete answer for one search does not make the next one local.
+    search.value = "quok";
+    search.dispatch("input");
+    assert.equal(status.textContent, "Searching…");
+});
+
+test("a stale picker search that fails later leaves the newer search's results", async () => {
+    const listing = { success: true, kind: "login", origin: "https://example.com", topOrigin: "https://example.com" };
+    let failFirst;
+    const env = await pickerEnvironment([{ id: 1, name: "Alpha" }, { id: 2, name: "Beta" }], {
+        total: 5, complete: false, query: "",
+        searchSecurePicker: message => message.query === "first"
+            ? new Promise(resolve => { failFirst = resolve; })
+            : { ...listing, items: [{ id: 5, name: "Second" }], total: 1, complete: true, query: message.query },
+    });
+    const { items, search, status, recovery } = env.elements;
+    const type = async value => {
+        search.value = value;
+        search.dispatch("input");
+        await new Promise(resolve => setTimeout(resolve, 200));
+        await settle();
+    };
+    await type("first");
+    assert.equal(typeof failFirst, "function", "the first search was sent");
+    await type("second");
+    assert.equal(items.children.length, 1);
+    // The first search fails only now; the newer results stay.
+    failFirst({ success: false, error: "The password manager did not answer in time." });
+    await settle();
+    assert.equal(items.children.length, 1);
+    assert.doesNotMatch(status.textContent, /did not answer/);
+    assert.equal(recovery.hidden, true);
+});
+
 test("a long picker renders a window of keyed rows and keeps keyboard and screen-reader state", async () => {
     const accounts = Array.from({ length: 1000 }, (_, i) => ({ id: i + 1, name: `Account ${i}`, username: i % 2 ? `user${i}` : "" }));
     const env = await pickerEnvironment(accounts);
@@ -582,6 +661,576 @@ test("a long picker renders a window of keyed rows and keeps keyboard and screen
     assert.equal(env.messages.at(-1).id, 991);
 });
 
+test("popup searches a site listing of previews through the worker", async () => {
+    const items = Array.from({ length: 5 }, (_, i) => ({ id: i + 1, name: `Login ${i}`, username: i === 4 ? `${"u".repeat(256)}…` : `user${i}` }));
+    const unlocked = { native: true, running: true, locked: false };
+    const env = await popupEnvironment({
+        popupOpen: { success: true, status: unlocked, site: { success: true, site: "https://example.com", items, searchable: false } },
+        // The worker matches the whole username, past the preview.
+        popupSiteSearch: message => message.query === "unique-suffix"
+            ? { success: true, query: message.query, items: [items[4]] }
+            : { success: false, error: "The vault changed; reopen the popup" },
+    });
+    await env.page.bootstrap;
+    const { siteSearch, siteList, siteEmpty } = env.elements;
+    assert.equal(siteSearch.hidden, false);
+    siteSearch.value = "unique-suffix";
+    siteSearch.dispatch("input");
+    assert.equal(siteList.children.length, 0, "previews are not searched here");
+    assert.equal(siteEmpty.textContent, "Searching…");
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await settle();
+    const { instance, ...sent } = env.messages.findLast(message => message.action === "popupSiteSearch");
+    assert.deepEqual({ ...sent }, { action: "popupSiteSearch", query: "unique-suffix", sequence: sent.sequence, listing: 1 });
+    assert.match(instance, /^[0-9a-f-]{36}$/, "each popup names its own instance");
+    assert.equal(siteList.children.length, 1);
+    assert.equal(siteEmpty.hidden, true);
+    siteSearch.value = "other";
+    siteSearch.dispatch("input");
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await settle();
+    assert.equal(siteEmpty.textContent, "The vault changed; reopen the popup");
+    // Clearing the search shows the listing again without searching; the
+    // worker only hears that the results are gone and the listing is shown.
+    const asked = env.messages.length;
+    siteSearch.value = "";
+    siteSearch.dispatch("input");
+    assert.equal(siteList.children.length, 5);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.deepEqual(env.messages.slice(asked).map(({ action, kind, set }) => [action, kind ?? set]), [["popupReset", "site"], ["popupView", "listing"]]);
+});
+
+test("a popup search still in the box runs again when the listing reloads", async () => {
+    const items = Array.from({ length: 5 }, (_, i) => ({ id: i + 1, name: `Login ${i}`, username: `user${i}` }));
+    const unlocked = { native: true, running: true, locked: false };
+    const listing = { success: true, site: "https://example.com", items, searchable: false };
+    const answers = [[items[4]], [items[4], { id: 6, name: "Added", username: "unique-suffix" }]];
+    const env = await popupEnvironment({
+        popupOpen: { success: true, status: unlocked, site: listing },
+        popupLogins: { ...listing, items: [...items, { id: 6, name: "Added", username: "u…" }] },
+        popupSiteSearch: message => ({ success: true, query: message.query, items: answers.shift() || [] }),
+    });
+    await env.page.bootstrap;
+    const { siteSearch, siteList, siteEmpty } = env.elements;
+    siteSearch.value = "unique-suffix";
+    siteSearch.dispatch("input");
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await settle();
+    assert.equal(siteList.children.length, 1);
+    // The vault locks and unlocks (as after a save, the listing reloads).
+    env.runtimeListener()({ action: "statusChanged", status: { native: true, running: true, locked: true } });
+    env.runtimeListener()({ action: "statusChanged", status: unlocked });
+    await settle();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await settle();
+    const searches = env.messages.filter(message => message.action === "popupSiteSearch");
+    assert.equal(searches.length, 2, "the search ran again for the new listing");
+    assert.equal(siteList.children.length, 2, "its results are shown, not Searching… forever");
+    assert.notEqual(siteEmpty.textContent, "Searching…");
+});
+
+test("a popup search sent while the listing reloads cannot erase the rerun's results", async () => {
+    const items = Array.from({ length: 5 }, (_, i) => ({ id: i + 1, name: `Login ${i}`, username: `user${i}` }));
+    const unlocked = { native: true, running: true, locked: false };
+    const listing = { success: true, site: "https://example.com", items, searchable: false };
+    let releaseListing;
+    let failEarly;
+    let searches = 0;
+    const env = await popupEnvironment({
+        popupOpen: { success: true, status: unlocked, site: listing },
+        popupSave: { success: true, data: "Saved" },
+        popupLogins: () => new Promise(resolve => { releaseListing = () => resolve(listing); }),
+        popupSiteSearch: message => ++searches === 1
+            // Sent against the old listing; it fails only after the rerun answered.
+            ? new Promise(resolve => { failEarly = () => resolve({ success: false, error: "The vault changed; reopen the popup" }); })
+            : { success: true, query: message.query, items: [items[4]] },
+    });
+    await env.page.bootstrap;
+    const { siteSearch, siteList, siteEmpty } = env.elements;
+    siteSearch.value = "unique-suffix";
+    siteSearch.dispatch("input");
+    // A login is saved and the listing reloads; the typed search's delay
+    // ends while it is loading.
+    env.elements.addName.value = "New";
+    env.elements.addPassword.textContent = "synthetic-password";
+    env.elements.addForm.dispatch("submit");
+    await settle();
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await settle();
+    assert.equal(searches, 1, "the delayed search went out during the reload");
+    releaseListing();
+    await settle();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await settle();
+    assert.equal(searches, 2, "the new listing searched again");
+    assert.equal(siteList.children.length, 1);
+    failEarly();
+    await settle();
+    assert.equal(siteList.children.length, 1, "the earlier search's failure does not clear the rerun");
+    assert.notEqual(siteEmpty.textContent, "The vault changed; reopen the popup");
+});
+
+// The worker's real popup service behind the popup page, over a fake vault.
+function popupWorker(nativeRequest) {
+    const id = "abcdefghijklmnopabcdefghijklmnop";
+    const tab = { id: 7, url: "https://example.com/login" };
+    // The page's content script claims each fill it is asked for, as content.js does.
+    const page = { id, tab: { id: 7 }, frameId: 0, origin: "https://example.com", url: tab.url };
+    const chrome = {
+        runtime: { id, getURL: path => `chrome-extension://${id}/${path}` },
+        tabs: {
+            async query() { return [tab]; },
+            async get() { return tab; },
+            async sendMessage(_tab, message) {
+                if (message.action !== "pmPopupFill") return { success: true };
+                return service.claim({ token: message.token }, page).then(() => ({ success: true }), error => ({ success: false, error: error.message }));
+            },
+        },
+    };
+    let tokens = 0;
+    const service = require("./background_popup.js").create({
+        chrome,
+        security: require("./background_security.js"),
+        protocol: require("./native_protocol.js"),
+        nativeRequest,
+        crypto: { randomUUID: () => `token-${++tokens}` },
+        setTimeout() {},
+    });
+    const sender = { id, url: chrome.runtime.getURL("popup.html") };
+    const worker = method => message => service[method](message, sender).catch(error => ({ success: false, error: error.message }));
+    return Object.assign(worker, { service });
+}
+
+test("every site search row the popup shows can be copied, after typing away and back", async () => {
+    const SESSION = "a".repeat(64);
+    const summary = (id, name) => ({ id, revision: 1, name, username: null, kind: "login", urls: [], has_totp: false, has_duo: false });
+    const page = items => ({ success: true, sessionId: SESSION, data: { items, total: items.length, truncated: true } });
+    let releaseB;
+    const copied = [];
+    const worker = popupWorker(async (action, fields) => {
+        if (action === "copyLoginValue") {
+            copied.push(fields.entryId);
+            return { success: true, data: "Password copied." };
+        }
+        if (!fields.query) return page([1, 2, 3, 4, 5].map(id => summary(id, `Login ${id}`)));
+        // Login 6 was added after the listing; only a search shows it.
+        if (fields.query === "a") return page([summary(6, "Added")]);
+        return new Promise(resolve => { releaseB = () => resolve(page([summary(7, "Other")])); });
+    });
+    const unlocked = { native: true, running: true, locked: false };
+    const env = await popupEnvironment({
+        popupOpen: async message => ({ success: true, status: unlocked, site: await worker("logins")(message) }),
+        popupSiteSearch: worker("siteSearch"),
+        popupCopy: worker("copy"),
+        popupView: worker("view"),
+    });
+    await env.page.bootstrap;
+    await settle();
+    const { siteSearch, siteList, output } = env.elements;
+    const type = value => {
+        siteSearch.value = value;
+        siteSearch.dispatch("input");
+    };
+    const wait = async ms => {
+        await new Promise(resolve => setTimeout(resolve, ms));
+        await settle();
+    };
+    // Whatever is shown can be copied.
+    const copyEveryRow = async () => {
+        for (const row of siteList.children) {
+            const button = row.children[1].children.find(control => control.textContent === "Copy password");
+            await button.dispatch("click");
+            await settle();
+            assert.notEqual(output.className, "error", output.innerText);
+        }
+    };
+    type("a");
+    await wait(250);
+    assert.equal(siteList.children.length, 1);
+    await copyEveryRow();
+    // Search B goes out and is still running when the text goes back to A.
+    type("b");
+    await wait(250);
+    type("a");
+    releaseB();
+    await settle();
+    await copyEveryRow();
+    // A's own search runs again and shows login 6, which copies.
+    await wait(250);
+    assert.equal(siteList.children.length, 1);
+    await copyEveryRow();
+    assert.deepEqual(copied, [6, 6]);
+    assert.ok(env.messages.filter(message => message.action === "popupSiteSearch").every(message => message.instance));
+});
+
+// Two popup pages and the worker's real popup service, over a vault whose
+// listings and searches answer when (and how) a script says. After every
+// step, in both popups: every login or item row shown can be filled or
+// copied, and no search result that is not shown can be, whatever number a
+// request names. A popup the worker forgot may refuse once, and then shows
+// its refreshed rows.
+// `complete`: the listing holds whole values, so the popup filters it itself
+// instead of asking the worker to search.
+async function interleaving(script, label, complete = false) {
+    const session = number => number.toString(16).padStart(64, "0");
+    // Revisions differ by item, so a request naming another item's revision fails.
+    const revisionOf = id => (id % 3) + 1;
+    const summary = (id, name) => ({ id, revision: revisionOf(id), name, username: null, kind: "login", urls: [], has_totp: false, has_duo: false });
+    const listed = ["Alpha", "Bravo", "Charlie", "Delta", "Echo"].map((name, index) => summary(index + 1, name));
+    // Logins added since a listing (only a site search finds them) and other items.
+    const searchOnly = [summary(6, "Alpha later"), summary(7, "Bravo later")];
+    const elsewhere = [summary(101, "Alpha card"), summary(102, "Alpha note"), summary(103, "Bravo key")];
+    const ids = new Map([...listed, ...searchOnly, ...elsewhere].map(item => [item.name, item.id]));
+    const vault = { session: 1, plan: null, held: [], copies: [], fills: [], saved: 200 };
+    const matching = (items, query) => items.filter(item => item.name.toLowerCase().includes(query.toLowerCase()));
+    // Each listing or search answer is held or failed as the current step plans.
+    function answer(data) {
+        const sessionId = session(vault.session);
+        const plan = vault.plan || {};
+        const settle = fail => (fail ? { success: false, error: "Search failed" } : { success: true, sessionId, data });
+        if (!plan.hold) return settle(plan.fail);
+        return new Promise(resolve => vault.held.push(fail => resolve(settle(fail))));
+    }
+    const worker = popupWorker(async (action, fields) => {
+        // As the desktop service: the item at the revision read, in this unlock session.
+        if (action === "copyLoginValue" || action === "copyItem" || action === "getLoginItem") {
+            if (fields.expectedSession !== session(vault.session) || fields.expectedRevision !== revisionOf(fields.entryId))
+                return { success: false, error: "The item changed" };
+            if (action === "getLoginItem") {
+                vault.fills.push(fields.entryId);
+                return { success: true, data: { username: "", password: "synthetic" } };
+            }
+            vault.copies.push(fields.entryId);
+            return { success: true, data: "Copied." };
+        }
+        if (action === "saveCredentials") {
+            listed.push(summary(++vault.saved, fields.name));
+            ids.set(fields.name, vault.saved);
+            return { success: true, data: "Saved" };
+        }
+        if (action === "getLoginItems") {
+            const items = fields.query ? matching([...listed, ...searchOnly], fields.query) : [...listed];
+            return answer({ items, total: items.length, truncated: !complete });
+        }
+        if (action === "searchItems") {
+            const items = matching(elsewhere, fields.query);
+            return answer({ items, total: items.length });
+        }
+        throw new Error(`unexpected ${action}`);
+    });
+    const unlocked = { native: true, running: true, locked: false };
+    const timers = new Map();
+    let timer = 0;
+    const clock = {
+        setTimeout(fn) { timers.set(++timer, fn); return timer; },
+        clearTimeout(id) { timers.delete(id); },
+    };
+    const responses = {
+        popupOpen: async message => ({ success: true, status: unlocked, site: await worker("logins")(message) }),
+        popupLogins: worker("logins"),
+        popupSiteSearch: worker("siteSearch"),
+        popupReset: worker("reset"),
+        popupCopy: worker("copy"),
+        popupFill: worker("fill"),
+        popupView: worker("view"),
+        popupSearch: worker("search"),
+        popupCopyItem: worker("copyItem"),
+        popupSave: worker("save"),
+    };
+    const popups = [await popupEnvironment(responses, clock), await popupEnvironment(responses, clock)];
+    const instanceOf = popup => popup.messages.find(message => message.instance).instance;
+    let locked = false;
+    let others = 0;
+    const trace = [];
+    const fail = message => assert.fail(`${label}: ${message}\n  after: ${trace.join("\n         ")}`);
+
+    // Timers run (search delays end) only in "tick" steps.
+    async function tick() {
+        for (const [id, fn] of [...timers]) {
+            timers.delete(id);
+            fn();
+        }
+        await settle();
+        await settle();
+    }
+
+    function shown(popup) {
+        const { siteSection, siteList, vaultSearch, vaultResults } = popup.elements;
+        const name = row => row.children[0].children[0].textContent;
+        return {
+            site: siteSection.hidden ? [] : siteList.children.map(name),
+            vault: vaultSearch.hidden ? [] : vaultResults.children.map(name),
+        };
+    }
+
+    // Click a row's button; true if it acted on that row's item, false if the
+    // popup refreshed instead.
+    async function use(popup, row, prefix, done, name) {
+        const button = row.children[1].children.find(control => control.getAttribute("aria-label")?.startsWith(prefix));
+        const before = done.length;
+        popup.elements.output.innerText = "";
+        popup.elements.output.className = "";
+        await button.dispatch("click");
+        await settle();
+        await settle();
+        if (/out of date/.test(popup.elements.output.innerText)) {
+            if (!popup.forgotten) fail(`${prefix} ${name} was refused as out of date`);
+            if (done.length !== before) fail("a refused action was performed");
+            return false;
+        }
+        if (popup.elements.output.className === "error") fail(`${prefix} ${name}: ${popup.elements.output.innerText}`);
+        if (done.length !== before + 1 || done.at(-1) !== ids.get(name)) fail(`${prefix} ${name} acted on ${done.slice(before)}`);
+        return true;
+    }
+
+    async function check(popup, which) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const { siteList, vaultResults } = popup.elements;
+            const visible = shown(popup);
+            let current = true;
+            for (const [index, row] of (visible.site.length ? siteList.children : []).entries()) {
+                const name = visible.site[index];
+                current = (await use(popup, row, "Copy password for", vault.copies, name)) && (await use(popup, row, "Fill", vault.fills, name));
+                if (!current) break;
+            }
+            for (const [index, row] of (current && visible.vault.length ? vaultResults.children : []).entries()) {
+                current = await use(popup, row, "Copy password for", vault.copies, visible.vault[index]);
+                if (!current) break;
+            }
+            if (!current) {
+                // Refreshed: its old rows are gone; check what it shows now.
+                popup.forgotten = false;
+                await tick();
+                continue;
+            }
+            // Nothing it does not show can be used (the listing's logins, either
+            // site set's, the vault search's), by any number it sent or by none.
+            const instance = instanceOf(popup);
+            const numbers = [undefined, ...new Set(popup.messages.map(message => message.sequence).filter(Number.isInteger))];
+            const hidden = [...listed, ...searchOnly, ...elsewhere].filter(item => !visible.site.includes(item.name) && !visible.vault.includes(item.name));
+            const before = [vault.copies.length, vault.fills.length];
+            for (const number of numbers) {
+                for (const item of hidden) {
+                    for (const [method, fields] of [
+                        ["copy", { field: "password", view: number }],
+                        ["fill", { view: number }],
+                        ["copyItem", { sequence: number }],
+                    ]) {
+                        if ((await worker(method)({ instance, id: item.id, ...fields })).success)
+                            fail(`popup ${which} could ${method} hidden ${item.name} with number ${number}`);
+                    }
+                }
+            }
+            if (vault.copies.length !== before[0] || vault.fills.length !== before[1]) fail("a hidden item was used");
+            return;
+        }
+        fail(`popup ${which} kept refreshing`);
+    }
+
+    const steps = {
+        async site(popup, text) {
+            popup.elements.siteSearch.value = text;
+            popup.elements.siteSearch.dispatch("input");
+        },
+        async vault(popup, text) {
+            popup.elements.vaultQuery.value = text;
+            popup.elements.vaultQuery.dispatch("input");
+        },
+        tick,
+        async release(_popup, index, failed) {
+            if (!vault.held.length) return;
+            vault.held.splice(index % vault.held.length, 1)[0](failed);
+        },
+        // Saving a login reloads the listing.
+        async save(popup) {
+            if (locked) return;
+            popup.elements.addName.value = `Saved ${vault.saved + 1}`;
+            popup.elements.addPassword.textContent = "synthetic-password";
+            // The listing it reloads may be held: the step does not wait for it.
+            popup.elements.addForm.dispatch("submit");
+        },
+        async lock() {
+            if (locked) return;
+            locked = true;
+            worker.service.invalidate();
+            for (const popup of popups) {
+                popup.runtimeListener()({ action: "statusChanged", status: { ...unlocked, locked: true } });
+                popup.forgotten = false;
+            }
+        },
+        async unlock() {
+            if (!locked) return;
+            locked = false;
+            vault.session++;
+            for (const popup of popups) popup.runtimeListener()({ action: "statusChanged", status: unlocked });
+        },
+        // Eight other popup documents open while this one stays open.
+        async forget(popup) {
+            const other = popups.find(candidate => candidate !== popup);
+            for (let index = 0; index < 8; index++) {
+                // Keeps the other popup the most recently used.
+                await worker("copyItem")({ instance: instanceOf(other), id: 0, sequence: -1 });
+                await worker("logins")({ instance: `other-${++others}`, sequence: 1 });
+            }
+            popup.forgotten = true;
+        },
+    };
+
+    for (const [name, which, argument, plan] of script) {
+        trace.push(`${name}(${which ?? ""}${argument === undefined ? "" : `, ${JSON.stringify(argument)}`})${plan ? ` ${JSON.stringify(plan)}` : ""}`);
+        if (locked && (name === "site" || name === "vault")) continue;
+        vault.plan = plan || null;
+        await steps[name](popups[which], argument, plan?.failed);
+        await settle();
+        await settle();
+        vault.plan = null;
+        for (const [index, popup] of popups.entries()) await check(popup, index);
+    }
+    // Everything still held answers; both popups end in step.
+    while (vault.held.length) {
+        vault.held.shift()(false);
+        await tick();
+    }
+    await tick();
+    for (const [index, popup] of popups.entries()) await check(popup, index);
+    return { popups, vault };
+}
+
+test("each popup can fill and copy exactly what it shows, in the reviewed interleavings", async () => {
+    const hold = { hold: true };
+    for (const [label, script] of [
+        // A late vault search does not replace a newer one's results.
+        ["late vault search", [["vault", 0, "alpha", null], ["tick", 0, undefined, hold], ["vault", 0, "bravo"], ["tick"], ["release", 0, 0]]],
+        // A forgotten popup refreshes on the next click, then works.
+        ["forgotten popup", [["vault", 0, "alpha"], ["tick"], ["forget", 0], ["vault", 1, "bravo"], ["tick"]]],
+        // Typing a search hides the listing's rows, before and after it answers.
+        ["search hides the listing", [["site", 0, "alpha"], ["tick", 0, undefined, hold], ["release", 0, 0], ["site", 0, ""]]],
+        // A failed or cleared site search leaves nothing it found usable.
+        ["failed site search", [["site", 0, "later"], ["tick"], ["site", 0, "bravo"], ["tick", 0, undefined, { fail: true }]]],
+        ["cleared site search", [["site", 0, "later"], ["tick"], ["site", 0, ""], ["tick"]]],
+        // A to B to A with B failing late, and a reload while A runs.
+        ["A, B, A", [["site", 0, "alpha"], ["tick"], ["site", 0, "bravo"], ["tick", 0, undefined, hold], ["site", 0, "alpha"], ["tick"], ["release", 0, 0, { failed: true }]]],
+        ["reload during search", [["site", 0, "later"], ["save", 0, undefined, hold], ["tick"], ["release", 0, 0], ["tick"], ["release", 0, 0], ["tick"]]],
+        ["lock during searches", [["site", 0, "later"], ["vault", 1, "alpha"], ["tick", 0, undefined, hold], ["lock"], ["release", 0, 0], ["unlock"], ["tick"], ["release", 0, 0], ["tick"]]],
+    ]) {
+        for (const complete of [false, true]) {
+            const { vault } = await interleaving(script, `${label}${complete ? ", complete listing" : ""}`, complete);
+            assert.ok(vault.copies.length > 0, `${label} copied something`);
+        }
+    }
+});
+
+test("listing rows past the popup's row limit are usable only once shown", async () => {
+    const SESSION = "a".repeat(64);
+    const items = Array.from({ length: 55 }, (_, index) => ({ id: index + 1, revision: 1, name: `Login ${index + 1}`, username: null, kind: "login", urls: [], has_totp: false, has_duo: false }));
+    const copied = [];
+    const worker = popupWorker(async (action, fields) => {
+        if (action === "copyLoginValue") {
+            copied.push(fields.entryId);
+            return { success: true, data: "Copied." };
+        }
+        return { success: true, sessionId: SESSION, data: { items, total: items.length } };
+    });
+    const unlocked = { native: true, running: true, locked: false };
+    const env = await popupEnvironment({
+        popupOpen: async message => ({ success: true, status: unlocked, site: await worker("logins")(message) }),
+        popupView: worker("view"),
+        popupCopy: worker("copy"),
+    });
+    await env.page.bootstrap;
+    await settle();
+    const instance = env.messages[0].instance;
+    const latestView = () => env.messages.findLast(message => message.action === "popupView").sequence;
+    const copy = id => worker("copy")({ instance, id, field: "password", view: latestView() });
+    assert.equal(env.elements.siteList.children.length, 50);
+    assert.equal((await copy(50)).success, true);
+    assert.equal((await copy(51)).error, "That login is no longer available", "not rendered yet");
+    env.elements.siteMore.dispatch("click");
+    await settle();
+    assert.equal(env.elements.siteList.children.length, 55);
+    assert.equal((await copy(55)).success, true);
+    assert.deepEqual(copied, [50, 55]);
+});
+
+test("the popup renders no more site rows than a view may name", async () => {
+    const SESSION = "a".repeat(64);
+    const { SITE_ROWS } = require("./popup_state.js");
+    const items = Array.from({ length: SITE_ROWS + 1 }, (_, index) => ({ id: index + 1, revision: 1, name: `Login ${index + 1}`, username: null, kind: "login", urls: [], has_totp: false, has_duo: false }));
+    const copied = [];
+    const worker = popupWorker(async (action, fields) => {
+        if (action === "copyLoginValue") {
+            copied.push(fields.entryId);
+            return { success: true, data: "Copied." };
+        }
+        return { success: true, sessionId: SESSION, data: { items, total: items.length } };
+    });
+    const unlocked = { native: true, running: true, locked: false };
+    const env = await popupEnvironment({
+        popupOpen: async message => ({ success: true, status: unlocked, site: await worker("logins")(message) }),
+        popupView: worker("view"),
+        popupCopy: worker("copy"),
+    });
+    await env.page.bootstrap;
+    await settle();
+    const { siteList, siteMore, siteEmpty } = env.elements;
+    while (!siteMore.hidden) siteMore.dispatch("click");
+    await settle();
+    assert.equal(siteList.children.length, SITE_ROWS, "Show more stops at the bound");
+    assert.equal(siteEmpty.textContent, `Showing the first ${SITE_ROWS} logins. Refine your search to see more.`);
+    const last = siteList.children.at(-1);
+    assert.equal(last.children[0].children[0].textContent, `Login ${SITE_ROWS}`);
+    await last.children[1].children.find(button => button.textContent === "Copy password").dispatch("click");
+    assert.notEqual(env.elements.output.className, "error", env.elements.output.innerText);
+    assert.deepEqual(copied, [SITE_ROWS]);
+});
+
+test("each popup can fill and copy exactly what it shows, in random interleavings", async () => {
+    // A seeded generator: a failure names the seed and the steps.
+    const random = seed => () => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let value = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        value = (value + Math.imul(value ^ (value >>> 7), 61 | value)) ^ value;
+        return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+    };
+    // PM_INTERLEAVING_SEEDS=500 tries more.
+    const seeds = Number(process.env.PM_INTERLEAVING_SEEDS) || 12;
+    for (let seed = 1; seed <= seeds; seed++) {
+        const next = random(seed);
+        const pick = list => list[Math.floor(next() * list.length)];
+        const plan = () => (next() < 0.4 ? { hold: true } : next() < 0.15 ? { fail: true } : null);
+        const script = Array.from({ length: 50 }, () => {
+            const which = Math.floor(next() * 2);
+            switch (pick(["site", "site", "vault", "vault", "tick", "tick", "release", "release", "save", "lock", "unlock", "forget"])) {
+                case "site": return ["site", which, pick(["alpha", "bravo", "later", "zz", "", "al"]), plan()];
+                case "vault": return ["vault", which, pick(["alpha", "bravo", "al", "zz", "", "a"]), plan()];
+                case "tick": return ["tick", which, undefined, plan()];
+                case "release": return ["release", which, Math.floor(next() * 4), { failed: next() < 0.25 }];
+                case "save": return ["save", which, undefined, plan()];
+                case "lock": return ["lock"];
+                case "unlock": return ["unlock", which, undefined, plan()];
+                default: return ["forget", which];
+            }
+        });
+        await interleaving(script, `seed ${seed}`, seed % 2 === 0);
+    }
+});
+
+test("a picker listing of previews searches through the worker even when complete", async () => {
+    const listing = { success: true, kind: "login", origin: "https://example.com", topOrigin: "https://example.com" };
+    const env = await pickerEnvironment([{ id: 1, name: "Alpha" }, { id: 2, name: "Beta", username: `${"u".repeat(256)}…` }], {
+        total: 2, complete: true, searchable: false, query: "",
+        searchSecurePicker: message => ({ ...listing, items: [{ id: 2, name: "Beta" }], total: 1, complete: true, searchable: true, query: message.query }),
+    });
+    const { items, search, status } = env.elements;
+    search.value = "unique-suffix";
+    search.dispatch("input");
+    assert.equal(status.textContent, "Searching…", "a preview cannot be searched here");
+    await new Promise(resolve => setTimeout(resolve, 200));
+    await settle();
+    assert.deepEqual({ ...env.messages.at(-1) }, { action: "searchSecurePicker", query: "unique-suffix", token: "picker-token" });
+    assert.equal(items.children.length, 1);
+});
+
 test("popup opens with one request for status and logins, and pages long site lists", async () => {
     const items = Array.from({ length: 120 }, (_, i) => ({ id: i + 1, name: `Login ${i}`, username: `user${i}` }));
     const unlocked = { native: true, running: true, locked: false, pendingOperations: [{ operationId: "op-123456", action: "saveCredentials" }] };
@@ -591,7 +1240,9 @@ test("popup opens with one request for status and logins, and pages long site li
         popupOpen: { success: true, status: unlocked, site: { success: true, site: "https://example.com", items } },
     });
     await env.page.bootstrap;
-    assert.deepEqual(env.messages.map(message => message.action), ["popupOpen"]);
+    // Besides telling the worker which rows it renders (popupView).
+    const requests = messages => messages.map(message => message.action).filter(action => action !== "popupView");
+    assert.deepEqual(requests(env.messages), ["popupOpen"]);
     assert.equal(env.elements.statusText.innerText, "Unlocked");
     assert.equal(env.elements.recovery.hidden, false);
     assert.equal(env.elements.siteList.children.length, 50);
@@ -621,7 +1272,7 @@ test("popup opens with one request for status and logins, and pages long site li
     assert.equal(locked.elements.siteSection.hidden, true);
     locked.runtimeListener()({ action: "statusChanged", status: { native: true, running: true, locked: false } });
     await settle();
-    assert.deepEqual(locked.messages.map(message => message.action), ["popupOpen", "popupLogins"]);
+    assert.deepEqual(requests(locked.messages), ["popupOpen", "popupLogins"]);
     assert.equal(locked.elements.siteList.children.length, 1);
 
     // A listing failure is shown in place of the logins.
@@ -710,7 +1361,9 @@ test("popup lists this site's logins and fills, copies, and adds through the wor
     assert.deepEqual(spare.children[1].children.map(button => button.textContent), ["Fill", "Copy password"]);
     assert.equal(env.elements.duoCheck.hidden, true, "the Duo check is offered only for a Duo-enrolled login");
     await workButtons[2].dispatch("click");
-    assert.equal(JSON.stringify(env.messages.at(-1)), JSON.stringify({ action: "popupCopy", id: 4, field: "password" }));
+    const view = env.messages.findLast(message => message.action === "popupView");
+    assert.deepEqual([view.set, view.ids], ["listing", [4, 5]], "the worker hears which rows are rendered");
+    assert.equal(JSON.stringify({ ...env.messages.at(-1), instance: undefined }), JSON.stringify({ action: "popupCopy", id: 4, field: "password", view: view.sequence }));
     assert.match(env.elements.output.innerText, /clears in 30 seconds/);
     await workButtons[3].dispatch("click");
     assert.equal(env.messages.at(-1).field, "totp");
@@ -770,7 +1423,8 @@ test("popup saves a typed password, regenerates, and reports refused settings an
 
     // Copy username is offered only for logins that have one.
     await env.elements.siteList.children[0].children[1].children[1].dispatch("click");
-    assert.equal(JSON.stringify(env.messages.at(-1)), JSON.stringify({ action: "popupCopy", id: 4, field: "username" }));
+    const view = env.messages.findLast(message => message.action === "popupView").sequence;
+    assert.equal(JSON.stringify({ ...env.messages.at(-1), instance: undefined }), JSON.stringify({ action: "popupCopy", id: 4, field: "username", view }));
 
     // Opening the form resets the own-password option to a generated password.
     env.elements.addForm.hidden = true;

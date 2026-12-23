@@ -54,6 +54,8 @@ async function launchExtension(options = {}) {
         );
         testManifest.content_scripts[0].js.unshift("e2e_test_hooks.js");
         fs.writeFileSync(testManifestPath, JSON.stringify(testManifest, null, 2));
+        // Benchmarks may change the copy further (scripts/benchmark_extension_ui.cjs).
+        options.prepare?.(testExtensionPath);
         const testHome = path.join(temporaryRoot, "home");
         const profile = path.join(temporaryRoot, "profile");
         const nativeLog = path.join(temporaryRoot, "native-messages.jsonl");

@@ -41,9 +41,11 @@ function validateResponse(response, expectedProtocolVersion, expectedOperationId
     return response;
 }
 
+// Summaries from a whole list (getDuoItems) or one listing page (ItemPage).
 function parseItems(response) {
     if (!response?.success) throw new Error(response?.error || "Vault items unavailable");
-    const items = response.data;
+    const data = response.data;
+    const items = Array.isArray(data) ? data : data?.items;
     if (!Array.isArray(items)) throw new Error("Invalid vault item response");
     return items;
 }

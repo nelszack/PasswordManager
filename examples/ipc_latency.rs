@@ -20,9 +20,8 @@ fn main() {
             .contains("pm-ipc-bench-")
     );
     let args: Vec<_> = std::env::args().collect();
-    let port: u16 = args[1].parse().unwrap();
-    let count: usize = args[2].parse().unwrap();
-    let encrypted = std::fs::read(&args[3]).unwrap();
+    let count: usize = args[1].parse().unwrap();
+    let encrypted = std::fs::read(&args[2]).unwrap();
     // Encrypted format 3 (docs/storage-log.md): magic, format, kind, then the
     // key block: KDF profile, credential generation (8 bytes), salt (16 bytes)…
     // Profile 1 is Argon2id with 64 MiB, 3 passes and 4 lanes.
@@ -32,7 +31,7 @@ fn main() {
     let salt = &encrypted[19..35];
     let params = argon2::Params::new(64 * 1024, 3, 4, Some(32)).unwrap();
     let kdf = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let password = Zeroizing::new(args[4].clone());
+    let password = Zeroizing::new(args[3].clone());
     let mut key = Zeroizing::new([0u8; 32]);
     let mut kdf_times = Vec::new();
     for _ in 0..5 {
@@ -52,7 +51,7 @@ fn main() {
                 let times = times.clone();
                 let barrier = barrier.clone();
                 scope.spawn(move || {
-                    let client = AuthenticatedClient::new(port);
+                    let client = AuthenticatedClient::new();
                     let client = if persistent {
                         client.persistent()
                     } else {

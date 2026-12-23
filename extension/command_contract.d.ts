@@ -4,7 +4,7 @@ export type ItemKind = "login" | "secure-note" | "payment-card" | "identity" | "
 export type OperationState = "pending" | "committed" | "committed_durability_unknown" | "failed" | "unknown";
 export interface OperationReceipt { operationId: string; state: OperationState; revision: number | null; }
 export interface ItemSummary { id: number; revision: number; name: string; username: string | null; kind: ItemKind; urls: string[]; has_totp: boolean; has_duo: boolean; }
-export interface ItemPage { items: ItemSummary[]; total: number; }
+export interface ItemPage { items: ItemSummary[]; total: number; revision?: number; cursor?: string; truncated?: boolean; }
 export interface LoginSaveReview { alreadySaved: ItemSummary | null; candidates: ItemSummary[]; usernameMatches: number[]; target: ItemSummary | null; preferUpdate: boolean; }
 export interface CustomField { name: string; value: string; secret: boolean; }
 export interface BrowserLogin { id: number; revision: number; name: string; username: string | null; password: string; has_totp: boolean; }
@@ -20,8 +20,8 @@ export interface NativeRequests {
     openDesktop: { entryId?: number; };
     duoRequests: { entryId: number; expectedSession: string; };
     duoRespond: { operationId: string; entryId: number; requestId: string; fingerprint: string; approve: boolean; expectedSession: string; verificationCode?: string; };
-    getAutofillItems: { };
-    getLoginItems: { domain: string; };
+    getAutofillItems: { kind: "payment-card" | "identity"; query?: string; fields?: Array<"username" | "urls" | "tags">; cursor?: string; };
+    getLoginItems: { domain: string; query?: string; fields?: Array<"username" | "urls" | "tags">; cursor?: string; authenticator?: boolean; };
     getDuoItems: { domain: string; };
     getLoginItem: { domain: string; entryId: number; expectedRevision: number; expectedSession: string; };
     getAutofillItem: { entryId: number; expectedRevision: number; expectedSession: string; };
@@ -39,6 +39,7 @@ export interface NativeRequests {
     copyItem: { entryId: number; field: string; expectedRevision: number; expectedSession: string; };
     reviewLoginSave: { domain: string; password: string; username?: string; };
     statusEvents: { };
+    cancel: { target: number; };
 }
 export interface NativeResults {
     status: ServerStatus;
@@ -46,8 +47,8 @@ export interface NativeResults {
     openDesktop: string;
     duoRequests: DuoRequest[];
     duoRespond: string | OperationReceipt;
-    getAutofillItems: ItemSummary[];
-    getLoginItems: ItemSummary[];
+    getAutofillItems: ItemPage;
+    getLoginItems: ItemPage;
     getDuoItems: ItemSummary[];
     getLoginItem: BrowserLogin;
     getAutofillItem: AutofillItem;
@@ -65,6 +66,7 @@ export interface NativeResults {
     copyItem: string;
     reviewLoginSave: LoginSaveReview;
     statusEvents: ServerStatus;
+    cancel: string;
 }
 export type NativeAction = keyof NativeRequests;
 export interface NativePolicy { readonly mutates: boolean; readonly lane: "control" | "work" | "duo" | "approval"; readonly timeoutMs: number; readonly allowedSenders: readonly SenderRole[]; readonly requiredFields: readonly string[]; readonly optionalFields: readonly string[]; readonly resultShape: string; }

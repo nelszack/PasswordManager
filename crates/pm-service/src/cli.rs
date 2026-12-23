@@ -36,9 +36,6 @@ fn parse_operation_id(value: &str) -> Result<String, String> {
                   --json, failures print {\"ok\":false,\"error\":…,\"code\":N}."
 )]
 pub struct Cli {
-    /// Use a different server port for this run only (`pm config --server-port` saves one).
-    #[arg(long, global = true, help_heading = "Global options", value_parser = clap::value_parser!(u16).range(1..))]
-    pub port: Option<u16>,
     /// Wrap command output in a stable JSON object for scripts.
     #[arg(
         long,
@@ -376,8 +373,10 @@ pub enum CliCommands {
     /// Supplying no options displays the effective configuration. Boolean
     /// settings accept `true` or `false`. `--reset` restores every default and
     /// cannot be combined with setting overrides.
-    #[command(after_help = "Examples:\n  pm config\n  pm config --server-port 8787 \
-                            --unlock-timeout 30m\n  pm config --reset")]
+    #[command(
+        after_help = "Examples:\n  pm config\n  pm config --unlock-timeout 30m \
+                            --clipboard-timeout 30\n  pm config --reset"
+    )]
     Config(ConfigArgs),
     /// Unlock a vault using a prompted master password or an existing key file.
     #[command(
@@ -489,7 +488,7 @@ pub enum CliCommands {
     Start,
     #[command(hide = true)]
     Run,
-    /// Install, update, or run the browser native-messaging bridge.
+    /// Install or update the browser native-messaging bridge.
     NativeHost {
         #[command(subcommand)]
         command: NativeHostCommands,
@@ -795,22 +794,26 @@ pub enum CliCommands {
 
 #[derive(Subcommand, Debug)]
 pub enum NativeHostCommands {
-    /// Point an already registered native host at this pm executable.
+    /// Point an already registered browser bridge at the one beside this pm.
     ///
     /// Preserves browser manifests and approved extension IDs. On Windows,
-    /// fully close the browser before updating the native-host executable.
+    /// fully close the browser before updating the bridge.
     #[command(
         after_help = "Example:\n  /path/to/new/pm native-host update\n\nRestart the server and \
                       reload the extension after upgrading."
     )]
     Update,
-    /// Register the native host for the browser extension.
+    /// Register the browser bridge (`pm-bridge`, installed beside pm) for the
+    /// browser extension.
+    ///
+    /// Registrations from before the bridge start pm itself, which now only
+    /// answers that the browser must be registered again.
     #[command(
         after_help = "Examples:\n  pm native-host install --browser chrome\n  pm \
                             native-host install --browser firefox\n  pm native-host install \
                             --browser chromium --extension-id abcdefghijklmnopabcdefghijklmnop\n\nReload \
                             the extension after installation. On Windows, fully close the browser \
-                            before reinstalling an upgraded native host."
+                            before reinstalling an upgraded bridge."
     )]
     Install {
         /// Only needed for a repackaged extension: the 32-character ID shown on
@@ -821,8 +824,6 @@ pub enum NativeHostCommands {
         #[arg(long, value_enum, default_value_t = NativeBrowser::Chrome)]
         browser: NativeBrowser,
     },
-    #[command(hide = true)]
-    Run,
 }
 
 #[derive(Subcommand, Debug)]
@@ -901,7 +902,6 @@ macro_rules! config_args {
                 "unlock_timeout",
                 "password_history_limit",
                 "trash_retention_days",
-                "server_port",
                 "default_vault",
                 "ssh_agent",
                 "sync_automatic"
@@ -955,9 +955,6 @@ config_args! {
     /// Automatically purge trash older than this many days; zero disables it.
     #[arg(long)]
     pub trash_retention_days: Option<u64>,
-    /// Set the default loopback port used by the server and client.
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-    pub server_port: Option<u16>,
     /// Serve Ed25519 SSH keys from the unlocked vault through a local SSH agent
     /// (restart the server to apply).
     #[arg(long)]

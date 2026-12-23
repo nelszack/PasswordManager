@@ -28,12 +28,12 @@ maintained security-fix branch.
 
 The assets are master passwords, external keys, decrypted entries, password
 history, deleted items, TOTP/HOTP secrets and counters, Duo device signing keys,
-passkey private keys, sync device credentials, and the authenticated local
-session token.
+passkey private keys, sync device credentials, and access to the unlocked
+service through its owner-only local endpoint.
 
 The trusted components are the local operating system and user account, the
 `pm` executable, Android app and Keystore, their dependencies, and the installed
-browser extension and native host. Websites, page scripts, imported documents, encrypted file headers, native
+browser extension and its native-messaging bridge (`pm-bridge`). Websites, page scripts, imported documents, encrypted file headers, native
 messages, and network responses are untrusted inputs.
 
 Vaults and backups authenticate their ciphertext and format metadata with
@@ -51,19 +51,23 @@ Zeroize wipes owned secret memory; locking does not depend on a disk write.
 Vault and backup writes enforce a 128 MiB encrypted-file limit before replacement.
 Export and backup destinations cannot replace files in application data or
 configuration directories, including through symlink aliases. An exclusive
-operating-system file lock prevents servers on different ports from sharing one
-data directory and rotating each other's session tokens or writing competing
-vault states.
+operating-system file lock prevents two servers from sharing one data directory
+and writing competing vault states.
 Backup restoration enforces the same limit on the actual file read; external
 key files must be regular files within a 1 MiB limit.
-The loopback server uses a rotating token and authenticated encrypted transport.
-Requests and responses use a versioned, named-field contract, and every response
-requires its connection's authenticated encryption key. The single vault worker
+The server listens on a private OS-local endpoint, never a network port: a Unix
+socket in an owner-only (`0700`) directory, or a named pipe with an owner-only
+DACL that rejects remote clients. Both ends verify the peer's user (UID or SID)
+before exchanging anything; same-user processes are trusted, as they could read
+the vault service's files anyway. Requests and responses use a versioned,
+named-field contract. The single vault worker
 owns either locked state or a complete unlocked session with cached key material.
 Private passwords, notes, custom-field values, seeds and signing keys own their
 cleanup on drop; invalid requests and early returns follow the same lifetime rules.
-A shared 64 MiB budget bounds ciphertext and plaintext request buffers before
-authentication; requests exceeding the available budget are rejected.
+Request memory (64 MiB) is admitted before a request body is read and held until
+its reply is written; replies are admitted from a separate 64 MiB budget before
+they are encoded. A small reserve in each keeps lock, stop and status requests
+admissible under load.
 The extension derives site identity from browser sender metadata and requires
 site-scoped selection rather than trusting a domain supplied by page scripts.
 Browser selections carry the reviewed vault/unlock-session identifier and item
@@ -75,7 +79,7 @@ The extension has no full management/editing API. Site selectors receive summari
 and release only the explicitly selected, origin-bound item. OTP seeds and Duo
 signing keys are never returned. Popup recovery checks and acknowledgements verify
 the browser-provided extension ID and popup URL; save prompts can check outcomes.
-The extension and native host cannot unlock a vault or choose which vault is
+The extension and bridge cannot unlock a vault or choose which vault is
 open; unlocking happens only in the desktop app or CLI, and one vault is unlocked
 at a time.
 The service delays password attempts after five consecutive failures (doubling to
@@ -137,7 +141,8 @@ session and unchanged target item.
 Dynamic shell completion runs before asynchronous runtime and application
 initialization. Completion queries use CLI metadata and filesystem path hints,
 without reading vault contents or configuration, unlocking a vault, or sending
-commands to the server. Native-host invocations bypass completion activation.
+commands to the server. The browser bridge is a separate executable with no
+command parser or completion support.
 
 Copying a locked encrypted vault without its password or external key does not
 provide plaintext access. Ciphertext or authenticated-header modification causes
@@ -191,7 +196,7 @@ provide exactly-once guarantees for external Duo actions or clipboard effects.
 ### Limits
 
 - Malware running as the same user, administrators, debuggers, or a compromised
-  operating system can access unlocked secrets or the local session token.
+  operating system can access unlocked secrets or connect to the local endpoint.
 - `pm get` redacts secret custom fields by default. `--reveal-secrets` displays
   them, `--field NAME` prints a selected custom-field value, and `--password-only`
   prints the primary secret. `--field NAME --copy` copies without printing the
@@ -215,8 +220,8 @@ provide exactly-once guarantees for external Duo actions or clipboard effects.
   with `WerAddExcludedApplication`. The exclusion is per user, persists in
   `HKCU\Software\Microsoft\Windows\Windows Error Reporting\ExcludedApplications`
   after `pm` exits, and applies to any program that user runs named `pm.exe`.
-  The browser's native host runs as a renamed copy, `pm-native-host.exe`, and
-  registers its own, equally persistent exclusion under that name.
+  The browser's native bridge, `pm-bridge.exe`, registers its own, equally
+  persistent exclusion under that name.
   Remove those values to undo them. If an exclusion cannot be registered and no
   existing HKCU or HKLM value covers the executable's name, that process
   refuses to start (a desktop launch shows the error in a dialog). `pm` does

@@ -12,14 +12,20 @@ edition = "2024"
 name = "pm"
 path = "src/main.rs"
 
+# The browser's native-messaging host (crates/pm-bridge), built beside `pm`.
+[[bin]]
+name = "pm-bridge"
+path = "src/bridge.rs"
+
 [features]
 default = ["desktop"]
-fuzzing = ["pm-service/fuzzing"]
+fuzzing = ["pm-service/fuzzing", "pm-bridge/fuzzing"]
 desktop = ["dep:pm-desktop", "pm-service/desktop"]
 
 [dependencies]
 pm-service = { path = "crates/pm-service" }
 pm-cli = { path = "crates/pm-cli" }
+pm-bridge = { path = "crates/pm-bridge" }
 pm-desktop = { path = "crates/pm-desktop", optional = true }
 clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4", features = ["unstable-dynamic"] }
@@ -282,7 +288,7 @@ iced_winit = { path = "vendor/iced_winit" }
 fontdb = { path = "vendor/fontdb-compat" }
 
 [workspace]
-members = ["crates/pm-core", "crates/pm-service", "crates/pm-cli", "crates/pm-desktop", "crates/pm-contracts", "crates/pm-platform", "crates/pm-client", "crates/pm-mobile", "vendor/atspi-common", "fuzz"]
+members = ["crates/pm-core", "crates/pm-service", "crates/pm-cli", "crates/pm-desktop", "crates/pm-contracts", "crates/pm-platform", "crates/pm-client", "crates/pm-bridge", "crates/pm-mobile", "vendor/atspi-common", "fuzz"]
 default-members = ["."]
 exclude = ["vendor/iced_core", "vendor/iced_graphics", "vendor/iced_widget", "vendor/iced_winit", "vendor/iced_tiny_skia", "vendor/fontdb-compat", "vendor/accesskit_unix", "vendor/accesskit_atspi_common", "vendor/atspi-proxies"]
 

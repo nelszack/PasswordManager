@@ -43,7 +43,7 @@ function environment({ sessionStore = null, deferRead = null, storageError = nul
             remove: (id, callback) => { removed.push(id); callback?.(); }
         } };
     const duo = service.create({ chrome, security: require("./background_security.js"), detection,
-        protocol: require("./native_protocol.js"), crypto: require("node:crypto").webcrypto,
+        crypto: require("node:crypto").webcrypto,
         setTimeout: (callback, delay) => timers.push({ callback, delay }),
         refreshStatus: async () => { calls.push({ action: "status" }); return { native: true, running: true, locked }; },
         nativeRequest: async (action, fields) => {

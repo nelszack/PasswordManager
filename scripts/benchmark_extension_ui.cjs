@@ -17,6 +17,35 @@ const sourceFiles = [...fs.readdirSync('extension').filter(f => /\.(js|html|css)
 const fingerprint = () => crypto.createHash('sha256').update(sourceFiles.map(f => f + fs.readFileSync(f)).join('')).digest('hex');
 const source = fingerprint();
 const rows = [];
+// Chromium caps each native-host response at 1 MiB. The largest case exercises
+// production UI code with synthetic metadata at its message boundary: a script
+// added to the copied extension's popup and picker pages, before their own,
+// answers their listing requests (native cold/warm costs are reported only at
+// smaller sizes). Pages, not init scripts, carry it: Playwright's init scripts
+// never reach the action popup.
+function listingFixture(accounts) {
+    const items = accounts.map(({id, name, username}) => ({id, name, username, hasTotp: false}));
+    const fixture = items => {
+        const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+        chrome.runtime.sendMessage = (message, callback) => {
+            if (message.action === 'popupLogins') return callback({success: true, site: 'https://bench.invalid', items});
+            // The combined popup bootstrap keeps its real status; only the listing is replaced.
+            if (message.action === 'popupOpen') return send(message, response => callback(response?.site?.success ? {...response, site: {...response.site, items}} : response));
+            if (message.action === 'getSecurePickerData') return callback({success: true, origin: 'https://bench.invalid', topOrigin: 'https://bench.invalid', kind: 'login', crossOrigin: false, items});
+            return send(message, callback);
+        };
+    };
+    return directory => {
+        fs.writeFileSync(path.join(directory, 'bench_fixture.js'), `(${fixture})(${JSON.stringify(items)});\n`);
+        for (const page of ['popup', 'picker']) {
+            const file = path.join(directory, `${page}.html`);
+            const script = `<script src="${page}_runtime.js"></script>`;
+            const html = fs.readFileSync(file, 'utf8');
+            if (!html.includes(script)) throw new Error(`${page}.html no longer loads ${page}_runtime.js`);
+            fs.writeFileSync(file, html.replace(script, `<script src="bench_fixture.js"></script>${script}`));
+        }
+    };
+}
 function record(name, size, values) {
     const sorted = [...values].sort((a,b) => a-b);
     const row = { name: size > 1000 ? name + '_renderer_fixture' : name, size, median_ms: sorted[Math.floor(sorted.length / 2)], p95_ms: sorted[Math.ceil(sorted.length * .95) - 1], samples_ms: values };
@@ -36,21 +65,7 @@ function record(name, size, values) {
         fs.writeFileSync(host, `#!${process.execPath}\nprocess.env.PM_E2E_NATIVE_STATUS_EVENTS = '1';\nprocess.env.PM_E2E_NATIVE_ACCOUNTS = require('node:fs').readFileSync(${JSON.stringify(fixture)}, 'utf8');\nrequire(${JSON.stringify(path.resolve('extension/e2e/native_host_mock.cjs'))});\n`, {mode: 0o755});
         let browser;
         try {
-            browser = await launchExtension({ hostPath: host });
-            // Chromium caps each native-host response at 1 MiB. The largest case
-            // exercises production UI code with synthetic metadata at its message
-            // boundary; native cold/warm costs are reported only at smaller sizes.
-            if (size > 1000) await browser.context.addInitScript(items => {
-                if (location.protocol !== 'chrome-extension:') return;
-                const send = chrome.runtime.sendMessage.bind(chrome.runtime);
-                chrome.runtime.sendMessage = (message, callback) => {
-                    if (message.action === 'popupLogins') return callback({success: true, site: 'https://bench.invalid', items});
-                    // The combined popup bootstrap keeps its real status; only the listing is replaced.
-                    if (message.action === 'popupOpen') return send(message, response => callback(response?.site?.success ? {...response, site: {...response.site, items}} : response));
-                    if (message.action === 'getSecurePickerData') return callback({success: true, origin: 'https://bench.invalid', topOrigin: 'https://bench.invalid', kind: 'login', crossOrigin: false, items});
-                    return send(message, callback);
-                };
-            }, accounts.map(({id, name, username}) => ({id, name, username, hasTotp: false})));
+            browser = await launchExtension({ hostPath: host, prepare: size > 1000 ? listingFixture(accounts) : undefined });
             // Renderer-side readiness: milliseconds from the page's navigation start
             // until its list is actionable, without Playwright polling overhead.
             await browser.context.addInitScript(() => {
@@ -74,17 +89,49 @@ function record(name, size, values) {
             const popupInPage = [], reopenInPage = [], warmInPage = [], pickerInPage = [];
             const popupTimes = [], popupPaints = [], reopenTimes = [], pickerTimes = [], filterTimes = [], narrowTimes = [], arrowTimes = [], fillTimes = [], guardTimes = [], coldWorkerTimes = [], coldPortTimes = [], warmPortTimes = [];
             async function popup() {
-                // An inactive extension tab preserves the website as the active tab,
-                // matching the action popup's active-tab lookup.
-                const opened = browser.context.waitForEvent('page', p => p.url().includes('popup.html'));
-                const start = performance.now();
-                await control.evaluate(url => chrome.tabs.create({url, active: false}), `chrome-extension://${browser.extensionId}/popup.html`);
-                const page = await opened;
-                await page.waitForFunction(() => document.querySelector('#siteList button') && !document.querySelector('#siteSection').hidden).catch(async error => { console.error('popup diagnostic', await page.locator('#statusText').textContent(), await page.locator('#siteEmpty').textContent()); throw error; });
-                const wall = performance.now() - start;
-                const [paint, inPage] = await page.evaluate(() => [performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? null, window.__pmActionable ?? null]);
-                await page.close();
-                return {wall, paint, inPage};
+                // The real action popup over the website's tab: popup actions are
+                // answered only for it. Playwright does not expose action popups as
+                // pages, so the extension's help page (same renderer) finds it and
+                // watches it with the popup's own observer, without polling. Wall
+                // time runs from openPopup() to actionable.
+                await site.bringToFront();
+                const result = await control.evaluate(async () => {
+                    const ready = d => d.querySelector('#siteList button') && !d.querySelector('#siteSection').hidden;
+                    const start = performance.now();
+                    await chrome.action.openPopup();
+                    let view = chrome.extension.getViews({type: 'popup'})[0];
+                    if (!view) await new Promise((resolve, reject) => {
+                        const deadline = Date.now() + 30000;
+                        const channel = new MessageChannel();
+                        channel.port1.onmessage = () => {
+                            view = chrome.extension.getViews({type: 'popup'})[0];
+                            if (view) resolve(); else if (Date.now() > deadline) reject(new Error('no popup view')); else channel.port2.postMessage(0);
+                        };
+                        channel.port2.postMessage(0);
+                    });
+                    if (!view.document.querySelector('#siteSection')) await new Promise(resolve => view.addEventListener('DOMContentLoaded', resolve, {once: true}));
+                    let actionable = ready(view.document) ? view.performance.now() : null;
+                    if (actionable === null) await new Promise((resolve, reject) => {
+                        const timer = setTimeout(() => reject(new Error('popup diagnostic ' + view.document.querySelector('#statusText')?.textContent + ': ' + view.document.querySelector('#siteEmpty')?.textContent)), 30000);
+                        const observer = new view.MutationObserver(() => {
+                            if (!ready(view.document)) return;
+                            actionable = view.performance.now();
+                            observer.disconnect(); clearTimeout(timer); resolve();
+                        });
+                        observer.observe(view.document, {subtree: true, childList: true, attributes: true});
+                    });
+                    const wall = performance.now() - start;
+                    // The logins the popup lists: rows shown plus "(N not shown)".
+                    const more = view.document.querySelector('#siteMore');
+                    const accounts = view.document.querySelectorAll('#siteList li').length + (more.hidden ? 0 : Number(/\((\d+) not shown\)/.exec(more.textContent)?.[1]));
+                    const paint = view.performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? null;
+                    const closed = new Promise(resolve => view.addEventListener('pagehide', resolve, {once: true}));
+                    view.close();
+                    await closed;
+                    return {wall, paint, inPage: actionable, accounts};
+                });
+                if (result.accounts !== size) throw new Error(`The popup listed ${result.accounts} logins, not ${size}: its timings would be mislabelled`);
+                return result;
             }
             for (let sample = 0; sample < samples; sample++) {
                 await cdp.send('ServiceWorker.stopAllWorkers');

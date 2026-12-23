@@ -8,7 +8,6 @@
 use std::{
     collections::BTreeSet,
     io::{Read, Write},
-    net::TcpListener,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -27,24 +26,14 @@ fn bless() -> bool {
     std::env::var_os("PM_BLESS").is_some_and(|value| value == "1")
 }
 
-fn unused_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 struct Sandbox {
     root: tempfile::TempDir,
-    port: u16,
 }
 
 impl Sandbox {
     fn new() -> Self {
         Self {
             root: tempfile::tempdir().unwrap(),
-            port: unused_port(),
         }
     }
 
@@ -63,7 +52,6 @@ impl Sandbox {
             .env("TZ", "UTC")
             .env("COLUMNS", "100")
             .env_remove("COMPLETE")
-            .args(["--port", &self.port.to_string()])
             .args(args);
         command
     }
@@ -147,9 +135,7 @@ impl Sandbox {
             let fixed = text[start..end].replace("\\\\", "/").replace('\\', "/");
             text.replace_range(start..end, &fixed);
         }
-        let text = text
-            .replace("pm.exe", "pm")
-            .replace(&self.port.to_string(), "{port}");
+        let text = text.replace("pm.exe", "pm");
         // Whether a login session exists depends on how the tests are started.
         text.lines()
             .filter(|line| !line.contains("System lock monitoring"))
@@ -319,36 +305,14 @@ fn lines_match(pattern: &[String], actual: &[String]) -> bool {
 }
 
 fn substitute(sandbox: &Sandbox, value: &str) -> String {
-    value
-        .replace("{root}", &sandbox.root.path().to_string_lossy())
-        .replace("{port}", &sandbox.port.to_string())
-}
-
-/// Runs one step. Another process can take the port between `unused_port`
-/// and the server's bind; then no server of this sandbox listens (pm reuses
-/// its own), so only this step runs again, on a new port. No transcript
-/// expects that error.
-fn run_step(sandbox: &mut Sandbox, args: &[String], stdin: &str) -> (Option<i32>, String, String) {
-    let run = |sandbox: &Sandbox| {
-        let args: Vec<String> = args.iter().map(|a| substitute(sandbox, a)).collect();
-        sandbox.run(&args, &substitute(sandbox, stdin))
-    };
-    let mut result = run(sandbox);
-    for _ in 0..2 {
-        if !result.2.contains("is already in use by another process") {
-            break;
-        }
-        sandbox.port = unused_port();
-        result = run(sandbox);
-    }
-    result
+    value.replace("{root}", &sandbox.root.path().to_string_lossy())
 }
 
 /// Runs one transcript; returns failure descriptions and, when blessing, new file text.
 fn run_transcript(path: &Path) -> (Vec<String>, Option<String>) {
     let text = std::fs::read_to_string(path).unwrap();
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
-    let mut sandbox = Sandbox::new();
+    let sandbox = Sandbox::new();
     let mut failures = Vec::new();
     let mut replacements = Vec::new();
     for item in parse(&text) {
@@ -359,7 +323,8 @@ fn run_transcript(path: &Path) -> (Vec<String>, Option<String>) {
                 std::fs::write(target, substitute(&sandbox, &contents)).unwrap();
             }
             Item::Step(step) => {
-                let (code, stdout, stderr) = run_step(&mut sandbox, &step.args, &step.stdin);
+                let args: Vec<String> = step.args.iter().map(|a| substitute(&sandbox, a)).collect();
+                let (code, stdout, stderr) = sandbox.run(&args, &substitute(&sandbox, &step.stdin));
                 let code = code.unwrap_or(-1);
                 let mut actual: Vec<String> = sandbox
                     .normalize(&stdout)
@@ -433,7 +398,7 @@ fn transcript_files() -> Vec<PathBuf> {
 fn cli_transcripts() {
     let files = transcript_files();
     assert!(!files.is_empty(), "no transcripts found");
-    // Each transcript has its own home and server port, so they run in parallel.
+    // Each transcript has its own home, and so its own server endpoint; they run in parallel.
     let results: Vec<(PathBuf, Vec<String>, Option<String>)> = thread::scope(|scope| {
         let handles: Vec<_> = files
             .iter()
@@ -514,16 +479,6 @@ fn leaf_commands(sandbox: &Sandbox, path: Vec<String>, leaves: &mut BTreeSet<Str
         leaves.insert(path.join(" "));
     }
     true
-}
-
-#[test]
-fn a_step_whose_port_another_process_holds_runs_again_on_a_new_port() {
-    let mut sandbox = Sandbox::new();
-    let taken = TcpListener::bind(("127.0.0.1", sandbox.port)).unwrap();
-    let (code, stdout, stderr) = run_step(&mut sandbox, &["start".to_owned()], "");
-    assert_eq!(code, Some(0), "{stdout}{stderr}");
-    assert!(stdout.starts_with("Server started"), "{stdout}{stderr}");
-    assert_ne!(sandbox.port, taken.local_addr().unwrap().port());
 }
 
 #[test]

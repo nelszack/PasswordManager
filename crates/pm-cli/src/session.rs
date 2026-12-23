@@ -48,19 +48,19 @@ impl<'a> SessionClient<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use pm_service::{
         protocol::{
-            ResponseCode, RpcResponse, SECURE_PREFACE, SECURE_RECORD_HEADER_LEN, decrypt_record,
-            encode_rpc_response, encrypt_record, server_hello,
+            FRAME_HEADER_LEN, PREFACE, ResponseCode, RpcResponse, decode_request, frame_length,
+            hello, response_frame,
         },
         types::{DuoCommand, Target, TotpCommand},
     };
     use std::{
         io::{Read, Write},
-        net::TcpListener,
+        os::unix::net::UnixListener,
         thread,
         time::Duration,
     };
@@ -78,14 +78,14 @@ mod tests {
                 (Some("invalid".into()), ResponseCode::Success, false),
                 (Some(original.clone()), ResponseCode::Conflict, false),
             ] {
+                // Clients refuse an endpoint whose directory others can open.
                 let root = tempfile::tempdir().unwrap();
-                let token_path = root.path().join("token");
-                let token = "ef".repeat(32);
-                std::fs::write(&token_path, &token).unwrap();
-                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let directory = root.path().join("run");
+                pm_service::endpoint::prepare_private_dir(&directory).unwrap();
+                let endpoint = directory.join("pm.sock");
+                let listener = UnixListener::bind(&endpoint).unwrap();
                 let client = AuthenticatedClient {
-                    port: listener.local_addr().unwrap().port(),
-                    token_path,
+                    endpoint,
                     connect_timeout: Duration::from_secs(2),
                     io_timeout: Duration::from_secs(2),
                     max_response: 1024 * 1024,
@@ -99,20 +99,15 @@ mod tests {
                         stream
                             .set_read_timeout(Some(Duration::from_secs(2)))
                             .unwrap();
-                        let mut preface = [0; SECURE_PREFACE.len()];
+                        let mut preface = [0; PREFACE.len()];
                         stream.read_exact(&mut preface).unwrap();
-                        assert_eq!(&preface, SECURE_PREFACE);
-                        let (hello, keys) = server_hello(&token).unwrap();
-                        stream.write_all(&hello).unwrap();
-                        let mut header = [0; SECURE_RECORD_HEADER_LEN];
+                        assert_eq!(&preface, PREFACE);
+                        stream.write_all(&hello()).unwrap();
+                        let mut header = [0; FRAME_HEADER_LEN];
                         stream.read_exact(&mut header).unwrap();
-                        let length = u32::from_be_bytes(header[24..].try_into().unwrap()) as usize;
-                        let mut ciphertext = vec![0; length];
-                        stream.read_exact(&mut ciphertext).unwrap();
-                        let plaintext = Zeroizing::new(
-                            decrypt_record(&keys.request, &header[..24], &ciphertext).unwrap(),
-                        );
-                        let envelope: RequestEnvelope = rmp_serde::from_slice(&plaintext).unwrap();
+                        let mut body = Zeroizing::new(vec![0; frame_length(header)]);
+                        stream.read_exact(&mut body).unwrap();
+                        let envelope = decode_request(&body).unwrap();
                         envelope.validate().unwrap();
                         assert_eq!(
                             envelope.expected_session.as_ref(),
@@ -129,9 +124,8 @@ mod tests {
                         } else {
                             Some(expected.clone())
                         };
-                        let encoded = encode_rpc_response(&response).unwrap();
                         stream
-                            .write_all(&encrypt_record(&keys.response, &encoded).unwrap())
+                            .write_all(&response_frame(&response).unwrap())
                             .unwrap();
                     }
                 });

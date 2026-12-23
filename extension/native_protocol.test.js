@@ -18,9 +18,10 @@ test("native response envelopes reject malformed or ambiguous values", () => {
     assert.equal(protocol.validateResponse(uncertain), uncertain);
 });
 
-test("native item payloads require a successful array response", () => {
+test("native item payloads require a successful array or listing page", () => {
     assert.deepEqual(protocol.parseItems({ success: true, data: [{"id": 1}] }), [{ id: 1 }]);
-    for (const [label, data] of [["encoded string", "not-json"], ["object", {}], ["null", null]]) {
+    assert.deepEqual(protocol.parseItems({ success: true, data: { items: [{ id: 2 }], total: 4 } }), [{ id: 2 }]);
+    for (const [label, data] of [["encoded string", "not-json"], ["object", {}], ["null", null], ["page", { items: {} }]]) {
         assert.throws(() => protocol.parseItems({ success: true, data }), /Invalid vault/, label);
     }
     assert.throws(() => protocol.parseItems({ success: false, error: "Vault locked" }), /locked/);

@@ -4,6 +4,7 @@
 const vaultItems = require("./vault_items.js");
 const credentialFields = require("./credential_fields.js");
 const vaultState = require("./background_state.js");
+const { SITE_ROWS } = require("./popup_state.js");
 module.exports.create = function create({
     chrome,
     security,
@@ -20,26 +21,132 @@ module.exports.create = function create({
     const FILL_LIFETIME = 15_000;
     const FIELDS = new Set(["username", "password", "totp"]);
     const pendingFills = new Map();
-    let listing = null;
-    // The latest vault-wide search, so a copy names one of its results.
-    let found = null;
+    // What each open popup document shows, keyed by the instance ID it sends
+    // (only this extension's action popup can send popup actions). The popup
+    // numbers every listing load, search and reset from one counter that only
+    // grows. Per kind (the site listing, the site search, the vault search)
+    // the worker keeps the latest number it has heard and the result set shown
+    // for it: a newer number empties the set, an older one is refused, and an
+    // answer is recorded only while its number is still the latest. The popup
+    // also reports, numbered the same way, which site rows it renders (after
+    // filtering, searching and its row limit): Fill and Copy of a site login
+    // name that view and act only on its rows, Copy of a vault result names
+    // the vault set, so what may be filled or copied is what the popup shows. A popup the worker
+    // no longer knows (forgotten here, or after a lock), or a number that no
+    // longer matches, gets a `stale` answer: the popup lists and searches
+    // again and the user repeats the action. Two popups never share a set.
+    const MAX_POPUPS = 8;
+    const KINDS = new Set(["listing", "site", "vault"]);
+    const popups = new Map();
     let generation = 0;
 
-    // Every popup action must come from this extension's own popup page.
+    // A refusal the popup answers by listing and searching again.
+    function stale(message) {
+        return Object.assign(new Error(message), { stale: true });
+    }
+
+    function instanceOf(request) {
+        const instance = request?.instance;
+        if (typeof instance !== "string" || !instance || instance.length > 64) throw new Error("Invalid popup request");
+        return instance;
+    }
+
+    // This popup's state: created by a listing load or a search, only looked
+    // up by everything else. The most recently used last; the oldest goes first.
+    function stateOf(request, create = false) {
+        const instance = instanceOf(request);
+        let state = popups.get(instance);
+        if (state) popups.delete(instance);
+        else if (!create) return null;
+        else {
+            const kind = () => ({ sequence: 0, shown: null });
+            state = { instance, listing: kind(), site: kind(), vault: kind(), view: kind() };
+        }
+        popups.set(instance, state);
+        while (popups.size > MAX_POPUPS) popups.delete(popups.keys().next().value);
+        return state;
+    }
+
+    function numberOf(request) {
+        const sequence = request?.sequence;
+        return Number.isSafeInteger(sequence) && sequence > 0 ? sequence : null;
+    }
+
+    // A newer number for one kind: what it showed is gone. Older numbers are refused.
+    function begin(state, kind, sequence) {
+        if (sequence === null || sequence <= state[kind].sequence) return false;
+        state[kind].sequence = sequence;
+        if (kind !== "listing") state[kind].shown = null;
+        return true;
+    }
+
+    // Whether an answer may still be recorded: the popup is still known (not
+    // forgotten, no lock since) and nothing newer of its kind started.
+    function latest(state, kind, sequence) {
+        return popups.get(state.instance) === state && state[kind].sequence === sequence;
+    }
+
+    // A new listing (or none): the site search's results belonged to the old one.
+    function showListing(state, shown) {
+        state.listing.shown = shown;
+        state.site.shown = null;
+    }
+
+    // The popup no longer shows a kind's set (its text changed or was cleared,
+    // its search failed, its listing could not load): drop it, and refuse
+    // answers to anything it sent before.
+    function reset(request) {
+        if (!KINDS.has(request?.kind)) throw new Error("Invalid popup request");
+        const state = stateOf(request);
+        if (state && begin(state, request.kind, numberOf(request)) && request.kind === "listing") showListing(state, null);
+        return { success: true };
+    }
+
+    // The site rows the popup renders: from the listing or the site search's
+    // results (`set`, with that set's number in `of`), by ID. Nothing else in
+    // either set may be filled or copied. A view of a set the worker no longer
+    // holds shows nothing usable.
+    function view(request) {
+        const state = stateOf(request);
+        if (!state || !begin(state, "view", numberOf(request))) return { success: true };
+        const set = request.set === "site" ? "site" : "listing";
+        const listing = state.listing.shown;
+        const source = state[set].shown;
+        const ids = Array.isArray(request.ids) ? request.ids.slice(0, SITE_ROWS) : [];
+        if (listing && source && source.sequence === request.of) {
+            const items = new Map(ids.filter(id => source.items.has(id)).map(id => [id, source.items.get(id)]));
+            state.view.shown = { sequence: state.view.sequence, set, listing, source, items };
+        }
+        return { success: true };
+    }
+
+    // Every popup action must come from this extension's action popup: exactly
+    // its page, not in a tab (a popup.html opened in a tab, with or without a
+    // query, has `sender.tab`). Stale refusals are answers the popup recognizes.
+    const popupUrl = () => chrome.runtime.getURL("popup.html");
     const fromPopup =
         action =>
         async (request, sender) => {
-            if (!security.extensionPageSender(sender, chrome.runtime.id, chrome.runtime.getURL("popup.html")))
+            if (
+                sender?.tab ||
+                sender?.url !== popupUrl() ||
+                !security.extensionPageSender(sender, chrome.runtime.id, popupUrl())
+            )
                 throw new Error("Invalid popup request");
-            return action(request, sender);
+            try {
+                return await action(request, sender);
+            } catch (error) {
+                if (error.stale) return { success: false, stale: true, error: error.message };
+                throw error;
+            }
         };
 
     // The listing's tab must still show the listed origin.
-    async function checkListing() {
+    async function checkListing(state, listing) {
         const tab = await chrome.tabs.get(listing.tabId).catch(() => null);
         if (!tab || security.urlOrigin(tab.url) !== listing.origin) {
-            listing = null;
-            throw new Error("The page changed; reopen the popup");
+            if (state.listing.shown === listing) showListing(state, null);
+            throw stale("The page changed");
         }
     }
 
@@ -62,33 +169,81 @@ module.exports.create = function create({
         return { origin, reason: null };
     }
 
-    async function logins() {
+    const byId = items => new Map(items.map(item => [item.id, item]));
+
+    async function logins(request) {
         const epoch = generation;
+        const state = stateOf(request, true);
+        const sequence = numberOf(request);
+        if (!begin(state, "listing", sequence)) throw stale("A newer listing replaced this one");
         const tab = await activeTab();
         const site = siteOf(tab);
         if (!site.origin) {
-            listing = null;
+            if (latest(state, "listing", sequence)) showListing(state, null);
             return { success: true, site: null, reason: site.reason, host: site.host || null, items: [] };
         }
-        const response = await nativeRequest("getLoginItems", { domain: site.origin });
+        // Every login for the site, however many pages; the popup shows no addresses.
+        const { items, sessionId, truncated } = await vaultItems.listAll(nativeRequest, "getLoginItems", {
+            domain: site.origin,
+            fields: ["username"],
+        });
         if (epoch !== generation) throw new Error("The vault locked; try again");
-        const items = vaultItems.list(response);
-        listing = { tabId: tab.id, origin: site.origin, items, sessionId: protocol.sessionId(response) };
+        if (!latest(state, "listing", sequence)) throw stale("A newer listing replaced this one");
+        showListing(state, { sequence, tabId: tab.id, origin: site.origin, items: byId(items), sessionId });
         return {
             success: true,
             site: site.origin,
-            items: items.map(({ id, name, username, hasTotp, hasDuo }) => ({ id, name, username, hasTotp, hasDuo })),
+            items: items.map(siteLogin),
+            // A name or username is only a preview: the popup searches with siteSearch.
+            searchable: !truncated,
         };
+    }
+
+    function siteLogin({ id, name, username, hasTotp, hasDuo }) {
+        return { id, name, username, hasTotp, hasDuo };
+    }
+
+    // The listing the popup shows, by its number.
+    function shownListing(state, request) {
+        const listing = state?.listing.shown;
+        if (!listing || listing.sequence !== request?.listing) throw stale("This popup's logins are out of date");
+        return listing;
+    }
+
+    // Search this site's listed logins on the server, over whole names and
+    // usernames, for a listing whose summaries are previews.
+    async function siteSearch(request) {
+        const epoch = generation;
+        const state = stateOf(request);
+        const listing = shownListing(state, request);
+        const query = typeof request?.query === "string" ? request.query.trim() : "";
+        if (new TextEncoder().encode(query).length > 256) throw new Error("Search is too long");
+        const sequence = numberOf(request);
+        if (!begin(state, "site", sequence)) throw stale("A newer search replaced this one");
+        if (!query) return { success: true, query, items: [] };
+        const { items, sessionId } = await vaultItems.listAll(nativeRequest, "getLoginItems", {
+            domain: listing.origin,
+            fields: ["username"],
+            query,
+        });
+        if (epoch !== generation) throw new Error("The vault locked; try again");
+        if (state.listing.shown !== listing || sessionId !== listing.sessionId)
+            throw stale("This popup's logins are out of date");
+        if (!latest(state, "site", sequence)) throw stale("A newer search replaced this one");
+        // The same site, tab and unlock session as the listing, at the
+        // revisions just read (a login added or changed since the listing included).
+        state.site.shown = { sequence, listing, items: byId(items) };
+        return { success: true, query, items: items.map(siteLogin) };
     }
 
     // Everything the popup shows first, in one message: status and, while
     // unlocked, this tab's logins. The tab lookup and listing start with the
     // status request unless the vault is already known to be unavailable;
     // the listing still binds to the session that answered it.
-    async function open() {
+    async function open(request) {
         const known = knownStatus();
         const listingFor = () =>
-            logins().catch(error => ({ success: false, error: error.message, items: [] }));
+            logins(request).catch(error => ({ success: false, error: error.message, items: [] }));
         let site = known && !vaultState.unlocked(known) ? null : listingFor();
         const status = await currentStatus().catch(error => ({
             native: false,
@@ -106,12 +261,22 @@ module.exports.create = function create({
         };
     }
 
-    // The selection must come from the latest listing for the same tab and origin.
+    // A site login row the popup renders, named by its view's number.
     async function selected(request) {
-        if (!listing) throw new Error("Reopen the popup to see this site's logins");
-        const item = listing.items.find(candidate => candidate.id === request?.id);
+        const state = stateOf(request);
+        const listing = state?.listing.shown;
+        const view = state?.view.shown;
+        if (
+            !listing ||
+            !view ||
+            view.sequence !== request?.view ||
+            view.listing !== listing ||
+            state[view.set].shown !== view.source
+        )
+            throw stale("This popup's logins are out of date");
+        const item = view.items.get(request?.id);
         if (!item) throw new Error("That login is no longer available");
-        await checkListing();
+        await checkListing(state, listing);
         return { item, origin: listing.origin, tabId: listing.tabId, sessionId: listing.sessionId };
     }
 
@@ -133,10 +298,14 @@ module.exports.create = function create({
     // Vault-wide search over names, usernames, and addresses; no secrets.
     async function search(request) {
         const epoch = generation;
+        const state = stateOf(request, true);
+        const sequence = numberOf(request);
+        if (!begin(state, "vault", sequence)) throw stale("A newer search replaced this one");
         const result = await vaultItems.search(nativeRequest, request?.query, { limit: 50 });
         if (epoch !== generation) throw new Error("The vault locked; try again");
+        if (!latest(state, "vault", sequence)) throw stale("A newer search replaced this one");
         if (!result) return { success: true, items: [], total: 0 };
-        found = { items: result.items, sessionId: protocol.sessionId(result) };
+        state.vault.shown = { sequence, items: byId(result.items), sessionId: protocol.sessionId(result) };
         return {
             success: true,
             total: result.total,
@@ -151,18 +320,20 @@ module.exports.create = function create({
         };
     }
 
-    // Copy a search result's main secret through the desktop service.
+    // Copy a shown vault search result's main secret through the desktop service.
     async function copyItem(request) {
-        const item = found?.items.find(candidate => candidate.id === request?.id);
-        if (!item) throw new Error("Search again to copy this item");
         const field = request?.field || "password";
         if (!FIELDS.has(field)) throw new Error("Invalid copy request");
+        const shown = stateOf(request)?.vault.shown;
+        if (!shown || shown.sequence !== request?.sequence) throw stale("These search results are out of date");
+        const item = shown.items.get(request?.id);
+        if (!item) throw new Error("Search again to copy this item");
         return reply(
             await nativeRequest("copyItem", {
                 entryId: item.id,
                 field,
                 expectedRevision: item.revision,
-                expectedSession: found.sessionId,
+                expectedSession: shown.sessionId,
             }),
             "Could not copy"
         );
@@ -185,8 +356,10 @@ module.exports.create = function create({
         // Limits are the command contract's; say which field breaks them.
         const problem = credentialFields.problem({ name, username, password });
         if (problem) throw new Error(problem);
-        if (!listing) throw new Error("Reopen the popup to add a login for this site");
-        await checkListing();
+        // For the site of the listing the popup shows.
+        const state = stateOf(request);
+        const listing = shownListing(state, request);
+        await checkListing(state, listing);
         return reply(
             await nativeRequest("saveCredentials", {
                 domain: listing.origin,
@@ -284,13 +457,13 @@ module.exports.create = function create({
     function invalidate() {
         generation++;
         pendingFills.clear();
-        listing = null;
-        found = null;
+        popups.clear();
     }
 
     return {
         open: fromPopup(open),
         logins: fromPopup(logins),
+        siteSearch: fromPopup(siteSearch),
         search: fromPopup(search),
         copyItem: fromPopup(copyItem),
         copy: fromPopup(copy),
@@ -298,6 +471,8 @@ module.exports.create = function create({
         save: fromPopup(save),
         fill: fromPopup(fill),
         duoCheck: fromPopup(duoCheck),
+        reset: fromPopup(reset),
+        view: fromPopup(view),
         claim,
         invalidate,
     };

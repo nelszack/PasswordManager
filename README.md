@@ -49,12 +49,15 @@ cargo build --release --locked
 ```
 
 Add `target/release` to `PATH`, or use the full path to `pm` (`pm.exe` on Windows).
-Release archives include a prebuilt binary and the extension. Keep the executable
-at a stable path before registering the browser native host.
+The build also produces `pm-bridge`, the browser extension's native-messaging
+host; keep it beside `pm`. Release archives include both prebuilt binaries and
+the extension. Keep them at a stable path before registering the browser bridge.
 
 For upgrades, run `pm native-host update` using the new executable, restart the
-server, and reload the extension. On Windows, fully close the browser first:
-the native host is a copy that must be refreshed **after** rebuilding.
+server, and reload the extension; after upgrading from a release without
+`pm-bridge`, run `pm native-host install` once instead. On Windows, fully close
+the browser first: the bridge is a copy that must be refreshed **after**
+rebuilding.
 See [installation and upgrade troubleshooting](docs/user-guide.md#installation)
 and [shell completions](docs/user-guide.md#shell-completions).
 

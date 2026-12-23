@@ -9,6 +9,9 @@ const confirmation = document.getElementById("confirmCrossOrigin");
 let crossOrigin = false;
 let pickerKind = "login";
 let savedItems = [];
+// What the worker's listing holds: every match of `query`, or with
+// `complete` false only the first pages of `total`.
+let listing = { total: 0, complete: true, query: "" };
 // Search keys for savedItems, prepared once per listing.
 let prepared = [];
 // The ranked matches for the current search, as prepared entries.
@@ -20,6 +23,12 @@ const INPUT_GUARD_MS = 500;
 let readyAt = Infinity;
 const search = document.getElementById("search");
 const recovery = document.getElementById("recovery");
+const more = document.getElementById("more");
+// A listing the worker holds completely is searched here; otherwise each
+// search, after a pause in typing, asks the worker to search every match.
+const SEARCH_DELAY_MS = 150;
+let searchTimer = null;
+let searchTicket = 0;
 
 // Long listings render only the rows near the visible part of the list (plus
 // the highlighted one), positioned over a list as tall as all of them. Rows are
@@ -59,12 +68,10 @@ async function load(retry = false) {
     document.getElementById("crossOriginWarning").hidden = !crossOrigin;
     document.getElementById("crossOriginText").textContent =
         `Allow filling ${response.origin}, embedded in ${response.topOrigin}`;
-    savedItems = response.items;
-    prepared = PasswordManagerPickerState.prepare(savedItems);
-    clearRows();
+    apply(response);
     // Zero matches is a normal state; the unlock card is only for errors (shown by showError).
     recovery.hidden = true;
-    search.hidden = response.items.length < 2;
+    search.hidden = listing.total < 2;
     readyAt = Date.now() + INPUT_GUARD_MS;
     pickerKind = response.kind;
     renderItems();
@@ -73,6 +80,53 @@ async function load(retry = false) {
     }, INPUT_GUARD_MS);
     // Focus search only; never pre-focus an account, so no single key fills one.
     if (!search.hidden) search.focus();
+}
+
+function apply(response) {
+    savedItems = response.items;
+    listing = {
+        total: Number.isSafeInteger(response.total) ? response.total : savedItems.length,
+        complete: response.complete !== false,
+        // Some name or username is only a preview: a search here can miss.
+        searchable: response.searchable !== false,
+        query: response.query || "",
+    };
+    prepared = PasswordManagerPickerState.prepare(savedItems);
+    clearRows();
+}
+
+// Whether this page can search: every item is here, whole.
+function searchesHere() {
+    return listing.complete && listing.searchable && !listing.query;
+}
+
+// Ask the worker for this search's first page, or with `next` the next page
+// of the listing shown. Only the latest answer for the current search applies,
+// a failure included: a stale search must not clear a newer one's results.
+async function searchWorker(next = false) {
+    clearTimeout(searchTimer);
+    const query = search.value.trim();
+    const ticket = ++searchTicket;
+    const current = () => ticket === searchTicket && query === search.value.trim();
+    let response;
+    try {
+        response = await page.request({ action: "searchSecurePicker", query, ...(next ? { more: true } : {}) });
+    } catch (error) {
+        if (current()) throw error;
+        return;
+    }
+    if (!current()) return;
+    if (response.error) throw new Error(response.error);
+    if (response.query !== query) return;
+    apply(response);
+    renderItems(next);
+}
+
+function searchChanged() {
+    renderItems();
+    if (searchesHere()) return;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => searchWorker().catch(showError), SEARCH_DELAY_MS);
 }
 
 function detailed(item) {
@@ -193,17 +247,30 @@ function renderWindow() {
     if (focused && rowIndexes.has(focused) && document.activeElement !== focused) focused.focus?.();
 }
 
-function renderItems() {
+// With `keepPosition` (more of the same listing) the scroll position and
+// highlight stay; otherwise the best match is highlighted at the top.
+function renderItems(keepPosition = false) {
     const query = search.value.trim();
-    visibleItems = PasswordManagerPickerState.rankPrepared(prepared, query);
+    // The worker's results for this search all match, by address too.
+    const answered = query === listing.query;
+    visibleItems = PasswordManagerPickerState.rankPrepared(prepared, query, {
+        keepAll: answered && !searchesHere(),
+    });
     // Typing highlights the best match so Enter fills it.
-    activeIndex = query && visibleItems.length ? 0 : -1;
+    if (!keepPosition) activeIndex = query && visibleItems.length ? 0 : -1;
+    else if (activeIndex >= visibleItems.length) activeIndex = visibleItems.length - 1;
+    const waiting = !answered && !searchesHere();
     status.textContent =
-        query && !visibleItems.length
-            ? "No accounts match this search. Clear the search to show all accounts."
-            : PasswordManagerPickerState.status(savedItems, pickerKind);
+        waiting
+            ? "Searching…"
+            : query && !visibleItems.length
+              ? "No accounts match this search. Clear the search to show all accounts."
+              : !listing.complete
+                ? PasswordManagerPickerState.progress(savedItems.length, listing.total)
+                : PasswordManagerPickerState.status(savedItems, pickerKind);
+    more.hidden = listing.complete || waiting;
     relayout();
-    items.scrollTop = 0;
+    if (!keepPosition) items.scrollTop = 0;
     renderWindow();
     for (const [button, index] of rowIndexes) mark(button, index === activeIndex);
     describeActive();
@@ -251,6 +318,7 @@ function showError(error) {
     savedItems = [];
     prepared = [];
     visibleItems = [];
+    more.hidden = true;
     activeIndex = -1;
     clearRows();
     relayout();
@@ -296,7 +364,10 @@ document.addEventListener("keydown", event => {
     }
 });
 
-search.addEventListener("input", renderItems);
+search.addEventListener("input", searchChanged);
+more.addEventListener("click", event => {
+    if (event.isTrusted) searchWorker(true).catch(showError);
+});
 // One listener each for every row, present or future.
 items.addEventListener("click", event => {
     const row = rowOf(event.target);
