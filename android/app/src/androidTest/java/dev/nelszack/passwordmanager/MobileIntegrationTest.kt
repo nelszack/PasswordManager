@@ -210,7 +210,8 @@ class MobileIntegrationTest {
         val password = "Cedar-Lantern-Quartz-9274!"
         val created = SyntheticKeys.create(password)
         val name = created.getString("vault")
-        val vaults = context.filesDir.resolve("vaults")
+        // Native storage is the runner's synthetic root (see SyntheticTestRunner).
+        val vaults = SyntheticStorage.directory
         val blobs = vaults.resolve("$name.storage").resolve("blobs")
         try {
             Vault.command(VaultCommands.add("Synthetic holder", "alice", "synthetic-secret"))
