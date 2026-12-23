@@ -385,6 +385,39 @@ mod tests {
     }
 
     #[test]
+    fn a_vault_at_the_attachment_limit_round_trips_through_portable_json() {
+        let (mut vault, mut key, id) = fixture();
+        let count = MAX_VAULT_ATTACHMENT_BYTES / MAX_ATTACHMENT_BYTES;
+        for index in 0..count {
+            // 5 MiB is not a multiple of three, so each encoding is padded.
+            let data = Zeroizing::new(vec![index as u8; MAX_ATTACHMENT_BYTES]);
+            vault
+                .add_attachment(&Target::Id(id), &format!("full-{index}"), data, &mut key)
+                .unwrap();
+        }
+        assert_eq!(vault.total_attachment_bytes(), MAX_VAULT_ATTACHMENT_BYTES);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("full.json").display().to_string();
+        vault.export(path.clone(), false).unwrap();
+        let mut restored = Vault::memory();
+        let report = restored
+            .import_with_options(
+                path,
+                ConflictPolicy::Skip,
+                false,
+                None,
+                10,
+                &mut VaultCredentials::default(),
+            )
+            .unwrap();
+        assert_eq!(report.added, 1);
+        assert_eq!(
+            restored.total_attachment_bytes(),
+            MAX_VAULT_ATTACHMENT_BYTES
+        );
+    }
+
+    #[test]
     fn attachment_names_sizes_counts_and_vault_totals_are_limited() {
         let (mut vault, mut key, id) = fixture();
         let target = Target::Id(id);

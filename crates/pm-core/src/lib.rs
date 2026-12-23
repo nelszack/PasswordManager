@@ -5,7 +5,6 @@
 //! `pm-service` re-exports these modules under their historical paths, so
 //! `pm_service::vault` (and the root package's `password_manager::vault`) is
 //! `pm_core::vault`.
-pub use pm_client as client;
 pub mod clipboard;
 pub mod clock;
 pub mod cloud;
@@ -22,8 +21,7 @@ pub mod mobile {
 pub mod operations;
 pub mod passkey;
 pub mod password;
-pub mod prompt;
-pub use pm_contracts::{protocol, secret, types};
+pub use pm_contracts::{protocol, secret, terminal, types};
 pub mod vault;
 pub mod vault_names;
 

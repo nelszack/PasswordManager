@@ -5,7 +5,7 @@ use password_manager::{
     config::try_read_config,
     desktop,
     file::{config_dir, data_dir},
-    native_messaging,
+    native_messaging, process,
 };
 use pm_cli::output::Output;
 #[cfg(feature = "desktop")]
@@ -13,6 +13,18 @@ use pm_desktop::gui;
 use std::fs;
 
 fn main() {
+    // Before anything reads a secret: every `pm` process may hold one.
+    if let Err(error) = process::harden() {
+        let message = format!("could not protect this process's memory from inspection: {error}");
+        eprintln!("Error: {message}");
+        // A GUI launch has no terminal; the native host and helpers keep stderr.
+        #[cfg(target_os = "windows")]
+        if !native_messaging::invoked_directly() && desktop::opens_desktop_app(std::env::args_os())
+        {
+            desktop::show_startup_error(&format!("Password Manager cannot start: {message}"));
+        }
+        std::process::exit(1);
+    }
     let invoked_as_native_host = native_messaging::invoked_directly();
     if !invoked_as_native_host && std::env::var_os("COMPLETE").is_some() {
         // CompleteEnv modifies its activation environment. Run it while the
@@ -84,7 +96,7 @@ fn run(invoked_as_native_host: bool) {
     }
     let cli = cli.expect("native host returned before CLI dispatch");
     let output = Output::new(cli.json, cli.quiet);
-    password_manager::prompt::use_stdin(cli.password_stdin);
+    pm_cli::prompt::use_stdin(cli.password_stdin);
     if let Some(error) = output_error(&cli) {
         output.exit_error(error, 2);
     }
