@@ -113,7 +113,7 @@ fn attachment_summary(item: &Item) -> String {
     }
     item.attachments
         .iter()
-        .map(|a| format!("{} ({} bytes)", a.name, a.data.len()))
+        .map(|a| format!("{} ({} bytes)", a.name, a.content.size()))
         .collect::<Vec<_>>()
         .join(", ")
 }

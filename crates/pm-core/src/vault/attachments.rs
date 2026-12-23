@@ -1,26 +1,112 @@
-//! Encrypted file attachments. Attachments live inside the vault document, so
-//! backups, sync, history-free trash, and portable exports carry them without
-//! separate storage. Tight limits keep whole-vault saves and uploads fast.
+//! File attachments. An item holds a reference to each attachment's
+//! encrypted blob in the vault's storage (docs/storage-log.md, *Attachment
+//! blobs*), so editing the item never rewrites its files and unlocking
+//! decrypts none of them: content is read only when it is viewed, saved,
+//! exported, backed up or synchronized. Portable documents (snapshots,
+//! backups, exports, sync records) carry the content inline.
 use super::*;
+pub(crate) use persistence::{BlobDir, BlobRef};
+use std::sync::Arc;
 
 pub const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_VAULT_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_ATTACHMENTS_PER_ITEM: usize = 32;
 pub const MAX_ATTACHMENT_NAME_BYTES: usize = 255;
 
-#[derive(Clone, PartialEq, Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub(crate) struct Attachment {
     pub name: String,
     pub added: Timestamp,
-    /// Wiped by its own drop once no live or staged copy refers to it.
-    #[serde(with = "raw_bytes")]
     #[zeroize(skip)]
-    pub data: AttachmentBytes,
+    pub content: Content,
 }
 
-/// Attachment content shared between the live vault and the staged copy of an
-/// item, so editing a field does not duplicate (and later wipe) every file on
-/// the item. The content is immutable; the last reference wipes it.
+/// An attachment's content.
+#[derive(Clone)]
+pub(crate) enum Content {
+    /// Plaintext in memory: memory vaults, and content chosen by the user or
+    /// decoded from a portable document that no commit has stored yet.
+    /// Transaction storage turns it into [`Content::Stored`] before it commits.
+    Inline(AttachmentBytes),
+    /// An encrypted blob in the layout `BlobDir` names.
+    Stored(BlobRef, Arc<BlobDir>),
+}
+
+impl Content {
+    pub(crate) fn size(&self) -> u64 {
+        match self {
+            Self::Inline(bytes) => bytes.len() as u64,
+            Self::Stored(reference, _) => reference.size,
+        }
+    }
+    pub(crate) fn reference(&self) -> Option<BlobRef> {
+        self.stored().map(|(reference, _)| *reference)
+    }
+    /// The reference and the handle that reads it (and holds its content
+    /// while the change that adopted it has not committed).
+    pub(crate) fn stored(&self) -> Option<(&BlobRef, &Arc<BlobDir>)> {
+        match self {
+            Self::Inline(_) => None,
+            Self::Stored(reference, blobs) => Some((reference, blobs)),
+        }
+    }
+    /// A private copy of the plaintext, verified against the reference; the
+    /// caller wipes it by dropping it.
+    pub(crate) fn read(&self) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        match self {
+            Self::Inline(bytes) => Ok(Zeroizing::new(bytes.to_vec())),
+            Self::Stored(reference, blobs) => blobs.read(reference),
+        }
+    }
+    /// Run `use_content` over the plaintext without copying inline content.
+    pub(crate) fn with_plaintext<T>(
+        &self,
+        use_content: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, VaultError> {
+        match self {
+            Self::Inline(bytes) => Ok(use_content(bytes)),
+            Self::Stored(reference, blobs) => Ok(use_content(&blobs.read(reference)?)),
+        }
+    }
+    /// Make this content a blob of `blobs`, pending until the next commit
+    /// publishes it. Content stored elsewhere (another layout or data key) is
+    /// read once and re-encrypted.
+    pub(crate) fn adopt(&mut self, blobs: &Arc<BlobDir>) -> Result<(), VaultError> {
+        let reference = match self {
+            Self::Stored(reference, current) if current.same_store(blobs) => *reference,
+            Self::Stored(reference, current) => {
+                blobs.stage(AttachmentBytes::new(current.read(reference)?))?
+            }
+            Self::Inline(bytes) => blobs.stage(bytes.clone())?,
+        };
+        *self = Self::Stored(reference, blobs.clone());
+        Ok(())
+    }
+}
+
+/// Content equality without reading blobs whenever possible: references
+/// under one data key are equal exactly when their content is, and inline
+/// content is compared through the blob's keyed digest.
+impl PartialEq for Content {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Inline(a), Self::Inline(b)) => a == b,
+            (Self::Stored(a, x), Self::Stored(b, y)) if x.same_keys(y) => a == b,
+            (Self::Stored(reference, blobs), Self::Inline(bytes))
+            | (Self::Inline(bytes), Self::Stored(reference, blobs)) => {
+                reference.size == bytes.len() as u64
+                    && blobs.content_id(bytes).is_ok_and(|id| id == reference.id)
+            }
+            (Self::Stored(a, _), Self::Stored(b, _)) => {
+                a.size == b.size && matches!((self.read(), other.read()), (Ok(x), Ok(y)) if x == y)
+            }
+        }
+    }
+}
+
+/// Attachment content held in memory, shared between the live vault and the
+/// staged copy of an item (or a pending blob), so editing a field does not
+/// duplicate it. The content is immutable; the last reference wipes it.
 #[derive(Clone)]
 pub(crate) struct AttachmentBytes(std::sync::Arc<Zeroizing<Vec<u8>>>);
 
@@ -59,16 +145,25 @@ impl std::fmt::Debug for Attachment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Attachment")
             .field("name", &self.name)
-            .field("size", &self.data.len())
+            .field("size", &self.content.size())
+            .field("stored", &self.content.reference().is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl Attachment {
+    /// An attachment whose content is still in memory.
+    pub(crate) fn inline(name: String, added: Timestamp, bytes: AttachmentBytes) -> Self {
+        Self {
+            name,
+            added,
+            content: Content::Inline(bytes),
+        }
+    }
     pub(super) fn info(&self) -> pm_contracts::vault::AttachmentInfo {
         pm_contracts::vault::AttachmentInfo {
             name: self.name.clone(),
-            size: self.data.len() as u64,
+            size: self.content.size(),
             added: self.added.to_string(),
         }
     }
@@ -76,7 +171,7 @@ impl Attachment {
 
 /// MessagePack `bin` encoding: a plain `Vec<u8>` would be written as an array
 /// of integers, nearly doubling the size of binary content.
-mod raw_bytes {
+pub(super) mod raw_bytes {
     use super::AttachmentBytes;
     use serde::{Deserializer, Serializer, de};
 
@@ -156,7 +251,7 @@ pub(super) fn check_stored(attachments: &[Attachment]) -> Result<(), VaultError>
                 "attachment names must be trimmed and unique within an item".into(),
             ));
         }
-        if attachment.data.len() > MAX_ATTACHMENT_BYTES {
+        if attachment.content.size() > MAX_ATTACHMENT_BYTES as u64 {
             return Err(VaultError::Validation(
                 "an attachment exceeds the 5 MiB limit".into(),
             ));
@@ -176,7 +271,11 @@ impl Item {
     pub(super) fn attachment_bytes(&self) -> usize {
         #[cfg(test)]
         ATTACHMENT_SCANS.set(ATTACHMENT_SCANS.get() + 1);
-        self.attachments.iter().map(|a| a.data.len()).sum()
+        // The reference's size: no blob is read.
+        self.attachments
+            .iter()
+            .map(|a| usize::try_from(a.content.size()).unwrap_or(usize::MAX))
+            .fold(0, usize::saturating_add)
     }
     fn attachment(&self, name: &str) -> Result<&Attachment, VaultError> {
         let name = name.trim();
@@ -235,11 +334,11 @@ impl Vault {
         self.transaction(TransactionScope::Entry(id), key, |vault| {
             let item = vault.item_mut(id).expect("selected item");
             let now = Timestamp::now();
-            item.attachments.push(Attachment {
+            item.attachments.push(Attachment::inline(
                 name,
-                added: now.clone(),
-                data: AttachmentBytes::new(data),
-            });
+                now.clone(),
+                AttachmentBytes::new(data),
+            ));
             item.entry.modified = now;
             Ok((true, ()))
         })
@@ -267,9 +366,10 @@ impl Vault {
         target: &Target,
         name: &str,
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        Ok(Zeroizing::new(
-            self.require_target(target)?.attachment(name)?.data.to_vec(),
-        ))
+        self.require_target(target)?
+            .attachment(name)?
+            .content
+            .read()
     }
 
     /// Writes an attachment to a new private file (or replaces one with `force`).
@@ -280,12 +380,52 @@ impl Vault {
         path: &str,
         force: bool,
     ) -> Result<(), VaultError> {
-        let item = self.require_target(target)?;
-        let attachment = item.attachment(name)?;
+        let content = self
+            .require_target(target)?
+            .attachment(name)?
+            .content
+            .read()?;
         persistence::persist_private_stream(Path::new(path), force, |file| {
-            file.write_all(&attachment.data)
+            file.write_all(&content)
                 .map_err(|e| VaultError::Persistence(format!("could not write attachment: {e}")))
         })
+    }
+}
+
+/// The seam for transferring only missing blobs (sync protocol v2): which
+/// blobs the state references, a blob's sealed bytes as another device of
+/// the vault can import them, and importing such bytes. Until then sync
+/// carries content inline in snapshots and delta records.
+#[allow(dead_code)]
+impl Vault {
+    /// Every blob any item references, trashed ones included.
+    pub(crate) fn referenced_blobs(&self) -> std::collections::BTreeSet<BlobRef> {
+        self.data
+            .items
+            .values()
+            .flat_map(|item| &item.attachments)
+            .filter_map(|attachment| attachment.content.reference())
+            .collect()
+    }
+    /// The verified sealed file of `reference`. Its key and associated data
+    /// depend only on the data key and vault ID, so every device of the
+    /// vault can import it unchanged.
+    pub(crate) fn export_blob(&self, reference: &BlobRef) -> Result<Vec<u8>, VaultError> {
+        self.data
+            .items
+            .values()
+            .flat_map(|item| &item.attachments)
+            .find_map(|attachment| match &attachment.content {
+                Content::Stored(stored, blobs) if stored == reference => Some(blobs),
+                _ => None,
+            })
+            .ok_or_else(|| VaultError::NotFound("no attachment references this blob".into()))?
+            .export_sealed(reference)
+    }
+    /// Verify and store a sealed blob from another device of this vault.
+    /// Only a following commit that references it keeps it.
+    pub(crate) fn import_blob(&self, reference: &BlobRef, sealed: &[u8]) -> Result<(), VaultError> {
+        self.store.import_blob(reference, sealed)
     }
 }
 

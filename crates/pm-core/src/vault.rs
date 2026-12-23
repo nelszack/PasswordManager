@@ -826,8 +826,15 @@ impl Zeroize for Vault {
     }
 }
 #[cfg(test)]
+#[path = "vault/attachment_blob_tests.rs"]
+mod attachment_blob_tests;
+#[cfg(test)]
 #[path = "vault_tests.rs"]
 mod test;
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_attachment_blobs(data: &[u8]) {
+    persistence::fuzz_attachment_blobs(data);
+}
 #[cfg(feature = "fuzzing")]
 pub(crate) fn fuzz_imports(text: &str) {
     for items in [

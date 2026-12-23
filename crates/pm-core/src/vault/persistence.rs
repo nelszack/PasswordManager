@@ -3,9 +3,17 @@ use super::*;
 mod log;
 pub use log::LogStore;
 pub(super) use log::ScoreGuard;
+#[cfg(test)]
+pub(super) use log::blobs::BLOB_OVERHEAD;
+#[cfg(feature = "fuzzing")]
+pub(super) use log::blobs::fuzz as fuzz_attachment_blobs;
+pub(crate) use log::blobs::{BlobDir, BlobId, BlobRef, Staging};
 /// Storage fault injection for hosts' tests (mobile).
 #[cfg(test)]
-pub(super) use log::{compact_frames, spill_frames, with_storage_fault, with_trace};
+pub(super) use log::{
+    bytes_written, compact_frames, fail_next_sync_of, spill_frames, take_durability_events,
+    take_reference_scans, with_lock_attempts, with_storage_fault, with_trace,
+};
 
 /// New saves always use schema 3. Schema 2 remains readable for existing
 /// vaults, encrypted backups, and synced snapshots.
@@ -20,14 +28,16 @@ pub enum VaultStore {
     /// credentials for snapshot materialization; they drop with the vault.
     Log(Box<LogStore>),
 }
+/// A decoded vault document; `A` is how attachments are encoded: inline
+/// content in portable documents, blob references in storage records.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct VaultDocument {
+struct VaultDocument<A> {
     schema_version: u16,
     vault_id: [u8; 16],
     next_item_id: u64,
     revision: u64,
-    items: Vec<ItemDocument>,
+    items: Vec<ItemDocument<A>>,
 }
 #[derive(Serialize)]
 struct VaultDocumentRef<'a> {
@@ -60,7 +70,7 @@ struct EntryDocumentRef<'a> {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ItemDocument {
+struct ItemDocument<A> {
     id: ItemId,
     revision: u64,
     entry: EntryDocument,
@@ -69,8 +79,8 @@ struct ItemDocument {
     authenticator: Option<SecretString>,
     duo: Option<DuoCredentials>,
     lifecycle: Lifecycle,
-    #[serde(default)]
-    attachments: Vec<Attachment>,
+    #[serde(default = "Vec::new")]
+    attachments: Vec<A>,
 }
 #[derive(Serialize)]
 struct ItemDocumentRef<'a> {
@@ -82,13 +92,196 @@ struct ItemDocumentRef<'a> {
     authenticator: Option<&'a SecretString>,
     duo: Option<&'a DuoCredentials>,
     lifecycle: &'a Lifecycle,
-    attachments: &'a [Attachment],
+    attachments: AttachmentsRef<'a>,
+}
+
+/// A portable attachment: its content inline as MessagePack `bin`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortableAttachment {
+    name: String,
+    added: Timestamp,
+    #[serde(with = "attachments::raw_bytes")]
+    data: attachments::AttachmentBytes,
+}
+/// A stored attachment: the reference to its blob (docs/storage-log.md).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredAttachment {
+    name: String,
+    added: Timestamp,
+    #[serde(with = "blob_id")]
+    blob: BlobId,
+    size: u64,
+}
+/// A blob ID as 32-byte MessagePack `bin`.
+mod blob_id {
+    use serde::{Deserializer, Serializer, de};
+    pub fn serialize<S: Serializer>(value: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(value)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+        struct Id;
+        impl de::Visitor<'_> for Id {
+            type Value = [u8; 32];
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a 32-byte attachment blob ID")
+            }
+            fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<[u8; 32], E> {
+                value
+                    .try_into()
+                    .map_err(|_| E::invalid_length(value.len(), &self))
+            }
+        }
+        deserializer.deserialize_bytes(Id)
+    }
+}
+/// Turns a decoded attachment into the in-memory one.
+trait AttachmentDocument {
+    fn attachment(self, blobs: Option<&std::sync::Arc<BlobDir>>) -> Result<Attachment, VaultError>;
+}
+impl AttachmentDocument for PortableAttachment {
+    fn attachment(self, _: Option<&std::sync::Arc<BlobDir>>) -> Result<Attachment, VaultError> {
+        Ok(Attachment::inline(self.name, self.added, self.data))
+    }
+}
+impl AttachmentDocument for StoredAttachment {
+    fn attachment(self, blobs: Option<&std::sync::Arc<BlobDir>>) -> Result<Attachment, VaultError> {
+        let blobs = blobs.ok_or_else(|| {
+            VaultError::Validation("attachment references need a vault's blob storage".into())
+        })?;
+        Ok(Attachment {
+            name: self.name,
+            added: self.added,
+            content: attachments::Content::Stored(
+                BlobRef {
+                    id: self.blob,
+                    size: self.size,
+                },
+                blobs.clone(),
+            ),
+        })
+    }
+}
+
+/// How a document encodes attachments.
+#[derive(Clone, Copy)]
+pub(super) enum Encoding<'a> {
+    /// Content inline, read from its blob while encoding (portable
+    /// snapshots, backups, sync records).
+    Portable,
+    /// References to blobs of this directory (storage records). Content that
+    /// is not stored there is an error: callers adopt it before committing.
+    Stored(&'a BlobDir),
+    /// Inline with empty content, to size a portable item without reading
+    /// any blob; [`portable_attachment_extra`] adds the content's bytes.
+    Sizing,
+}
+thread_local! {
+    /// The first attachment error of the current encoding, reported instead
+    /// of the serializer's generic one.
+    static ENCODING_ERROR: std::cell::RefCell<Option<VaultError>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Run an encoding, returning the attachment error that stopped it, if any.
+pub(super) fn encoding<T>(encode: impl FnOnce() -> Result<T, VaultError>) -> Result<T, VaultError> {
+    ENCODING_ERROR.with_borrow_mut(Option::take);
+    let result = encode();
+    match ENCODING_ERROR.with_borrow_mut(Option::take) {
+        Some(error) if result.is_err() => Err(error),
+        _ => result,
+    }
+}
+fn encoding_failed<E: serde::ser::Error>(error: VaultError) -> E {
+    let message = error.to_string();
+    ENCODING_ERROR.with_borrow_mut(|slot| {
+        slot.get_or_insert(error);
+    });
+    E::custom(message)
+}
+#[derive(Clone, Copy)]
+struct AttachmentsRef<'a> {
+    list: &'a [Attachment],
+    encoding: Encoding<'a>,
+}
+impl Serialize for AttachmentsRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        #[derive(Serialize)]
+        struct Inline<'a> {
+            name: &'a str,
+            added: &'a Timestamp,
+            #[serde(with = "serde_bytes_ref")]
+            data: &'a [u8],
+        }
+        #[derive(Serialize)]
+        struct Stored<'a> {
+            name: &'a str,
+            added: &'a Timestamp,
+            #[serde(with = "blob_id")]
+            blob: &'a BlobId,
+            size: u64,
+        }
+        let mut sequence = serializer.serialize_seq(Some(self.list.len()))?;
+        for attachment in self.list {
+            let (name, added) = (attachment.name.as_str(), &attachment.added);
+            match self.encoding {
+                Encoding::Portable => attachment
+                    .content
+                    .with_plaintext(|data| {
+                        sequence.serialize_element(&Inline { name, added, data })
+                    })
+                    .map_err(encoding_failed)??,
+                Encoding::Sizing => sequence.serialize_element(&Inline {
+                    name,
+                    added,
+                    data: &[],
+                })?,
+                Encoding::Stored(blobs) => match &attachment.content {
+                    attachments::Content::Stored(reference, stored) if stored.same_store(blobs) => {
+                        sequence.serialize_element(&Stored {
+                            name,
+                            added,
+                            blob: &reference.id,
+                            size: reference.size,
+                        })?
+                    }
+                    _ => {
+                        return Err(encoding_failed(VaultError::Persistence(
+                            "attachment content was not stored in this vault before saving".into(),
+                        )));
+                    }
+                },
+            }
+        }
+        sequence.end()
+    }
+}
+/// `bin` for a borrowed slice (a plain slice would be an integer array).
+mod serde_bytes_ref {
+    pub fn serialize<S: serde::Serializer>(
+        value: &&[u8],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(value)
+    }
+}
+/// Bytes a portable attachment of `size` adds to its [`Encoding::Sizing`]
+/// form: the content and the wider `bin` length prefix.
+pub(super) fn portable_attachment_extra(size: u64) -> u64 {
+    let prefix = match size {
+        0..256 => 2,
+        256..65_536 => 3,
+        _ => 5,
+    };
+    size + prefix - 2
 }
 /// Serialize the ordered overlay directly. No full-vault reference map or
 /// document vector is needed; the staged records win duplicate IDs.
 struct DocumentItems<'a> {
     live: &'a VaultData,
     overlay: Option<(&'a VaultData, &'a HashSet<ItemId>)>,
+    encoding: Encoding<'a>,
 }
 impl Serialize for DocumentItems<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -132,34 +325,35 @@ impl Serialize for DocumentItems<'_> {
                 (None, None) => break,
             };
             if let Some((id, item)) = next {
-                sequence.serialize_element(&ItemDocumentRef::from((*id, item)))?;
+                sequence.serialize_element(&item_ref(*id, item, self.encoding))?;
             }
         }
         sequence.end()
     }
 }
-impl<'a> From<(ItemId, &'a Item)> for ItemDocumentRef<'a> {
-    fn from((id, item): (ItemId, &'a Item)) -> Self {
-        let e = &item.entry;
-        Self {
-            id,
-            revision: item.revision,
-            entry: EntryDocumentRef {
-                name: &e.name,
-                username: e.username.as_deref(),
-                password: &e.password,
-                url: e.url.as_deref(),
-                notes: e.notes.as_ref(),
-                created: &e.created,
-                modified: &e.modified,
-            },
-            metadata: &item.metadata,
-            history: &item.history,
-            authenticator: item.authenticator.as_ref().map(|a| &a.configuration),
-            duo: item.duo.as_ref().map(|d| &d.credentials),
-            lifecycle: &item.lifecycle,
-            attachments: &item.attachments,
-        }
+fn item_ref<'a>(id: ItemId, item: &'a Item, encoding: Encoding<'a>) -> ItemDocumentRef<'a> {
+    let e = &item.entry;
+    ItemDocumentRef {
+        id,
+        revision: item.revision,
+        entry: EntryDocumentRef {
+            name: &e.name,
+            username: e.username.as_deref(),
+            password: &e.password,
+            url: e.url.as_deref(),
+            notes: e.notes.as_ref(),
+            created: &e.created,
+            modified: &e.modified,
+        },
+        metadata: &item.metadata,
+        history: &item.history,
+        authenticator: item.authenticator.as_ref().map(|a| &a.configuration),
+        duo: item.duo.as_ref().map(|d| &d.credentials),
+        lifecycle: &item.lifecycle,
+        attachments: AttachmentsRef {
+            list: &item.attachments,
+            encoding,
+        },
     }
 }
 pub(super) fn encode_document(
@@ -174,7 +368,7 @@ pub(super) fn encode_document(
     let capacity = encoded_size_hint(data)
         .saturating_add(overlay.map_or(0, |(staged, _)| encoded_size_hint(staged)));
     let mut bytes = SecretBuffer::with_capacity(capacity);
-    write_document(&mut bytes, data, overlay)?;
+    encoding(|| write_document(&mut bytes, data, overlay))?;
     Ok(bytes.into_inner())
 }
 /// A close upper estimate of the named MessagePack document size, from
@@ -240,7 +434,9 @@ pub(super) fn encoded_size_hint(data: &VaultData) -> usize {
                 .saturating_add(ATTACHMENT)
                 .saturating_add(sized(attachment.name.len()))
                 .saturating_add(sized(attachment.added.len()))
-                .saturating_add(sized(attachment.data.len()));
+                .saturating_add(sized(
+                    usize::try_from(attachment.content.size()).unwrap_or(usize::MAX),
+                ));
         }
         if let Some(authenticator) = &item.authenticator {
             total = total.saturating_add(sized(authenticator.configuration.expose().len()));
@@ -274,20 +470,28 @@ fn write_document(
         items: DocumentItems {
             live: data,
             overlay,
+            encoding: Encoding::Portable,
         },
     };
     // Named fields preserve the durable schema independently of Rust field order.
     rmp_serde::encode::write_named(out, &document)
         .map_err(|e| VaultError::Persistence(format!("could not encode vault document: {e}")))
 }
+/// Decode a portable document; attachments stay inline until a commit
+/// stores them.
 pub(super) fn decode_document(bytes: &[u8]) -> Result<VaultData, VaultError> {
-    let document: VaultDocument = rmp_serde::from_slice(bytes).map_err(|e| {
-        VaultError::Validation(format!("authenticated vault document is invalid: {e}"))
-    })?;
-    document_data(document)
+    let document: VaultDocument<PortableAttachment> =
+        rmp_serde::from_slice(bytes).map_err(|e| {
+            VaultError::Validation(format!("authenticated vault document is invalid: {e}"))
+        })?;
+    document_data(document, None)
 }
-/// Validate a decoded document (single-file vaults and storage records).
-fn document_data(document: VaultDocument) -> Result<VaultData, VaultError> {
+/// Validate a decoded document (portable documents and storage records,
+/// whose attachments reference `blobs`).
+fn document_data<A: AttachmentDocument>(
+    document: VaultDocument<A>,
+    blobs: Option<&std::sync::Arc<BlobDir>>,
+) -> Result<VaultData, VaultError> {
     if !(MIN_DOCUMENT_VERSION..=DOCUMENT_VERSION).contains(&document.schema_version) {
         return Err(VaultError::Validation("unsupported vault document schema; export development vaults with their original binary".into()));
     }
@@ -320,7 +524,12 @@ fn document_data(document: VaultDocument) -> Result<VaultData, VaultError> {
         if let Some(ref credentials) = item.duo {
             crate::duo::validate_credentials(credentials)?;
         }
-        attachments::check_stored(&item.attachments)?;
+        let attachments = item
+            .attachments
+            .into_iter()
+            .map(|attachment| attachment.attachment(blobs))
+            .collect::<Result<Vec<_>, _>>()?;
+        attachments::check_stored(&attachments)?;
         let authenticator = item
             .authenticator
             .as_ref()
@@ -348,7 +557,7 @@ fn document_data(document: VaultDocument) -> Result<VaultData, VaultError> {
                 })
             }),
             lifecycle: item.lifecycle,
-            attachments: item.attachments,
+            attachments,
             ..Item::new(entry, item.metadata)
         };
         if data.items.insert(item.id, value).is_some() {
@@ -379,6 +588,7 @@ pub(super) fn encode_sync_record(
         DocumentItems {
             live: data,
             overlay: None,
+            encoding: Encoding::Portable,
         },
         removed,
     )
@@ -396,6 +606,20 @@ impl VaultStore {
             Self::Log(store) => store.strength_file(vault_id),
             Self::Memory | Self::Detached => None,
         }
+    }
+    /// Plaintext bytes staged in the session's blob handles (current and
+    /// next data key), for tests that check nothing outlives an attempt.
+    #[cfg(test)]
+    pub(super) fn staged_bytes(&self) -> usize {
+        match self {
+            Self::Log(store) => store.staged_bytes(),
+            _ => 0,
+        }
+    }
+    /// Whether a new data key's blob handle is held for a coming commit.
+    #[cfg(test)]
+    pub(super) fn holds_next_blobs(&self) -> bool {
+        matches!(self, Self::Log(store) if store.holds_next_blobs())
     }
     pub(super) fn commit_overlay(
         &self,
@@ -440,6 +664,48 @@ impl VaultStore {
                 }
                 probe.as_file().sync_all().map_err(failed)
             }),
+        }
+    }
+    /// Make every attachment of `items` a blob of this vault's storage under
+    /// `credentials`, pending until the next commit publishes it. Memory
+    /// vaults keep content inline. Every change that brings in content (an
+    /// added attachment, an import, a cloud copy, a merge) passes through here
+    /// before it commits.
+    ///
+    /// The returned guard owns what was staged: hold it until the commit has
+    /// run. Dropping it, including on an error here (a blob that cannot be
+    /// read for re-encryption) or a panic, drops every staged buffer.
+    pub(super) fn adopt<'a>(
+        &self,
+        items: impl IntoIterator<Item = &'a mut Item>,
+        credentials: &VaultCredentials,
+    ) -> Result<Staging, VaultError> {
+        let mut staging = Staging::default();
+        let Self::Log(store) = self else {
+            return Ok(staging);
+        };
+        let mut blobs = None;
+        let adopted = items.into_iter().try_for_each(|item| {
+            item.attachments.iter_mut().try_for_each(|attachment| {
+                if blobs.is_none() {
+                    let dir = store.blob_dir(credentials)?;
+                    staging.cover(&dir);
+                    blobs = Some(dir);
+                }
+                attachment.content.adopt(blobs.as_ref().expect("set above"))
+            })
+        });
+        // A failed adoption abandons a new key's handle along with its content.
+        adopted.inspect_err(|_| store.discard_next_blobs())?;
+        Ok(staging)
+    }
+    /// Store a sealed blob from another device of this vault (see
+    /// [`Vault::import_blob`]).
+    #[allow(dead_code)]
+    pub(super) fn import_blob(&self, reference: &BlobRef, sealed: &[u8]) -> Result<(), VaultError> {
+        match self {
+            Self::Log(store) => store.import_blob(reference, sealed),
+            _ => Err(VaultError::Persistence("vault has no blob storage".into())),
         }
     }
     /// Memory stores keep nothing durable; a detached handle cannot be written.
@@ -645,6 +911,11 @@ impl Vault {
         }
         let next_revision = next_revision(self.data.revision)
             .ok_or_else(|| VaultError::Conflict("vault revision exhausted".into()))?;
+        if matches!(self.store, VaultStore::Log(_))
+            && !crate::encryption::same_data_key(credentials, &replacement)
+        {
+            return self.rotate_stored(credentials, replacement, next_revision);
+        }
         let staged = VaultData {
             name_order: query::CachedNameOrder::default(),
             list_results: list_cache::CachedResults::default(),
@@ -663,6 +934,44 @@ impl Vault {
         }
         result
     }
+    /// Commit a new data key: every attachment is re-encrypted as a blob
+    /// under it (new IDs; the old blobs stay until the commit is durable) and
+    /// everything else is rewritten in a new storage epoch.
+    fn rotate_stored(
+        &mut self,
+        credentials: &mut VaultCredentials,
+        mut replacement: VaultCredentials,
+        revision: u64,
+    ) -> Result<(), VaultError> {
+        let mut data = VaultData::default();
+        data.items = self.data.items.clone();
+        data.vault_id = self.data.vault_id;
+        data.next_item_id = self.data.next_item_id;
+        data.revision = revision;
+        let staging = self.store.adopt(data.items.values_mut(), &replacement)?;
+        let VaultStore::Log(store) = &self.store else {
+            unreachable!("only stored vaults rotate their blobs");
+        };
+        let result = store.commit(
+            &self.data,
+            log::Change::Replace(&data, None),
+            &mut replacement,
+            active_vault_limit(),
+        );
+        drop(staging);
+        if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
+            let old = std::mem::replace(&mut self.data.items, std::mem::take(&mut data.items));
+            for mut item in old.into_values() {
+                item.wipe();
+            }
+            self.data.revision = revision;
+            self.data.name_order.0.take();
+            self.data.search_columns.0.take();
+            self.data.list_results.clear();
+            *credentials = replacement;
+        }
+        result
+    }
     /// Store this vault as a new transaction-storage layout `filename` in
     /// `directory`, under `credentials` (supplied ones get a new data key).
     pub(crate) fn install_new(
@@ -677,7 +986,7 @@ impl Vault {
         let (store, result) = log::create(
             directory,
             filename,
-            &self.data,
+            &mut self.data,
             &candidate,
             log::Origin::New,
         );
@@ -883,7 +1192,7 @@ pub(super) fn open_vault_contents(
         return Ok(Vault::stored(data, store, filename));
     }
     let plaintext = decrypt_file(candidate, contents)?;
-    let data = decode_document(&plaintext)?;
+    let mut data = decode_document(&plaintext)?;
     drop(plaintext);
     crate::cloud::verify_identity(&path, data.vault_id).map_err(VaultError::Validation)?;
     // A download: its checkpoint names exactly these bytes at a cloud
@@ -893,7 +1202,7 @@ pub(super) fn open_vault_contents(
     let (store, result) = log::create(
         directory,
         filename,
-        &data,
+        &mut data,
         candidate,
         log::Origin::Snapshot {
             bytes: contents,
@@ -1421,11 +1730,11 @@ mod tests {
                     item.metadata.password_changed = Some("2026-02-03T04:05:06Z".into());
                 }
                 if n % 7 == 0 {
-                    item.attachments = vec![Attachment {
-                        name: "file.bin".into(),
-                        added: "2026-02-03T04:05:06Z".into(),
-                        data: vec![n as u8; 300 + n].into(),
-                    }];
+                    item.attachments = vec![Attachment::inline(
+                        "file.bin".into(),
+                        "2026-02-03T04:05:06Z".into(),
+                        vec![n as u8; 300 + n].into(),
+                    )];
                 }
                 if n % 11 == 0 {
                     item.lifecycle = Lifecycle::Trashed {
@@ -1450,11 +1759,11 @@ mod tests {
         // times the attachment size for the second.
         let mut large = crate::vault::query::read_reference::read_fixture(1, 5);
         for item in large.data.items.values_mut() {
-            item.attachments = vec![Attachment {
-                name: "large.bin".into(),
-                added: "2026-02-03T04:05:06Z".into(),
-                data: vec![7; 256 * 1024].into(),
-            }];
+            item.attachments = vec![Attachment::inline(
+                "large.bin".into(),
+                "2026-02-03T04:05:06Z".into(),
+                vec![7; 256 * 1024].into(),
+            )];
         }
         let small = crate::vault::query::read_reference::read_fixture(500, 6);
         for data in [&large.data, &small.data, &large.data] {
@@ -1492,7 +1801,7 @@ mod tests {
         assert_eq!(*bytes, *encode_document(&expected, None).unwrap());
         assert_eq!(decode_document(&bytes).unwrap(), expected);
         // The serializer must keep the existing named-field/vector wire shape.
-        let document: VaultDocument = rmp_serde::from_slice(&bytes).unwrap();
+        let document: VaultDocument<PortableAttachment> = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(*bytes, rmp_serde::to_vec_named(&document).unwrap());
     }
     #[test]
@@ -1525,7 +1834,8 @@ mod tests {
                     None,
                 );
                 let bytes = encode_document(&live.data, Some((&staged.data, &selected))).unwrap();
-                let document: VaultDocument = rmp_serde::from_slice(&bytes).unwrap();
+                let document: VaultDocument<PortableAttachment> =
+                    rmp_serde::from_slice(&bytes).unwrap();
                 assert_eq!(*bytes, rmp_serde::to_vec_named(&document).unwrap());
                 let mut expected = live.data.items.clone();
                 expected.retain(|id, _| !selected.contains(id));

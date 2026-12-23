@@ -694,9 +694,14 @@ impl Vault {
         let mut staged = empty(self.data.vault_id, revision, next_item_id);
         staged.items = std::mem::take(&mut overlay.items);
         let mut candidate = credentials.clone();
+        // Incoming attachments become pending blobs of this store, published
+        // under the lock before the record that names them; the guard drops
+        // whatever this attempt did not publish.
+        let staging = self.store.adopt(staged.items.values_mut(), &candidate)?;
         let result = self
             .store
             .apply(&self.data, &staged, &selected, &mut candidate);
+        drop(staging);
         overlay.items = std::mem::take(&mut staged.items);
         if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
             let ids = selected.len();

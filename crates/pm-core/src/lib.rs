@@ -32,6 +32,11 @@ pub mod fuzz_support {
     pub fn imports(text: &str) {
         crate::vault::fuzz_imports(text);
     }
+    /// Seal and open arbitrary content as an attachment blob, open arbitrary
+    /// bytes as one, and decode them as a storage record with blob references.
+    pub fn attachment_blobs(data: &[u8]) {
+        crate::vault::fuzz_attachment_blobs(data);
+    }
 }
 
 /// Fixtures for the service crate's tests; never enabled in shipped builds.
