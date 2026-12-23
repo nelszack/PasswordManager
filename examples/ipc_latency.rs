@@ -23,17 +23,21 @@ fn main() {
     let port: u16 = args[1].parse().unwrap();
     let count: usize = args[2].parse().unwrap();
     let encrypted = std::fs::read(&args[3]).unwrap();
+    // Encrypted format 3 (docs/storage-log.md): magic, format, kind, then the
+    // key block: KDF profile, credential generation (8 bytes), salt (16 bytes)…
+    // Profile 1 is Argon2id with 64 MiB, 3 passes and 4 lanes.
     assert_eq!(&encrypted[..8], b"PMVAULT\0");
-    assert_eq!(encrypted[9], 1, "password KDF required");
-    let number = |offset| u32::from_be_bytes(encrypted[offset..offset + 4].try_into().unwrap());
-    let params = argon2::Params::new(number(10), number(14), number(18), Some(32)).unwrap();
+    assert_eq!(encrypted[8], 3, "vault format 3 required");
+    assert_eq!(encrypted[10], 1, "password KDF required");
+    let salt = &encrypted[19..35];
+    let params = argon2::Params::new(64 * 1024, 3, 4, Some(32)).unwrap();
     let kdf = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let password = Zeroizing::new(args[4].clone());
     let mut key = Zeroizing::new([0u8; 32]);
     let mut kdf_times = Vec::new();
     for _ in 0..5 {
         let start = Instant::now();
-        kdf.hash_password_into(password.as_bytes(), &encrypted[22..38], &mut *key)
+        kdf.hash_password_into(password.as_bytes(), salt, &mut *key)
             .unwrap();
         kdf_times.push(start.elapsed().as_nanos());
     }
