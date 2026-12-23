@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +20,12 @@ import (
 	"testing"
 	"time"
 )
+
+// Commit and startup logs would drown test and benchmark output.
+func TestMain(m *testing.M) {
+	log.SetOutput(io.Discard)
+	os.Exit(m.Run())
+}
 
 type gatedReader struct {
 	io.Reader
@@ -47,6 +55,7 @@ func TestSlowUploadDoesNotBlockReadsAndRechecksTheBase(t *testing.T) {
 	body := &gatedReader{Reader: strings.NewReader("slow"), entered: make(chan struct{}), release: make(chan struct{})}
 	defer close(body.release)
 	req := httptest.NewRequest("PUT", path, body)
+	req.ContentLength = 4
 	requestHeaders(req, token, base)
 	result := httptest.NewRecorder()
 	done := make(chan struct{})
@@ -75,40 +84,8 @@ func TestSlowUploadDoesNotBlockReadsAndRechecksTheBase(t *testing.T) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.reserved != 0 {
-		t.Fatalf("leaked reservation: %d", s.reserved)
-	}
-}
-
-func TestConcurrentUploadsReserveAndReleaseQuota(t *testing.T) {
-	s, _, token := fixture(t)
-	s.budget = 128
-	body := &gatedReader{Reader: strings.NewReader("small"), entered: make(chan struct{}), release: make(chan struct{})}
-	defer close(body.release)
-	r := httptest.NewRequest("PUT", "/v1/vaults/"+strings.Repeat("a", 32), body)
-	requestHeaders(r, token, "*")
-	w := httptest.NewRecorder()
-	done := make(chan struct{})
-	go func() { s.ServeHTTP(w, r); close(done) }()
-	await(t, body.entered)
-	second := httptest.NewRequest("PUT", "/v1/vaults/"+strings.Repeat("b", 32), strings.NewReader("other"))
-	requestHeaders(second, token, "*")
-	denied := httptest.NewRecorder()
-	finished := make(chan struct{})
-	go func() { s.ServeHTTP(denied, second); close(finished) }()
-	await(t, finished)
-	if denied.Code != 507 {
-		t.Fatalf("unreserved quota: %d", denied.Code)
-	}
-	body.release <- struct{}{}
-	await(t, done)
-	if w.Code != 200 {
-		t.Fatalf("upload: %d", w.Code)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.reserved != 0 {
-		t.Fatalf("leaked reservation: %d", s.reserved)
+	if s.pending != 0 {
+		t.Fatalf("leaked free space: %d", s.pending)
 	}
 }
 
@@ -120,14 +97,15 @@ func TestInterruptedUploadReleasesQuotaAndRemovesItsStagingFile(t *testing.T) {
 	s, _, token := fixture(t)
 	r := httptest.NewRequest("PUT", "/v1/vaults/"+strings.Repeat("c", 32),
 		io.MultiReader(strings.NewReader("partial"), interruptedUpload{}))
+	r.ContentLength = 100
 	requestHeaders(r, token, "*")
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
 	if w.Code != 400 {
 		t.Fatalf("interrupted upload: %d", w.Code)
 	}
-	if s.reserved != 0 {
-		t.Fatalf("leaked reservation: %d", s.reserved)
+	if s.pending != 0 {
+		t.Fatalf("leaked free space: %d", s.pending)
 	}
 	files, err := filepath.Glob(filepath.Join(s.root, ".upload-*"))
 	if err != nil || len(files) != 0 {
@@ -153,7 +131,7 @@ func (w *gatedWriter) Write(p []byte) (int, error) {
 
 func TestDownloadSurvivesPruningWithoutBlockingAnotherCommit(t *testing.T) {
 	s, h, token := fixture(t)
-	s.keep = 1
+	s.limits.keep = 1
 	path := "/v1/vaults/" + strings.Repeat("f", 32)
 	base := request(t, h, token, "PUT", path, "*", "original").Header.Get("ETag")
 	w := &gatedWriter{ResponseRecorder: httptest.NewRecorder(), entered: make(chan struct{}), release: make(chan struct{})}
@@ -195,7 +173,7 @@ func fixture(t testing.TB) (*server, *httptest.Server, string) {
 	if e := os.WriteFile(filepath.Join(root, "devices", hex.EncodeToString(hash[:])+".json"), []byte(`{"name":"test"}`), 0600); e != nil {
 		t.Fatal(e)
 	}
-	s, e := newServer(root, 256<<20, 3)
+	s, e := newServer(root, limits{keep: 3, minFree: 0, maxVaults: 1000})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -203,6 +181,17 @@ func fixture(t testing.TB) (*server, *httptest.Server, string) {
 	t.Cleanup(h.Close)
 	return s, h, token
 }
+
+// restart serves s's storage from a new server, as after a process restart.
+func restart(t testing.TB, s *server) *server {
+	t.Helper()
+	restarted, err := newServer(s.root, s.limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return restarted
+}
+
 func requestHeaders(req *http.Request, token, base string) {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -274,13 +263,10 @@ func TestConditionalUploadsAndRetention(t *testing.T) {
 		t.Fatalf("retention: %v %v", files, e)
 	}
 	// Restarting must retain the durable head/version.
-	restarted, e := newServer(s.root, s.budget, s.keep)
-	if e != nil {
-		t.Fatal(e)
-	}
-	head, e := restarted.head(strings.Repeat("b", 32))
-	if e != nil || `"`+head.Version+`"` != version {
-		t.Fatalf("restart lost head: %+v %v", head, e)
+	restarted := restart(t, s)
+	state := restarted.state(strings.Repeat("b", 32))
+	if state == nil || state.err != nil || `"`+state.head().Version+`"` != version {
+		t.Fatalf("restart lost head: %+v", state)
 	}
 }
 func TestAuthenticationRevocationAndPaths(t *testing.T) {
@@ -302,7 +288,7 @@ func TestAuthenticationRevocationAndPaths(t *testing.T) {
 		t.Fatal(res.Status)
 	}
 }
-func TestNotificationsAndQuota(t *testing.T) {
+func TestNotificationsAndFullDisk(t *testing.T) {
 	s, h, token := fixture(t)
 	s.mu.Lock()
 	generation := s.generation
@@ -338,7 +324,7 @@ func TestNotificationsAndQuota(t *testing.T) {
 		t.Fatal("notification did not wake")
 	}
 	s.mu.Lock()
-	s.budget = 1
+	s.limits.minFree = 1 << 62
 	s.mu.Unlock()
 	res = request(t, h, token, "PUT", "/v1/vaults/"+strings.Repeat("c", 32), "*", "more")
 	if res.StatusCode != 507 {
@@ -346,7 +332,7 @@ func TestNotificationsAndQuota(t *testing.T) {
 	}
 	res = request(t, h, token, "GET", "/v1/vaults/"+strings.Repeat("b", 32), "", "")
 	if res.StatusCode != 200 {
-		t.Fatal("quota damaged existing vault")
+		t.Fatal("full disk damaged existing vault")
 	}
 }
 
@@ -378,22 +364,108 @@ func TestOnlyOneConcurrentWriterCanCommitTheSameBase(t *testing.T) {
 	}
 }
 
-func TestHealthReportsProtocolAndBuildWithoutExposingVaults(t *testing.T) {
-	_, h, _ := fixture(t)
-	res := request(t, h, "", "GET", "/v1/health", "", "")
-	if res.StatusCode != 200 {
-		t.Fatal(res.Status)
+// Anyone may check the protocol and features; only registered devices see
+// the exact build.
+func TestHealthRevealsTheBuildOnlyToDevices(t *testing.T) {
+	s, h, token := fixture(t)
+	health := func(token string) (info serverVersion, raw string) {
+		t.Helper()
+		res := request(t, h, token, "GET", "/v1/health", "", "")
+		body, _ := io.ReadAll(res.Body)
+		if res.StatusCode != 200 || json.Unmarshal(body, &info) != nil {
+			t.Fatalf("health: %s %s", res.Status, body)
+		}
+		return info, string(body)
 	}
-	var info serverVersion
-	if err := json.NewDecoder(res.Body).Decode(&info); err != nil {
+	anonymous, raw := health("")
+	// The random instance ID ties the listener to --health-check's lock file.
+	if anonymous != (serverVersion{Protocol: 1, Features: chainFeature, Instance: s.instance}) || strings.Contains(raw, "build") || strings.Contains(raw, "version") {
+		t.Fatalf("anonymous health response: %s", raw)
+	}
+	want := versionInfo()
+	want.Instance = s.instance
+	if device, _ := health(token); device != want {
+		t.Fatalf("device health response: %+v", device)
+	}
+	if info, _ := health(strings.Repeat("f", 64)); info != anonymous {
+		t.Fatalf("unregistered token saw: %+v", info)
+	}
+	if res := request(t, h, "", "GET", "/v1/vaults", "", ""); res.StatusCode != 401 {
+		t.Fatal("health endpoint bypassed vault authorization")
+	}
+}
+
+// --health-check reads the running build from the data directory's lock,
+// which only the owning server holds, and checks that it answers at the URL.
+func TestHealthCheckIdentifiesTheServerOwningTheDataDirectory(t *testing.T) {
+	s, h, _ := fixture(t)
+	if err := healthCheck(s.root, h.URL); err == nil || !strings.Contains(err.Error(), "no sync server data") {
+		t.Fatalf("without a server lock: %v", err)
+	}
+	lock, err := claimDataDir(s.root, s.instance)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if info != versionInfo() {
-		t.Fatalf("unexpected health response: %+v", info)
+	if err := healthCheck(s.root, h.URL); err != nil {
+		t.Fatalf("running server: %v", err)
 	}
-	res = request(t, h, "", "GET", "/v1/vaults", "", "")
-	if res.StatusCode != 401 {
-		t.Fatal("health endpoint bypassed vault authorization")
+	if _, err := claimDataDir(s.root, randomID()); err == nil {
+		t.Fatal("a second server claimed the data directory")
+	}
+	if err := healthCheck(s.root, "http://example.com"); err == nil {
+		t.Fatal("non-loopback health check")
+	}
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, serverVersion{Protocol: 2})
+	}))
+	defer other.Close()
+	if err := healthCheck(s.root, other.URL); err == nil {
+		t.Fatal("accepted a different server at the URL")
+	}
+	// Another listener of the same build and protocol (say, an old process
+	// still bound to the port) is not the server owning this directory.
+	_, elsewhere, _ := fixture(t)
+	if err := healthCheck(s.root, elsewhere.URL); err == nil || !strings.Contains(err.Error(), "not the one running") {
+		t.Fatalf("accepted another listener of the same build: %v", err)
+	}
+	impostor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, versionInfo())
+	}))
+	defer impostor.Close()
+	if err := healthCheck(s.root, impostor.URL); err == nil {
+		t.Fatal("accepted a listener without this process's instance ID")
+	}
+	previous := buildID
+	buildID = "other"
+	err = healthCheck(s.root, h.URL)
+	buildID = previous
+	if err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("different build: %v", err)
+	}
+	lock.Close() // The server stopped.
+	if err := healthCheck(s.root, h.URL); err == nil || !strings.Contains(err.Error(), "no running sync server") {
+		t.Fatalf("stopped server: %v", err)
+	}
+}
+
+// Every commit is logged with the device credential that made it.
+func TestCommitsLogTheirDevice(t *testing.T) {
+	s, _, token := fixture(t)
+	var buffer bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&buffer)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	id := strings.Repeat("c", 32)
+	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 100)))
+	head := etag(deltaPut(s, token, id, base, "delta"))
+	device := deviceID(token)
+	for _, want := range []string{
+		"commit vault=" + id + " version=" + unquote(base) + " snapshot bytes=100 device=" + device,
+		"commit vault=" + id + " version=" + unquote(head) + " delta bytes=5 device=" + device,
+	} {
+		if !strings.Contains(buffer.String(), want) {
+			t.Fatalf("log lacks %q:\n%s", want, buffer.String())
+		}
 	}
 }
 
@@ -404,7 +476,10 @@ func TestVaultLocksDoNotSerializeUnrelatedVaults(t *testing.T) {
 	if w := request(t, h, token, "PUT", other, "*", "other"); w.StatusCode != 200 {
 		t.Fatal(w.StatusCode)
 	}
-	release := sync.OnceFunc(s.lockVault(blockedID))
+	release, err := s.lockVault(context.Background(), blockedID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer release()
 	done := make(chan struct{})
 	go func() {
@@ -426,78 +501,21 @@ func TestVaultLocksDoNotSerializeUnrelatedVaults(t *testing.T) {
 	}
 }
 
-func TestStorageAccountingMatchesRetentionAndRestart(t *testing.T) {
-	s, h, token := fixture(t)
-	path := "/v1/vaults/" + strings.Repeat("c", 32)
-	version := "*"
-	for i := 0; i < 7; i++ {
-		w := request(t, h, token, "PUT", path, version, strings.Repeat("ciphertext", i+1))
-		if w.StatusCode != 200 {
-			t.Fatal(w.StatusCode)
-		}
-		version = w.Header.Get("ETag")
-		actual, err := directoryUsage(filepath.Join(s.root, "vaults"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.mu.Lock()
-		used, reserved := s.used, s.reserved
-		s.mu.Unlock()
-		if used != actual || reserved != 0 {
-			t.Fatalf("accounted %d, actual %d, reserved %d", used, actual, reserved)
-		}
-	}
-	restarted, err := newServer(s.root, s.budget, s.keep)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if restarted.used != s.used {
-		t.Fatal("restart did not reconstruct usage")
-	}
-}
-
-func TestQuotaCountsOrphanSnapshotsOnStartup(t *testing.T) {
-	s, _, token := fixture(t)
-	dir := filepath.Join(s.root, "vaults", strings.Repeat("d", 32))
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "orphan.vault"), []byte(strings.Repeat("x", 128)), 0600); err != nil {
-		t.Fatal(err)
-	}
-	// Usage is reconstructed when the server starts.
-	s, err := newServer(s.root, 128+maxHeadBytes, s.keep)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest("PUT", "/v1/vaults/"+strings.Repeat("e", 32), strings.NewReader("new"))
-	requestHeaders(r, token, "*")
-	s.ServeHTTP(w, r)
-	if w.Code != 507 {
-		t.Fatalf("orphan not counted: %d", w.Code)
-	}
-}
-
 // Every parallel worker edits a different vault through the real HTTP handler.
 func BenchmarkConcurrentSync(b *testing.B) {
 	for _, vaults := range []int{1, 100, 1000} {
 		b.Run(fmt.Sprintf("stored-%d", vaults), func(b *testing.B) {
 			s, _, token := fixture(b)
+			s.limits.maxVaults = 1 << 20
 			for i := 0; i < vaults; i++ {
-				dir := filepath.Join(s.root, "vaults", fmt.Sprintf("%032x", i+1))
-				if err := os.MkdirAll(dir, 0700); err != nil {
-					b.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(dir, "retained.vault"), []byte("synthetic ciphertext"), 0600); err != nil {
-					b.Fatal(err)
+				if w := localPut(s, token, fmt.Sprintf("%032x", i+1), "*", "synthetic ciphertext"); w.Code != 200 {
+					b.Fatal(w.Code)
 				}
 			}
-			s, err := newServer(s.root, 1<<40, s.keep)
-			if err != nil {
-				b.Fatal(err)
-			}
+			s = restart(b, s) // Startup reads every stored vault into the index.
+			s.limits.maxVaults = 1 << 20
 			s.slots = make(chan struct{}, 4096)
+			s.deviceTransfers = 4096
 			b.ReportAllocs()
 			b.ResetTimer()
 			b.RunParallel(func(pb *testing.PB) {
@@ -530,7 +548,7 @@ func (w *gatedResponse) Write(p []byte) (int, error) {
 	<-w.release
 	return w.ResponseRecorder.Write(p)
 }
-func TestSlowCommitResponseDoesNotHoldVaultOrQuota(t *testing.T) {
+func TestSlowCommitResponseDoesNotHoldVaultOrSpace(t *testing.T) {
 	s, _, token := fixture(t)
 	path := "/v1/vaults/" + strings.Repeat("f", 32)
 	w := &gatedResponse{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
@@ -553,10 +571,10 @@ func TestSlowCommitResponseDoesNotHoldVaultOrQuota(t *testing.T) {
 	}()
 	await(t, readDone)
 	s.mu.Lock()
-	reserved := s.reserved
+	pending := s.pending
 	s.mu.Unlock()
-	if reserved != 0 {
-		t.Fatalf("response retains quota: %d", reserved)
+	if pending != 0 {
+		t.Fatalf("response holds free space: %d", pending)
 	}
 	w.release <- struct{}{}
 	await(t, done)
@@ -573,17 +591,23 @@ func TestUploadFailuresReportTheirCause(t *testing.T) {
 	if w.Code != 413 {
 		t.Fatalf("oversized upload: %d", w.Code)
 	}
-	s.mu.Lock()
-	s.budget = 1024
-	s.mu.Unlock()
-	if res := request(t, h, token, "PUT", path, "*", strings.Repeat("x", 2048)); res.StatusCode != 507 {
-		t.Fatalf("quota: %s", res.Status)
+	r = httptest.NewRequest("PUT", path, io.MultiReader(strings.NewReader("unsized")))
+	requestHeaders(r, token, "*")
+	w = httptest.NewRecorder()
+	if s.ServeHTTP(w, r); w.Code != 411 {
+		t.Fatalf("upload without Content-Length: %d", w.Code)
 	}
 	if res := request(t, h, token, "PUT", path, "*", ""); res.StatusCode != 400 {
 		t.Fatalf("empty upload: %s", res.Status)
 	}
-	if s.reserved != 0 {
-		t.Fatalf("leaked reservation: %d", s.reserved)
+	s.mu.Lock()
+	s.limits.minFree = 1 << 62
+	s.mu.Unlock()
+	if res := request(t, h, token, "PUT", path, "*", strings.Repeat("x", 2048)); res.StatusCode != 507 {
+		t.Fatalf("full disk: %s", res.Status)
+	}
+	if s.pending != 0 {
+		t.Fatalf("leaked free space: %d", s.pending)
 	}
 	full := &os.PathError{Op: "write", Path: "upload", Err: syscall.ENOSPC}
 	for _, c := range []struct {
@@ -646,12 +670,14 @@ func trickle(w *io.PipeWriter, chunks int, pause time.Duration, stall <-chan str
 }
 
 func TestTransfersExtendDeadlinesOnlyWhileMakingProgress(t *testing.T) {
-	previous, previousIdle := requestTimeout, transferIdle
-	requestTimeout, transferIdle = 300*time.Millisecond, 300*time.Millisecond
-	t.Cleanup(func() { requestTimeout, transferIdle = previous, previousIdle })
+	// Trickling 50 bytes/s keeps a 10 bytes/s floor.
+	previous, previousIdle, previousRate := requestTimeout, transferIdle, minTransferRate
+	requestTimeout, transferIdle, minTransferRate = 300*time.Millisecond, 300*time.Millisecond, 10
+	t.Cleanup(func() { requestTimeout, transferIdle, minTransferRate = previous, previousIdle, previousRate })
 	s, h, token := fixture(t)
 	put := func(id string, body io.Reader) (*http.Response, error) {
 		req, _ := http.NewRequest("PUT", h.URL+"/v1/vaults/"+strings.Repeat(id, 32), body)
+		req.ContentLength = 10 * int64(len("chunk"))
 		requestHeaders(req, token, "*")
 		return h.Client().Do(req)
 	}
@@ -689,50 +715,8 @@ func TestTransfersExtendDeadlinesOnlyWhileMakingProgress(t *testing.T) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.reserved != 0 {
-		t.Fatalf("leaked reservation: %d", s.reserved)
-	}
-}
-
-func TestRetainedHistoryYieldsToANewUploadButCurrentNeverDoes(t *testing.T) {
-	s, h, token := fixture(t)
-	path := "/v1/vaults/" + strings.Repeat("f", 32)
-	body := strings.Repeat("x", 100)
-	version := "*"
-	for i := 0; i < 3; i++ {
-		res := request(t, h, token, "PUT", path, version, body)
-		if res.StatusCode != 200 {
-			t.Fatal(res.Status)
-		}
-		version = res.Header.Get("ETag")
-	}
-	// Three retained copies fill the budget; the fourth upload must still fit.
-	s.mu.Lock()
-	s.budget = s.used + maxHeadBytes + 50
-	s.keep = 1 // Afterwards only the current snapshot remains.
-	s.mu.Unlock()
-	res := request(t, h, token, "PUT", path, version, body)
-	if res.StatusCode != 200 {
-		t.Fatalf("history blocked upload: %s", res.Status)
-	}
-	version = res.Header.Get("ETag")
-	actual, err := directoryUsage(filepath.Join(s.root, "vaults"))
-	s.mu.Lock()
-	used, reserved, budget := s.used, s.reserved, s.budget
-	s.mu.Unlock()
-	if err != nil || used != actual || reserved != 0 || used > budget {
-		t.Fatalf("accounting: used %d actual %d reserved %d budget %d (%v)", used, actual, reserved, budget, err)
-	}
-	// Only the current snapshot remains, and it is never reclaimed.
-	s.mu.Lock()
-	s.budget = s.used + maxHeadBytes + 10
-	s.mu.Unlock()
-	if res := request(t, h, token, "PUT", path, version, body); res.StatusCode != 507 {
-		t.Fatalf("current snapshot reclaimed: %s", res.Status)
-	}
-	current := request(t, h, token, "GET", path, "", "")
-	if data, _ := io.ReadAll(current.Body); current.StatusCode != 200 || snapshotBody(data) != body {
-		t.Fatal("current snapshot damaged")
+	if s.pending != 0 {
+		t.Fatalf("leaked free space: %d", s.pending)
 	}
 }
 
@@ -804,36 +788,10 @@ func TestVisibleButUnflushedHeadStillNotifiesListeners(t *testing.T) {
 		t.Fatalf("listeners not notified: %v %v", reply, err)
 	}
 	s.mu.Lock()
-	reserved := s.reserved
+	pending := s.pending
 	s.mu.Unlock()
-	if reserved != 0 {
-		t.Fatalf("reservation kept: %d", reserved)
+	if pending != 0 {
+		t.Fatalf("free space still held: %d", pending)
 	}
-}
-
-func TestReservationSettlesOnce(t *testing.T) {
-	s, _, _ := fixture(t)
-	dir := filepath.Join(s.root, "vaults", strings.Repeat("8", 32))
-	s.mu.Lock()
-	unused := s.reserve(100)
-	tracked := s.reserve(100)
-	s.mu.Unlock()
-	unused.settle()
-	unused.settle()
-	if err := tracked.tracking(dir); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "x.vault"), []byte("12345"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	tracked.settle()
-	tracked.settle()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.reserved != 0 || s.used != 5 {
-		t.Fatalf("reserved %d used %d", s.reserved, s.used)
-	}
+	checkIndex(t, s)
 }

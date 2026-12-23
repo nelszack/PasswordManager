@@ -1,9 +1,14 @@
+use crate::Primitive;
 use crate::core::renderer::Quad;
-use crate::core::{self, Background, Color, Point, Rectangle, Transformation};
-use crate::graphics;
+use crate::core::{
+    self, Background, Color, Point, Rectangle, Svg, Transformation,
+};
 use crate::graphics::damage;
 use crate::graphics::layer;
 use crate::graphics::text::{Editor, Paragraph, Text};
+use crate::graphics::{self, Image};
+
+use std::sync::Arc;
 
 pub type Stack = layer::Stack<Layer>;
 
@@ -11,7 +16,9 @@ pub type Stack = layer::Stack<Layer>;
 pub struct Layer {
     pub bounds: Rectangle,
     pub quads: Vec<(Quad, Background)>,
-    pub text: Vec<Text>,
+    pub primitives: Vec<Item<Primitive>>,
+    pub images: Vec<Image>,
+    pub text: Vec<Item<Text>>,
 }
 
 impl Layer {
@@ -41,7 +48,7 @@ impl Layer {
             transformation,
         };
 
-        self.text.push(paragraph);
+        self.text.push(Item::Live(paragraph));
     }
 
     pub fn draw_editor(
@@ -60,7 +67,7 @@ impl Layer {
             transformation,
         };
 
-        self.text.push(editor);
+        self.text.push(Item::Live(editor));
     }
 
     pub fn draw_text(
@@ -85,7 +92,7 @@ impl Layer {
             clip_bounds: clip_bounds * transformation,
         };
 
-        self.text.push(text);
+        self.text.push(Item::Live(text));
     }
 
     pub fn draw_text_raw(
@@ -98,7 +105,108 @@ impl Layer {
             transformation,
         };
 
-        self.text.push(raw);
+        self.text.push(Item::Live(raw));
+    }
+
+    pub fn draw_text_group(
+        &mut self,
+        text: Vec<Text>,
+        clip_bounds: Rectangle,
+        transformation: Transformation,
+    ) {
+        self.text
+            .push(Item::Group(text, clip_bounds, transformation));
+    }
+
+    pub fn draw_text_cache(
+        &mut self,
+        text: Arc<[Text]>,
+        clip_bounds: Rectangle,
+        transformation: Transformation,
+    ) {
+        self.text
+            .push(Item::Cached(text, clip_bounds, transformation));
+    }
+
+    pub fn draw_image(&mut self, image: Image, transformation: Transformation) {
+        match image {
+            Image::Raster {
+                image,
+                bounds,
+                clip_bounds,
+            } => {
+                self.draw_raster(image, bounds, clip_bounds, transformation);
+            }
+            Image::Vector {
+                svg,
+                bounds,
+                clip_bounds,
+            } => {
+                self.draw_svg(svg, bounds, clip_bounds, transformation);
+            }
+        }
+    }
+
+    pub fn draw_raster(
+        &mut self,
+        image: core::Image,
+        bounds: Rectangle,
+        clip_bounds: Rectangle,
+        transformation: Transformation,
+    ) {
+        let image = Image::Raster {
+            image: core::Image {
+                border_radius: image.border_radius
+                    * transformation.scale_factor(),
+                ..image
+            },
+            bounds: bounds * transformation,
+            clip_bounds: clip_bounds * transformation,
+        };
+
+        self.images.push(image);
+    }
+
+    pub fn draw_svg(
+        &mut self,
+        svg: Svg,
+        bounds: Rectangle,
+        clip_bounds: Rectangle,
+        transformation: Transformation,
+    ) {
+        let svg = Image::Vector {
+            svg,
+            bounds: bounds * transformation,
+            clip_bounds: clip_bounds * transformation,
+        };
+
+        self.images.push(svg);
+    }
+
+    pub fn draw_primitive_group(
+        &mut self,
+        primitives: Vec<Primitive>,
+        clip_bounds: Rectangle,
+        transformation: Transformation,
+    ) {
+        self.primitives.push(Item::Group(
+            primitives,
+            clip_bounds * transformation,
+            transformation,
+        ));
+    }
+
+    pub fn draw_primitive_cache(
+        &mut self,
+        primitives: Arc<[Primitive]>,
+        clip_bounds: Rectangle,
+        transformation: Transformation,
+    ) {
+        self.primitives.push(Item::Cached(
+            primitives,
+            clip_bounds * transformation,
+            transformation,
+        ));
     }
 
     pub fn damage(previous: &Self, current: &Self) -> Vec<Rectangle> {
@@ -121,14 +229,72 @@ impl Layer {
             },
         );
 
-        let text = damage::list(
+        let text = damage::diff(
             &previous.text,
             &current.text,
-            |text| text.visible_bounds().into_iter().collect(),
-            |text_a, text_b| text_a == text_b,
+            |item| {
+                item.as_slice()
+                    .iter()
+                    .filter_map(Text::visible_bounds)
+                    .map(|bounds| bounds * item.transformation())
+                    .collect()
+            },
+            |text_a, text_b| {
+                damage::list(
+                    text_a.as_slice(),
+                    text_b.as_slice(),
+                    |text| {
+                        text.visible_bounds()
+                            .into_iter()
+                            .map(|bounds| bounds * text_a.transformation())
+                            .collect()
+                    },
+                    |text_a, text_b| text_a == text_b,
+                )
+            },
+        );
+
+        let primitives = damage::list(
+            &previous.primitives,
+            &current.primitives,
+            |item| match item {
+                Item::Live(primitive) => vec![primitive.visible_bounds()],
+                Item::Group(primitives, group_bounds, transformation) => {
+                    primitives
+                        .as_slice()
+                        .iter()
+                        .map(Primitive::visible_bounds)
+                        .map(|bounds| bounds * *transformation)
+                        .filter_map(|bounds| bounds.intersection(group_bounds))
+                        .collect()
+                }
+                Item::Cached(_primitives, bounds, _transformation) => {
+                    vec![*bounds]
+                }
+            },
+            |primitive_a, primitive_b| match (primitive_a, primitive_b) {
+                (
+                    Item::Cached(cache_a, bounds_a, transformation_a),
+                    Item::Cached(cache_b, bounds_b, transformation_b),
+                ) => {
+                    Arc::ptr_eq(cache_a, cache_b)
+                        && bounds_a == bounds_b
+                        && transformation_a == transformation_b
+                }
+                _ => false,
+            },
+        );
+
+        let images = damage::list(
+            &previous.images,
+            &current.images,
+            |image| vec![image.bounds().expand(1.0)],
+            Image::eq,
         );
 
         damage.extend(text);
+        damage.extend(primitives);
+        damage.extend(images);
         damage
     }
 }
@@ -138,7 +304,9 @@ impl Default for Layer {
         Self {
             bounds: Rectangle::INFINITE,
             quads: Vec::new(),
+            primitives: Vec::new(),
             text: Vec::new(),
+            images: Vec::new(),
         }
     }
 }
@@ -165,12 +333,22 @@ impl graphics::Layer for Layer {
         self.bounds = Rectangle::INFINITE;
 
         self.quads.clear();
+        self.primitives.clear();
         self.text.clear();
+        self.images.clear();
     }
 
     fn start(&self) -> usize {
         if !self.quads.is_empty() {
             return 1;
+        }
+
+        if !self.primitives.is_empty() {
+            return 2;
+        }
+
+        if !self.images.is_empty() {
+            return 3;
         }
 
         if !self.text.is_empty() {
@@ -185,6 +363,14 @@ impl graphics::Layer for Layer {
             return 4;
         }
 
+        if !self.images.is_empty() {
+            return 3;
+        }
+
+        if !self.primitives.is_empty() {
+            return 2;
+        }
+
         if !self.quads.is_empty() {
             return 1;
         }
@@ -194,6 +380,41 @@ impl graphics::Layer for Layer {
 
     fn merge(&mut self, layer: &mut Self) {
         self.quads.append(&mut layer.quads);
+        self.primitives.append(&mut layer.primitives);
         self.text.append(&mut layer.text);
+        self.images.append(&mut layer.images);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Item<T> {
+    Live(T),
+    Group(Vec<T>, Rectangle, Transformation),
+    Cached(Arc<[T]>, Rectangle, Transformation),
+}
+
+impl<T> Item<T> {
+    pub fn transformation(&self) -> Transformation {
+        match self {
+            Item::Live(_) => Transformation::IDENTITY,
+            Item::Group(_, _, transformation)
+            | Item::Cached(_, _, transformation) => *transformation,
+        }
+    }
+
+    pub fn clip_bounds(&self) -> Rectangle {
+        match self {
+            Item::Live(_) => Rectangle::INFINITE,
+            Item::Group(_, clip_bounds, _)
+            | Item::Cached(_, clip_bounds, _) => *clip_bounds,
+        }
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        match self {
+            Item::Live(item) => std::slice::from_ref(item),
+            Item::Group(group, _, _) => group.as_slice(),
+            Item::Cached(cache, _, _) => cache,
+        }
     }
 }

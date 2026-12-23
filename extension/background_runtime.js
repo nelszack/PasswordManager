@@ -117,10 +117,13 @@ const status = PasswordManagerBackgroundStatus.create({
     clearTimeout,
     pendingOperations: native.unresolved,
     invalidate: invalidateAll,
-    cleanupExpired: () => {
-        pendingCredentials.cleanup().catch(() => {});
-    },
+    onStatus: status => duo.statusChanged(status),
 });
+// Records left by a worker that stopped before their expiry timers ran. Only
+// storage is touched: starting the worker never asks the native host anything,
+// so an idle browser starts no native host. Status is checked when an extension
+// view opens (popup, picker, prompt) and when a page flow needs it.
+pendingCredentials.cleanup().catch(() => {});
 // Secret-bearing decisions do not survive a worker restart. Close their orphan views
 // before accepting new requests; no plaintext decision data is restored from storage.
 const startup = new Promise(resolve => {
@@ -165,7 +168,6 @@ const router = PasswordManagerBackgroundRouter.create({
 chrome.windows.onRemoved.addListener(windowId => {
     [duo, prompts, passkeys, pickers].some(service => service.windowRemoved(windowId));
 });
-status.start();
 
 // Browser tests reach these services from the worker console, as they did when
 // the worker ran as separate scripts. Only extension code shares this global.
@@ -1614,7 +1616,23 @@ function parseServerStatus(value) {
     throw new Error("Invalid server status");
 }
 
-function badge(status) {
+// What the badge says about a status record. `live` is whether the worker is
+// following status (an open extension view or a live subscription); otherwise
+// the badge is the last known state, greyed, and nothing refreshes it until the
+// user opens the popup, a picker or another extension view.
+const CACHED_COLOR = "#9ca3af";
+function badge(status, { live = true } = {}) {
+    const current = liveBadge(status);
+    if (live) return current;
+    const known = current.title.replace(/^Password Manager: /, "");
+    return {
+        text: current.text,
+        color: CACHED_COLOR,
+        title: `Password Manager: last known: ${known}. Open Password Manager to check again.`,
+    };
+}
+
+function liveBadge(status) {
     switch (vaultState.stateOf(status)) {
         case "missing":
             return { text: "?", color: "#f59e0b", title: "Password Manager: native messaging host not installed" };
@@ -1654,7 +1672,6 @@ function create({
     subscribeStatus = null,
     version,
     invalidate,
-    cleanupExpired,
     setInterval,
     clearInterval = globalThis.clearInterval,
     closeIdle = () => {},
@@ -1664,9 +1681,11 @@ function create({
     // The operations that need review (background_native.js); every status
     // broadcast carries them so open popups list them without asking.
     pendingOperations = () => [],
+    // Hears every published status, changed or not (background_duo.js drops
+    // arming from another unlock session).
+    onStatus = () => {},
     now = Date.now,
 }) {
-    const STATUS_POLL_ALARM = "status-poll";
     const LIVE_STATUS_POLL_MS = 2000;
     // A subscription that delivers nothing (the server's subscriber limit)
     // is retried only this often.
@@ -1709,6 +1728,7 @@ function create({
             views.delete(port);
             if (views.size) return;
             stopPolling();
+            renderBadge();
             clearTimeout(graceTimer);
             graceTimer = setTimeout(() => {
                 graceTimer = null;
@@ -1717,6 +1737,7 @@ function create({
                 subscription = null;
                 live = false;
                 settleFirst(null);
+                renderBadge();
                 closeIdle();
             }, LANE_GRACE_MS);
         });
@@ -1751,11 +1772,13 @@ function create({
             onStatus: response => {
                 pushes++;
                 try {
-                    publishStatus(statusFrom(response));
+                    const status = statusFrom(response);
                     live = true;
+                    publishStatus(status);
                     settleFirst(lastStatus);
                 } catch (_) {
                     live = false;
+                    renderBadge();
                     settleFirst(null);
                     refreshStatus();
                 }
@@ -1764,6 +1787,7 @@ function create({
                 subscription = null;
                 live = false;
                 settleFirst(null);
+                renderBadge();
                 if (!received) retryEventsAt = now() + EVENTS_RETRY_MS;
                 if (!views.size) return;
                 // The server may have stopped: show that now, then poll until it returns.
@@ -1787,40 +1811,19 @@ function create({
             if (subscribeStatus && now() >= retryEventsAt) startLive();
         });
     }
-    chrome.runtime.onInstalled.addListener(() => {
-        startStatusMonitoring();
-    });
-
-    chrome.runtime.onStartup.addListener(() => {
-        startStatusMonitoring();
-    });
-
-    function startStatusMonitoring() {
-        // Re-creating an existing alarm restarts its period, so a worker that
-        // restarts more often than once a minute would never reach the alarm.
-        const create = () => chrome.alarms.create(STATUS_POLL_ALARM, { periodInMinutes: 1 });
-        if (typeof chrome.alarms.get !== "function") create();
-        else
-            chrome.alarms.get(STATUS_POLL_ALARM, alarm => {
-                void chrome.runtime.lastError;
-                if (alarm?.periodInMinutes !== 1) create();
-            });
-        refreshStatus();
-    }
-
-    chrome.alarms.onAlarm.addListener(alarm => {
-        if (alarm.name === STATUS_POLL_ALARM) {
-            cleanupExpired();
-            // A live subscription already reports every change.
-            if (!live) refreshStatus();
-        }
-    });
-
-    function setBadge(status) {
-        const { text, color, title } = badge(status);
-        chrome.action.setBadgeText({ text });
-        chrome.action.setBadgeBackgroundColor({ color });
-        chrome.action.setTitle({ title });
+    // Status is followed while a view is open or a subscription is live;
+    // otherwise the badge shows the last known state as such.
+    const following = () => views.size > 0 || live;
+    let shownBadge = null;
+    function renderBadge() {
+        if (!cachedStatus) return;
+        const next = badge(cachedStatus, { live: following() });
+        const same = ["text", "color", "title"].every(key => shownBadge?.[key] === next[key]);
+        if (same) return;
+        shownBadge = next;
+        chrome.action.setBadgeText({ text: next.text });
+        chrome.action.setBadgeBackgroundColor({ color: next.color });
+        chrome.action.setTitle({ title: next.title });
     }
 
     const available = status => vaultState.unlocked(status);
@@ -1845,10 +1848,11 @@ function create({
         ) {
             invalidate();
         }
-        if (equal(previous, status)) return;
-
+        const changed = !equal(previous, status);
         cachedStatus = status;
-        setBadge(status);
+        onStatus(status);
+        renderBadge();
+        if (!changed) return;
         chrome.storage.local.set({ pmStatus: status });
         broadcast(status);
     }
@@ -1921,11 +1925,6 @@ function create({
         return statusRefresh;
     }
 
-    function start() {
-        // Quiet browsers wake only for an alarm; open extension views opt into live updates.
-        startStatusMonitoring();
-    }
-
     // Reuse a recent result for frequent background checks, such as Duo page polls.
     function recentStatus(maxAgeMs) {
         if (lastStatus && (live || now() - lastStatusAt < maxAgeMs)) return Promise.resolve(lastStatus);
@@ -1962,7 +1961,6 @@ function create({
         current: currentStatus,
         known: knownStatus,
         operationsChanged,
-        start,
     };
 }
 
@@ -3067,6 +3065,7 @@ module.exports.create = function create({
     // sender; rejections become failure responses.
     const serviceActions = {
         observeDuoChallenge: { handle: (request, sender) => duo.observe(request, sender) },
+        duoArmState: { handle: (request, sender) => duo.armState(request, sender) },
         getDuoPromptData: { handle: (request, sender) => duo.data(request, sender) },
         completeDuoPrompt: { handle: (request, sender) => duo.complete(request, sender) },
         openCredentialPrompt: { handle: (request, sender) => prompts.open(request, sender) },
@@ -3093,6 +3092,7 @@ module.exports.create = function create({
         popupCopyItem: { handle: (request, sender) => popup.copyItem(request, sender) },
         popupCopyGenerated: { handle: (request, sender) => popup.copyGenerated(request, sender) },
         popupFill: { handle: (request, sender) => popup.fill(request, sender) },
+        popupDuoCheck: { handle: (request, sender) => popup.duoCheck(request, sender) },
         popupSave: {
             handle: (request, sender) => popup.save(request, sender),
             failure: operationFailure,
@@ -3256,23 +3256,170 @@ module.exports.create = function create({ chrome, security, protocol, detection,
     const requestKey = r => JSON.stringify([r.entryId, r.id, r.fingerprint]);
     const trusted = windows.owns;
 
+    // Content scripts watch for a challenge only in Duo-hosted documents and in
+    // documents armed here (content_duo.js). A Duo-enrolled login selected or
+    // submitted in a tab arms that tab's top-level document for five minutes:
+    // the current document is notified at once ("pmDuoArm") and asks back, and
+    // every later top-level document asks when it starts (armState). Asking
+    // costs one message per top-level document and no native request; it replaces a
+    // tabs.onUpdated listener, which woke the worker for every title, favicon
+    // and audio change in any tab, and webNavigation, which needs another
+    // permission and cannot leave out subframes when it registers.
+    //
+    // Armed tabs are kept in storage.session (trusted extension contexts only:
+    // nothing calls setAccessLevel), so a worker stopped between the sign-in and
+    // the Duo step still arms the next document and still finds the login for a
+    // Duo-hosted redirect. Every change to them waits for the stored ones to be
+    // read, so a change made meanwhile is applied to, and saved with, the full set.
+    const ARM_RETRIES = 4,
+        ARM_RETRY_MS = 500,
+        ARMED_KEY = "pmDuoArmedTabs";
+    const session = chrome.storage?.session;
+    const armed = tabId => recentLogins.get(tabId)?.expiresAt > Date.now();
+    function arm(tabId, retries = ARM_RETRIES) {
+        if (!armed(tabId)) return;
+        Promise.resolve()
+            // Only a notice: the document asks back (armState), which checks its
+            // browser-reported origin, since the tab may have moved on to another site.
+            .then(() => chrome.tabs.sendMessage(tabId, { action: "pmDuoArm" }))
+            .then(answer => {
+                if (answer?.success !== true) throw new Error("Not armed");
+            })
+            // The sign-in page may be giving way to the next one; if the next
+            // one starts first it asks for itself.
+            .catch(() => {
+                if (retries > 0) setTimeout(() => arm(tabId, retries - 1), ARM_RETRY_MS);
+            });
+    }
+    function persistArmed() {
+        session?.set({ [ARMED_KEY]: Object.fromEntries(recentLogins) }, () => {
+            const error = chrome.runtime.lastError;
+            if (error) console.warn("Password Manager: could not save Duo sign-in state:", error.message);
+        });
+    }
+    function expireAt(tabId, record) {
+        setTimeout(() => forgetLogin(tabId, record), Math.max(0, record.expiresAt - Date.now()));
+    }
+    const validItem = item =>
+        Number.isSafeInteger(item?.id) &&
+        typeof item.name === "string" &&
+        (item.sessionId == null || typeof item.sessionId === "string");
+    const validRecord = record =>
+        typeof record?.origin === "string" &&
+        Array.isArray(record.items) &&
+        record.items.length > 0 &&
+        record.items.every(validItem) &&
+        (record.sessionId == null || typeof record.sessionId === "string") &&
+        Number.isFinite(record.expiresAt) &&
+        record.expiresAt > Date.now() &&
+        record.expiresAt <= Date.now() + lifetime;
+    let restoring = true;
+    const restoreEpoch = generation;
+    const restored = !session
+        ? Promise.resolve()
+        : new Promise(resolve => {
+              session.get(ARMED_KEY, stored => {
+                  const error = chrome.runtime.lastError;
+                  if (error) console.warn("Password Manager: could not read Duo sign-in state:", error.message);
+                  // A lock before the read discards what a previous worker left.
+                  if (generation === restoreEpoch) {
+                      for (const [key, record] of Object.entries(stored?.[ARMED_KEY] || {})) {
+                          const tabId = Number(key);
+                          if (!Number.isSafeInteger(tabId) || !validRecord(record)) continue;
+                          recentLogins.set(tabId, record);
+                          expireAt(tabId, record);
+                      }
+                  }
+                  resolve();
+              });
+          }).finally(() => {
+              restoring = false;
+          });
+    // Runs a change to the armed tabs after the stored ones are read, in call
+    // order, unless the vault locked in the meantime.
+    function afterRestore(change) {
+        const run = () => {
+            try {
+                change();
+            } catch (error) {
+                console.error("Password Manager: Duo sign-in state change failed:", error);
+            }
+        };
+        if (!restoring) return run();
+        const epoch = generation;
+        return restored.then(() => {
+            if (epoch === generation) run();
+        });
+    }
+    function forgetLogin(tabId, record) {
+        if (record && recentLogins.get(tabId) !== record) return;
+        if (recentLogins.delete(tabId)) persistArmed();
+    }
+    // Registered when the worker starts, so a restarted worker hears them too.
+    // A replaced tab (prerendering) keeps its arming under its new ID.
+    chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
+        afterRestore(() => {
+            const record = recentLogins.get(removedTabId);
+            if (!record) return;
+            recentLogins.delete(removedTabId);
+            recentLogins.set(addedTabId, record);
+            persistArmed();
+            expireAt(addedTabId, record);
+            arm(addedTabId);
+        });
+    });
+    chrome.tabs.onRemoved?.addListener(tabId => {
+        afterRestore(() => forgetLogin(tabId));
+    });
+    // A top-level document asks when it starts whether its tab is armed.
+    // Only a document of the sign-in's own origin is armed; another site the tab
+    // moved on to, or an opaque origin, is not (a Duo-hosted page watches by
+    // itself). A prerendered page asks once it is shown, as frame 0.
+    async function armState(_request, sender) {
+        const tabId = sender?.tab?.id;
+        const origin = security.senderOrigin(sender);
+        if (!Number.isInteger(tabId) || sender.frameId !== 0 || !origin) return { armed: false };
+        await restored;
+        const record = recentLogins.get(tabId);
+        if (!armed(tabId) || record.origin !== origin) return { armed: false };
+        return { armed: true, remainingMs: record.expiresAt - Date.now() };
+    }
+    // Arming recorded in another unlock session (a previous worker's) ends at
+    // the first status that names the current session; the native checks would
+    // refuse its requests anyway.
+    function statusChanged(status) {
+        if (!status?.sessionId) return;
+        afterRestore(() => {
+            let changed = false;
+            for (const [tabId, record] of recentLogins) {
+                if (record.sessionId && record.sessionId !== status.sessionId) {
+                    recentLogins.delete(tabId);
+                    changed = true;
+                }
+            }
+            if (changed) persistArmed();
+        });
+    }
+
     // Accounts are vault_items.js summaries with the session that listed them.
     function rememberLogin({ sender, accounts }) {
         const items = accounts
             .filter(item => item.hasDuo === true)
             .map(({ id, name, sessionId }) => ({ id, name, sessionId }));
         if (!Number.isInteger(sender?.tab?.id)) return;
+        const tabId = sender.tab.id;
         // A new login context can enroll a Duo-hosted page in this tab.
-        for (const key of unenrolled.keys()) if (JSON.parse(key)[0] === sender.tab.id) unenrolled.delete(key);
-        if (!items.length) {
-            recentLogins.delete(sender.tab.id);
-            return;
-        }
-        const record = { origin: security.senderOrigin(sender), items, expiresAt: Date.now() + lifetime };
-        recentLogins.set(sender.tab.id, record);
-        setTimeout(() => {
-            if (recentLogins.get(sender.tab.id) === record) recentLogins.delete(sender.tab.id);
-        }, lifetime);
+        for (const key of unenrolled.keys()) if (JSON.parse(key)[0] === tabId) unenrolled.delete(key);
+        const origin = security.senderOrigin(sender);
+        afterRestore(() => {
+            if (!items.length) return forgetLogin(tabId);
+            const record = { origin, items, sessionId: items[0].sessionId || null, expiresAt: Date.now() + lifetime };
+            recentLogins.set(tabId, record);
+            persistArmed();
+            expireAt(tabId, record);
+            // A sign-in that shows its Duo step without a page load.
+            arm(tabId);
+        });
     }
     function dismiss(session) {
         for (const r of session.requests) session.dismissed.add(requestKey(r));
@@ -3286,7 +3433,11 @@ module.exports.create = function create({ chrome, security, protocol, detection,
         generation++;
         for (const session of sessions.values()) dismiss(session);
         sessions.clear();
-        recentLogins.clear();
+        // Also clears armed tabs a previous worker left and this one has not read yet.
+        if (recentLogins.size || restoring) {
+            recentLogins.clear();
+            persistArmed();
+        }
         windows.invalidate();
         unenrolled.clear();
     }
@@ -3351,6 +3502,8 @@ module.exports.create = function create({ chrome, security, protocol, detection,
     async function beginObserve(_request, sender) {
         const origin = security.senderDocument(sender)?.origin;
         if (!origin) throw new Error("Invalid Duo page request");
+        // A Duo-hosted redirect can depend on a login remembered by a previous worker.
+        await restored;
         const key = keyFor(sender);
         const existing = sessions.get(key);
         // While a Duo window is open it polls for itself; a failed decision
@@ -3536,7 +3689,7 @@ module.exports.create = function create({ chrome, security, protocol, detection,
         }
     }
     const windowRemoved = windows.windowRemoved;
-    return { observe, data, complete, rememberLogin, invalidate, windowRemoved };
+    return { observe, data, complete, rememberLogin, armState, statusChanged, invalidate, windowRemoved };
 };
 
 },
@@ -3991,7 +4144,7 @@ module.exports.create = function create({
         return {
             success: true,
             site: site.origin,
-            items: items.map(({ id, name, username, hasTotp }) => ({ id, name, username, hasTotp })),
+            items: items.map(({ id, name, username, hasTotp, hasDuo }) => ({ id, name, username, hasTotp, hasDuo })),
         };
     }
 
@@ -4183,6 +4336,18 @@ module.exports.create = function create({
         return { success: true, payload };
     }
 
+    // The manual Duo fallback: the active page counts as showing a Duo challenge
+    // for two minutes (content_duo.js), for custom integrations the automatic
+    // detection misses. The background still requires a Duo-enrolled login for
+    // the page and shows each request for review.
+    async function duoCheck() {
+        const tab = await activeTab();
+        if (!siteOf(tab).origin) throw new Error("Duo requests can be checked on HTTPS pages only");
+        const answer = await chrome.tabs.sendMessage(tab.id, { action: "pmDuoArm", manual: true }).catch(() => null);
+        if (answer?.success !== true) throw new Error("This page cannot be checked; reload it and try again");
+        return { success: true };
+    }
+
     function invalidate() {
         generation++;
         pendingFills.clear();
@@ -4199,6 +4364,7 @@ module.exports.create = function create({
         copyGenerated: fromPopup(copyGenerated),
         save: fromPopup(save),
         fill: fromPopup(fill),
+        duoCheck: fromPopup(duoCheck),
         claim,
         invalidate,
     };

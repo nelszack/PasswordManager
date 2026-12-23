@@ -1,0 +1,19 @@
+diff --git a/src/keyed/column.rs b/src/keyed/column.rs
+index f98c58b..cfb55f1 100644
+--- a/src/keyed/column.rs
++++ b/src/keyed/column.rs
+@@ -352,11 +352,14 @@ where
+         cursor: mouse::Cursor,
+         viewport: &Rectangle,
+     ) {
++        // As `Column` does: children outside the viewport draw nothing, so
++        // rows built ahead of a scroll cost no rendering.
+         for ((child, state), layout) in self
+             .children
+             .iter()
+             .zip(&tree.children)
+             .zip(layout.children())
++            .filter(|(_, layout)| layout.bounds().intersects(viewport))
+         {
+             child
+                 .as_widget()

@@ -745,7 +745,7 @@ mod tests {
         repeat: bool,
         modifiers: keyboard::Modifiers,
     ) -> Vec<Message> {
-        let renderer = Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+        let renderer = crate::gui::fonts::test_renderer();
         let mut tree = Tree::new(&*control);
         let node = control.as_widget_mut().layout(
             &mut tree,

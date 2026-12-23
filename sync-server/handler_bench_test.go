@@ -34,7 +34,7 @@ func BenchmarkHotHandlers(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				if name == "authorize" {
-					if !s.authorized(r) {
+					if s.authorized(r) == "" {
 						b.Fatal("authorization failed")
 					}
 					continue

@@ -34,13 +34,13 @@ function extensionHost() {
     return host;
 }
 
-function environment(children = [], { observeText = false } = {}) {
+function environment(children = []) {
     const document = new Element(children);
     const frames = [];
     const controls = [];
     const order = [];
     const observed = [];
-    let notify, disconnects = 0, queued = [];
+    let notify, disconnects = 0;
     const dispatched = [];
     const registered = [], removed = [];
     const context = {
@@ -52,7 +52,6 @@ function environment(children = [], { observeText = false } = {}) {
         MutationObserver: class {
             constructor(callback) { notify = callback; }
             observe(root, options) { observed.push({ root, options }); }
-            takeRecords() { const records = queued; queued = []; return records; }
             disconnect() { disconnects++; }
         },
         requestAnimationFrame: callback => frames.push(callback),
@@ -72,13 +71,11 @@ function environment(children = [], { observeText = false } = {}) {
     context.require = () => context;
     loadScript("content_observer.js", context);
     Object.assign(context, context.module.exports.create({ controls: context, generator: context, autofill: context, onRoot: root => registered.push(root), onRemoveRoot: root => removed.push(root),
-        onMutations: mutations => dispatched.push(mutations), observeText }));
+        onMutations: mutations => dispatched.push(mutations) }));
     context.observeInputs();
     return {
         document, controls, order, observed, frames, registered, removed, dispose: context.dispose, disconnects: () => disconnects,
         notify: mutations => notify(mutations),
-        queue: mutations => { queued.push(...mutations); },
-        flushRecords: () => context.flush(),
         dispatched,
         flush: () => frames.shift()()
     };
@@ -247,23 +244,16 @@ test("reinserting a subtree discovers controls changed while it was detached", (
     assert.deepEqual(env.controls,[[replacement,"totp"]]);
 });
 
-test("one observer dispatches page mutations, including text when requested, and flushes queued records", () => {
+test("one observer dispatches page mutations but never watches text", () => {
     const input = new Input();
     const container = new Element([input]);
-    const env = environment([container], { observeText: true });
-    assert.equal(env.observed[0].options.characterData, true);
-    assert.equal(environment().observed[0].options.characterData, undefined, "text is observed only on request");
-    const text = { type: "characterData", target: container, addedNodes: [] };
-    env.notify([text]);
-    assert.deepEqual(env.dispatched, [[text]]);
-    assert.equal(env.frames.length, 0, "text changes never rerun discovery");
-    env.queue([text]);
-    env.flushRecords();
-    assert.equal(env.dispatched.length, 2);
-    env.flushRecords();
-    assert.equal(env.dispatched.length, 2, "an empty queue dispatches nothing");
+    const env = environment([container]);
+    assert.equal(env.observed[0].options.characterData, undefined, "ordinary pages never observe text changes");
+    const change = { type: "attributes", target: container, attributeName: "class", addedNodes: [] };
+    env.notify([change]);
+    assert.deepEqual(env.dispatched, [[change]]);
     env.notify([{ type: "childList", target: container, addedNodes: [extensionHost()], removedNodes: [] }]);
-    assert.equal(env.dispatched.length, 2, "adding the extension's own controls is not a page change");
+    assert.equal(env.dispatched.length, 1, "adding the extension's own controls is not a page change");
 });
 
 test("one hundred small shadow trees stay cached across repeated attribute changes", () => {

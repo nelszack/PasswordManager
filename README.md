@@ -213,3 +213,6 @@ The desktop app's icons come from a small subset of Google's
 (`assets/material-icons.ttf`), used under the Apache License 2.0; see
 `assets/LICENSE-material-icons.txt`. `scripts/subset_icon_font.py` regenerates the
 font and `crates/pm-desktop/src/gui/icon_chars.rs` together when an icon is added.
+Its text font is [Fira Sans](https://github.com/mozilla/Fira) 4.203 Regular
+(`assets/FiraSans-Regular.ttf`, the copy Iced ships), used under the SIL Open
+Font License 1.1; see `assets/LICENSE-fira-sans.txt`.

@@ -112,10 +112,13 @@ const status = PasswordManagerBackgroundStatus.create({
     clearTimeout,
     pendingOperations: native.unresolved,
     invalidate: invalidateAll,
-    cleanupExpired: () => {
-        pendingCredentials.cleanup().catch(() => {});
-    },
+    onStatus: status => duo.statusChanged(status),
 });
+// Records left by a worker that stopped before their expiry timers ran. Only
+// storage is touched: starting the worker never asks the native host anything,
+// so an idle browser starts no native host. Status is checked when an extension
+// view opens (popup, picker, prompt) and when a page flow needs it.
+pendingCredentials.cleanup().catch(() => {});
 // Secret-bearing decisions do not survive a worker restart. Close their orphan views
 // before accepting new requests; no plaintext decision data is restored from storage.
 const startup = new Promise(resolve => {
@@ -160,7 +163,6 @@ const router = PasswordManagerBackgroundRouter.create({
 chrome.windows.onRemoved.addListener(windowId => {
     [duo, prompts, passkeys, pickers].some(service => service.windowRemoved(windowId));
 });
-status.start();
 
 // Browser tests reach these services from the worker console, as they did when
 // the worker ran as separate scripts. Only extension code shares this global.
