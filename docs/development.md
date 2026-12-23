@@ -132,11 +132,11 @@ The Rust workspace separates reusable contracts and client infrastructure:
   service, CLI, and desktop crates never reach Android. Android owns a separate in-process `MobileVault`; it does
   not use `AuthenticatedClient` or run the desktop daemon on the phone.
   Requests are JSON. File content (imports, restores, attachments, exports,
-  backups, snapshots) crosses as raw bytes through `NativeBridge.callBytes`;
+  backups, snapshots) crosses as raw bytes through `NativeBridge.requestBytes`;
   the plain `call` entry point still accepts and returns it as base64url `data`.
   Key material never appears in JSON: master and backup passwords (as UTF-8,
   read from the field with `KeyMaterial`, never as a `String`), key files and
-  biometric material travel only as `callBytes`' separate `key` byte array, with
+  biometric material travel only as `requestBytes`' separate `key` byte array, with
   a `credential` field (`password` or `key_file`) where the kind matters. Key
   material Rust returns (`biometric_material`, `new_key_file`) comes back as the
   reply content, and the text `call` path refuses every request that takes or
@@ -640,7 +640,8 @@ emulator needs, type-checks and lints arm64-v8a with Clippy, runs JVM
 tests/lint, and uploads an x86_64 debug APK. A second
 job installs the app and test APKs on an API 34 emulator and runs
 `scripts/android_instrumentation.sh`: every unattended instrumentation class in
-its own process, including the emulator-only `MobileIntegrationTest`,
+its own process (`StorageIsolationTest` first, proving no class can reach the
+real vault directory), including the emulator-only `MobileIntegrationTest`,
 `SyncCredentialKeyTest` (sets and clears a test screen-lock PIN) and
 `CredentialEntryTest`, plus
 `MobileRedesignTest` in light and dark with screenshots. The screenshots and
