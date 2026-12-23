@@ -1454,6 +1454,231 @@ async fn credential_changes_travel_as_one_snapshot_and_rotations_need_credential
     assert_eq!(data(&b), before, "local vault preserved");
 }
 
+/// Attachments still travel inline in deltas and snapshots; each device
+/// stores them as its own blobs, and an edit next to one rewrites none.
+#[tokio::test(flavor = "multi_thread")]
+async fn attachments_round_trip_between_devices_as_local_blobs() {
+    let (a_dir, a, _remote) = connected(20).await;
+    let (b_dir, b) = second_device(&a, &a.url);
+    let blobs = |directory: &std::path::Path, name: &str| {
+        std::fs::read_dir(directory.join(format!("{name}.storage")).join("blobs"))
+            .map_or(0, |entries| entries.count())
+    };
+    let content = Zeroizing::new((0..300_000u32).map(|i| (i % 253) as u8).collect::<Vec<_>>());
+    {
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        vault
+            .add_attachment(&Target::Id(4), "scan.pdf", content.clone(), credentials)
+            .unwrap();
+    }
+    // The new content outweighs a quarter of the snapshot: a full upload.
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&b), data(&a));
+    assert_eq!(blobs(b_dir.path(), "device.enc"), 1);
+    {
+        let (vault, _) = &*b.vault.lock().unwrap();
+        assert_eq!(
+            *vault.attachment_data(&Target::Id(4), "scan.pdf").unwrap(),
+            *content
+        );
+    }
+    // B edits the item; A applies the delta without a new blob.
+    rename(&b, 4, "Renamed on B");
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&a), data(&b));
+    assert_eq!(blobs(a_dir.path(), "a.enc"), 1);
+    // Removing it on A removes B's blob once B applies the change.
+    {
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        vault
+            .remove_attachment(&Target::Id(4), "scan.pdf", credentials)
+            .unwrap();
+    }
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&a), data(&b));
+    assert_eq!(blobs(a_dir.path(), "a.enc"), 0);
+    assert_eq!(blobs(b_dir.path(), "device.enc"), 0);
+}
+
+/// The blob files in the storage of the vault file `name` in `directory`.
+fn blob_count(directory: &std::path::Path, name: &str) -> usize {
+    std::fs::read_dir(directory.join(format!("{name}.storage")).join("blobs"))
+        .map_or(0, |entries| entries.count())
+}
+
+/// Adds the attachment `name` holding `content` to item `id` of `host`.
+fn attach(host: &Host, id: usize, name: &str, content: &[u8]) {
+    let mut guard = host.vault.lock().unwrap();
+    let (vault, credentials) = &mut *guard;
+    vault
+        .add_attachment(
+            &Target::Id(id),
+            name,
+            Zeroizing::new(content.to_vec()),
+            credentials,
+        )
+        .unwrap();
+}
+
+/// The content of attachment `name` on item `id` of `host`.
+fn attachment(host: &Host, id: usize, name: &str) -> Vec<u8> {
+    let (vault, _) = &*host.vault.lock().unwrap();
+    vault
+        .attachment_data(&Target::Id(id), name)
+        .unwrap()
+        .to_vec()
+}
+
+/// Applying cloud deltas commits one transaction (`Change::Apply`), which
+/// stores incoming attachments as blobs before the frame names them and
+/// releases the references of attachments it replaces or removes: an added
+/// attachment stays readable after reopening, an edit next to it rewrites
+/// no blob, a blob two items share survives removing one, and removing the
+/// last reference (attachment or purged item) deletes the blob.
+#[tokio::test(flavor = "multi_thread")]
+async fn applied_deltas_store_and_release_attachment_blobs() {
+    let (_a_dir, a, remote) = connected(300).await;
+    let (b_dir, b) = second_device(&a, &a.url);
+    let content = b"scanned page".repeat(40);
+    let other = b"another page".repeat(40);
+    let delta = |remote: &Mutex<Remote>| {
+        let sent = requests(remote);
+        assert!(
+            sent.iter().any(|r| r.starts_with("PUT delta"))
+                && !sent.iter().any(|r| r.starts_with("PUT if")),
+            "{sent:?}"
+        );
+    };
+
+    attach(&a, 4, "scan.pdf", &content);
+    attach(&a, 5, "copy.pdf", &content);
+    attach(&a, 6, "other.pdf", &other);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    delta(&remote);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&b), data(&a));
+    assert_eq!(blob_count(b_dir.path(), "device.enc"), 2, "one per content");
+    let reopened = reopen_host(b_dir.path(), "device.enc", &b);
+    assert_eq!(attachment(&reopened, 4, "scan.pdf"), content);
+    assert_eq!(attachment(&reopened, 6, "other.pdf"), other);
+    drop(reopened);
+
+    // A rename next to an attachment keeps its blob as it is.
+    let blobs_before = blob_files(b_dir.path(), "device.enc");
+    rename(&a, 4, "Renamed on A");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    delta(&remote);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(blob_files(b_dir.path(), "device.enc"), blobs_before);
+
+    // Removing one of two references keeps the shared blob.
+    {
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        vault
+            .remove_attachment(&Target::Id(4), "scan.pdf", credentials)
+            .unwrap();
+    }
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    delta(&remote);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(blob_count(b_dir.path(), "device.enc"), 2);
+    assert_eq!(attachment(&b, 5, "copy.pdf"), content);
+
+    // Purging the items that hold the last references deletes both blobs.
+    {
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        for id in [5, 6] {
+            assert!(vault.delete_entry(Target::Id(id), credentials).unwrap());
+        }
+        assert!(vault.purge_trash(None, credentials).unwrap());
+    }
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    delta(&remote);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&b), data(&a));
+    assert_eq!(blob_count(b_dir.path(), "device.enc"), 0);
+}
+
+/// The blob file names of the vault file `name` in `directory`, sorted.
+fn blob_files(directory: &std::path::Path, name: &str) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> =
+        std::fs::read_dir(directory.join(format!("{name}.storage")).join("blobs"))
+            .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+            .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// `host`'s vault file `name` in `directory`, opened again from disk.
+fn reopen_host(directory: &std::path::Path, name: &str, host: &Host) -> Host {
+    let mut credentials = host.vault.lock().unwrap().1.clone();
+    let (_, vault) = persistence::lookup_vault_in(directory, &mut credentials, Some(name))
+        .unwrap()
+        .unwrap();
+    Host {
+        url: host.url.clone(),
+        vault: Mutex::new((vault, credentials)),
+    }
+}
+
+/// A restored layout's conflict keeps both sides' attachments: the
+/// restored layout holds attachment X (synchronized before the backup); the
+/// cloud also has Y, added after it. Resolution keeps both recovery copies
+/// self-contained (each opens with its attachments readable, though it has
+/// no blobs of its own until opened), and the resolved vault, which takes
+/// the cloud's side, keeps X's blob and stores Y's, readable after reopening.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_layout_conflict_keeps_attachments_on_both_sides() {
+    let (a_dir, a, remote) = connected(200).await;
+    let x = b"attachment x".repeat(50);
+    let y = b"attachment y".repeat(50);
+    attach(&a, 5, "x.pdf", &x);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    let saved = back_up(a_dir.path());
+    attach(&a, 6, "y.pdf", &y);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    let sent = requests(&remote);
+    assert!(sent.last().unwrap().starts_with("PUT delta"), "{sent:?}");
+
+    let restored = restore(a_dir.path(), saved.path(), &a);
+    assert_eq!(blob_count(a_dir.path(), "a.enc"), 1, "the backup's blob");
+    rename(&restored, 7, "Edit after the restore");
+    let [local_copy, cloud_copy] = resolve(&restored).await;
+
+    for (copy, expected) in [
+        (&local_copy, vec![("x.pdf", 5, &x)]),
+        (&cloud_copy, vec![("x.pdf", 5, &x), ("y.pdf", 6, &y)]),
+    ] {
+        let name = copy.file_name().unwrap().to_str().unwrap();
+        let opened = reopen_host(&restored.directory(), name, &restored);
+        for (attachment_name, id, content) in expected {
+            assert_eq!(
+                attachment(&opened, id, attachment_name),
+                *content,
+                "{name}: {attachment_name}"
+            );
+        }
+    }
+    let local = copy_data(&restored, &local_copy);
+    assert!(local.items[&ItemId(6)].attachments.is_empty());
+
+    assert_eq!(attachment(&restored, 5, "x.pdf"), x);
+    assert_eq!(attachment(&restored, 6, "y.pdf"), y);
+    assert_eq!(blob_count(a_dir.path(), "a.enc"), 2);
+    drop(restored);
+    let reopened = reopen_host(a_dir.path(), "a.enc", &a);
+    assert_eq!(attachment(&reopened, 5, "x.pdf"), x);
+    assert_eq!(attachment(&reopened, 6, "y.pdf"), y);
+    remove_copies(&[local_copy, cloud_copy]);
+}
+
 /// Syncs `host` into a conflict and resolves every field for the cloud
 /// side; returns the recovery copies (LOCAL, CLOUD) it installed.
 async fn resolve(host: &Host) -> [std::path::PathBuf; 2] {

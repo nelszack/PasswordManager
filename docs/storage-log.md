@@ -1,4 +1,4 @@
-# Vault keys and transaction storage (encrypted format 3, storage format 2)
+# Vault keys and transaction storage (encrypted format 3, storage format 3)
 
 Every vault on every platform is stored as **transaction storage**: each change
 is committed as one small encrypted frame inside a small manifest (one fsync),
@@ -7,9 +7,12 @@ only when it compacts. The single-file portable snapshot remains the
 **interchange format** (encrypted backups' payload, exports, cloud transfers,
 mobile file transfers) and is never the live store. Every object is encrypted
 under subkeys of one random **data key**, which the password or key file only
-wraps. Implementation: `crates/pm-core/src/encryption.rs` (keys and headers),
-`crates/pm-core/src/kdf.rs` (KDF budget),
-`crates/pm-core/src/vault/persistence/log.rs` (storage).
+wraps. Attachment content lives in separate immutable encrypted **blobs**
+that items reference, so an edit never rewrites an attachment and unlocking
+decrypts none. Implementation: `crates/pm-core/src/encryption.rs` (keys and
+headers), `crates/pm-core/src/kdf.rs` (KDF budget),
+`crates/pm-core/src/vault/persistence/log.rs` (storage),
+`crates/pm-core/src/vault/persistence/blobs.rs` (attachment blobs).
 
 ## Keys
 
@@ -22,10 +25,10 @@ key file ──BLAKE3(keyfile) ‖ salt───┘                    │
                                                          │
              BLAKE3 derive_key("password-manager 2026-12 vault v3 <purpose> v1", data key ‖ context)
                                                          │
-   ┌──────────────┬──────────────┬───────────────────────┼──────────────────┬──────────────┬───────────┐
+   ┌──────────────┬──────────────┬───────────────────────┼──────────────────┬──────────────┬───────────────┐
  snapshot     manifest     storage checkpoint/      sync delta /         passkey PIN   attachment blob,
- payload      payload      transaction/snapshot     sync base                          sync-write v1
-                           cache                                                       (reserved)
+ payload      payload      transaction/snapshot     sync base                          attachment blob id,
+                           cache/strength                                              sync-write v1 (reserved)
 ```
 
 | Subkey (`<purpose>`) | Context | Encrypts |
@@ -37,7 +40,8 @@ key file ──BLAKE3(keyfile) ‖ salt───┘                    │
 | `sync delta` | vault ID | cloud delta records ([sync-deltas.md](sync-deltas.md)) |
 | `sync base` | vault ID ‖ BLAKE3(key block) | this device's sealed sync base |
 | `passkey pin` | vault ID | this device's passkey PIN record |
-| `attachment blob` | — | reserved for attachments as separate blobs |
+| `attachment blob` | vault ID | attachment blobs (*Attachment blobs*, below) |
+| `attachment blob id` | vault ID | the BLAKE3 key that names a blob after its content (a MAC, not encryption) |
 | `sync-write` | — | reserved: a write-authorization key a later sync revision may give the server |
 
 Every derivation label is versioned and used for exactly one purpose; no key
@@ -290,6 +294,8 @@ setting and no migration command any more.
   <generation>.checkpoint  immutable sealed record of every item
   <generation>.log         length-prefixed sealed frames; only the committed prefix counts
   snapshot-cache           sealed digest binding <stem>.snapshot to one commit
+  blobs/                   private directory (0700), created with the first attachment
+    <blob id, 64 hex>      one immutable sealed attachment blob
   strength                 sealed password-strength scores (derived data, below)
 ```
 
@@ -307,9 +313,11 @@ frame's digest; the first frame chains from the checkpoint digest), snapshot
 cache (the commit's sequence and digest).
 
 A record is MessagePack `{document: <schema-3 vault document>, removed: [id]}`:
-complete changed items (attachments inline in this version), explicit
-tombstones, the vault revision and next item ID. Decoding reuses the portable
-document validation. A frame on disk is `len: u64 BE ‖ sealed`; its digest is
+complete changed items, explicit tombstones, the vault revision and next item
+ID. Its attachments are **references** `{name, added, blob: bin(32), size}`
+instead of the portable `{name, added, data}`; everything else is the portable
+document, and decoding reuses its validation (names, counts, the 5 MiB and
+25 MiB limits checked on the referenced sizes before any blob is read). A frame on disk is `len: u64 BE ‖ sealed`; its digest is
 `BLAKE3(len ‖ sealed)`. A checkpoint's digest is BLAKE3 over a domain label,
 its length, nonce and tag only: the AEAD tag, verified before use, already
 authenticates every byte under a session-only key, and fresh random nonces mean
@@ -337,11 +345,13 @@ raise the revision and never lower the next item ID or an item's revision.
    ("changed outside this session"). This rejects stale sessions in other
    processes and a manifest replayed during the session.
 2. Enforce the portable size limit: item sizes are counted for changed items
-   only; the manifest keeps totals.
+   only (an attachment counts as its inline portable size, from its
+   reference, without reading the blob); the manifest keeps totals.
 3. Truncate `<stem>.snapshot` to zero bytes if it holds a snapshot, so it
    never outlives the commit it was cached for. (A sync notices the commit
    from its state token, below.)
-4. Either add the frame to the manifest's tail, or, when the tail would exceed
+4. Publish every blob the change references for the first time
+   (*Attachment blobs*). Then either add the frame to the manifest's tail, or, when the tail would exceed
    16 KiB, append the whole tail to the log in one write (truncate the
    uncommitted bytes, write, fsync the log) and empty it; or compact (below).
    A typical commit therefore costs one fsync (the manifest); this matters most
@@ -351,6 +361,7 @@ raise the revision and never lower the next item ID or an item's revision.
 6. Memory and credentials are adopted after replacement, including when the
    directory fsync fails; that is reported as committed-but-durability-uncertain
    and must not be retried blindly.
+7. Only after a fully durable commit, unreferenced blobs are collected.
 
 Creating a layout writes the checkpoint (and, when converting, the snapshot
 cache) before installing the manifest without clobbering, so an interrupted
@@ -393,6 +404,121 @@ deltas (`an_edit_that_triggers_the_automatic_compaction_still_uploads_a_delta`).
 Unlinking removes old secrets from the active layout but is not secure erasure
 on SSDs, copy-on-write filesystems, snapshots or backups. Password history and
 trash kept by the application remain current data.
+
+## Attachment blobs
+
+An item stores each attachment as a reference `(blob id, size)`; the content is
+one immutable file `blobs/<id>`:
+
+```
+"PMBLOB\0" ‖ 0x01 ‖ nonce[24] ‖ XChaCha20-Poly1305(content) ‖ tag[16]      (48 bytes + content)
+associated data = "PMBLOB\0" ‖ 0x01 ‖ vault_id[16] ‖ blob id[32] ‖ size: u64 BE
+key            = derive_key("… attachment blob v1", data key ‖ vault ID)
+blob id        = BLAKE3-keyed(derive_key("… attachment blob id v1", data key ‖ vault ID), content)
+```
+
+**IDs are content addressed under a vault key.** Equal content within a vault
+shares one file (an attachment copied to a second item, re-added after a
+removal, or received again from the cloud costs no new write), every device of
+the vault computes the same ID for the same content (the seam the next sync
+protocol needs to send only missing blobs), and the ID is a MAC: without the
+data key it reveals nothing, not even equality with a file in another vault
+(different data keys give unrelated IDs). The reference needs no separate
+digest: the ID *is* the keyed digest of the content, and it is checked again
+after decryption. Random IDs would have lost deduplication and made every
+cloud apply rewrite every attachment.
+
+**Reading** checks the reference's size against the 5 MiB limit and the file's
+length (`48 + size`) before allocating, reads it, authenticates it (a modified,
+truncated, swapped or foreign file fails), decrypts it in place and verifies
+the keyed digest. Content is decrypted only to view, save, export, back up or
+materialize a sync snapshot, handed to the caller as the only copy and wiped
+when dropped; there is no cache. Unlocking reads no blob, so a missing or
+damaged blob fails only that attachment, with a clear error, and blocks
+neither other attachments, edits, nor removing it; re-adding the same content
+repairs it. Locking wipes the blob subkeys every stored attachment holds.
+
+**Writing.** Content enters a vault in memory (an added file, an import, a
+decoded snapshot, delta or merge) and is staged as a pending blob of the
+layout just before the commit. Under the writer lock, before the record that
+names it, the commit publishes each pending blob: an existing file that
+verifies is reused (blobs are never modified); otherwise the blob is sealed,
+written to a private temporary file, fsynced and renamed into place. Then
+`blobs/` and the storage directory are fsynced, whether or not anything was
+written: a reused file may be left by an attempt that failed after its rename
+but before that sync, and no commit may name a blob a power loss can still
+drop (an imported blob gets the same treatment). A damaged file is replaced,
+which cannot break a valid state, because only this exact content
+authenticates under this ID. Staged content belongs to one adopt-and-commit
+attempt: a guard drops it when the attempt ends, including when adoption
+itself fails (a rotation that cannot read one attachment drops the ones it
+already decrypted). The committed session holds references only.
+
+**Garbage collection** runs under the writer lock, only after a fully durable
+commit (not after a durability error: the previous manifest may still be the
+one on disk). It removes every `blobs/` file named like a blob that the newly
+committed state does not reference, and interrupted temporary files; other
+names, and everything outside `blobs/` (such as `strength`), are left alone.
+Collection never waits for a compaction: replay reads no blob, so a blob only
+superseded frames still name is deleted by the commit that releases its last
+reference, and replaced or removed attachments cost no disk space beyond the
+committed state's blobs however long the log grows (up to 1,024 frames).
+
+Whether to collect is decided from the items the commit changed, so a commit
+costs nothing extra for the rest of the vault. A transaction can release only
+references that its replaced or removed items held and its staged items do
+not; with none (any edit that keeps or never had attachments) it collects
+nothing and scans nothing. Otherwise it scans the whole committed state once
+and sweeps if a released blob is no longer referenced, so a blob another item
+still shares survives. A full replacement or explicit compaction always
+sweeps. The session also remembers whether `blobs/` may hold leftovers no
+commit released: set when it opens (another process may have crashed there),
+after a failed commit (it may have published blobs) and after an import,
+cleared by a complete sweep. While it is set, a compaction sweeps too. A
+session that knows `blobs/` is clean skips that sweep; such a leftover then
+costs disk space until the next collection (the next commit that releases
+a reference, or compaction), never a referenced blob. Only a failed attempt or
+a crash leaves leftovers, each at most that attempt's own new content; there
+is no fixed total, so repeated failures add up until that collection. The committed state includes trashed items (restorable with their
+attachments); password history holds no attachments; superseded generations,
+the only other local states, are removed by the same commit. Portable copies
+(the sync snapshot, encrypted backups, exports, recovery copies, cloud
+snapshots and deltas) carry content inline and need no blob. A crash before a
+commit leaves at most unreferenced encrypted blobs, collected by a later
+sweep; a crash during a sweep leaves the rest for the next one. Fault
+injection at every boundary of adding, removing, rotating and converting
+(`log_tests.rs`, `attachment_blob_tests.rs`) checks that every attachment of
+the state on disk still reads.
+
+A process that unlocked the vault earlier keeps references to blobs another
+process may have collected since; reading one fails as missing ("the vault
+changed in another process: reopen it"), and such a stale session cannot
+commit anyway.
+
+**Data-key rotation** re-encrypts every attachment as a new blob under the new
+data key (its ID changes with the key), commits all items in the new epoch and
+then collects the old blobs. The commit derives the blob handle the session
+keeps from exactly the new credentials (also when there is no attachment to
+re-encrypt), and a new key's handle that an attempt did not commit is wiped
+with that attempt, whether it failed while adopting (reading an attachment to
+re-encrypt) or while committing, so a failed rotation leaves neither
+plaintext nor keys behind for a later one to adopt. A credential change keeps the data key, so blobs
+stay as they are.
+
+**Portable formats are self-contained and unchanged.** Snapshots (sync,
+conversion, recovery copies), encrypted backups and sync delta records encode
+attachments inline as MessagePack `bin` in the schema-3 document, read from
+their blobs while encoding; portable JSON exports carry base64. Decoding one
+keeps content in memory until the commit that stores it as blobs; converting,
+restoring and importing therefore produce blobs, and a cloud apply whose
+attachments are already stored rewrites none.
+
+**Next step (sync protocol v2):** `Vault::referenced_blobs`,
+`Vault::export_blob` (the verified sealed file, valid on every device of the
+vault) and `Vault::import_blob` (verify, then store under the writer lock;
+the following commit must reference it or its sweep removes it) are the seam
+for transferring only missing blobs. Until then a delta for an edited item
+with attachments still carries their content.
 
 ## Strength scores
 
@@ -474,7 +600,8 @@ read match its digest, they are returned unchanged (also across restarts), so
 ciphertext randomization never manufactures a cloud edit. Otherwise the
 in-memory state (which equals the authenticated commit) is encoded and
 encrypted with a fresh nonce under the session's data key and current key
-block, and the cache record is rewritten. Conversion installs the downloaded
+block, and the cache record is rewritten (reading each attachment blob once,
+so the snapshot is self-contained). Conversion installs the downloaded
 bytes, and applying a full cloud chain installs the applied bytes, as the
 snapshot. A checkpoint that names that snapshot's digest (a downloaded vault)
 stays current: the authenticated cache record vouches for it without a read.
@@ -486,8 +613,11 @@ the old one, nothing changed). The frame takes the sender's revision. A commit
 refuses a state replay would reject (a lowered next item ID, an item ID at or
 above it, attachments over the vault limit), so it can never make the vault
 unopenable. Like the size accounting, the attachment total is kept in the
-manifest and adjusted by the changed items only; replay checks it against the
-items it loads.
+manifest and adjusted by the changed items only (from each attachment's
+reference, so no blob is read); replay checks it against the items it loads.
+Incoming attachments are published as blobs before the frame names them, and
+the attachments of replaced or removed items release their references like a
+local edit's (*Attachment blobs*).
 
 The **synced marker** in the manifest is the storage history of the newest
 synchronized state; the checkpoint and the sealed base record the same
@@ -526,12 +656,17 @@ of the payload and of the wrap), modified or truncated committed frames,
 reordered or replayed frames (sequence and chain digest in the AAD), a
 checkpoint or log from another generation, epoch or vault (AAD, digest and
 identity checks), a manifest from another vault, a forged snapshot cache, and —
-within a session — any manifest other than the one it last committed.
+within a session — any manifest other than the one it last committed. For
+attachments: a modified, truncated, swapped (another blob's file under this
+name), foreign (another vault's) or missing blob fails when it is read, and a
+committed state never references a blob that was not durable before its
+manifest.
 Uncommitted trailing bytes are ignored by design. A hostile header cannot make
 a client spend more than one supported Argon2 profile, and the process-wide
 budget bounds concurrent ones. Availability attacks (deleting files) and
-size/timing leakage (frame sizes reveal roughly how much changed) are out of
-scope.
+size/timing leakage (frame sizes reveal roughly how much changed; blob sizes
+and their number reveal attachment sizes and how many distinct files there
+are) are out of scope.
 
 Not detectable without an external monotonic anchor: replay of an **entire
 earlier layout**, or of an older manifest whose generation files still exist,
@@ -547,7 +682,9 @@ Whoever holds the data key reads the vault regardless of the password: see
 ## Vaults from earlier releases
 
 Encrypted formats 1 and 2 (the key derived directly from the password, single
-files or storage format 1 layouts) are not read: unlocking one fails with a
+files or storage format 1 layouts) are not read, nor are storage format 2
+layouts of pre-release builds (attachments inline in records; "unsupported or
+invalid transaction storage manifest"): unlocking one fails with a
 message pointing here, before any key derivation. To move a vault forward,
 unlock it with the earlier release, `pm export` it as portable JSON (or export
 from the desktop), then import that file into a new vault with this release
@@ -583,10 +720,28 @@ between scoring and writing),
 `sync.rs` and
 `sync_delta_tests.rs` (the engine over transaction storage; a credential change
 travelling as one full snapshot that the other device adopts, then deltas
-again; a rotation elsewhere refused without credentials; kept scores never
-uploading and applied passwords rescored and kept; an edit that triggers the
-automatic compaction still uploading a delta). Benchmarks:
-`storage_benchmarks` (docs/development.md).
+again; a rotation elsewhere refused without credentials; attachments between
+two devices, each storing its own blobs and collecting them after a remote
+removal; kept scores never uploading and applied passwords rescored and kept;
+an edit that triggers the automatic compaction still uploading a delta),
+`attachment_blob_tests.rs` (blobs hold no plaintext and are read
+only on demand; a tampered, swapped, truncated, foreign or missing blob fails
+that attachment with a clear error while the vault opens, edits and the
+removal still work; deduplication, trash, purge and sweeping of orphans and
+interrupted writes; a fault at every boundary of adding and removing; rotation
+under new IDs; backups, JSON export/import, conversion and cloud apply; the
+sealed-blob seam between devices; and the bytes an edit writes), and the
+`attachment_blobs` fuzz target. Benchmarks: `storage_benchmarks`
+(docs/development.md).
+
+Measured with `attachment_cost_measurements` (ignored test, Linux,
+`/proc/self/io` and `/proc/self/status`) on a vault with five 5 MiB
+attachments, 20 password edits on one of their items:
+
+| | inline attachments (storage format 2) | blobs (format 3) |
+|---|---:|---:|
+| bytes written per edit, mean / max | 12.6 MB / 26.2 MB (a 5 MiB frame, then a 25 MiB compaction) | 8.8 KB / 18 KB (manifest with its frame tail) |
+| resident set growth of an unlock | 24.4 MiB | 1.3 MiB |
 
 ## Android
 
@@ -639,6 +794,9 @@ arbitrary boundary, which the commit protocol already covers.
   such as on Windows.)
 - A picked document is one file. A manifest picked for import is refused;
   backups and cloud downloads restore as new layouts.
+- Attachment blobs live in the same app-private storage directory
+  (`<name>.enc.storage/blobs/`), so nothing new is visible to other apps or
+  backups.
 
 Tests: `crates/pm-core/src/vault/mobile_storage_tests.rs` (every unlock route,
 biometric material across rewraps, foreign vaults and rotation, snapshot export
@@ -647,10 +805,8 @@ boundary of embedded, spilled and compacting saves, rekey and deletion).
 
 ## Follow-up
 
-- Attachments as immutable encrypted blobs under the reserved `attachment
-  blob` subkey, referenced by `(id, size, digest)` with lazy decryption, so
-  edits to an item with attachments do not rewrite them, plus garbage
-  collection; this version stores them inline in records.
+- Sync protocol v2: send and receive only missing attachment blobs through
+  the seam above instead of inline content in deltas and snapshots.
 - A sync revision that uses the reserved `sync-write v1` subkey so the server
   can check write authorization without reading data.
 - Data-key rotation from the desktop and Android UI (CLI only for now).

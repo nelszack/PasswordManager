@@ -26,13 +26,16 @@ workflow and these commands aligned when updating the toolchain.
 rustup toolchain install nightly-2026-10-31 --profile minimal
 cargo install cargo-fuzz --locked
 export CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_LTO=off
-mkdir -p fuzz/corpus/encrypted_headers fuzz/corpus/native_messages fuzz/corpus/imports
+mkdir -p fuzz/corpus/encrypted_headers fuzz/corpus/native_messages fuzz/corpus/imports \
+  fuzz/corpus/attachment_blobs
 cp fuzz/seeds/encrypted_headers/* fuzz/corpus/encrypted_headers/
 cp fuzz/seeds/native_messages/* fuzz/corpus/native_messages/
 cp fuzz/seeds/imports/* fuzz/corpus/imports/
+cp fuzz/seeds/attachment_blobs/* fuzz/corpus/attachment_blobs/
 cargo +nightly-2026-10-31 fuzz run encrypted_headers -- -max_total_time=600 -max_len=65536
 cargo +nightly-2026-10-31 fuzz run native_messages -- -max_total_time=600 -max_len=65536
 cargo +nightly-2026-10-31 fuzz run imports -- -max_total_time=600 -max_len=65536
+cargo +nightly-2026-10-31 fuzz run attachment_blobs -- -max_total_time=600 -max_len=65536
 ```
 
 - `encrypted_headers` validates arbitrary headers and decrypts using cached
@@ -45,6 +48,10 @@ cargo +nightly-2026-10-31 fuzz run imports -- -max_total_time=600 -max_len=65536
   after wire validation. Inputs contain no live authentication material.
 - `imports` runs the CSV and portable JSON parsers on UTF-8 inputs and drops their
   secret-bearing records after parsing.
+- `attachment_blobs` opens arbitrary bytes as an attachment blob (never
+  authentic), seals each input as one and checks its round trip and that a
+  flipped bit is refused, and decodes inputs as storage records whose
+  attachments reference blobs. It touches no files.
 
 The security-fuzz workflow runs bounded checks on relevant pull requests and
 pushes to `main` (60 seconds per target), plus longer weekly or manually triggered

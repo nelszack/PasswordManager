@@ -55,7 +55,10 @@ impl Serialize for ExportAttachments<'_> {
                 added: &'a Timestamp,
                 data: &'a str,
             }
-            let data = Zeroizing::new(STANDARD.encode(&attachment.data));
+            let data = attachment
+                .content
+                .with_plaintext(|bytes| Zeroizing::new(STANDARD.encode(bytes)))
+                .map_err(|error| serde::ser::Error::custom(error.to_string()))?;
             sequence.serialize_element(&PortableAttachmentRef {
                 name: &attachment.name,
                 added: &attachment.added,

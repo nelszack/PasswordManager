@@ -12,11 +12,15 @@ fn fixture(size: usize, attachments: usize) -> Vault {
     let mut vault = crate::vault::benchmarks::fixture(size);
     // Attachment-heavy: 1 MiB files on the last items, never on item 1.
     for id in (size + 1 - attachments.min(size - 1))..=size {
-        vault.item_mut(id).unwrap().attachments.push(Attachment {
-            name: "synthetic.bin".into(),
-            added: "2026-01-01T00:00:00Z".into(),
-            data: vec![(id % 251) as u8; 1024 * 1024].into(),
-        });
+        vault
+            .item_mut(id)
+            .unwrap()
+            .attachments
+            .push(Attachment::inline(
+                "synthetic.bin".into(),
+                "2026-01-01T00:00:00Z".into(),
+                vec![(id % 251) as u8; 1024 * 1024].into(),
+            ));
     }
     vault
 }

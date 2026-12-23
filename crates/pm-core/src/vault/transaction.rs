@@ -46,6 +46,8 @@ impl Vault {
         if !changed {
             return Ok(result);
         }
+        // New attachment content becomes a pending blob of this vault.
+        let staging = self.store.adopt(staged.data.items.values_mut(), key)?;
         staged.data.revision = next_revision(self.data.revision)
             .ok_or_else(|| VaultError::Conflict("vault revision exhausted".into()))?;
         // A strength score belongs to exactly one password: an item keeps its
@@ -73,6 +75,7 @@ impl Vault {
         let write = self
             .store
             .commit_overlay(&self.data, &staged.data, &selected, key);
+        drop(staging);
         if write
             .as_ref()
             .map_or_else(|error| error.committed(), |_| true)
