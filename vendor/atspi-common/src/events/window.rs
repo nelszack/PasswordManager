@@ -5,7 +5,7 @@ use crate::events::EventBody;
 #[cfg(feature = "zbus")]
 use crate::events::MessageConversion;
 use crate::events::{
-    DBusInterface, DBusMatchRule, DBusMember, EventBodyOwned, RegistryEventString,
+	DBusInterface, DBusMatchRule, DBusMember, EventBodyOwned, RegistryEventString,
 };
 use crate::object_ref::ObjectRefOwned;
 #[cfg(feature = "zbus")]
@@ -17,9 +17,9 @@ use zbus::message::{Body as DbusBody, Header};
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Eq, Hash, Default)]
 pub struct PropertyChangeEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
-    pub property: String,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
+	pub property: String,
 }
 
 impl_event_type_properties_for_event!(PropertyChangeEvent);
@@ -27,8 +27,8 @@ impl_event_type_properties_for_event!(PropertyChangeEvent);
 /// The window has been minimized.
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct MinimizeEvent {
-    /// The application which has been minimized.
-    pub item: ObjectRefOwned,
+	/// The application which has been minimized.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(MinimizeEvent);
@@ -36,16 +36,16 @@ impl_event_type_properties_for_event!(MinimizeEvent);
 /// The window has been maximized.
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct MaximizeEvent {
-    /// The application which has been maximized.
-    pub item: ObjectRefOwned,
+	/// The application which has been maximized.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(MaximizeEvent);
 
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct RestoreEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(RestoreEvent);
@@ -53,8 +53,8 @@ impl_event_type_properties_for_event!(RestoreEvent);
 /// A window has been closed.
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct CloseEvent {
-    /// The application which has been closed.
-    pub item: ObjectRefOwned,
+	/// The application which has been closed.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(CloseEvent);
@@ -62,16 +62,16 @@ impl_event_type_properties_for_event!(CloseEvent);
 /// A new window has been created.
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct CreateEvent {
-    /// An application to query for additional events from.
-    pub item: ObjectRefOwned,
+	/// An application to query for additional events from.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(CreateEvent);
 
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct ReparentEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(ReparentEvent);
@@ -79,8 +79,8 @@ impl_event_type_properties_for_event!(ReparentEvent);
 /// A new virtual desktop has been created.
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct DesktopCreateEvent {
-    /// A reference to a new desktop
-    pub item: ObjectRefOwned,
+	/// A reference to a new desktop
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(DesktopCreateEvent);
@@ -88,55 +88,55 @@ impl_event_type_properties_for_event!(DesktopCreateEvent);
 /// A virtual desktop has been deleted.
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Eq, Hash, Default)]
 pub struct DesktopDestroyEvent {
-    /// A reference to the destroyed desktop.
-    pub item: ObjectRefOwned,
+	/// A reference to the destroyed desktop.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(DesktopDestroyEvent);
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Eq, Hash, Default)]
 pub struct DestroyEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 impl_event_type_properties_for_event!(DestroyEvent);
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Eq, Hash, Default)]
 pub struct ActivateEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(ActivateEvent);
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Eq, Hash, Default)]
 pub struct DeactivateEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(DeactivateEvent);
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Eq, Hash, Default)]
 pub struct RaiseEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(RaiseEvent);
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Eq, Hash, Default)]
 pub struct LowerEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(LowerEvent);
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Eq, Hash, Default)]
 pub struct MoveEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(MoveEvent);
@@ -144,212 +144,206 @@ impl_event_type_properties_for_event!(MoveEvent);
 /// A window has been resized.
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Eq, Hash, Default)]
 pub struct ResizeEvent {
-    /// The application which has been resized.
-    pub item: ObjectRefOwned,
+	/// The application which has been resized.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(ResizeEvent);
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Eq, Hash, Default)]
 pub struct ShadeEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(ShadeEvent);
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Eq, Hash, Default)]
 pub struct UUshadeEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(UUshadeEvent);
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Eq, Hash, Default)]
 pub struct RestyleEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(RestyleEvent);
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    PropertyChangeEvent,
-    "PropertyChange",
-    "org.a11y.atspi.Event.Window",
-    "window:property-change",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='PropertyChange'"
+	PropertyChangeEvent,
+	"PropertyChange",
+	"org.a11y.atspi.Event.Window",
+	"window:property-change",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='PropertyChange'"
 );
 
 #[cfg(feature = "zbus")]
 impl MessageConversion<'_> for PropertyChangeEvent {
-    type Body<'a> = EventBody<'a>;
+	type Body<'a> = EventBody<'a>;
 
-    fn from_message_unchecked_parts(item: ObjectRef, body: DbusBody) -> Result<Self, AtspiError> {
-        let mut body = body.deserialize_ignore_signature::<Self::Body<'_>>()?;
-        Ok(Self {
-            item: item.into(),
-            property: body.take_kind(),
-        })
-    }
+	fn from_message_unchecked_parts(item: ObjectRef, body: DbusBody) -> Result<Self, AtspiError> {
+		let mut body = body.deserialize_ignore_signature::<Self::Body<'_>>()?;
+		Ok(Self { item: item.into(), property: body.take_kind() })
+	}
 
-    fn from_message_unchecked(msg: &zbus::Message, header: &Header) -> Result<Self, AtspiError> {
-        let item = header.try_into()?;
-        let body = msg.body();
-        Self::from_message_unchecked_parts(item, body)
-    }
+	fn from_message_unchecked(msg: &zbus::Message, header: &Header) -> Result<Self, AtspiError> {
+		let item = header.try_into()?;
+		let body = msg.body();
+		Self::from_message_unchecked_parts(item, body)
+	}
 
-    fn body(&self) -> Self::Body<'_> {
-        EventBody::Owned(EventBodyOwned {
-            kind: self.property.clone(),
-            ..Default::default()
-        })
-    }
+	fn body(&self) -> Self::Body<'_> {
+		EventBody::Owned(EventBodyOwned { kind: self.property.clone(), ..Default::default() })
+	}
 }
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    MinimizeEvent,
-    "Minimize",
-    "org.a11y.atspi.Event.Window",
-    "window:minimize",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Minimize'"
+	MinimizeEvent,
+	"Minimize",
+	"org.a11y.atspi.Event.Window",
+	"window:minimize",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Minimize'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    MaximizeEvent,
-    "Maximize",
-    "org.a11y.atspi.Event.Window",
-    "window:maximize",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Maximize'"
+	MaximizeEvent,
+	"Maximize",
+	"org.a11y.atspi.Event.Window",
+	"window:maximize",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Maximize'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    RestoreEvent,
-    "Restore",
-    "org.a11y.atspi.Event.Window",
-    "window:restore",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Restore'"
+	RestoreEvent,
+	"Restore",
+	"org.a11y.atspi.Event.Window",
+	"window:restore",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Restore'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    CloseEvent,
-    "Close",
-    "org.a11y.atspi.Event.Window",
-    "window:close",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Close'"
+	CloseEvent,
+	"Close",
+	"org.a11y.atspi.Event.Window",
+	"window:close",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Close'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    CreateEvent,
-    "Create",
-    "org.a11y.atspi.Event.Window",
-    "window:create",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Create'"
+	CreateEvent,
+	"Create",
+	"org.a11y.atspi.Event.Window",
+	"window:create",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Create'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    ReparentEvent,
-    "Reparent",
-    "org.a11y.atspi.Event.Window",
-    "window:reparent",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Reparent'"
+	ReparentEvent,
+	"Reparent",
+	"org.a11y.atspi.Event.Window",
+	"window:reparent",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Reparent'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    DesktopCreateEvent,
-    "DesktopCreate",
-    "org.a11y.atspi.Event.Window",
-    "window:desktop-create",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='DesktopCreate'"
+	DesktopCreateEvent,
+	"DesktopCreate",
+	"org.a11y.atspi.Event.Window",
+	"window:desktop-create",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='DesktopCreate'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    DesktopDestroyEvent,
-    "DesktopDestroy",
-    "org.a11y.atspi.Event.Window",
-    "window:desktop-destroy",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='DesktopDestroy'"
+	DesktopDestroyEvent,
+	"DesktopDestroy",
+	"org.a11y.atspi.Event.Window",
+	"window:desktop-destroy",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='DesktopDestroy'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    DestroyEvent,
-    "Destroy",
-    "org.a11y.atspi.Event.Window",
-    "window:destroy",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Destroy'"
+	DestroyEvent,
+	"Destroy",
+	"org.a11y.atspi.Event.Window",
+	"window:destroy",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Destroy'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    ActivateEvent,
-    "Activate",
-    "org.a11y.atspi.Event.Window",
-    "window:activate",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Activate'"
+	ActivateEvent,
+	"Activate",
+	"org.a11y.atspi.Event.Window",
+	"window:activate",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Activate'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    DeactivateEvent,
-    "Deactivate",
-    "org.a11y.atspi.Event.Window",
-    "window:deactivate",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Deactivate'"
+	DeactivateEvent,
+	"Deactivate",
+	"org.a11y.atspi.Event.Window",
+	"window:deactivate",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Deactivate'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    RaiseEvent,
-    "Raise",
-    "org.a11y.atspi.Event.Window",
-    "window:raise",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Raise'"
+	RaiseEvent,
+	"Raise",
+	"org.a11y.atspi.Event.Window",
+	"window:raise",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Raise'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    LowerEvent,
-    "Lower",
-    "org.a11y.atspi.Event.Window",
-    "window:lower",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Lower'"
+	LowerEvent,
+	"Lower",
+	"org.a11y.atspi.Event.Window",
+	"window:lower",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Lower'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    MoveEvent,
-    "Move",
-    "org.a11y.atspi.Event.Window",
-    "window:move",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Move'"
+	MoveEvent,
+	"Move",
+	"org.a11y.atspi.Event.Window",
+	"window:move",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Move'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    ResizeEvent,
-    "Resize",
-    "org.a11y.atspi.Event.Window",
-    "window:resize",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Resize'"
+	ResizeEvent,
+	"Resize",
+	"org.a11y.atspi.Event.Window",
+	"window:resize",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Resize'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    ShadeEvent,
-    "Shade",
-    "org.a11y.atspi.Event.Window",
-    "window:shade",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Shade'"
+	ShadeEvent,
+	"Shade",
+	"org.a11y.atspi.Event.Window",
+	"window:shade",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Shade'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    UUshadeEvent,
-    "uUshade",
-    "org.a11y.atspi.Event.Window",
-    "window:uushade",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='uUshade'"
+	UUshadeEvent,
+	"uUshade",
+	"org.a11y.atspi.Event.Window",
+	"window:uushade",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='uUshade'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    RestyleEvent,
-    "Restyle",
-    "org.a11y.atspi.Event.Window",
-    "window:restyle",
-    "type='signal',interface='org.a11y.atspi.Event.Window',member='Restyle'"
+	RestyleEvent,
+	"Restyle",
+	"org.a11y.atspi.Event.Window",
+	"window:restyle",
+	"type='signal',interface='org.a11y.atspi.Event.Window',member='Restyle'"
 );
 
 event_test_cases!(PropertyChangeEvent);
@@ -357,12 +351,9 @@ impl_to_dbus_message!(PropertyChangeEvent);
 impl_from_dbus_message!(PropertyChangeEvent);
 impl_event_properties!(PropertyChangeEvent);
 impl From<PropertyChangeEvent> for EventBodyOwned {
-    fn from(event: PropertyChangeEvent) -> Self {
-        EventBodyOwned {
-            kind: event.property,
-            ..Default::default()
-        }
-    }
+	fn from(event: PropertyChangeEvent) -> Self {
+		EventBodyOwned { kind: event.property, ..Default::default() }
+	}
 }
 
 event_test_cases!(MinimizeEvent);

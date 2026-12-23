@@ -9,7 +9,7 @@ function loadWorker(context) {
 }
 
 function securityEnvironment({ orphanWindows = [] } = {}) {
-    let listener, nativeListener, disconnect, commandListener;
+    let listener, disconnect, commandListener;
     let now = Date.now();
     let deliveryError = null;
     let locked = false;
@@ -25,18 +25,17 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
     const origin = "https://shop.example";
     const chrome = {
         action: { setBadgeText(value) { badge.push(value); }, setBadgeBackgroundColor() {}, setTitle() {} },
-        alarms: { create() {}, onAlarm: event() },
         commands: { onCommand: event(fn => commandListener = fn) },
         runtime: {
             id: "abcdefghijklmnopabcdefghijklmnop", lastError: null,
             getManifest: () => ({ version: "1.6", version_name: "0.1.0" }),
             getURL: value => `chrome-extension://abcdefghijklmnopabcdefghijklmnop/${value}`,
-            onInstalled: event(), onStartup: event(), onMessage: event(fn => listener = fn),
+            onMessage: event(fn => listener = fn),
             sendMessage(_message, callback) { callback?.(); },
             connectNative() {
                 let portListener;
                 return {
-                    onMessage: event(fn => { portListener = fn; nativeListener = fn; }),
+                    onMessage: event(fn => { portListener = fn; }),
                     onDisconnect: event(fn => disconnect = fn),
                     postMessage(request) {
                         requests.push(request);
@@ -47,10 +46,12 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
                         else response.data = nativeData(request.action);
                         if (responses.has(request.action)) Object.assign(response, responses.get(request.action));
                         if (request.operationId && response.success) response.operation = { operationId: request.operationId, state: "committed", revision: null };
-                        if (holdLogin && request.action === "getLoginItem") heldLoginResponse = response;
-                        else if (holdCredentials && request.action === "reviewLoginSave") heldCredentialResponse = response;
-                        else if (holdSave && ["saveCredentials", "updateCredentials"].includes(request.action)) heldSaveResponse = response;
-                        else queueMicrotask(() => portListener(response));
+                        // A held reply is released on the port that carried its request.
+                        const deliver = () => portListener(response);
+                        if (holdLogin && request.action === "getLoginItem") heldLoginResponse = deliver;
+                        else if (holdCredentials && request.action === "reviewLoginSave") heldCredentialResponse = deliver;
+                        else if (holdSave && ["saveCredentials", "updateCredentials"].includes(request.action)) heldSaveResponse = deliver;
+                        else queueMicrotask(deliver);
                     }
                 };
             }
@@ -91,13 +92,13 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
         setCredentialResponse(response) { credentialResponse = response; },
         setNativeResponse(action, response) { responses.set(action, response); },
         holdSave() { holdSave = true; },
-        releaseSave() { nativeListener(heldSaveResponse); },
+        releaseSave() { heldSaveResponse(); },
         windowRemoved(id) { removedWindowListener(id); },
         holdCredentials() { holdCredentials = true; },
-        releaseCredentials() { nativeListener(heldCredentialResponse); },
+        releaseCredentials() { heldCredentialResponse(); },
         setLocked(value = true) { locked = value; },
         holdLogin() { holdLogin = true; },
-        releaseLogin() { nativeListener(heldLoginResponse); },
+        releaseLogin() { heldLoginResponse(); },
         disconnect() { disconnect(); },
         command(name, tab) { commandListener(name, tab); },
         async open(source = sender, kind = "login") {
@@ -124,10 +125,20 @@ test("vault management cannot be called by websites, content scripts, or other e
     assert.equal((await env.message({ action: "managerUnknown" }, manager)).success, false);
 });
 
-test("background worker publishes status and rejects obsolete credential commands", async () => {
+test("a starting worker asks the native host nothing; status is checked on request", async () => {
     const env = securityEnvironment();
     await new Promise(resolve => setImmediate(resolve));
-    assert.ok(env.badge.some(value => value.text === "U"));
+    assert.deepEqual(env.requests, [], "no native request on worker start");
+    assert.deepEqual(env.badge, []);
+    const status = await env.message({ action: "getStatus" });
+    assert.equal(status.state, "unlocked");
+    assert.deepEqual(env.requests.map(request => request.action), ["status"]);
+    assert.deepEqual(env.badge.map(value => value.text), ["U"], "the badge shows what the check found");
+});
+
+test("background worker rejects obsolete credential commands", async () => {
+    const env = securityEnvironment();
+    await new Promise(resolve => setImmediate(resolve));
     const before = env.requests.length;
     for (const request of [null, {}, { action: null }, "lockVault", []]) {
         const response = await env.message(request);

@@ -55,6 +55,26 @@ class ArchiveTests(unittest.TestCase):
                 self.assertEqual(archive.getinfo("pm-v1.0.0-test/pm").external_attr >> 16 & 0o777, 0o755)
                 self.assertEqual(archive.read("pm-v1.0.0-test/docs/guide.md"), b"guide")
 
+    def test_required_files_must_be_present_and_non_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.build(directory, ["pm", "README.md", "docs/guide.md"])
+            (root / "docs" / "empty.txt").write_bytes(b"")
+            output = Path(directory) / "out.zip"
+            for required in ("docs/missing.txt", "docs/empty.txt", "docs"):
+                argv = ["package_archive.py", str(root), str(output), "--require", "README.md",
+                        "--require", required]
+                with self.subTest(required=required), \
+                        patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "1700000000"}), \
+                        patch("sys.argv", argv), patch("sys.stderr"), \
+                        self.assertRaises(SystemExit):
+                    package_archive.main()
+                self.assertFalse(output.exists())
+            with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "1700000000"}), \
+                    patch("sys.argv", ["package_archive.py", str(root), str(output),
+                                       "--require", "docs/guide.md"]):
+                package_archive.main()
+            self.assertTrue(output.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

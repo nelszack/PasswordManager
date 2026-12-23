@@ -13,36 +13,36 @@ use zbus::message::Header;
 /// `LibreOffice` has loaded a document from disk.
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct LoadCompleteEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 /// An event triggered by a reloading of a document.
 /// For example: pressing F5, or `Control + r` will reload a page in a web browser.
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct ReloadEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 /// An event triggered by the cancelling of a document load.
 /// For example: during the loading of a large web page, a user may press `Escape` to stop loading the page.
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct LoadStoppedEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct ContentChangedEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct AttributesChangedEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 /// The focused page has changed.
@@ -56,57 +56,57 @@ pub struct AttributesChangedEvent {
 /// page number.
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct PageChangedEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    LoadCompleteEvent,
-    "LoadComplete",
-    "org.a11y.atspi.Event.Document",
-    "document:load-complete",
-    "type='signal',interface='org.a11y.atspi.Event.Document',member='LoadComplete'"
+	LoadCompleteEvent,
+	"LoadComplete",
+	"org.a11y.atspi.Event.Document",
+	"document:load-complete",
+	"type='signal',interface='org.a11y.atspi.Event.Document',member='LoadComplete'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    ReloadEvent,
-    "Reload",
-    "org.a11y.atspi.Event.Document",
-    "document:reload",
-    "type='signal',interface='org.a11y.atspi.Event.Document',member='LoadStopped'"
+	ReloadEvent,
+	"Reload",
+	"org.a11y.atspi.Event.Document",
+	"document:reload",
+	"type='signal',interface='org.a11y.atspi.Event.Document',member='LoadStopped'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    LoadStoppedEvent,
-    "LoadStopped",
-    "org.a11y.atspi.Event.Document",
-    "document:load-stopped",
-    "type='signal',interface='org.a11y.atspi.Event.Document',member='LoadStopped'"
+	LoadStoppedEvent,
+	"LoadStopped",
+	"org.a11y.atspi.Event.Document",
+	"document:load-stopped",
+	"type='signal',interface='org.a11y.atspi.Event.Document',member='LoadStopped'"
 );
 
 // TODO confirm registry event string, not found in grep at at-spi2-core
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    ContentChangedEvent,
-    "ContentChanged",
-    "org.a11y.atspi.Event.Document",
-    "document:content-changed",
-    "type='signal',interface='org.a11y.atspi.Event.Document',member='ContentChanged'"
+	ContentChangedEvent,
+	"ContentChanged",
+	"org.a11y.atspi.Event.Document",
+	"document:content-changed",
+	"type='signal',interface='org.a11y.atspi.Event.Document',member='ContentChanged'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    AttributesChangedEvent,
-    "AttributesChanged",
-    "org.a11y.atspi.Event.Document",
-    "document:attributes-changed",
-    "type='signal',interface='org.a11y.atspi.Event.Document',member='AttributesChanged'"
+	AttributesChangedEvent,
+	"AttributesChanged",
+	"org.a11y.atspi.Event.Document",
+	"document:attributes-changed",
+	"type='signal',interface='org.a11y.atspi.Event.Document',member='AttributesChanged'"
 );
 
 impl_member_interface_registry_string_and_match_rule_for_event!(
-    PageChangedEvent,
-    "PageChanged",
-    "org.a11y.atspi.Event.Document",
-    "document:page-changed",
-    "type='signal',interface='org.a11y.atspi.Event.Document',member='PageChanged'"
+	PageChangedEvent,
+	"PageChanged",
+	"org.a11y.atspi.Event.Document",
+	"document:page-changed",
+	"type='signal',interface='org.a11y.atspi.Event.Document',member='PageChanged'"
 );
 
 impl_event_type_properties_for_event!(LoadCompleteEvent);
