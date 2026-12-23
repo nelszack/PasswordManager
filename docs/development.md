@@ -32,7 +32,7 @@
 - `crates/pm-service/src/cli.rs` - CLI argument parsing
 - `crates/pm-core/src/config.rs` - Configuration management
 - `crates/pm-core/src/cloud.rs` - Encrypted cloud transport, device credentials, and local sync checkpoints
-- `crates/pm-service/src/server/cloud.rs` - Automatic sync and change notifications outside the vault owner queue
+- `crates/pm-service/src/server/cloud.rs` - Automatic sync and the waiting cloud download outside the vault owner queue
 - `crates/pm-core/src/vault/sync.rs` - Authenticated application of downloaded snapshots on the vault owner
 - `crates/pm-core/src/vault/sync_delta.rs` - Encrypted, hash-chained delta records and the sealed local sync base ([docs/sync-deltas.md](sync-deltas.md))
 - `crates/pm-core/src/cloud/engine.rs` - The one sync engine every client runs (desktop service and Android): opt-in binding, conditional upload/download, and conflict review

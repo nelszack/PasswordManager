@@ -52,8 +52,8 @@ func TestInterleavedDeviceTransfersNeverExposePooledCiphertext(t *testing.T) {
 			body      []byte
 		}{{firstToken, firstID, firstBody}, {secondToken, secondID, secondBody}} {
 			response := chainGet(s, request.token, request.id, "")
-			// PMC1 plus kind, version and exact ciphertext length.
-			const prefix = 4 + 1 + 16 + 8
+			// PMC2 plus kind, version and exact ciphertext length.
+			const prefix = 4 + 1 + 32 + 8
 			body := response.Body.Bytes()
 			if response.Code != 200 || len(body) < prefix || !bytes.Equal(body[prefix:], request.body) {
 				t.Fatalf("device ciphertext mixed or length changed: %d, %d bytes", response.Code, len(body))

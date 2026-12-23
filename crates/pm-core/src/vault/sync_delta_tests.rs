@@ -1,7 +1,9 @@
 use super::*;
 use crate::cloud::engine::SyncHost as _;
 use crate::cloud::engine::{self, Bind};
-use crate::vault::sync::engine_tests::{Host, Remote, requests, serve, tag};
+use crate::vault::sync::engine_tests::{
+    Host, Remote, before_next_session, encrypt, publish, requests, serve, tag,
+};
 use std::sync::{Arc, Mutex};
 
 fn entries(count: usize) -> Vec<VaultEntry> {
@@ -53,14 +55,14 @@ fn path(host: &Host) -> std::path::PathBuf {
 
 /// A second device: a portable copy of `host`'s vault and its checkpoint
 /// (no sync base), opened in its own directory. As a download records it,
-/// the checkpoint names the copy's digest while `host` is synchronized;
+/// the checkpoint names the copy's version while `host` is synchronized;
 /// otherwise it names `host`'s synchronized state, which the copy is not.
 fn second_device(host: &Host, remote_url: &str) -> (tempfile::TempDir, Host) {
     let directory = tempfile::tempdir().unwrap();
     let bytes = snapshot(host);
     let mut checkpoint = crate::cloud::binding(&path(host)).unwrap().unwrap();
     if checkpoint.digest.as_deref() == Some(host.vault.lock().unwrap().0.sync_token().as_str()) {
-        checkpoint.digest = Some(crate::cloud::digest(&bytes));
+        checkpoint.digest = Some(crate::cloud::version(&bytes));
     }
     std::fs::write(directory.path().join("device.enc"), bytes).unwrap();
     crate::cloud::save_binding(&directory.path().join("device.enc"), &checkpoint).unwrap();
@@ -113,16 +115,19 @@ async fn one_item_changes_travel_as_small_deltas_in_both_directions() {
         [format!("PUT delta if-match {}", tag(1))]
     );
     let (up, _) = transferred(&remote);
-    assert!(
-        up * 20 < snapshot,
-        "delta {up} bytes vs snapshot {snapshot}"
+    // One renamed item is one padded delta: the smallest 1 KiB bucket.
+    assert_eq!(
+        up,
+        crate::encryption::DELTA_PAD_FLOOR,
+        "snapshot {snapshot}"
     );
 
     // B has no sync base yet: its untouched file is the chain's anchor.
     engine::sync(&b, None, Bind::Existing).await.unwrap();
     assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(1))]);
     let (_, down) = transferred(&remote);
-    assert!(down * 20 < snapshot, "download {down} bytes");
+    // The chain body: magic, one record prefix (kind, version, length), the record.
+    assert_eq!(down, 4 + 41 + crate::encryption::DELTA_PAD_FLOOR);
     assert_eq!(data(&b), data(&a));
     assert_eq!(
         engine::sync(&b, None, Bind::Existing).await.unwrap(),
@@ -175,6 +180,91 @@ async fn one_item_changes_travel_as_small_deltas_in_both_directions() {
 
 /// Transaction storage sends and receives deltas too; a delta spanning
 /// several revisions replaces its committed state in one step.
+/// Idle syncs, and deltas sent or applied, never build or hash the local
+/// portable snapshot: the cache record names its version. A full upload
+/// builds and hashes it once, and uploads under that version.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_full_uploads_build_and_hash_the_local_snapshot() {
+    let work = |host: &Host| crate::vault::persistence::snapshot_work::of(&path(host));
+    let synced = |host: &Host| {
+        crate::cloud::binding(&path(host))
+            .unwrap()
+            .unwrap()
+            .version
+            .unwrap()
+    };
+    let local = |host: &Host| crate::cloud::version(&std::fs::read(path(host)).unwrap());
+    let (_a_dir, a, remote) = connected(300).await;
+    let (_b_dir, b) = second_device(&a, &a.url);
+    // The creation is a full upload: acknowledged as the snapshot's version.
+    let created = work(&a);
+    assert_eq!(synced(&a), local(&a));
+    for _ in 0..3 {
+        assert_eq!(
+            engine::sync(&a, None, Bind::Existing).await.unwrap(),
+            "Vault is up to date"
+        );
+    }
+    assert_eq!(requests(&remote).len(), 3);
+    assert_eq!(work(&a), created, "an idle sync builds and hashes nothing");
+
+    rename(&a, 7, "Edited on A");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(1))]
+    );
+    assert_eq!(
+        work(&a),
+        created,
+        "a delta upload builds and hashes nothing"
+    );
+
+    // B has no sync base: the chain is anchored at the snapshot its cache
+    // record names, so even that first apply reads no snapshot.
+    let copied = work(&b);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(1))]);
+    assert_eq!(data(&b), data(&a));
+    assert_eq!(
+        work(&b),
+        copied,
+        "an anchored apply builds and hashes nothing"
+    );
+    rename(&a, 8, "Edited again on A");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        engine::sync(&b, None, Bind::Existing).await.unwrap(),
+        "Vault is up to date"
+    );
+    assert_eq!(data(&b), data(&a));
+    assert_eq!(
+        work(&b),
+        copied,
+        "an apply from a sealed base builds nothing"
+    );
+    requests(&remote);
+
+    // A credential change goes up as a full snapshot, built and hashed once.
+    let before = work(&a);
+    rekey(
+        &a,
+        &PasswordType::Password("Cedar-Lantern-Quartz-9274!".into()),
+    );
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(3))]);
+    assert_eq!(work(&a), (before.0 + 1, before.1 + 1));
+    assert_eq!(synced(&a), local(&a));
+    assert_eq!(
+        remote.lock().unwrap().bytes,
+        std::fs::read(path(&a)).unwrap()
+    );
+    let uploaded = work(&a);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(work(&a), uploaded);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn transaction_storage_vaults_exchange_deltas() {
     let (a_dir, a, remote) = connected(300).await;
@@ -789,6 +879,30 @@ async fn a_compaction_keeps_the_sync_delta_base() {
     engine::sync(&a, None, Bind::Existing).await.unwrap();
     let before = histories(&a);
     {
+        // Unsynchronized changes that the compaction folds into the new
+        // checkpoint: a purged item and a new one.
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        assert!(vault.delete_entry(Target::Id(3), credentials).unwrap());
+        assert!(vault.purge_trash(None, credentials).unwrap());
+        vault
+            .add_entry(
+                crate::types::PasswordEntry {
+                    name: "Added before compaction".into(),
+                    username: None,
+                    password: "p".into(),
+                    url: None,
+                    notes: None,
+                    copy: false,
+                },
+                credentials,
+            )
+            .unwrap();
+        vault.compact_storage(credentials).unwrap();
+    }
+    assert_ne!(histories(&a), before, "the changes moved the history on");
+    let before = histories(&a);
+    {
         let mut guard = a.vault.lock().unwrap();
         let (vault, credentials) = &mut *guard;
         vault.compact_storage(credentials).unwrap();
@@ -803,6 +917,42 @@ async fn a_compaction_keeps_the_sync_delta_base() {
     );
     engine::sync(&b, None, Bind::Existing).await.unwrap();
     assert_eq!(data(&b), data(&a));
+    assert!(!data(&b).items.contains_key(&ItemId(3)));
+}
+
+fn chain_at(seq: u32, delta_bytes: u64, anchor_bytes: u64) -> Position {
+    Position {
+        anchor: [1; 32],
+        last: [2; 32],
+        seq,
+        delta_bytes,
+        anchor_bytes,
+    }
+}
+
+/// A quarter of a large anchor exceeds what the server accepts as one
+/// delta. Such a change must become a full snapshot: the server would refuse
+/// the delta on every retry.
+#[test]
+fn a_delta_never_exceeds_the_servers_limit() {
+    let at = chain_at(0, 0, 100 << 20);
+    assert!(at.room_for(MAX_DELTA as usize));
+    assert!(!at.room_for(MAX_DELTA as usize + 1));
+}
+
+/// A chain takes up to 1,024 deltas while they stay within half of its
+/// anchor, and no delta larger than a quarter of the anchor.
+#[test]
+fn a_chain_takes_up_to_1024_deltas_within_half_of_its_anchor() {
+    let anchor_bytes = 4 << 20;
+    let at = |seq, delta_bytes| chain_at(seq, delta_bytes, anchor_bytes);
+    assert!(at(32, 32 << 10).room_for(1024));
+    assert!(at(1023, 0).room_for(1024));
+    assert!(!at(1024, 0).room_for(1024));
+    assert!(at(10, anchor_bytes / 2 - 1024).room_for(1024));
+    assert!(!at(10, anchor_bytes / 2 - 1023).room_for(1024));
+    assert!(at(0, 0).room_for(anchor_bytes as usize / 4));
+    assert!(!at(0, 0).room_for(anchor_bytes as usize / 4 + 1));
 }
 
 /// The edit that itself reaches the frame bound is written into the new
@@ -988,13 +1138,16 @@ async fn tampered_reordered_dropped_replayed_and_spliced_deltas_are_rejected() {
                             .encode_delta(
                                 credentials,
                                 BaseState {
-                                    position: Position { seq: 1, ..anchor },
-                                    ..BaseState::of(&vault.data, anchor.clone())
+                                    position: Position {
+                                        seq: 1,
+                                        ..anchor.clone()
+                                    },
+                                    ..BaseState::of(vault, anchor)
                                 },
                             )
                             .unwrap()
                             .unwrap()
-                            .0
+                            .bytes
                     } else {
                         let mut record = remote.deltas[1].1.clone();
                         record[8] ^= 1; // vault ID
@@ -1034,15 +1187,9 @@ async fn a_rolled_back_chain_is_detected_and_needs_review() {
     engine::sync(&b, None, Bind::Existing).await.unwrap();
     assert_eq!(data(&b), data(&a));
     let before = data(&b);
-    {
-        // Restore the server to the state after the first delta, under a
-        // new version (the device's version is no longer in the chain).
-        let mut remote = remote.lock().unwrap();
-        remote.deltas.truncate(1);
-        remote.version += 1;
-        let version = remote.version;
-        remote.deltas[0].0 = version;
-    }
+    // Restore the server to the state after the first delta: the device's
+    // version is no longer in the chain, so it is served the full chain.
+    remote.lock().unwrap().deltas.truncate(1);
     let error = engine::sync_checked(&b, None, Bind::Existing)
         .await
         .unwrap_err();
@@ -1149,7 +1296,7 @@ fn deltas_reproduce_the_sender_state() {
         crate::vault::test::persist_fixture(Vault::from_entries(entries(60), None), "d.enc");
     let base_data = vault.data.clone();
     let position = Position::anchor(&"cd".repeat(32), 1 << 20).unwrap();
-    let base = BaseState::of(&vault.data, position.clone());
+    let base = BaseState::of(&vault, position.clone());
     for round in 0..20 {
         let id = 1 + (round * 7) % 60;
         match round % 3 {
@@ -1192,14 +1339,17 @@ fn deltas_reproduce_the_sender_state() {
         }
     }
     vault.purge_trash(None, &mut credentials).unwrap();
-    let (record, after) = vault
+    let delta = vault
         .encode_delta(&credentials, base.clone())
         .unwrap()
         .unwrap();
+    let (record, after) = (delta.bytes, delta.after);
     assert_eq!(after.position.seq, 1);
+    let blobs = vault.store.blob_dir(&credentials).unwrap();
     let (overlay, folded, revision, next_item_id) = fold(
         &base_data,
         &credentials,
+        &blobs,
         position.clone(),
         std::slice::from_ref(&record),
     )
@@ -1218,6 +1368,7 @@ fn deltas_reproduce_the_sender_state() {
         fold(
             &base_data,
             &credentials,
+            &blobs,
             shifted,
             std::slice::from_ref(&record)
         )
@@ -1225,9 +1376,16 @@ fn deltas_reproduce_the_sender_state() {
         Some(ChainError::Gap)
     );
     let mut tampered = record.clone();
-    tampered[HEADER + 30] ^= 1;
+    tampered[FIXED + 30] ^= 1;
     assert_eq!(
-        fold(&base_data, &credentials, position.clone(), &[tampered]).err(),
+        fold(
+            &base_data,
+            &credentials,
+            &blobs,
+            position.clone(),
+            &[tampered]
+        )
+        .err(),
         Some(ChainError::Gap)
     );
     let other = crate::vault::test::key(7);
@@ -1235,6 +1393,7 @@ fn deltas_reproduce_the_sender_state() {
         fold(
             &base_data,
             &other,
+            &blobs,
             position.clone(),
             std::slice::from_ref(&record)
         )
@@ -1245,7 +1404,7 @@ fn deltas_reproduce_the_sender_state() {
     let mut diverged = base_data.clone();
     diverged.items.get_mut(&ItemId(50)).unwrap().revision += 1;
     assert!(matches!(
-        fold(&diverged, &credentials, position, &[record]),
+        fold(&diverged, &credentials, &blobs, position, &[record]),
         Err(ChainError::Rejected(_))
     ));
 }
@@ -1256,7 +1415,7 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
         crate::vault::test::persist_fixture(Vault::from_entries(entries(1000), None), "b.enc");
     let digest = "ef".repeat(32);
     let state = vault.sync_base_at_anchor(&digest, 4096).unwrap();
-    let version = "12".repeat(16);
+    let version = "12".repeat(32);
     let own = crate::encryption::key_block(&credentials).unwrap().digest();
     let history = vault.sync_history().unwrap();
     assert!(vault.mark_synced(history).unwrap());
@@ -1269,7 +1428,13 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
             own,
         )
         .unwrap();
-    assert!(sealed.len() < 1000 * 4 + 300, "{} bytes", sealed.len());
+    // Two varints per item (ID step and revision): about two bytes each.
+    assert_eq!(state.items.len(), 1000);
+    assert!(
+        sealed.len() < 300 + 2 * 1000 + 100,
+        "{} bytes",
+        sealed.len()
+    );
     let opened = SyncBase::open(&credentials, &vault.data.vault_id, &sealed).unwrap();
     assert_eq!(
         (opened.state.clone(), opened.history),
@@ -1318,9 +1483,9 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
     let outgoing = changed.prepare_sync_upload(
         &key,
         Some(&sealed),
-        (Some("34".repeat(16).as_str()), Some(digest.as_str())),
+        (Some("34".repeat(32).as_str()), Some(digest.as_str())),
     );
-    assert!(outgoing.is_none());
+    assert!(outgoing.delta.is_none());
     assert!(changed.sync_base_at_anchor(&digest, 4096).is_some());
     let outgoing = changed.prepare_sync_upload(
         &key,
@@ -1328,7 +1493,7 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
         (Some(version.as_str()), Some(digest.as_str())),
     );
     assert!(
-        outgoing.is_none(),
+        outgoing.delta.is_none(),
         "another key block needs a full snapshot"
     );
     let outgoing = changed.prepare_sync_upload(
@@ -1336,13 +1501,16 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
         Some(&elsewhere),
         (Some(version.as_str()), Some(digest.as_str())),
     );
-    assert!(outgoing.is_none(), "another history needs a full snapshot");
+    assert!(
+        outgoing.delta.is_none(),
+        "another history needs a full snapshot"
+    );
     let outgoing = changed.prepare_sync_upload(
         &key,
         Some(&sealed),
         (Some(version.as_str()), Some(digest.as_str())),
     );
-    assert!(outgoing.is_some());
+    assert!(outgoing.delta.is_some());
 }
 
 #[test]
@@ -1359,7 +1527,12 @@ fn varints_round_trip() {
 
 #[test]
 fn delta_records_are_never_vault_files() {
-    let record = [DELTA_MAGIC.as_slice(), &[0; HEADER + SEAL + PREFIX]].concat();
+    let record = [
+        DELTA_MAGIC.as_slice(),
+        &[FORMAT, 0, 0, 0],
+        &[0; FIXED - 8 + SEAL + PREFIX],
+    ]
+    .concat();
     assert!(is_delta(&record));
     assert!(crate::encryption::validate_vault_header(&record).is_err());
 }
@@ -1446,19 +1619,41 @@ async fn credential_changes_travel_as_one_snapshot_and_rotations_need_credential
         vault.rotate_data_key(credentials, &password).unwrap();
     }
     rename(&a, 6, "After rotation");
+    let old_key = remote.lock().unwrap().write_key.clone();
     engine::sync(&a, None, Bind::Existing).await.unwrap();
+    // The snapshot under the new data key proves the old write key and
+    // replaces it in the same commit.
     assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(4))]);
+    assert_ne!(remote.lock().unwrap().write_key, old_key);
+    rename(&a, 7, "Deltas resume after rotation");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(5))]
+    );
     let before = data(&b);
     let error = engine::sync(&b, None, Bind::Existing).await.unwrap_err();
     assert!(error.contains("rotated on another device"), "{error}");
     assert_eq!(data(&b), before, "local vault preserved");
+    // B's own edit cannot replace the rotated copy: its write key is the old one.
+    rename(&b, 8, "Stale key");
+    let error = engine::sync_checked(&b, None, Bind::Existing)
+        .await
+        .unwrap_err();
+    assert!(error.stuck.is_some(), "{}", error.message);
+    assert_eq!(
+        data(&a).items[&ItemId(7)].entry.name,
+        "Deltas resume after rotation"
+    );
 }
 
-/// Attachments still travel inline in deltas and snapshots; each device
-/// stores them as its own blobs, and an edit next to one rewrites none.
+/// Deltas reference attachments as blobs instead of carrying them: the
+/// server is asked for (and sent) only the blobs it or a device lacks, an
+/// edit next to an attachment moves no attachment bytes, and each device
+/// keeps the content as its own local blob.
 #[tokio::test(flavor = "multi_thread")]
-async fn attachments_round_trip_between_devices_as_local_blobs() {
-    let (a_dir, a, _remote) = connected(20).await;
+async fn attachments_travel_once_as_blobs_and_deltas_only_reference_them() {
+    let (a_dir, a, remote) = connected(20).await;
     let (b_dir, b) = second_device(&a, &a.url);
     let blobs = |directory: &std::path::Path, name: &str| {
         std::fs::read_dir(directory.join(format!("{name}.storage")).join("blobs"))
@@ -1472,9 +1667,32 @@ async fn attachments_round_trip_between_devices_as_local_blobs() {
             .add_attachment(&Target::Id(4), "scan.pdf", content.clone(), credentials)
             .unwrap();
     }
-    // The new content outweighs a quarter of the snapshot: a full upload.
+    transferred(&remote);
+    requests(&remote);
     engine::sync(&a, None, Bind::Existing).await.unwrap();
+    // The server names the blob it lacks; the delta is sent again after it.
+    assert_eq!(
+        requests(&remote),
+        [
+            format!("PUT delta if-match {}", tag(1)),
+            "PUT blob".to_owned(),
+            format!("PUT delta if-match {}", tag(1)),
+        ]
+    );
+    let (up, _) = transferred(&remote);
+    assert!(
+        up < content.len() + 8 * 1024,
+        "the content is sent once: {up} bytes"
+    );
+    assert_eq!(remote.lock().unwrap().blobs.len(), 1);
     engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [
+            format!("GET if-none-match {}", tag(1)),
+            "GET blob".to_owned()
+        ]
+    );
     assert_eq!(data(&b), data(&a));
     assert_eq!(blobs(b_dir.path(), "device.enc"), 1);
     {
@@ -1484,12 +1702,29 @@ async fn attachments_round_trip_between_devices_as_local_blobs() {
             *content
         );
     }
-    // B edits the item; A applies the delta without a new blob.
+    // B edits the item: the delta references the blob the server holds, and
+    // A applies it with the blob it already has.
+    transferred(&remote);
     rename(&b, 4, "Renamed on B");
     engine::sync(&b, None, Bind::Existing).await.unwrap();
     engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [
+            format!("PUT delta if-match {}", tag(2)),
+            format!("GET if-none-match {}", tag(2)),
+        ]
+    );
+    let (up, down) = transferred(&remote);
+    assert!(up < 4096 && down < 4096, "{up} up, {down} down");
     assert_eq!(data(&a), data(&b));
     assert_eq!(blobs(a_dir.path(), "a.enc"), 1);
+    // A full snapshot still embeds the content, so a new device needs no blobs.
+    let id = hex::encode(a.vault.lock().unwrap().0.vault_id());
+    let download = engine::download(&a, &id, false).await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    download.install(directory.path()).unwrap();
+    assert_eq!(requests(&remote), ["GET".to_owned()]);
     // Removing it on A removes B's blob once B applies the change.
     {
         let mut guard = a.vault.lock().unwrap();
@@ -1503,6 +1738,60 @@ async fn attachments_round_trip_between_devices_as_local_blobs() {
     assert_eq!(data(&a), data(&b));
     assert_eq!(blobs(a_dir.path(), "a.enc"), 0);
     assert_eq!(blobs(b_dir.path(), "device.enc"), 0);
+}
+
+/// An attachment removed while the delta that adds it is in flight deletes
+/// its blob in the removing commit. The server then asks for the blob, which
+/// this device no longer has: the server keeps nothing of that delta, and
+/// the next sync uploads the state without the attachment.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attachment_removed_during_its_upload_is_never_half_sent() {
+    let (a_dir, a, remote) = connected(20).await;
+    let (_b_dir, b) = second_device(&a, &a.url);
+    let content = Zeroizing::new((0..50_000u32).map(|i| (i % 241) as u8).collect::<Vec<_>>());
+    {
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        vault
+            .add_attachment(&Target::Id(4), "scan.pdf", content, credentials)
+            .unwrap();
+    }
+    assert_eq!(blob_count(a_dir.path(), "a.enc"), 1);
+    requests(&remote);
+    let (arrived, arrival) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    remote.lock().unwrap().hold = Some((arrived, released));
+    let (synced, ()) = tokio::join!(engine::sync(&a, None, Bind::Existing), async {
+        tokio::task::spawn_blocking(move || arrival.recv().unwrap())
+            .await
+            .unwrap();
+        {
+            let mut guard = a.vault.lock().unwrap();
+            let (vault, credentials) = &mut *guard;
+            vault
+                .remove_attachment(&Target::Id(4), "scan.pdf", credentials)
+                .unwrap();
+        }
+        release.send(()).unwrap();
+    });
+    assert!(synced.is_err(), "{synced:?}");
+    assert_eq!(blob_count(a_dir.path(), "a.enc"), 0);
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(1))]
+    );
+    {
+        let remote = remote.lock().unwrap();
+        assert!(remote.blobs.is_empty() && remote.deltas.is_empty());
+    }
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(1))]
+    );
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&b), data(&a));
+    assert!(data(&b).items[&ItemId(4)].attachments.is_empty());
 }
 
 /// The blob files in the storage of the vault file `name` in `directory`.
@@ -2545,4 +2834,620 @@ async fn a_merge_never_adopts_a_rolled_back_cloud_credential() {
         Some(block(&a)),
         "the merged upload carries P1"
     );
+}
+
+/// A write key the server refuses on the version this device synchronized
+/// is a stuck error, not a retry loop; the local vault is preserved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_write_key_is_reported_and_retried_only_after_a_change() {
+    let (_a_dir, a, remote) = connected(40).await;
+    remote.lock().unwrap().write_key = Some("00".repeat(32));
+    rename(&a, 2, "Refused");
+    let before = data(&a);
+    requests(&remote);
+    let error = engine::sync_checked(&a, None, Bind::Existing)
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, crate::cloud::WRITE_REFUSED);
+    assert!(error.stuck.is_some());
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(1)), "HEAD".to_owned()]
+    );
+    assert_eq!(data(&a), before);
+}
+
+const ROTATION_PASSWORD: &str = "Cedar-Lantern-Quartz-9274!";
+
+/// Device A on a password (rotation needs the vault's own credential),
+/// synchronized once more so the cloud holds that key block.
+async fn rotatable(count: usize) -> (tempfile::TempDir, Host, Arc<Mutex<Remote>>) {
+    let (directory, a, remote) = connected(count).await;
+    rekey(&a, &PasswordType::Password(ROTATION_PASSWORD.into()));
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    requests(&remote);
+    (directory, a, remote)
+}
+
+fn rotate_session(vault: &mut Vault, credentials: &mut VaultCredentials) {
+    vault
+        .rotate_data_key(
+            credentials,
+            &PasswordType::Password(ROTATION_PASSWORD.into()),
+        )
+        .unwrap();
+}
+
+fn rotate(host: &Host) {
+    let mut guard = host.vault.lock().unwrap();
+    let (vault, credentials) = &mut *guard;
+    rotate_session(vault, credentials);
+}
+
+/// The write key the server holds, as its header value.
+fn installed(remote: &Mutex<Remote>) -> Option<String> {
+    remote.lock().unwrap().write_key.clone()
+}
+
+/// The session's own write key, as a header value.
+fn own_write_key(host: &Host) -> String {
+    let guard = host.vault.lock().unwrap();
+    hex::encode(*write_key(&guard.1, &guard.0.data.vault_id).unwrap())
+}
+
+/// Earlier write keys the vault keeps.
+fn kept_write_keys(host: &Host) -> usize {
+    host.vault
+        .lock()
+        .unwrap()
+        .0
+        .store
+        .write_keys()
+        .unwrap()
+        .len()
+}
+
+/// The cloud snapshot's key block.
+fn cloud_block(remote: &Mutex<Remote>) -> [u8; 32] {
+    crate::encryption::file_key_block(&remote.lock().unwrap().bytes)
+        .unwrap()
+        .digest()
+}
+
+/// Review finding 1: the vault's credentials change between reading the
+/// snapshot and preparing its upload. The upload never pairs one data key's
+/// snapshot with another's write keys: the sync starts over, and uploads
+/// the new snapshot with the key the server holds plus its replacement.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_never_pairs_a_snapshot_with_another_data_keys_write_keys() {
+    let (_a_dir, a, remote) = rotatable(30).await;
+    let old = installed(&remote);
+    rename(&a, 2, "Read before the rotation");
+    before_next_session(rotate_session);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
+    assert_eq!(
+        cloud_block(&remote),
+        block(&a),
+        "the new data key's snapshot"
+    );
+    assert_ne!(installed(&remote), old);
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    rename(&a, 3, "Deltas resume");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(3))]
+    );
+}
+
+/// Review finding 2: K0 -> K1, then K1 -> K2 while K1's upload is in flight.
+/// K1's acknowledgement names the key the server now holds (K1's), which the
+/// vault keeps, so the next upload proves it and installs K2's; afterwards
+/// the vault keeps no earlier write key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_during_another_rotations_upload_keeps_the_installed_key() {
+    let (_a_dir, a, remote) = rotatable(30).await;
+    rotate(&a);
+    rename(&a, 2, "Under K1");
+    let k1 = own_write_key(&a);
+    let (arrived, arrival) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    remote.lock().unwrap().hold = Some((arrived, released));
+    let (synced, ()) = tokio::join!(engine::sync(&a, None, Bind::Existing), async {
+        tokio::task::spawn_blocking(move || arrival.recv().unwrap())
+            .await
+            .unwrap();
+        rotate(&a);
+        release.send(()).unwrap();
+    });
+    synced.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
+    assert_eq!(installed(&remote), Some(k1));
+    assert_eq!(kept_write_keys(&a), 2, "K1's and K0's");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT if-match {}", tag(3))],
+        "one upload: K1's key authorizes K2's"
+    );
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    // The next commit drops the keys the server no longer holds.
+    rename(&a, 3, "Under K2");
+    assert_eq!(kept_write_keys(&a), 0);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(4))]
+    );
+}
+
+/// Review finding 3: a rotation's snapshot commits but its reply is lost.
+/// The retry finds the cloud head is the upload this device recorded as
+/// pending, so it is this device's own commit: the checkpoint and the
+/// installed key move to it without a comparison, and the next edit goes
+/// up under the new key at once (as a snapshot: the lost reply left no
+/// delta base).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_whose_reply_was_lost_recovers_the_installed_key() {
+    let (_a_dir, a, remote) = rotatable(30).await;
+    rotate(&a);
+    rename(&a, 2, "Rotated");
+    remote.lock().unwrap().drop_replies = 1;
+    assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [
+            format!("PUT if-match {}", tag(2)),
+            "GET".to_owned(),
+            format!("GET if-none-match {}", tag(3))
+        ],
+        "the retry recognizes its own upload"
+    );
+    rename(&a, 3, "After the lost reply");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(3))]);
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    assert_eq!(
+        data(&a).items[&ItemId(3)].entry.name,
+        "After the lost reply"
+    );
+}
+
+/// Review finding 4: the device stops right after a rotation, without its
+/// sync base (it could not be written, or the process ended). The vault
+/// reopened from disk still holds the write key the server expects, so
+/// its next upload installs the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_interrupted_before_any_sync_state_is_written_still_uploads() {
+    let (a_dir, a, remote) = rotatable(30).await;
+    rotate(&a);
+    rename(&a, 2, "Rotated, then stopped");
+    let file = path(&a);
+    let filename = a.vault.lock().unwrap().0.metadata.filename.clone();
+    let _ = std::fs::remove_file(crate::cloud::base_path(&file));
+    let url = a.url.clone();
+    drop(a);
+    let mut credentials = VaultCredentials::from(PasswordType::Password(ROTATION_PASSWORD.into()));
+    let (_, vault) = persistence::lookup_vault_in(a_dir.path(), &mut credentials, Some(&filename))
+        .unwrap()
+        .unwrap();
+    let a = Host {
+        url,
+        vault: Mutex::new((vault, credentials)),
+    };
+    let old = installed(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
+    assert_ne!(installed(&remote), old);
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+}
+
+/// The vault behind `host` rotates its data key, or reports why not.
+fn try_rotate(host: &Host) -> Result<(), VaultError> {
+    let mut guard = host.vault.lock().unwrap();
+    let (vault, credentials) = &mut *guard;
+    vault.rotate_data_key(
+        credentials,
+        &PasswordType::Password(ROTATION_PASSWORD.into()),
+    )
+}
+
+/// `host`'s vault opened again from disk (a lock and unlock).
+fn reopened(directory: &std::path::Path, host: Host) -> Host {
+    let filename = host.vault.lock().unwrap().0.metadata.filename.clone();
+    let url = host.url.clone();
+    drop(host);
+    let mut credentials = VaultCredentials::from(PasswordType::Password(ROTATION_PASSWORD.into()));
+    let (_, vault) = persistence::lookup_vault_in(directory, &mut credentials, Some(&filename))
+        .unwrap()
+        .unwrap();
+    Host {
+        url,
+        vault: Mutex::new((vault, credentials)),
+    }
+}
+
+/// The pending uploads `host`'s checkpoint records.
+fn pending(host: &Host) -> usize {
+    crate::cloud::binding(&path(host))
+        .unwrap()
+        .unwrap()
+        .pending
+        .len()
+}
+
+/// Round 2, finding 1: rotations while the server is unreachable never
+/// drop the write key it holds. Past the history's bound (16) another
+/// rotation is refused until a sync proves the oldest kept key and
+/// installs the newest; then rotating works again, also in a session
+/// opened after that sync (round 3, finding 3: the confirmation comes from
+/// the durable checkpoint).
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_rotations_never_drop_the_key_the_server_holds() {
+    let (a_dir, a, remote) = rotatable(3).await;
+    let held = installed(&remote);
+    for _ in 0..16 {
+        try_rotate(&a).unwrap();
+    }
+    assert_eq!(kept_write_keys(&a), 16);
+    let refused = try_rotate(&a).unwrap_err();
+    assert!(
+        matches!(&refused, VaultError::Conflict(message) if message.contains("before rotating again")),
+        "{refused:?}"
+    );
+    assert_eq!(kept_write_keys(&a), 16, "the refusal changed nothing");
+    assert_eq!(installed(&remote), held);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    let a = reopened(a_dir.path(), a);
+    assert_eq!(kept_write_keys(&a), 16, "nothing pruned yet");
+    try_rotate(&a).unwrap();
+    assert_eq!(kept_write_keys(&a), 1, "only the key the server holds");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(3))]);
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+}
+
+/// Round 2, finding 2: K0 -> K1, K1's snapshot commits but its reply is
+/// lost, then K1 -> K2 before the next sync. The retry (authorized by K0's
+/// key, which the server no longer holds) gets 412; the cloud head is the
+/// pending K1 upload, so it is this device's own commit and K2's snapshot
+/// goes on top of it, authorized by K1's kept key. No download of K1's
+/// snapshot and no conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_rotation_reply_followed_by_another_rotation_recovers() {
+    let (_a_dir, a, remote) = rotatable(30).await;
+    rotate(&a);
+    rename(&a, 2, "Under K1");
+    remote.lock().unwrap().drop_replies = 1;
+    assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+    let k1 = own_write_key(&a);
+    assert_eq!(installed(&remote), Some(k1.clone()));
+    rotate(&a);
+    rename(&a, 3, "Under K2");
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [
+            format!("PUT if-match {}", tag(2)),
+            "GET".to_owned(),
+            format!("PUT if-match {}", tag(3))
+        ]
+    );
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    assert_eq!(cloud_block(&remote), block(&a));
+    rename(&a, 4, "Deltas resume");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(4))]
+    );
+}
+
+/// Round 2, finding 2, variant: as above, but another device (holding K1)
+/// wrote after K1's upload. The cloud head is not this device's pending
+/// upload, so it is a concurrent change: a conflict, never an overwrite.
+/// K2's session cannot open K1's copy, so the review asks for a comparison
+/// copy (unlocked with the password, which a rotation keeps) and both
+/// copies stay as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_rotation_reply_never_overwrites_a_later_cloud_change() {
+    let (_a_dir, a, remote) = rotatable(30).await;
+    rotate(&a);
+    rename(&a, 2, "Under K1");
+    remote.lock().unwrap().drop_replies = 1;
+    assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+    let k1 = a.vault.lock().unwrap().1.clone();
+    let mut other = data(&a);
+    other.revision += 1;
+    other.items.get_mut(&ItemId(5)).unwrap().entry.name = "From the other device".into();
+    let cloud = crate::vault::sync::engine_tests::encrypt(&other, &k1);
+    crate::vault::sync::engine_tests::publish(&remote, cloud.clone());
+    rotate(&a);
+    rename(&a, 3, "Under K2");
+    requests(&remote);
+    let error = engine::sync_checked(&a, None, Bind::Existing)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("conflict"), "{}", error.message);
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT if-match {}", tag(2)), "GET".to_owned()]
+    );
+    assert_eq!(remote.lock().unwrap().version, 4);
+    assert_eq!(
+        remote.lock().unwrap().bytes,
+        cloud,
+        "the cloud is untouched"
+    );
+    let review = engine::review(&a, None).await.unwrap_err();
+    assert!(review.contains("comparison copy"), "{review}");
+    assert_eq!(
+        remote.lock().unwrap().bytes,
+        cloud,
+        "the cloud is untouched"
+    );
+    assert_eq!(data(&a).items[&ItemId(3)].entry.name, "Under K2");
+}
+
+/// Round 2, finding 5: a server whose attachment storage for this vault is
+/// full refuses the blob with 409. The change goes up as one conditional
+/// full snapshot (attachments inline) instead of trapping sync, and the
+/// deltas after it are small again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_attachment_store_falls_back_to_a_full_snapshot() {
+    let (_a_dir, a, remote) = connected(20).await;
+    let content = Zeroizing::new((0..300_000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    {
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        vault
+            .add_attachment(&Target::Id(4), "scan.pdf", content.clone(), credentials)
+            .unwrap();
+    }
+    remote.lock().unwrap().blobs_full = true;
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [
+            format!("PUT delta if-match {}", tag(1)),
+            "PUT blob".to_owned(),
+            "HEAD".to_owned(),
+            format!("PUT if-match {}", tag(1)),
+        ]
+    );
+    assert!(remote.lock().unwrap().blobs.is_empty());
+    let (b_dir, b) = second_device(&a, &a.url);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&b), data(&a));
+    assert_eq!(
+        *b.vault
+            .lock()
+            .unwrap()
+            .0
+            .attachment_data(&Target::Id(4), "scan.pdf")
+            .unwrap(),
+        *content
+    );
+    rename(&a, 2, "Small again");
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(2))]
+    );
+    drop(b_dir);
+}
+
+/// Round 3, finding 1: K1's upload commits but its reply is lost, the
+/// device rotates to K2, and then more edits than the pending list holds
+/// each get 412 and a failed download. Those replies settle their own
+/// attempts; K1's lost one stays pending, so once a download succeeds it is
+/// recognized instead of becoming a conflict K2 cannot open.
+#[tokio::test(flavor = "multi_thread")]
+async fn settled_attempts_never_push_out_a_lost_upload() {
+    let (_a_dir, a, remote) = rotatable(30).await;
+    rotate(&a);
+    rename(&a, 2, "Under K1");
+    remote.lock().unwrap().drop_replies = 1;
+    assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+    rotate(&a);
+    for edit in 0..10 {
+        rename(&a, 3, &format!("Edit {edit}"));
+        remote.lock().unwrap().fail_downloads = 1;
+        requests(&remote);
+        assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+        assert_eq!(
+            requests(&remote),
+            [format!("PUT if-match {}", tag(2)), "GET".to_owned()]
+        );
+        assert_eq!(pending(&a), 1, "only K1's lost upload");
+    }
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [
+            format!("PUT if-match {}", tag(2)),
+            "GET".to_owned(),
+            format!("PUT if-match {}", tag(3))
+        ]
+    );
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    assert_eq!(cloud_block(&remote), block(&a));
+    assert_eq!(pending(&a), 0);
+}
+
+/// Round 3, finding 1: attempts without a reply are never dropped to make
+/// room. With the pending list full, the next sync first downloads to see
+/// whether one of them is the cloud head: here the last one (its reply was
+/// lost) is, so it is adopted, not uploaded again or compared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_pending_list_is_reconciled_before_another_upload() {
+    let (_a_dir, a, remote) = connected(30).await;
+    for edit in 0..crate::cloud::MAX_PENDING {
+        rename(&a, 2, &format!("Unanswered {edit}"));
+        let last = edit + 1 == crate::cloud::MAX_PENDING;
+        {
+            let mut server = remote.lock().unwrap();
+            if last {
+                server.drop_replies = 1;
+            } else {
+                server.fail_uploads = 1;
+            }
+        }
+        assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+    }
+    assert_eq!(pending(&a), crate::cloud::MAX_PENDING);
+    requests(&remote);
+    assert_eq!(
+        engine::sync(&a, None, Bind::Existing).await.unwrap(),
+        "Vault is up to date"
+    );
+    assert_eq!(
+        requests(&remote),
+        ["GET".to_owned(), format!("GET if-none-match {}", tag(2))]
+    );
+    assert_eq!(pending(&a), 0);
+    // None of them the head: all settled, and the upload goes ahead (a
+    // snapshot: the adopted upload's lost reply left no delta base).
+    for edit in 0..crate::cloud::MAX_PENDING {
+        rename(&a, 3, &format!("Refused {edit}"));
+        remote.lock().unwrap().fail_uploads = 1;
+        assert!(engine::sync(&a, None, Bind::Existing).await.is_err());
+    }
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        ["GET".to_owned(), format!("PUT if-match {}", tag(2))]
+    );
+    assert_eq!(pending(&a), 0);
+}
+
+/// Round 3, finding 2: a checkpoint that cannot be read is not "no sync
+/// server". The rotation is refused, keeping every key the server may
+/// hold, and works once the checkpoint is repaired.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_checkpoint_refuses_a_rotation_instead_of_dropping_keys() {
+    let (_a_dir, a, remote) = rotatable(3).await;
+    rotate(&a);
+    assert_eq!(kept_write_keys(&a), 1);
+    let checkpoint = path(&a).with_extension("sync.json");
+    let saved = std::fs::read(&checkpoint).unwrap();
+    std::fs::write(&checkpoint, b"{ not a checkpoint").unwrap();
+    let refused = try_rotate(&a).unwrap_err();
+    assert!(
+        matches!(&refused, VaultError::Conflict(message) if message.contains("sync checkpoint")),
+        "{refused:?}"
+    );
+    assert_eq!(kept_write_keys(&a), 1);
+    std::fs::write(&checkpoint, saved).unwrap();
+    try_rotate(&a).unwrap();
+    assert_eq!(kept_write_keys(&a), 2, "the server's key and K1's");
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(requests(&remote), [format!("PUT if-match {}", tag(2))]);
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+}
+
+/// Round 4: a vault's creation commits only after its client gave up (the
+/// reply never came), as the 8th unanswered attempt, and the device then
+/// rotates. The full list is reconciled by a full download, which the
+/// server answers only once that commit ended (the fence, sync-server
+/// fence_test.go): it shows the creation, which is adopted, and the
+/// rotation's snapshot goes on top of it with the creation's key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_creation_is_adopted_by_the_reconciliation_after_a_rotation() {
+    let vault = Vault::from_entries(entries(30), None);
+    let (_directory, vault, credentials) = crate::vault::test::persist_fixture(vault, "a.enc");
+    let remote = Arc::new(Mutex::new(Remote::default()));
+    let a = Host {
+        url: serve(remote.clone()),
+        vault: Mutex::new((vault, credentials)),
+    };
+    rekey(&a, &PasswordType::Password(ROTATION_PASSWORD.into()));
+    for attempt in 0..crate::cloud::MAX_PENDING {
+        rename(&a, 2, &format!("Unanswered creation {attempt}"));
+        {
+            let mut server = remote.lock().unwrap();
+            if attempt + 1 == crate::cloud::MAX_PENDING {
+                server.drop_replies = 1;
+            } else {
+                server.fail_uploads = 1;
+            }
+        }
+        let bind = if attempt == 0 {
+            Bind::Enable
+        } else {
+            Bind::Existing
+        };
+        assert!(engine::sync(&a, None, bind).await.is_err());
+    }
+    assert_eq!(pending(&a), crate::cloud::MAX_PENDING);
+    assert_eq!(remote.lock().unwrap().version, 1, "the last one committed");
+    let created = installed(&remote);
+    rotate(&a);
+    requests(&remote);
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        ["GET".to_owned(), format!("PUT if-match {}", tag(1))]
+    );
+    assert_ne!(installed(&remote), created);
+    assert_eq!(installed(&remote), Some(own_write_key(&a)));
+    assert_eq!(cloud_block(&remote), block(&a));
+    assert_eq!(pending(&a), 0);
+}
+
+/// The cloud vault a device synchronized with disappears (a server that lost
+/// the vault's head answers 404). Unchanged or edited, the device creates
+/// nothing in the cloud, keeps its vault file and checkpoint as they are and
+/// is stuck on the missing copy. A different vault uploaded later under the
+/// same ID is never applied or overwritten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vanished_cloud_vault_keeps_the_local_copy_and_binds_to_nothing_else() {
+    let (_dir, a, remote) = connected(3).await;
+    let checkpoint = crate::cloud::binding(&path(&a)).unwrap();
+    let foreign = encrypt(&data(&a), &crate::encryption::synthetic_session(7, true));
+    for edited in [false, true] {
+        if edited {
+            rename(&a, 2, "Edited offline");
+        }
+        let local = (data(&a), std::fs::read(path(&a)).unwrap());
+        *remote.lock().unwrap() = Remote::default();
+        let error = engine::sync_checked(&a, None, Bind::Existing)
+            .await
+            .unwrap_err();
+        assert!(
+            error.message.contains("Cloud vault is missing"),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.stuck.map(|stuck| stuck.remote), Some(None));
+        let sent = requests(&remote);
+        assert!(
+            !sent.iter().any(|r| r.contains("if-none-match *")),
+            "{sent:?}"
+        );
+        assert_eq!(remote.lock().unwrap().version, 0, "created in the cloud");
+
+        // Another vault now holds the ID: it is neither applied nor replaced.
+        let version = publish(&remote, foreign.clone());
+        assert!(
+            engine::sync_checked(&a, None, Bind::Existing)
+                .await
+                .is_err()
+        );
+        requests(&remote);
+        assert_eq!(remote.lock().unwrap().head(), Some(version));
+        assert_eq!((data(&a), std::fs::read(path(&a)).unwrap()), local);
+        assert_eq!(crate::cloud::binding(&path(&a)).unwrap(), checkpoint);
+    }
 }

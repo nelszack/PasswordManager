@@ -3,16 +3,16 @@ use super::*;
 mod log;
 pub use log::LogStore;
 pub(super) use log::ScoreGuard;
-#[cfg(test)]
-pub(super) use log::blobs::BLOB_OVERHEAD;
+pub(crate) use log::blobs::BLOB_OVERHEAD;
 #[cfg(feature = "fuzzing")]
 pub(super) use log::blobs::fuzz as fuzz_attachment_blobs;
 pub(crate) use log::blobs::{BlobDir, BlobId, BlobRef, Staging};
 /// Storage fault injection for hosts' tests (mobile).
 #[cfg(test)]
 pub(super) use log::{
-    bytes_written, compact_frames, fail_next_sync_of, spill_frames, take_durability_events,
-    take_reference_scans, with_lock_attempts, with_storage_fault, with_trace,
+    bytes_written, compact_frames, fail_next_sync_of, snapshot_work, spill_frames,
+    take_durability_events, take_reference_scans, with_lock_attempts, with_storage_fault,
+    with_trace,
 };
 
 /// New saves always use schema 3. Schema 2 remains readable for existing
@@ -577,9 +577,12 @@ fn document_data<A: AttachmentDocument>(
 }
 /// Cloud delta records (crates/pm-core/src/vault/sync_delta.rs) reuse the transaction
 /// record encoding: complete changed items plus explicit deletions.
+/// A cloud delta record: changed items with attachments as references to
+/// blobs of `blobs`, which travel separately (docs/sync-deltas.md).
 pub(super) fn encode_sync_record(
     data: &VaultData,
     removed: &[ItemId],
+    blobs: &BlobDir,
 ) -> Result<SecretBuffer, VaultError> {
     log::encode_record(
         data.vault_id,
@@ -588,7 +591,7 @@ pub(super) fn encode_sync_record(
         DocumentItems {
             live: data,
             overlay: None,
-            encoding: Encoding::Portable,
+            encoding: Encoding::Stored(blobs),
         },
         removed,
     )
@@ -596,8 +599,9 @@ pub(super) fn encode_sync_record(
 pub(super) fn decode_sync_record(
     plain: &[u8],
     vault_id: [u8; 16],
+    blobs: &std::sync::Arc<BlobDir>,
 ) -> Result<(VaultData, Vec<ItemId>), VaultError> {
-    log::decode_record(plain, vault_id)
+    log::decode_sync_record(plain, vault_id, blobs)
 }
 impl VaultStore {
     /// Where scores computed for this vault's passwords are kept, if anywhere.
@@ -699,9 +703,34 @@ impl VaultStore {
         adopted.inspect_err(|_| store.discard_next_blobs())?;
         Ok(staging)
     }
+    /// The session's blob directory (transaction storage only).
+    pub(super) fn blob_dir(
+        &self,
+        credentials: &VaultCredentials,
+    ) -> Result<std::sync::Arc<BlobDir>, VaultError> {
+        match self {
+            Self::Log(store) => store.blob_dir(credentials),
+            _ => Err(VaultError::Persistence(
+                "Only saved vaults can synchronize".into(),
+            )),
+        }
+    }
+    /// Sync write keys of earlier data keys, newest first (transaction
+    /// storage only; see [`log::WriteKeys`]).
+    pub(super) fn write_keys(&self) -> Result<Vec<Zeroizing<[u8; 32]>>, VaultError> {
+        match self {
+            Self::Log(store) => store.write_keys(),
+            _ => Ok(Vec::new()),
+        }
+    }
+    /// See [`LogStore::confirm_write_key`].
+    pub(super) fn confirm_write_key(&self, id: &str) {
+        if let Self::Log(store) = self {
+            store.confirm_write_key(id);
+        }
+    }
     /// Store a sealed blob from another device of this vault (see
     /// [`Vault::import_blob`]).
-    #[allow(dead_code)]
     pub(super) fn import_blob(&self, reference: &BlobRef, sealed: &[u8]) -> Result<(), VaultError> {
         match self {
             Self::Log(store) => store.import_blob(reference, sealed),
@@ -823,7 +852,10 @@ impl VaultStore {
     ) -> Result<Option<([u8; 32], u64)>, VaultError> {
         self.log()?.cached_snapshot(data)
     }
-    pub(super) fn snapshot_bytes(&self, data: &VaultData) -> Result<Vec<u8>, VaultError> {
+    pub(super) fn snapshot_bytes(
+        &self,
+        data: &VaultData,
+    ) -> Result<(Vec<u8>, [u8; 32]), VaultError> {
         self.log()?.snapshot_bytes(data)
     }
     pub(super) fn wipe(&self) {
@@ -893,7 +925,37 @@ impl Vault {
         if credentials.is_locked() {
             return Err(VaultError::Locked);
         }
+        // The commit keeps the previous data key's sync write key in the
+        // storage manifest's write-key history (docs/sync-deltas.md), and
+        // refuses a change past its bound (the server may hold any key in
+        // it) until a sync confirms one. Only a vault that is certainly on
+        // no sync server restarts its history: an unreadable checkpoint
+        // refuses the rotation rather than drop a key the server may hold.
+        let checkpoint = match self.store.path() {
+            Some(path) => crate::cloud::binding(&path).map_err(|error| {
+                VaultError::Conflict(format!(
+                    "{error}; repair or remove the sync checkpoint before rotating the data key"
+                ))
+            })?,
+            None => None,
+        };
         let rotated = crate::encryption::rotate(credentials, credential)?;
+        match checkpoint {
+            None => {
+                let current = crate::vault::write_key(credentials, &self.data.vault_id)
+                    .map_err(|_| VaultError::Locked)?;
+                self.store
+                    .confirm_write_key(&crate::vault::write_key_id(&current));
+            }
+            // The key the server last confirmed holding, from the durable
+            // checkpoint, so a session opened after that sync still prunes
+            // the keys older than it in this commit.
+            Some(checkpoint) => {
+                if let Some(installed) = &checkpoint.write_key {
+                    self.store.confirm_write_key(installed);
+                }
+            }
+        }
         self.rekey_credentials(credentials, rotated)
     }
     /// Commit session `replacement` (a rewrapped or rotated data key) as one
@@ -1905,8 +1967,15 @@ mod tests {
     fn oversized_staged_change_and_rekey_leave_file_key_and_live_state_unchanged() {
         let (directory, mut vault, mut credentials) = stored();
         let before = vault.clone();
-        // The limit applies to the portable size, whatever the storage layout.
-        let portable = vault.sync_snapshot().unwrap().len();
+        // The limit applies to the portable size before padding (padding
+        // never counts against it), whatever the storage layout.
+        let portable = crate::encryption::decrypt_file(
+            &mut credentials.clone(),
+            &vault.sync_snapshot().unwrap(),
+        )
+        .unwrap()
+        .len()
+            + crate::encryption::ENCRYPTED_FILE_OVERHEAD;
         let bytes = fs::read(directory.path().join("vault.enc")).unwrap();
         struct Restore(u64);
         impl Drop for Restore {

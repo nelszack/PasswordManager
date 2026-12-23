@@ -19,8 +19,50 @@ type chainPart struct {
 	body    string
 }
 
-func deltaPut(s *server, token, id, base, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest("PUT", "/v1/vaults/"+id+"/delta", strings.NewReader(body))
+// deltaRecord is a client delta record: the cleartext header the server
+// parses, then an opaque sealed body.
+func deltaRecord(id string, seq uint32, anchor, prev string, blobs []string, body string) []byte {
+	header := append([]byte(nil), deltaMagic...)
+	header = append(header, deltaFormat, 0, 0, 0)
+	raw, _ := hex.DecodeString(id)
+	header = append(header, raw...)
+	header = binary.BigEndian.AppendUint32(header, seq)
+	for _, version := range []string{anchor, prev} {
+		raw, _ := hex.DecodeString(unquote(version))
+		header = append(header, append(raw, make([]byte, 32-len(raw))...)...)
+	}
+	header = binary.BigEndian.AppendUint16(header, uint16(len(blobs)))
+	for _, blob := range blobs {
+		raw, _ := hex.DecodeString(blob)
+		header = append(header, raw...)
+	}
+	header = append(header, make([]byte, 24)...) // A nonce.
+	header = append(header, body...)
+	return append(header, make([]byte, 16)...) // A tag.
+}
+
+// deltaBody extracts the opaque body of a delta record built by deltaRecord.
+func deltaBody(record string) string {
+	if len(record) < deltaFixed+40 || !strings.HasPrefix(record, "PMSD") {
+		return "<not a delta>"
+	}
+	blobs := int(binary.BigEndian.Uint16([]byte(record[92:94])))
+	return record[deltaFixed+32*blobs+24 : len(record)-16]
+}
+
+// deltaPut appends a delta with body after base, continuing the vault's
+// current chain (a stale base names a predecessor that is no longer head).
+func deltaPut(s *server, token, id, base, body string, blobs ...string) *httptest.ResponseRecorder {
+	var seq uint32 = 1
+	var anchor string
+	if state := s.state(id); state != nil {
+		seq, anchor = state.head().seq+1, state.anchor().Version
+	}
+	prev := ""
+	if base != "*" {
+		prev = base
+	}
+	r := httptest.NewRequest("PUT", "/v1/vaults/"+id+"/delta", bytes.NewReader(deltaRecord(id, seq, anchor, prev, blobs, body)))
 	requestHeaders(r, token, base)
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
@@ -30,7 +72,6 @@ func deltaPut(s *server, token, id, base, body string) *httptest.ResponseRecorde
 func chainGet(s *server, token, id, since string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest("GET", "/v1/vaults/"+id, nil)
 	requestHeaders(r, token, "")
-	r.Header.Set(chainAccept, chainFeature)
 	if since != "" {
 		r.Header.Set("If-None-Match", since)
 	}
@@ -39,24 +80,33 @@ func chainGet(s *server, token, id, since string) *httptest.ResponseRecorder {
 	return w
 }
 
+// parseChain splits a chain download; delta bodies are unwrapped.
 func parseChain(t *testing.T, w *httptest.ResponseRecorder) []chainPart {
 	t.Helper()
-	if w.Code != 200 || w.Header().Get(formatHeader) != chainFeature {
+	if w.Code != 200 || w.Header().Get(formatHeader) != syncFeature {
 		t.Fatalf("chain response %d %q: %s", w.Code, w.Header().Get(formatHeader), w.Body)
 	}
 	body := w.Body.Bytes()
-	if !bytes.HasPrefix(body, []byte("PMC1")) {
+	if !bytes.HasPrefix(body, []byte("PMC2")) {
 		t.Fatalf("chain magic: %q", body)
 	}
 	body = body[4:]
 	var parts []chainPart
 	for len(body) > 0 {
-		if len(body) < 25 {
+		if len(body) < 41 {
 			t.Fatalf("truncated chain")
 		}
-		n := binary.BigEndian.Uint64(body[17:25])
-		parts = append(parts, chainPart{body[0], hex.EncodeToString(body[1:17]), string(body[25 : 25+n])})
-		body = body[25+n:]
+		n := binary.BigEndian.Uint64(body[33:41])
+		record := body[41 : 41+n]
+		if versionOf(record) != hex.EncodeToString(body[1:33]) {
+			t.Fatalf("record does not match its version")
+		}
+		part := chainPart{body[0], hex.EncodeToString(body[1:33]), string(record)}
+		if part.kind == 2 {
+			part.body = deltaBody(part.body)
+		}
+		parts = append(parts, part)
+		body = body[41+n:]
 	}
 	return parts
 }
@@ -70,7 +120,7 @@ func unquote(tag string) string                { return strings.Trim(tag, `"`) }
 func TestDeltaChainCommitsAndServesOnlyMissingRecords(t *testing.T) {
 	s, _, token := fixture(t)
 	id := strings.Repeat("d", 32)
-	anchor := localPut(s, token, id, "*", strings.Repeat("s", 100))
+	anchor := localPut(s, token, id, "*", strings.Repeat("s", 2000))
 	if deltaPut(s, token, id, "*", "first").Code != 412 {
 		t.Fatal("a delta needs an existing base")
 	}
@@ -97,9 +147,9 @@ func TestDeltaChainCommitsAndServesOnlyMissingRecords(t *testing.T) {
 	if len(parts) != 3 || parts[0].body != "one" {
 		t.Fatalf("after anchor: %+v", parts)
 	}
-	for _, since := range []string{"", `"` + strings.Repeat("0", 32) + `"`} {
+	for _, since := range []string{"", `"` + strings.Repeat("0", 64) + `"`} {
 		parts = parseChain(t, chainGet(s, token, id, since))
-		if len(parts) != 4 || parts[0].kind != 1 || parts[0].body != strings.Repeat("s", 100) ||
+		if len(parts) != 4 || parts[0].kind != 1 || parts[0].body != strings.Repeat("s", 2000) ||
 			parts[0].version != unquote(versions[0]) || parts[3].body != "three" {
 			t.Fatalf("full chain: %+v", parts)
 		}
@@ -121,13 +171,13 @@ func TestDeltaChainCommitsAndServesOnlyMissingRecords(t *testing.T) {
 func TestHeadReportsTheAnchorAndDownloadsRequireChains(t *testing.T) {
 	s, _, token := fixture(t)
 	id := strings.Repeat("c", 32)
-	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 50)))
+	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 500)))
 	head := etag(deltaPut(s, token, id, base, "delta"))
 	r := httptest.NewRequest("HEAD", "/v1/vaults/"+id, nil)
 	requestHeaders(r, token, "")
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
-	if w.Code != 200 || etag(w) != head || w.Header().Get("Content-Length") != "50" {
+	if w.Code != 200 || etag(w) != head || w.Header().Get("Content-Length") != "500" {
 		t.Fatalf("HEAD: %d %s %s", w.Code, etag(w), w.Header().Get("Content-Length"))
 	}
 	// Listing agrees with HEAD: the head version and the anchor's size.
@@ -135,12 +185,12 @@ func TestHeadReportsTheAnchorAndDownloadsRequireChains(t *testing.T) {
 	requestHeaders(r, token, "")
 	w = httptest.NewRecorder()
 	s.ServeHTTP(w, r)
-	if want := `[{"id":"` + id + `","version":"` + unquote(head) + `","size":50}]` + "\n"; w.Code != 200 || w.Body.String() != want {
+	if want := `[{"id":"` + id + `","version":"` + unquote(head) + `","size":500}]` + "\n"; w.Code != 200 || w.Body.String() != want {
 		t.Fatalf("list: %d %s, want %s", w.Code, w.Body, want)
 	}
 	r = httptest.NewRequest("GET", "/v1/vaults/"+id, nil)
 	requestHeaders(r, token, "")
-	r.Header.Del(chainAccept)
+	r.Header.Del(syncAccept)
 	w = httptest.NewRecorder()
 	s.ServeHTTP(w, r)
 	if w.Code != 400 || strings.Contains(w.Body.String(), "delta\n") {
@@ -149,7 +199,7 @@ func TestHeadReportsTheAnchorAndDownloadsRequireChains(t *testing.T) {
 	r = httptest.NewRequest("GET", "/v1/health", nil)
 	w = httptest.NewRecorder()
 	s.ServeHTTP(w, r)
-	if !strings.Contains(w.Body.String(), `"features":"chain-v1"`) {
+	if !strings.Contains(w.Body.String(), `"features":"sync-v2"`) {
 		t.Fatalf("health: %s", w.Body)
 	}
 	checkStorage(t, s)
@@ -158,8 +208,8 @@ func TestHeadReportsTheAnchorAndDownloadsRequireChains(t *testing.T) {
 func TestDeltaLimitsRequireSnapshots(t *testing.T) {
 	s, _, token := fixture(t)
 	id := strings.Repeat("e", 32)
-	head := etag(localPut(s, token, id, "*", strings.Repeat("s", 1000)))
-	if w := deltaPut(s, token, id, head, strings.Repeat("x", 1001)); w.Code != 409 {
+	head := etag(localPut(s, token, id, "*", strings.Repeat("s", 150*maxChain)))
+	if w := deltaPut(s, token, id, head, strings.Repeat("x", 150*maxChain)); w.Code != 409 {
 		t.Fatalf("delta larger than its anchor: %d", w.Code)
 	}
 	for i := 0; i < maxChain; i++ {
@@ -177,12 +227,13 @@ func TestDeltaLimitsRequireSnapshots(t *testing.T) {
 	}
 }
 
-// Retention keeps --keep snapshots; deltas leave with their anchor.
-func TestSnapshotsStartNewChainsAndPruneDeltasWithTheirAnchor(t *testing.T) {
+// Retention keeps --keep snapshots; a snapshot supersedes every earlier
+// chain's deltas.
+func TestSnapshotsStartNewChainsAndPruneTheDeltasTheySupersede(t *testing.T) {
 	s, _, token := fixture(t)
 	id := strings.Repeat("a", 32)
 	dir := filepath.Join(s.root, "vaults", id)
-	head := etag(localPut(s, token, id, "*", strings.Repeat("0", 64)))
+	head := etag(localPut(s, token, id, "*", strings.Repeat("0", 2000)))
 	countDeltas := func() int {
 		matches, _ := filepath.Glob(filepath.Join(dir, "*.delta"))
 		return len(matches)
@@ -191,47 +242,66 @@ func TestSnapshotsStartNewChainsAndPruneDeltasWithTheirAnchor(t *testing.T) {
 		for i := 0; i < 2; i++ {
 			head = etag(deltaPut(s, token, id, head, "delta"))
 		}
-		head = etag(localPut(s, token, id, head, strings.Repeat("1", 64)))
+		head = etag(localPut(s, token, id, head, strings.Repeat("1", 2000+round)))
 		time.Sleep(10 * time.Millisecond) // Distinct modification times order history.
 	}
-	// Three snapshots are kept; only the two older anchors still have deltas.
-	if snapshots, _ := filepath.Glob(filepath.Join(dir, "*.vault")); len(snapshots) != 3 || countDeltas() != 4 {
+	// Three snapshots are kept, and no superseded delta.
+	if snapshots, _ := filepath.Glob(filepath.Join(dir, "*.vault")); len(snapshots) != 3 || countDeltas() != 0 {
 		t.Fatalf("retained %d snapshots %d deltas", len(snapshots), countDeltas())
+	}
+	for i := 0; i < 2; i++ {
+		head = etag(deltaPut(s, token, id, head, "current"))
+	}
+	if countDeltas() != 2 {
+		t.Fatalf("current chain: %d deltas", countDeltas())
 	}
 	checkStorage(t, s)
 }
 
 func TestTamperedOrBrokenDeltaChainsAreNeverServed(t *testing.T) {
-	for _, attack := range []string{"header", "truncate", "drop", "relink", "retarget"} {
+	for _, attack := range []string{"header", "body", "truncate", "drop", "relink", "foreign", "retarget", "head"} {
 		t.Run(attack, func(t *testing.T) {
 			s, _, token := fixture(t)
 			id := strings.Repeat("b", 32)
 			dir := filepath.Join(s.root, "vaults", id)
-			base := etag(localPut(s, token, id, "*", strings.Repeat("s", 100)))
+			base := etag(localPut(s, token, id, "*", strings.Repeat("s", 2000)))
 			first := unquote(etag(deltaPut(s, token, id, base, "first")))
 			head := unquote(etag(deltaPut(s, token, id, `"`+first+`"`, "second")))
 			path := filepath.Join(dir, first+".delta")
+			// install makes record the head under its own (valid) name.
+			install := func(record []byte) {
+				name := versionOf(record) + ".delta"
+				os.WriteFile(filepath.Join(dir, name), record, 0600)
+				os.WriteFile(filepath.Join(dir, "head"), headBytes(name, s.state(id).writeKey), 0600)
+			}
 			switch attack {
 			case "header":
 				data, _ := os.ReadFile(path)
-				data[60] ^= 1 // The cumulative size.
+				data[30] ^= 1 // The anchor version.
+				os.WriteFile(path, data, 0600)
+			case "body":
+				data, _ := os.ReadFile(path)
+				data[len(data)-1] ^= 1
 				os.WriteFile(path, data, 0600)
 			case "truncate":
-				os.Truncate(path, deltaHeaderSize+2)
+				os.Truncate(path, deltaFixed+2)
 			case "drop":
 				os.Remove(path)
 			case "relink":
-				// A valid record whose predecessor is not the previous record.
-				other := unquote(etag(localPut(s, token, strings.Repeat("9", 32), "*", strings.Repeat("o", 100))))
-				data, _ := os.ReadFile(filepath.Join(dir, head+".delta"))
-				h := deltaHeader(head, other, unquote(base), 2, 10, int64(len(data)-deltaHeaderSize))
-				os.WriteFile(filepath.Join(dir, head+".delta"), append(h, data[deltaHeaderSize:]...), 0600)
+				// A record under its true name whose predecessor is another
+				// vault's snapshot.
+				other := etag(localPut(s, token, strings.Repeat("9", 32), "*", strings.Repeat("o", 2000)))
+				install(deltaRecord(id, 2, base, other, nil, "relinked"))
+			case "foreign":
+				install(deltaRecord(strings.Repeat("9", 32), 2, base, first, nil, "foreign"))
 			case "retarget":
-				os.Remove(filepath.Join(dir, "head.json"))
-				os.Symlink("../"+strings.Repeat("0", 32)+".delta", filepath.Join(dir, "head.json"))
+				os.WriteFile(filepath.Join(dir, "head"), headBytes(strings.Repeat("0", 64)+".delta", s.state(id).writeKey), 0600)
+			case "head":
+				os.WriteFile(filepath.Join(dir, "head"), []byte("pm-sync head v2\n"+head+".delta\n"), 0600)
 			}
 			// A missing or truncated record is caught when it is opened;
-			// every header and link is verified when the server starts.
+			// every record is rehashed and every link verified when the
+			// server starts.
 			if attack == "truncate" || attack == "drop" {
 				if w := chainGet(s, token, id, ""); w.Code != 500 || strings.Contains(w.Body.String(), "second") {
 					t.Fatalf("served a broken chain: %d", w.Code)
@@ -245,6 +315,43 @@ func TestTamperedOrBrokenDeltaChainsAreNeverServed(t *testing.T) {
 	}
 }
 
+// The server checks the links a delta's authenticated header names: its
+// vault, its position, its anchor and its predecessor.
+func TestDeltasMustContinueTheCurrentChain(t *testing.T) {
+	s, _, token := fixture(t)
+	id := strings.Repeat("8", 32)
+	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 2000)))
+	put := func(record []byte, ifMatch string) int {
+		r := httptest.NewRequest("PUT", "/v1/vaults/"+id+"/delta", bytes.NewReader(record))
+		requestHeaders(r, token, ifMatch)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w.Code
+	}
+	other := strings.Repeat("1", 64)
+	for name, c := range map[string]struct {
+		record []byte
+		code   int
+	}{
+		"another vault":       {deltaRecord(strings.Repeat("9", 32), 1, base, base, nil, "x"), 400},
+		"wrong position":      {deltaRecord(id, 2, base, base, nil, "x"), 400},
+		"wrong anchor":        {deltaRecord(id, 1, other, base, nil, "x"), 400},
+		"stale predecessor":   {deltaRecord(id, 1, base, other, nil, "x"), 412},
+		"not a delta":         {[]byte(strings.Repeat("z", 200)), 400},
+		"too many blobs":      {deltaRecord(id, 1, base, base, make([]string, maxDeltaBlobs+1), "x"), 400},
+		"duplicate blobs":     {deltaRecord(id, 1, base, base, []string{other, other}, "x"), 400},
+		"truncated blob list": {deltaRecord(id, 1, base, base, nil, "x")[:deltaFixed+10], 400},
+	} {
+		if code := put(c.record, base); code != c.code {
+			t.Errorf("%s: %d, want %d", name, code, c.code)
+		}
+	}
+	if code := put(deltaRecord(id, 1, base, base, nil, "x"), base); code != 200 {
+		t.Fatalf("valid delta: %d", code)
+	}
+	checkStorage(t, s)
+}
+
 // Every barrier of a delta commit: a failure before the head is published
 // leaves the previous acknowledgement current, also after a restart.
 func TestDeltaCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
@@ -252,7 +359,7 @@ func TestDeltaCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 		t.Run(phase, func(t *testing.T) {
 			s, _, token := fixture(t)
 			id := strings.Repeat("3", 32)
-			base := etag(localPut(s, token, id, "*", strings.Repeat("s", 100)))
+			base := etag(localPut(s, token, id, "*", strings.Repeat("s", 2000)))
 			acked := etag(deltaPut(s, token, id, base, "acknowledged"))
 			restore := injectCommitFault(t, phase)
 			w := deltaPut(s, token, id, acked, "unacknowledged")
@@ -260,7 +367,7 @@ func TestDeltaCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 				t.Fatalf("failure returned %d", w.Code)
 			}
 			restore()
-			if err := removeAbandoned(s.root); err != nil {
+			if err := startupCleanup(s.root); err != nil {
 				t.Fatal(err)
 			}
 			checkStorage(t, s)
@@ -315,15 +422,19 @@ func TestStartupRemovesDeltasWithoutAnchors(t *testing.T) {
 	s, _, token := fixture(t)
 	id := strings.Repeat("7", 32)
 	dir := filepath.Join(s.root, "vaults", id)
-	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 100)))
+	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 2000)))
 	orphan := unquote(etag(deltaPut(s, token, id, base, "delta")))
+	record, err := os.ReadFile(filepath.Join(dir, orphan+".delta"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	head := etag(localPut(s, token, id, `"`+orphan+`"`, "full"))
 	// Simulate a crash after an anchor was pruned but before its deltas were.
 	os.Remove(filepath.Join(dir, unquote(base)+".vault"))
-	if _, err := os.Stat(filepath.Join(dir, orphan+".delta")); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, orphan+".delta"), record, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := removeAbandoned(s.root); err != nil {
+	if err := startupCleanup(s.root); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, orphan+".delta")); !errors.Is(err, os.ErrNotExist) {
@@ -348,7 +459,7 @@ func TestIndexMatchesDiskAfterEveryCommitAndRestart(t *testing.T) {
 			if base == "" {
 				base = "*"
 			}
-			heads[id] = etag(localPut(s, token, id, base, strings.Repeat("s", 100+round)))
+			heads[id] = etag(localPut(s, token, id, base, strings.Repeat("s", 2000+round)))
 			checkIndex(t, s)
 			for i := 0; i < 3; i++ {
 				heads[id] = etag(deltaPut(s, token, id, heads[id], "delta"))

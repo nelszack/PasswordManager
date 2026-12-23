@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -27,8 +30,19 @@ func benchmarkUploadV2(b *testing.B, size int, mode string) {
 	s, _, token := fixture(b)
 	s.deviceTransfers = transferSlots // One credential stands in for 16 devices.
 	payload := bytes.Repeat([]byte("x"), size)
+	// Versions are content addresses, so every upload needs distinct bytes:
+	// repeating one body would re-commit the head's own version, and in
+	// same-vault-16 every writer of a round would match it. A counter in the
+	// first 8 bytes makes each upload a new version without copying payload.
+	var uploads atomic.Uint64
+	body := func() io.Reader {
+		var prefix [8]byte
+		binary.BigEndian.PutUint64(prefix[:], uploads.Add(1))
+		return io.MultiReader(bytes.NewReader(prefix[:]), bytes.NewReader(payload[8:]))
+	}
 	put := func(path, base string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("PUT", path, bytes.NewReader(payload))
+		r := httptest.NewRequest("PUT", path, body())
+		r.ContentLength = int64(size)
 		requestHeaders(r, token, base)
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, r)
@@ -88,7 +102,7 @@ func benchmarkUploadV2(b *testing.B, size int, mode string) {
 			results := make(chan *httptest.ResponseRecorder, 16)
 			for worker := 0; worker < 16; worker++ {
 				go func() {
-					reader := &benchmarkGate{Reader: bytes.NewReader(payload), entered: entered, release: release}
+					reader := &benchmarkGate{Reader: body(), entered: entered, release: release}
 					r := httptest.NewRequest("PUT", path, reader)
 					r.ContentLength = int64(size)
 					requestHeaders(r, token, base)
@@ -132,7 +146,7 @@ func benchmarkUploadV2(b *testing.B, size int, mode string) {
 }
 
 type benchmarkGate struct {
-	*bytes.Reader
+	io.Reader
 	entered chan<- struct{}
 	release <-chan struct{}
 	once    sync.Once

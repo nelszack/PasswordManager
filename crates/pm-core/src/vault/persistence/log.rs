@@ -95,6 +95,106 @@ struct Manifest {
     /// (same `len ‖ sealed` encoding and chain as the log file).
     #[serde(with = "tail_bytes")]
     tail: Vec<u8>,
+    /// Sync write keys of earlier data keys, newest first, which a sync
+    /// server may still hold (docs/sync-deltas.md, "Write key"). A commit
+    /// that changes the data key adds the previous one in the same manifest
+    /// replacement, so a rotation never loses the key that authorizes its
+    /// first upload.
+    #[serde(default, skip_serializing_if = "WriteKeys::is_empty")]
+    write_keys: WriteKeys,
+}
+
+/// At most this many earlier write keys are kept (32 bytes each). None is
+/// ever evicted (the server may still hold it): a data-key change that would
+/// need one more is refused until a sync confirms a key and prunes.
+pub(crate) const MAX_WRITE_KEYS: usize = 16;
+
+/// The refusal for a data-key change past [`MAX_WRITE_KEYS`].
+pub(crate) const SYNC_BEFORE_ROTATING: &str = "this vault's data key changed too often since its \
+sync server last confirmed a write key; synchronize it before rotating again";
+
+/// Earlier sync write keys, newest first. Secret: never printed, wiped on
+/// drop, and stored only inside the encrypted manifest.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct WriteKeys(Vec<[u8; 32]>);
+impl Drop for WriteKeys {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+impl std::fmt::Debug for WriteKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WriteKeys({} redacted)", self.0.len())
+    }
+}
+impl WriteKeys {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Adds `key` as the newest entry; refused when the history is full,
+    /// since every key in it may be the one the server holds.
+    fn push(&mut self, key: &[u8; 32]) -> Result<(), VaultError> {
+        if self.0.contains(key) {
+            self.0.retain(|entry| entry != key);
+        } else if self.0.len() >= MAX_WRITE_KEYS {
+            return Err(VaultError::Conflict(SYNC_BEFORE_ROTATING.into()));
+        }
+        self.0.insert(0, *key);
+        Ok(())
+    }
+    /// After the server confirmed that it holds the key with ID `installed`:
+    /// keys older than it are no longer needed, and none are when it is
+    /// `current` (the session's own).
+    fn confirm(&mut self, installed: &str, current: &[u8; 32]) {
+        let keep = if crate::vault::write_key_id(current) == installed {
+            0
+        } else {
+            match self
+                .0
+                .iter()
+                .position(|key| crate::vault::write_key_id(key) == installed)
+            {
+                Some(position) => position + 1,
+                None => return,
+            }
+        };
+        if let Some(dropped) = self.0.get_mut(keep..) {
+            dropped.iter_mut().for_each(Zeroize::zeroize);
+        }
+        self.0.truncate(keep);
+    }
+    pub(crate) fn keys(&self) -> Vec<Zeroizing<[u8; 32]>> {
+        self.0.iter().map(|key| Zeroizing::new(*key)).collect()
+    }
+}
+impl Serialize for WriteKeys {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes = Zeroizing::new(self.0.concat());
+        serializer.serialize_bytes(&bytes)
+    }
+}
+impl<'de> Deserialize<'de> for WriteKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Keys;
+        impl serde::de::Visitor<'_> for Keys {
+            type Value = WriteKeys;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("write keys")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<WriteKeys, E> {
+                let (keys, rest) = value.as_chunks::<32>();
+                if !rest.is_empty() || keys.len() > MAX_WRITE_KEYS {
+                    return Err(E::custom("invalid write keys"));
+                }
+                Ok(WriteKeys(keys.to_vec()))
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, value: Vec<u8>) -> Result<WriteKeys, E> {
+                let value = Zeroizing::new(value);
+                self.visit_bytes(&value)
+            }
+        }
+        deserializer.deserialize_byte_buf(Keys)
+    }
 }
 
 /// Raw MessagePack bytes for the frame tail (an integer array would double it).
@@ -253,12 +353,13 @@ pub(super) fn encode_record(
     Ok(bytes)
 }
 
-/// A portable record (cloud deltas): attachments inline.
-pub(super) fn decode_record(
+/// A cloud delta record: attachments reference blobs of `blobs`.
+pub(super) fn decode_sync_record(
     plain: &[u8],
     vault_id: [u8; 16],
+    blobs: &Arc<BlobDir>,
 ) -> Result<(VaultData, Vec<ItemId>), VaultError> {
-    decode::<PortableAttachment>(plain, vault_id, None)
+    decode_stored_record(plain, vault_id, blobs)
 }
 /// A storage record: attachments reference blobs of `blobs`.
 fn decode_stored_record(
@@ -794,6 +895,65 @@ fn load(
             "transaction storage checkpoint does not match its manifest",
         ));
     }
+    let (sequence, previous) = for_each_frame(paths, manifest, credentials, |_, plain| {
+        let (mut delta, removed) = decode_stored_record(plain, manifest.vault_id, blobs)?;
+        // An applied cloud delta commits at the sender's revision, so a
+        // frame may raise the revision by more than one.
+        if delta.revision <= data.revision
+            || delta.revision > MAX_ITEM_ID
+            || delta.next_item_id < data.next_item_id
+        {
+            return Err(invalid(
+                "transaction frame does not follow the previous revision",
+            ));
+        }
+        let mut seen = HashSet::new();
+        for id in &removed {
+            if !seen.insert(*id) || delta.items.contains_key(id) || data.items.remove(id).is_none()
+            {
+                return Err(invalid("transaction frame has an invalid deletion"));
+            }
+        }
+        if delta.items.iter().any(|(id, item)| {
+            data.items
+                .get(id)
+                .is_some_and(|old| item.revision < old.revision)
+        }) {
+            return Err(invalid("transaction frame regresses an item revision"));
+        }
+        data.items.append(&mut delta.items);
+        data.revision = delta.revision;
+        data.next_item_id = delta.next_item_id;
+        Ok(())
+    })?;
+    let highest = data.items.keys().next_back().map_or(0, |id| id.0);
+    if sequence != manifest.sequence
+        || previous != manifest.digest
+        || data.revision != manifest.revision
+        || data.next_item_id != manifest.next_item_id
+        || highest >= data.next_item_id
+        || data.items.len() as u64 != manifest.item_count
+        || data
+            .items
+            .values()
+            .map(|item| item.attachment_bytes() as u64)
+            .sum::<u64>()
+            != manifest.attachment_bytes
+    {
+        return Err(invalid("transaction log does not match its commit point"));
+    }
+    Ok(data)
+}
+
+/// Authenticates every committed frame of `manifest` in order (the log's
+/// committed prefix, then the manifest's tail) and hands each one's sequence
+/// and plaintext to `visit`. Returns the last sequence and chain digest.
+fn for_each_frame(
+    paths: &Paths,
+    manifest: &Manifest,
+    credentials: &VaultCredentials,
+    mut visit: impl FnMut(u64, &[u8]) -> Result<(), VaultError>,
+) -> Result<(u64, [u8; 32]), VaultError> {
     // Only the committed prefix is read; later bytes are uncommitted. An
     // empty committed log (every frame is in the manifest) is not opened.
     let mut committed = Vec::new();
@@ -841,56 +1001,13 @@ fn load(
                     "transaction frame failed authentication (modified, reordered, or replayed)",
                 )
             })?;
-            let (mut delta, removed) = decode_stored_record(&plain, manifest.vault_id, blobs)?;
+            visit(sequence, &plain)?;
             drop(plain);
-            if delta.revision <= data.revision
-                || delta.revision > MAX_ITEM_ID
-                || delta.next_item_id < data.next_item_id
-            {
-                return Err(invalid(
-                    "transaction frame does not follow the previous revision",
-                ));
-            }
-            let mut seen = HashSet::new();
-            for id in &removed {
-                if !seen.insert(*id)
-                    || delta.items.contains_key(id)
-                    || data.items.remove(id).is_none()
-                {
-                    return Err(invalid("transaction frame has an invalid deletion"));
-                }
-            }
-            if delta.items.iter().any(|(id, item)| {
-                data.items
-                    .get(id)
-                    .is_some_and(|old| item.revision < old.revision)
-            }) {
-                return Err(invalid("transaction frame regresses an item revision"));
-            }
-            data.items.append(&mut delta.items);
-            data.revision = delta.revision;
-            data.next_item_id = delta.next_item_id;
             previous = digest(&[&length[..], frame]);
             rest = tail;
         }
     }
-    let highest = data.items.keys().next_back().map_or(0, |id| id.0);
-    if sequence != manifest.sequence
-        || previous != manifest.digest
-        || data.revision != manifest.revision
-        || data.next_item_id != manifest.next_item_id
-        || highest >= data.next_item_id
-        || data.items.len() as u64 != manifest.item_count
-        || data
-            .items
-            .values()
-            .map(|item| item.attachment_bytes() as u64)
-            .sum::<u64>()
-            != manifest.attachment_bytes
-    {
-        return Err(invalid("transaction log does not match its commit point"));
-    }
-    Ok(data)
+    Ok((sequence, previous))
 }
 
 /// Cached session state: the credentials this unlocked vault already holds
@@ -904,6 +1021,9 @@ struct State {
     /// The handle for a new data key whose commit is being prepared
     /// (rotation, or a cloud copy rotated elsewhere); adopted on commit.
     next_blobs: Option<Arc<BlobDir>>,
+    /// The ID of the write key the sync server confirmed it holds: the next
+    /// commit drops the earlier write keys it makes unnecessary.
+    confirmed_write_key: Option<String>,
     /// `blobs/` may hold files no committed state references: leftovers of
     /// another process, a failed commit or an import. Set on open and by
     /// those, cleared by a complete sweep; a compaction then sweeps even
@@ -926,6 +1046,7 @@ impl State {
             commit,
             blobs,
             next_blobs: None,
+            confirmed_write_key: None,
             blobs_unswept: true,
             lineage: std::collections::VecDeque::from([commit.history]),
         }
@@ -964,6 +1085,7 @@ impl Clone for LogStore {
                 commit: state.commit,
                 blobs: state.blobs.clone(),
                 next_blobs: state.next_blobs.clone(),
+                confirmed_write_key: state.confirmed_write_key.clone(),
                 blobs_unswept: state.blobs_unswept,
                 lineage: state.lineage.clone(),
             }),
@@ -1026,7 +1148,7 @@ impl LogStore {
     fn state(&self) -> Result<std::sync::MutexGuard<'_, State>, VaultError> {
         self.state.lock().map_err(|_| VaultError::Locked)
     }
-    pub(super) fn path(&self) -> PathBuf {
+    pub(crate) fn path(&self) -> PathBuf {
         self.directory.join(&self.filename)
     }
     #[cfg(test)]
@@ -1104,6 +1226,29 @@ impl LogStore {
             };
             blobs.import_sealed(reference, sealed)
         })
+    }
+
+    /// The sync write keys of earlier data keys this vault keeps, newest
+    /// first (see [`WriteKeys`]).
+    pub(super) fn write_keys(&self) -> Result<Vec<Zeroizing<[u8; 32]>>, VaultError> {
+        run_blocking_io(|| {
+            let paths = self.paths();
+            let state = self.state()?;
+            let mut key = state.credentials.clone();
+            let manifest = read_manifest(&paths, &mut key)?;
+            if manifest.commit() != state.commit {
+                return Err(VaultError::Conflict(CHANGED.into()));
+            }
+            Ok(manifest.write_keys.keys())
+        })
+    }
+
+    /// Records that the sync server holds the write key with ID `id`, so
+    /// the next commit keeps no older write key.
+    pub(super) fn confirm_write_key(&self, id: &str) {
+        if let Ok(mut state) = self.state() {
+            state.confirmed_write_key = Some(id.to_owned());
+        }
     }
 
     /// Authenticate the manifest under the lock and require that it is still
@@ -1187,6 +1332,18 @@ impl LogStore {
         };
 
         let mut next = old.clone();
+        // The previous data key's write key joins the history in this same
+        // manifest, so a committed rotation always keeps it; one that cannot
+        // be derived fails the commit.
+        let previous_write_key = crate::vault::write_key(&state.credentials, &old.vault_id)
+            .map_err(|_| VaultError::Locked)?;
+        if let Some(installed) = &state.confirmed_write_key {
+            next.write_keys.confirm(installed, &previous_write_key);
+        }
+        if !same_key {
+            next.write_keys.push(&previous_write_key)?;
+        }
+        drop(previous_write_key);
         let mut removed = Vec::new();
         let full = match change {
             Change::Overlay(staged, selected) | Change::Apply(staged, selected) => {
@@ -1465,8 +1622,8 @@ impl LogStore {
         self.paths().manifest
     }
 
-    /// The digest and size of the cached portable snapshot when the cache
-    /// record names the committed state, without reading the snapshot: the
+    /// The cloud version and size of the cached portable snapshot when the
+    /// cache record names the committed state, without reading the snapshot: the
     /// record is AEAD-bound to that commit, so it vouches for the bytes
     /// installed for exactly this state (which are checked against it when
     /// read, and may since have been removed).
@@ -1487,11 +1644,15 @@ impl LogStore {
         })
     }
 
-    /// The portable schema-3 snapshot of the committed state for cloud sync,
-    /// read once and checked against its cache record, or regenerated (and
-    /// cached) when the committed state changed since it was written. Only a
+    /// The portable schema-3 snapshot of the committed state for cloud sync
+    /// and its cloud version, read once and checked against its cache
+    /// record, or regenerated (and cached) when the committed state changed
+    /// since it was written. Either way the snapshot is hashed once. Only a
     /// sync that uploads or preserves the whole vault needs it.
-    pub(super) fn snapshot_bytes(&self, data: &VaultData) -> Result<Vec<u8>, VaultError> {
+    pub(super) fn snapshot_bytes(
+        &self,
+        data: &VaultData,
+    ) -> Result<(Vec<u8>, [u8; 32]), VaultError> {
         run_blocking_io(|| {
             let paths = self.paths();
             paths.check_root()?;
@@ -1503,18 +1664,20 @@ impl LogStore {
             let manifest = self.current(&paths, &state, data)?;
             if let Some((expected, _)) = cache_record(&paths, &manifest, &state.credentials)?
                 && let Ok(bytes) = read_ciphertext(&paths.snapshot)
-                && digest(&[&bytes]) == expected
+                && snapshot_version(&paths, &bytes) == expected
             {
-                return Ok(bytes);
+                return Ok((bytes, expected));
             }
+            #[cfg(test)]
+            snapshot_work::count(&paths.snapshot, snapshot_work::Work::Build);
             let mut plain = encode_document(data, None)?;
             validate_encrypted_size(plain.len(), 0, MAX_VAULT_BYTES, "cloud snapshot")?;
             let bytes = try_encrypt_file_in_place(
                 &mut state.credentials.clone(),
                 std::mem::take(&mut *plain),
             )?;
-            install_snapshot_cache(&paths, &manifest, &state.credentials, &bytes)?;
-            Ok(bytes)
+            let version = install_snapshot_cache(&paths, &manifest, &state.credentials, &bytes)?;
+            Ok((bytes, version))
         })
     }
 
@@ -1662,26 +1825,86 @@ fn invalidate_snapshot(paths: &Paths) -> Result<(), VaultError> {
     }
 }
 
-/// Install `bytes` as the snapshot of the commit `manifest` names. The cache
-/// record is AEAD-bound to that commit, so it validates for no other state.
+/// The cache record format: 3 names the padded portable snapshot of sync
+/// protocol 2 by its cloud version (SHA-256) and size. A record of another
+/// format (written by an earlier release: an unpadded snapshot other
+/// devices cannot open, or one named by another digest) never validates, so
+/// the snapshot is regenerated.
+const SNAPSHOT_CACHE_FORMAT: u8 = 3;
+
+/// The cloud version of portable snapshot `bytes` (its SHA-256,
+/// docs/sync-deltas.md), which its cache record names. Computed only when a
+/// snapshot is installed or read back, never to tell whether it changed.
+fn snapshot_version(paths: &Paths, bytes: &[u8]) -> [u8; 32] {
+    #[cfg(test)]
+    snapshot_work::count(&paths.snapshot, snapshot_work::Work::Hash);
+    #[cfg(not(test))]
+    let _ = paths;
+    crate::cloud::version_of(bytes)
+}
+
+/// Test-only count, per snapshot path, of the portable snapshots built
+/// (encoded and encrypted) and hashed, so a test can show that a sync did
+/// neither. Keyed by path, so tests running in parallel never see each
+/// other's.
+#[cfg(test)]
+pub(crate) mod snapshot_work {
+    use std::{
+        collections::HashMap,
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) enum Work {
+        Build,
+        Hash,
+    }
+    static COUNTS: Mutex<Option<HashMap<(PathBuf, Work), usize>>> = Mutex::new(None);
+    pub(super) fn count(path: &Path, work: Work) {
+        *COUNTS
+            .lock()
+            .unwrap()
+            .get_or_insert_default()
+            .entry((path.to_owned(), work))
+            .or_default() += 1;
+    }
+    /// How many snapshots at `path` were built and hashed so far.
+    pub(crate) fn of(path: &Path) -> (usize, usize) {
+        let counts = COUNTS.lock().unwrap();
+        let get = |work| {
+            counts
+                .as_ref()
+                .and_then(|counts| counts.get(&(path.to_owned(), work)).copied())
+                .unwrap_or(0)
+        };
+        (get(Work::Build), get(Work::Hash))
+    }
+}
+
+/// Install `bytes` as the snapshot of the commit `manifest` names, and
+/// return its cloud version. The cache record is AEAD-bound to that commit,
+/// so it validates for no other state.
 fn install_snapshot_cache(
     paths: &Paths,
     manifest: &Manifest,
     credentials: &VaultCredentials,
     bytes: &[u8],
-) -> Result<(), VaultError> {
+) -> Result<[u8; 32], VaultError> {
     install(&paths.snapshot, bytes, true)?;
     let key = storage_key(credentials, Purpose::StorageSnapshotCache, manifest)?;
-    let mut named = digest(&[bytes]).to_vec();
+    let version = snapshot_version(paths, bytes);
+    let mut named = vec![SNAPSHOT_CACHE_FORMAT];
+    named.extend_from_slice(&version);
     named.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
     let record = seal_storage(
         &key,
         &aad(manifest, KIND_SNAPSHOT, manifest.sequence, &manifest.digest),
         &named,
     )?;
-    install(&paths.snapshot_cache(), &record, true)
+    install(&paths.snapshot_cache(), &record, true)?;
+    Ok(version)
 }
-/// The snapshot digest and size the cache record names for the commit
+/// The snapshot version and size the cache record names for the commit
 /// `manifest` describes, if the record is for exactly that commit.
 fn cache_record(
     paths: &Paths,
@@ -1698,8 +1921,9 @@ fn cache_record(
         &record,
     )
     .and_then(|named| {
-        let (digest, len) = named.split_first_chunk::<32>()?;
-        Some((*digest, u64::from_be_bytes(len.try_into().ok()?)))
+        let named = named.strip_prefix(&[SNAPSHOT_CACHE_FORMAT])?;
+        let (version, len) = named.split_first_chunk::<32>()?;
+        Some((*version, u64::from_be_bytes(len.try_into().ok()?)))
     }))
 }
 
@@ -1913,6 +2137,7 @@ fn create_layout(
         history: [0; 32],
         synced: [0; 32],
         tail: Vec::new(),
+        write_keys: WriteKeys::default(),
     };
     validate_encrypted_size(
         manifest.portable_len() as usize,

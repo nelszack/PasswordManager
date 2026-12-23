@@ -28,7 +28,7 @@ key file ──BLAKE3(keyfile) ‖ salt───┘                    │
    ┌──────────────┬──────────────┬───────────────────────┼──────────────────┬──────────────┬───────────────┐
  snapshot     manifest     storage checkpoint/      sync delta /         passkey PIN   attachment blob,
  payload      payload      transaction/snapshot     sync base                          attachment blob id,
-                           cache/strength                                              sync-write v1 (reserved)
+                           cache/strength                                              sync-write v1
 ```
 
 | Subkey (`<purpose>`) | Context | Encrypts |
@@ -42,7 +42,7 @@ key file ──BLAKE3(keyfile) ‖ salt───┘                    │
 | `passkey pin` | vault ID | this device's passkey PIN record |
 | `attachment blob` | vault ID | attachment blobs (*Attachment blobs*, below) |
 | `attachment blob id` | vault ID | the BLAKE3 key that names a blob after its content (a MAC, not encryption) |
-| `sync-write` | — | reserved: a write-authorization key a later sync revision may give the server |
+| `sync-write` | vault ID | not an encryption key: the vault's write key, sent with every cloud write; the server stores only its SHA-256 ([sync-deltas.md](sync-deltas.md#write-key)) |
 
 Every derivation label is versioned and used for exactly one purpose; no key
 encrypts two kinds of object. The data key itself never encrypts anything.
@@ -248,7 +248,7 @@ written) only costs a full transfer.
 | Needs | the unlocked session (+ the new password or key file) | the vault's current password or key file, re-verified under the unlock throttle |
 | Data key | unchanged | new random key |
 | Writes | one manifest: new key block and one empty frame (revision + 1); checkpoint, log and epoch untouched | a compacting commit: new epoch, new generation, every object rewritten; old generations removed |
-| Sync | the next upload is one full snapshot carrying the new key block at the next credential generation (the sync base names the old block, so no delta); deltas resume after it | the next upload is a full snapshot; other devices' sessions cannot decrypt it and ask to unlock a comparison copy with the vault's credentials |
+| Sync | the next upload is one full snapshot carrying the new key block at the next credential generation (the sync base names the old block, so no delta); deltas resume after it | the same commit adds the previous write key to the storage manifest's write-key history; the next upload is a full snapshot that proves the old write key and replaces it on the server in the same server commit; other devices' sessions cannot decrypt it and ask to unlock a comparison copy with the vault's credentials |
 | Biometric enrollment (Android) | still opens the vault (it binds the data key) | stale; re-enroll after a password unlock |
 | Passkey PIN, sync anchors | survive | PIN must be set again; anchors restart from the full snapshot |
 
@@ -293,7 +293,7 @@ setting and no migration command any more.
   lock                     writer lock file; never replaced or removed
   <generation>.checkpoint  immutable sealed record of every item
   <generation>.log         length-prefixed sealed frames; only the committed prefix counts
-  snapshot-cache           sealed digest binding <stem>.snapshot to one commit
+  snapshot-cache           sealed format byte (2) ‖ digest binding <stem>.snapshot to one commit
   blobs/                   private directory (0700), created with the first attachment
     <blob id, 64 hex>      one immutable sealed attachment blob
   strength                 sealed password-strength scores (derived data, below)
@@ -310,7 +310,13 @@ Associated data is fixed-width: `"PMSTORE\0" ‖ format ‖ schema ‖ kind ‖
 vault_id ‖ epoch ‖ generation ‖ sequence ‖ previous_digest`. Kinds: checkpoint
 (sequence = base, previous = 0), transaction frame (absolute sequence, previous
 frame's digest; the first frame chains from the checkpoint digest), snapshot
-cache (the commit's sequence and digest).
+cache (the commit's sequence and digest). A snapshot cache record seals a
+format byte (3: the padded snapshot of sync protocol 2, named by its cloud
+version), the snapshot's SHA-256 (its cloud version) and its length. The
+record alone names the vault's portable snapshot, so a sync compares it with
+the cloud head, anchors a delta at it and detects a download's own bytes
+without reading or hashing the snapshot. A record of another format (from an
+earlier release) never validates, so its snapshot is regenerated.
 
 A record is MessagePack `{document: <schema-3 vault document>, removed: [id]}`:
 complete changed items, explicit tombstones, the vault revision and next item
@@ -328,9 +334,15 @@ The manifest payload is a named MessagePack map: format, schema, vault ID,
 epoch, generation, checkpoint length and digest, base sequence/revision,
 committed sequence/position/digest, revision, next item ID, the portable
 item count and byte total, the attachment byte total, the **storage history**
-and the **synced marker** (below), and the **frame tail**: committed frames after the
-log's committed length, in the same encoding and chain (at most 16 KiB). It
-must satisfy `sequence − base_sequence ≤ 1024` and
+and the **synced marker** (below), the **frame tail**: committed frames after
+the log's committed length, in the same encoding and chain (at most 16 KiB),
+and the **write-key history**: the sync write keys of earlier data keys, newest
+first, at most 16 (32 bytes each, absent when empty). A commit that changes
+the data key adds the previous data key's write key in the same manifest, and
+the commit after the sync server confirmed which key it holds drops the older
+ones ([sync-deltas.md](sync-deltas.md), *Write key*). None is evicted: a
+data-key change that would keep a 17th is refused until a sync confirms a key.
+It must satisfy `sequence − base_sequence ≤ 1024` and
 `revision − base_revision ≥ sequence − base_sequence` (every frame advances
 the revision: a local transaction by exactly one, applied cloud changes to the
 sender's revision, which may be further ahead). Replay requires each frame to
@@ -482,8 +494,9 @@ a crash leaves leftovers, each at most that attempt's own new content; there
 is no fixed total, so repeated failures add up until that collection. The committed state includes trashed items (restorable with their
 attachments); password history holds no attachments; superseded generations,
 the only other local states, are removed by the same commit. Portable copies
-(the sync snapshot, encrypted backups, exports, recovery copies, cloud
-snapshots and deltas) carry content inline and need no blob. A crash before a
+(the sync snapshot, encrypted backups, exports, recovery copies and cloud
+snapshots) carry content inline and need no blob; cloud deltas reference
+blobs, which the sync engine imports before the commit that applies them. A crash before a
 commit leaves at most unreferenced encrypted blobs, collected by a later
 sweep; a crash during a sweep leaves the rest for the next one. Fault
 injection at every boundary of adding, removing, rotating and converting
@@ -505,20 +518,22 @@ re-encrypt) or while committing, so a failed rotation leaves neither
 plaintext nor keys behind for a later one to adopt. A credential change keeps the data key, so blobs
 stay as they are.
 
-**Portable formats are self-contained and unchanged.** Snapshots (sync,
-conversion, recovery copies), encrypted backups and sync delta records encode
-attachments inline as MessagePack `bin` in the schema-3 document, read from
+**Portable formats are self-contained.** Snapshots (sync, conversion,
+recovery copies) and encrypted backups encode attachments inline as MessagePack `bin` in the schema-3 document, read from
 their blobs while encoding; portable JSON exports carry base64. Decoding one
 keeps content in memory until the commit that stores it as blobs; converting,
 restoring and importing therefore produce blobs, and a cloud apply whose
 attachments are already stored rewrites none.
 
-**Next step (sync protocol v2):** `Vault::referenced_blobs`,
-`Vault::export_blob` (the verified sealed file, valid on every device of the
-vault) and `Vault::import_blob` (verify, then store under the writer lock;
-the following commit must reference it or its sweep removes it) are the seam
-for transferring only missing blobs. Until then a delta for an edited item
-with attachments still carries their content.
+**Cloud deltas reference blobs** (sync protocol 2,
+[sync-deltas.md](sync-deltas.md#attachment-blobs)): a delta record encodes
+attachments as stored references (ID and size) and lists their IDs in its
+header. `Vault::export_blob` (the verified sealed file, valid on every device
+of the vault) supplies the blobs the server reports missing, and
+`Vault::import_blob` (verify, then store under the writer lock; the following
+commit must reference it or its sweep removes it) stores the ones a device
+lacks before applying the delta. An edit next to an attachment therefore
+moves no attachment bytes.
 
 ## Strength scores
 
@@ -805,9 +820,5 @@ boundary of embedded, spilled and compacting saves, rekey and deletion).
 
 ## Follow-up
 
-- Sync protocol v2: send and receive only missing attachment blobs through
-  the seam above instead of inline content in deltas and snapshots.
-- A sync revision that uses the reserved `sync-write v1` subkey so the server
-  can check write authorization without reading data.
 - Data-key rotation from the desktop and Android UI (CLI only for now).
 - Parallel chunked checkpoint encoding for very large vaults.

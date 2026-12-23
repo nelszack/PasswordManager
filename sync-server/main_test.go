@@ -160,8 +160,22 @@ func TestDownloadSurvivesPruningWithoutBlockingAnotherCommit(t *testing.T) {
 	}
 }
 
+// skipDurability makes the flushes of commits return at once. Every flush
+// is still called in its place (tests count them and inject their
+// failures); only the wait for the device goes, so no test depends on how
+// fast the disk flushes. Benchmarks keep real flushes unless they ask.
+func skipDurability(t testing.TB) {
+	file, dir := syncFile, syncDirectory
+	syncFile = func(*os.File) error { return nil }
+	syncDirectory = func(string) error { return nil }
+	t.Cleanup(func() { syncFile, syncDirectory = file, dir })
+}
+
 func fixture(t testing.TB) (*server, *httptest.Server, string) {
 	t.Helper()
+	if _, benchmark := t.(*testing.B); !benchmark {
+		skipDurability(t)
+	}
 	root := t.TempDir()
 	for _, d := range []string{"devices", "vaults"} {
 		if e := os.Mkdir(filepath.Join(root, d), 0700); e != nil {
@@ -177,6 +191,8 @@ func fixture(t testing.TB) (*server, *httptest.Server, string) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	// Most tests create many vaults; permits.go's tests check permits.
+	s.openCreation = true
 	h := httptest.NewServer(s)
 	t.Cleanup(h.Close)
 	return s, h, token
@@ -189,14 +205,21 @@ func restart(t testing.TB, s *server) *server {
 	if err != nil {
 		t.Fatal(err)
 	}
+	restarted.openCreation = true
 	return restarted
 }
+
+// testWriteKey is the write key every test vault is created with.
+var testWriteKey = strings.Repeat("7", 64)
 
 func requestHeaders(req *http.Request, token, base string) {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	req.Header.Set(chainAccept, chainFeature)
+	req.Header.Set(syncAccept, syncFeature)
+	if req.Method == "PUT" {
+		req.Header.Set(writeKeyHeader, testWriteKey)
+	}
 	if base == "*" {
 		req.Header.Set("If-None-Match", "*")
 	} else if base != "" {
@@ -206,10 +229,10 @@ func requestHeaders(req *http.Request, token, base string) {
 
 // snapshotBody is the ciphertext of a one-snapshot chain download.
 func snapshotBody(body []byte) string {
-	if len(body) < 29 || string(body[:5]) != "PMC1\x01" {
+	if len(body) < 45 || string(body[:5]) != "PMC2\x01" {
 		return "<not a snapshot chain>"
 	}
-	return string(body[29:])
+	return string(body[45:])
 }
 
 func request(t *testing.T, h *httptest.Server, token, method, path, base, body string) *http.Response {
@@ -239,7 +262,7 @@ func TestConditionalUploadsAndRetention(t *testing.T) {
 		t.Fatal(stale.Status)
 	}
 	for i := 0; i < 5; i++ {
-		res := request(t, h, token, "PUT", path, version, "encrypted-next")
+		res := request(t, h, token, "PUT", path, version, fmt.Sprintf("encrypted-next-%d", i))
 		if res.StatusCode != 200 {
 			t.Fatal(res.Status)
 		}
@@ -255,7 +278,7 @@ func TestConditionalUploadsAndRetention(t *testing.T) {
 	}
 	current := request(t, h, token, "GET", path, "", "")
 	data, _ := io.ReadAll(current.Body)
-	if snapshotBody(data) != "encrypted-next" {
+	if snapshotBody(data) != "encrypted-next-4" {
 		t.Fatal(string(data))
 	}
 	files, e := filepath.Glob(filepath.Join(s.root, "vaults", strings.Repeat("b", 32), "*.vault"))
@@ -288,40 +311,40 @@ func TestAuthenticationRevocationAndPaths(t *testing.T) {
 		t.Fatal(res.Status)
 	}
 }
-func TestNotificationsAndFullDisk(t *testing.T) {
+func TestWaitingDownloadsAndFullDisk(t *testing.T) {
 	s, h, token := fixture(t)
-	s.mu.Lock()
-	generation := s.generation
-	s.mu.Unlock()
+	path := "/v1/vaults/" + strings.Repeat("b", 32)
+	first := request(t, h, token, "PUT", path, "*", "encrypted")
+	if first.StatusCode != 200 {
+		t.Fatal(first.Status)
+	}
 	done := make(chan string, 1)
 	go func() {
-		req, _ := http.NewRequest("GET", h.URL+"/v1/events?since="+generation, nil)
+		req, _ := http.NewRequest("GET", h.URL+path, nil)
 		requestHeaders(req, token, "")
+		req.Header.Set("If-None-Match", first.Header.Get("ETag"))
+		req.Header.Set("Prefer", "wait=20")
 		res, e := h.Client().Do(req)
 		if e != nil {
 			done <- e.Error()
 			return
 		}
 		defer res.Body.Close()
-		var v map[string]string
-		e = json.NewDecoder(res.Body).Decode(&v)
-		if e != nil {
-			done <- e.Error()
-			return
-		}
-		done <- v["generation"]
+		data, _ := io.ReadAll(res.Body)
+		done <- res.Status + " " + snapshotBody(data)
 	}()
-	res := request(t, h, token, "PUT", "/v1/vaults/"+strings.Repeat("b", 32), "*", "encrypted")
+	eventually(t, s, func() bool { return s.devices[deviceID(token)] != nil })
+	res := request(t, h, token, "PUT", path, first.Header.Get("ETag"), "encrypted-next")
 	if res.StatusCode != 200 {
 		t.Fatal(res.Status)
 	}
 	select {
-	case next := <-done:
-		if next == generation || !validID(next, 16) {
-			t.Fatal(next)
+	case got := <-done:
+		if got != "200 OK encrypted-next" {
+			t.Fatal(got)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("notification did not wake")
+		t.Fatal("a commit did not end the wait")
 	}
 	s.mu.Lock()
 	s.limits.minFree = 1 << 62
@@ -379,7 +402,7 @@ func TestHealthRevealsTheBuildOnlyToDevices(t *testing.T) {
 	}
 	anonymous, raw := health("")
 	// The random instance ID ties the listener to --health-check's lock file.
-	if anonymous != (serverVersion{Protocol: 1, Features: chainFeature, Instance: s.instance}) || strings.Contains(raw, "build") || strings.Contains(raw, "version") {
+	if anonymous != (serverVersion{Protocol: 2, Features: syncFeature, Instance: s.instance}) || strings.Contains(raw, "build") || strings.Contains(raw, "version") {
 		t.Fatalf("anonymous health response: %s", raw)
 	}
 	want := versionInfo()
@@ -456,12 +479,12 @@ func TestCommitsLogTheirDevice(t *testing.T) {
 	log.SetOutput(&buffer)
 	t.Cleanup(func() { log.SetOutput(previous) })
 	id := strings.Repeat("c", 32)
-	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 100)))
+	base := etag(localPut(s, token, id, "*", strings.Repeat("s", 1000)))
 	head := etag(deltaPut(s, token, id, base, "delta"))
 	device := deviceID(token)
 	for _, want := range []string{
-		"commit vault=" + id + " version=" + unquote(base) + " snapshot bytes=100 device=" + device,
-		"commit vault=" + id + " version=" + unquote(head) + " delta bytes=5 device=" + device,
+		"commit vault=" + id + " version=" + unquote(base) + " snapshot bytes=1000 device=" + device,
+		"commit vault=" + id + " version=" + unquote(head) + " delta bytes=139 device=" + device,
 	} {
 		if !strings.Contains(buffer.String(), want) {
 			t.Fatalf("log lacks %q:\n%s", want, buffer.String())
@@ -720,6 +743,45 @@ func TestTransfersExtendDeadlinesOnlyWhileMakingProgress(t *testing.T) {
 	}
 }
 
+// A commit whose disk flushes outlast the whole request deadline still
+// delivers its acknowledgement: the reply's deadline starts with the reply,
+// so a committed upload never loses its reply to time spent on the disk.
+func TestACommitSlowerThanTheRequestDeadlineKeepsItsReply(t *testing.T) {
+	previous := requestTimeout
+	requestTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { requestTimeout = previous })
+	s, h, token := fixture(t)
+	id := strings.Repeat("e", 32)
+	path := "/v1/vaults/" + id
+	anchor := request(t, h, token, "PUT", path, "*", strings.Repeat("x", 4000)).Header.Get("ETag")
+	flush := syncFile
+	syncFile = func(f *os.File) error { time.Sleep(2 * requestTimeout); return flush(f) }
+	t.Cleanup(func() { syncFile = flush })
+	uploads := []struct{ name, path, base, body string }{
+		{"delta", path + "/delta", anchor, string(deltaRecord(id, 1, anchor, anchor, nil, "slow delta"))},
+		{"blob", path + "/blobs/" + blobID(1), "", sealedBlob("slow blob")},
+		{"snapshot", path, "", strings.Repeat("y", 4000)},
+	}
+	for _, upload := range uploads {
+		base := upload.base
+		if upload.name == "snapshot" {
+			base = `"` + s.state(id).head().Version + `"`
+		}
+		start := time.Now()
+		res := request(t, h, token, "PUT", upload.path, base, upload.body)
+		if res.StatusCode/100 != 2 {
+			t.Fatalf("%s: %s", upload.name, res.Status)
+		}
+		if _, err := io.ReadAll(res.Body); err != nil {
+			t.Fatalf("%s reply cut off after %v: %v", upload.name, time.Since(start), err)
+		}
+	}
+	syncFile = flush
+	checkStorage(t, s)
+}
+
+// Startup removes staging files, and a vault directory holding nothing
+// else; a directory with a snapshot but no head stays (headless_test.go).
 func TestStartupRemovesAbandonedFirstCommitsAndStagingFiles(t *testing.T) {
 	s, h, token := fixture(t)
 	committed := strings.Repeat("a", 32)
@@ -727,24 +789,30 @@ func TestStartupRemovesAbandonedFirstCommitsAndStagingFiles(t *testing.T) {
 	if res.StatusCode != 200 {
 		t.Fatal(res.Status)
 	}
-	headless := filepath.Join(s.root, "vaults", strings.Repeat("b", 32))
-	if err := os.MkdirAll(headless, 0700); err != nil {
-		t.Fatal(err)
+	staged := filepath.Join(s.root, "vaults", strings.Repeat("b", 32))
+	empty := filepath.Join(s.root, "vaults", strings.Repeat("c", 32))
+	orphan := filepath.Join(s.root, "vaults", strings.Repeat("d", 32), "orphan.vault")
+	for _, dir := range []string{staged, empty, filepath.Dir(orphan)} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	stale := filepath.Join(s.root, "vaults", committed, ".pending-123")
-	for _, file := range []string{filepath.Join(headless, "orphan.vault"), stale} {
+	for _, file := range []string{filepath.Join(staged, ".pending-456"), stale, orphan} {
 		if err := os.WriteFile(file, []byte("abandoned"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := removeAbandoned(s.root); err != nil {
+	if err := startupCleanup(s.root); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(headless); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("headless vault kept: %v", err)
+	for _, gone := range []string{staged, empty, stale} {
+		if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s kept: %v", gone, err)
+		}
 	}
-	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("staging file kept: %v", err)
+	if _, err := os.Stat(orphan); err != nil {
+		t.Fatalf("snapshot of a headless vault removed: %v", err)
 	}
 	if got := request(t, h, token, "GET", "/v1/vaults/"+committed, "", ""); got.StatusCode != 200 {
 		t.Fatal("committed vault removed")
@@ -770,9 +838,21 @@ func TestVisibleButUnflushedHeadStillNotifiesListeners(t *testing.T) {
 		return flush(dir)
 	}
 	t.Cleanup(func() { syncDirectory = flush })
-	s.mu.Lock()
-	generation := s.generation
-	s.mu.Unlock()
+	waiting := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest("GET", h.URL+path, nil)
+		requestHeaders(req, token, "")
+		req.Header.Set("If-None-Match", first.Header.Get("ETag"))
+		req.Header.Set("Prefer", "wait=20")
+		res, e := h.Client().Do(req)
+		if e != nil {
+			waiting <- 0
+			return
+		}
+		res.Body.Close()
+		waiting <- res.StatusCode
+	}()
+	eventually(t, s, func() bool { return s.devices[deviceID(token)] != nil })
 	uncertain := request(t, h, token, "PUT", path, first.Header.Get("ETag"), "encrypted-two")
 	if uncertain.StatusCode != 500 {
 		t.Fatal(uncertain.Status)
@@ -782,10 +862,13 @@ func TestVisibleButUnflushedHeadStillNotifiesListeners(t *testing.T) {
 	if data, _ := io.ReadAll(current.Body); snapshotBody(data) != "encrypted-two" {
 		t.Fatalf("head not replaced: %q", data)
 	}
-	events := request(t, h, token, "GET", "/v1/events?since="+generation, "", "")
-	var reply map[string]string
-	if err := json.NewDecoder(events.Body).Decode(&reply); err != nil || reply["generation"] == generation {
-		t.Fatalf("listeners not notified: %v %v", reply, err)
+	select {
+	case code := <-waiting:
+		if code != 200 {
+			t.Fatalf("waiting download: %d", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("waiting downloads not woken")
 	}
 	s.mu.Lock()
 	pending := s.pending
