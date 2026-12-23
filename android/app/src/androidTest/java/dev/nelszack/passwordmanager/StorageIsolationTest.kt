@@ -52,7 +52,7 @@ class StorageIsolationTest {
         val real = vault.context.filesDir.resolve("vaults")
         val before = real.list()?.toSet().orEmpty()
         // App code names the real directory with every request; the bound root must win.
-        val created = Vault.json("create", "password" to "Synthetic-Isolation-Key-6230!")
+        val created = SyntheticKeys.create("Synthetic-Isolation-Key-6230!")
         val name = created.getString("vault")
         try {
             assertTrue(SyntheticStorage.directory.resolve(name).isFile)
@@ -61,6 +61,7 @@ class StorageIsolationTest {
         } finally {
             Vault.request("lock")
             SyntheticStorage.directory.resolve(name).delete()
+            SyntheticStorage.directory.resolve("$name.storage").deleteRecursively()
         }
     }
 

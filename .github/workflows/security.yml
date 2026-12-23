@@ -66,6 +66,9 @@ jobs:
           fallback: none
       - name: Scan locked dependencies
         run: cargo audit --deny warnings
+      - name: Scan the upstream releases behind vendor/
+        # Cargo.lock lists patched crates as path packages, which advisories never match.
+        run: python3 scripts/vendor_crates.py audit --deny warnings
 
   npm-audit:
     needs: plan

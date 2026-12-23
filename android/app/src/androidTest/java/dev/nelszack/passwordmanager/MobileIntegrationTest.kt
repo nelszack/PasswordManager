@@ -75,7 +75,7 @@ class MobileIntegrationTest {
         SyntheticStorage.verify(context)
         Vault.context = context
         Vault.request("lock")
-        val created = Vault.json("create", "password" to "Cedar-Lantern-Quartz-9274!")
+        val created = SyntheticKeys.create("Cedar-Lantern-Quartz-9274!")
         try {
             Vault.command(
                 VaultCommands.add(
@@ -124,11 +124,7 @@ class MobileIntegrationTest {
             assertThrows(IllegalStateException::class.java) {
                 Vault.command(VaultCommands.search())
             }
-            Vault.request(
-                "unlock",
-                "vault" to created.getString("vault"),
-                "password" to "Cedar-Lantern-Quartz-9274!",
-            )
+            SyntheticKeys.unlock(created.getString("vault"), "Cedar-Lantern-Quartz-9274!")
             val keys = Vault.request("passkeys") as JSONArray
             assertEquals(1, keys.length())
             val id = keys.getJSONObject(0).getLong("id")
@@ -189,14 +185,11 @@ class MobileIntegrationTest {
                     "origin" to "https://evil.com",
                 )
             }
-            val wrapped = Vault.json("biometric_material")
+            val (_, material) = Vault.keyReply("biometric_material")
             Vault.request("lock")
-            Vault.request(
-                "biometric_unlock",
-                "vault" to created.getString("vault"),
-                "material" to wrapped.getString("material"),
-            )
-            assertThrows(IllegalStateException::class.java) { Vault.request("biometric_material") }
+            Vault.requestWithKey("biometric_unlock", material, "vault" to created.getString("vault"))
+            assertTrue(material.all { it == 0.toByte() })
+            assertThrows(IllegalStateException::class.java) { Vault.keyReply("biometric_material") }
         } finally {
             Vault.request("lock")
             SyntheticStorage.directory.resolve(created.getString("vault")).delete()

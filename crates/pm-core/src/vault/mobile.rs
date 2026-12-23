@@ -37,6 +37,8 @@ const SYNC_BUSY: &str = "A background sync is still running; try again shortly";
 const SYNC_TURN_WAIT: Duration = Duration::from_secs(15);
 /// Largest request accepted over the FFI boundary (encoded imports and backups).
 const MAX_REQUEST_BYTES: usize = 180 * 1024 * 1024;
+/// Largest key material: key files are small, and a password is far shorter.
+const MAX_KEY_BYTES: usize = 1024 * 1024;
 /// Biometric material is a 32-byte key followed by the vault's authenticated
 /// 38-byte format/KDF/salt prefix, so a re-keyed vault invalidates it.
 const KEY_BYTES: usize = 32;
@@ -49,7 +51,33 @@ or an encrypted backup and import that file instead";
 
 /// File content sent with a request: raw bytes from [`MobileVault::call_binary`],
 /// or the base64url `data` field of a JSON request, decoded before routing.
+/// Key material uses the same type but only ever arrives as raw bytes.
 type Payload = Zeroizing<Vec<u8>>;
+
+/// The raw bytes beside a [`MobileVault::call_binary`] request: file
+/// content, and key material for the requests that take one.
+#[derive(Default)]
+pub struct Binary {
+    pub data: Option<Payload>,
+    pub key: Option<Payload>,
+}
+
+#[cfg(test)]
+impl Binary {
+    /// File content only, without key material.
+    fn content(data: Option<Payload>) -> Self {
+        Self { data, key: None }
+    }
+}
+
+/// What a request's key material is: the UTF-8 bytes of a password, or the
+/// raw bytes of a key file.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+enum Credential {
+    Password,
+    KeyFile,
+}
 
 thread_local! {
     /// File content a handler returns, collected by the call on this thread.
@@ -92,21 +120,31 @@ enum Request {
     Lock,
     Status,
     Vaults,
+    // Key material (`key` fields) never appears in the JSON request: it
+    // arrives as raw bytes beside it (see `MobileVault::call_binary`).
     Unlock {
         vault: String,
-        password: Option<SecretString>,
-        key_file: Option<SecretString>,
+        credential: Credential,
+        #[serde(skip)]
+        key: Payload,
     },
+    /// `key` is the material `biometric_material` returned.
     BiometricUnlock {
         vault: String,
-        material: SecretString,
+        #[serde(skip)]
+        key: Payload,
     },
+    /// `key` is the new master password.
     Create {
-        password: SecretString,
+        #[serde(skip)]
+        key: Payload,
     },
+    /// `key` is the new vault's key file.
     CreateKey {
-        key_file: SecretString,
+        #[serde(skip)]
+        key: Payload,
     },
+    /// A new random key file, returned as raw bytes.
     NewKeyFile,
     ImportVault {
         #[serde(skip)]
@@ -115,16 +153,19 @@ enum Request {
     RestoreBackup {
         #[serde(skip)]
         data: Payload,
-        password: Option<SecretString>,
-        key_file: Option<SecretString>,
+        credential: Credential,
+        #[serde(skip)]
+        key: Payload,
     },
     SettingsGet,
     SettingsSave {
         settings: tools::MobileSettings,
     },
     Generate(tools::GeneratorOptions),
+    /// `key` is the password to assess.
     Passcheck {
-        password: SecretString,
+        #[serde(skip)]
+        key: Payload,
     },
     /// Per-type editor labels and suggested custom fields, shared with the desktop.
     ItemProfiles,
@@ -221,6 +262,8 @@ enum Request {
         origin: String,
     },
     Snapshot,
+    /// The open vault's key and authenticated header prefix, returned as raw
+    /// bytes, for the app to wrap with a biometric-bound device key.
     BiometricMaterial,
     Passkeys {
         request: Option<Value>,
@@ -299,12 +342,14 @@ enum Request {
         review_token: Option<String>,
     },
     BackupCreate {
-        password: Option<SecretString>,
-        key_file: Option<SecretString>,
+        credential: Credential,
+        #[serde(skip)]
+        key: Payload,
     },
     Rekey {
-        password: Option<SecretString>,
-        key_file: Option<SecretString>,
+        credential: Credential,
+        #[serde(skip)]
+        key: Payload,
     },
     /// Counts this vault's recovery copies still encrypted with old credentials.
     RekeyRecovery,
@@ -582,6 +627,27 @@ impl Request {
             _ => None,
         }
     }
+
+    /// Where this request keeps its key material, for those that take one.
+    fn key_mut(&mut self) -> Option<&mut Payload> {
+        match self {
+            Self::Unlock { key, .. }
+            | Self::BiometricUnlock { key, .. }
+            | Self::Create { key }
+            | Self::CreateKey { key }
+            | Self::RestoreBackup { key, .. }
+            | Self::Passcheck { key }
+            | Self::BackupCreate { key, .. }
+            | Self::Rekey { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Requests whose reply content is key material. They are refused on the
+    /// JSON text path, which would carry it base64-encoded inside a string.
+    fn returns_key(&self) -> bool {
+        matches!(self, Self::BiometricMaterial | Self::NewKeyFile)
+    }
 }
 
 impl MobileVault {
@@ -664,6 +730,8 @@ impl MobileVault {
     /// mutex, and network work runs between its snapshot and apply steps.
     /// File content travels base64url-encoded in the JSON `data` field, both
     /// ways. [`Self::call_binary`] passes it as raw bytes instead.
+    /// Key material never travels this way: requests that take or return it
+    /// are refused here (see [`Self::call_binary`]).
     pub fn call(&self, input: &str) -> Result<Value, String> {
         let (value, outgoing) = self.call_inner(input, None)?;
         let mut value = value.into_json();
@@ -677,18 +745,28 @@ impl MobileVault {
     /// beside a JSON request without `data`, and file content in replies
     /// returned the same way. Avoids base64 and the large text copies it
     /// causes on both sides of the FFI boundary.
+    ///
+    /// This is also the only route for key material: passwords (as UTF-8),
+    /// key files and biometric material arrive as `bytes.key`, and key
+    /// material a request returns (biometric material, a new key file) comes
+    /// back as the reply content. None of it ever becomes JSON text.
     pub fn call_binary(
         &self,
         input: &str,
-        data: Option<Payload>,
+        bytes: Binary,
     ) -> Result<(Value, Option<Payload>), String> {
-        if data
+        if bytes
+            .data
             .as_ref()
             .is_some_and(|bytes| bytes.len() > MAX_REQUEST_BYTES)
+            || bytes
+                .key
+                .as_ref()
+                .is_some_and(|key| key.len() > MAX_KEY_BYTES)
         {
             return Err("Mobile request exceeds limit".into());
         }
-        self.call_inner(input, Some(data))
+        self.call_inner(input, Some(bytes))
             .map(|(value, content)| (value.into_json(), content))
     }
 
@@ -741,17 +819,22 @@ impl MobileVault {
         text
     }
 
-    /// `binary` is the raw content of a [`Self::call_binary`] request, or
-    /// `None` when content arrives as a JSON field.
+    /// `binary` holds the raw bytes of a [`Self::call_binary`] request, or
+    /// `None` on the JSON text path, where content arrives as a JSON field
+    /// and key material cannot arrive or leave at all.
     fn call_inner(
         &self,
         input: &str,
-        binary: Option<Option<Payload>>,
+        binary: Option<Binary>,
     ) -> Result<(MobileReply, Option<Payload>), String> {
         if input.len() > MAX_REQUEST_BYTES {
             return Err("Mobile request exceeds limit".into());
         }
+        let text_path = binary.is_none();
         let request = parse_request(input, binary)?;
+        if text_path && request.returns_key() {
+            return Err(KEY_TEXT_PATH.into());
+        }
         let ticket = Ticket::new(self.cancellation);
         if matches!(request, Request::Lock) {
             if let Some(flag) = self.cancellation {
@@ -1050,7 +1133,7 @@ impl MobileVault {
 /// straight from the text. Anything else, and any text the typed parse
 /// refuses, takes [`parse_payload_request`], so every reply and error stays
 /// exactly as before.
-fn parse_request(input: &str, binary: Option<Option<Payload>>) -> Result<Request, String> {
+fn parse_request(input: &str, binary: Option<Binary>) -> Result<Request, String> {
     #[derive(Deserialize)]
     struct Command<'a> {
         #[serde(borrow)]
@@ -1070,7 +1153,9 @@ fn parse_request(input: &str, binary: Option<Option<Payload>>) -> Result<Request
     fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
         serde::de::IgnoredAny::deserialize(value).map(|_| true)
     }
-    let direct = binary.as_ref().is_none_or(Option::is_none)
+    let direct = binary
+        .as_ref()
+        .is_none_or(|bytes| bytes.data.is_none() && bytes.key.is_none())
         && !reference_path()
         && serde_json::from_str::<Kind<'_>>(input).is_ok_and(|kind| {
             !kind.data
@@ -1094,7 +1179,7 @@ fn parse_request(input: &str, binary: Option<Option<Payload>>) -> Result<Request
 
 /// The general parser: takes file content out of the envelope, then wipes
 /// the generic JSON tree that held any secrets.
-fn parse_payload_request(input: &str, binary: Option<Option<Payload>>) -> Result<Request, String> {
+fn parse_payload_request(input: &str, binary: Option<Binary>) -> Result<Request, String> {
     let mut envelope: Value = serde_json::from_str(input).map_err(|_| "Invalid mobile request")?;
     let op = envelope
         .get("op")
@@ -1105,6 +1190,10 @@ fn parse_payload_request(input: &str, binary: Option<Option<Payload>>) -> Result
     // File content is taken out of the envelope before typed parsing,
     // so the request owns the decoded bytes and nothing is copied twice.
     let field = envelope.as_object_mut().and_then(|o| o.remove("data"));
+    let (binary, key) = match binary {
+        Some(Binary { data, key }) => (Some(data), key),
+        None => (None, None),
+    };
     let payload = match (binary, field) {
         (Some(bytes), None) => bytes,
         (None, None) => None,
@@ -1129,10 +1218,19 @@ fn parse_payload_request(input: &str, binary: Option<Option<Payload>>) -> Result
         (None, None) => {}
         _ => return Err(invalid()),
     }
+    // Key material is required exactly where a request takes one; on the
+    // text path there is none, so those requests are refused.
+    match (request.key_mut(), key) {
+        (Some(slot), Some(bytes)) => *slot = bytes,
+        (None, None) => {}
+        (Some(_), None) => return Err(KEY_TEXT_PATH.into()),
+        (None, Some(_)) => return Err(invalid()),
+    }
     Ok(request)
 }
 
 const MISROUTED: &str = "Mobile request was routed incorrectly";
+const KEY_TEXT_PATH: &str = "Key material travels only as raw bytes beside the request";
 /// The engine's refusal for an unconnected vault, with Android's way to connect it.
 const NOT_BOUND_HINT: &str =
     "This vault is not connected to sync; turn it on in Tools > Sync controls";
@@ -1350,37 +1448,27 @@ impl MobileState {
             Request::Vaults => Ok(json!(self.vault_names()?)),
             Request::Unlock {
                 vault,
-                password,
-                key_file,
+                credential,
+                key,
             } => {
                 self.lock();
                 // One read: the key file binds to this header and the same
                 // bytes are decrypted.
                 let encrypted = self.read_vault_file(&vault)?;
-                let key = match key_file {
-                    Some(encoded) => {
-                        let data = Zeroizing::new(passkey::decode(&encoded)?);
-                        crate::encryption::credentials_from_keyfile_bytes(&encrypted, &data)?
-                    }
-                    None => {
-                        PasswordType::Password(password.ok_or("Missing password")?.expose_owned())
-                            .into()
-                    }
-                };
+                let key = tools::existing_credentials(credential, key, &encrypted)?;
                 self.unlock_contents(&vault, &encrypted, key, true)?;
                 Ok(json!({}))
             }
-            Request::BiometricUnlock { vault, material } => {
-                self.biometric_unlock(&vault, &material)?;
+            Request::BiometricUnlock { vault, key } => {
+                self.biometric_unlock(&vault, &key)?;
                 Ok(json!({}))
             }
-            Request::Create { password } => {
-                validate_new_password(&password)?;
-                let key = PasswordType::Password(password.expose_owned()).into();
+            Request::Create { key } => {
+                let key = tools::new_credentials(Credential::Password, key)?;
                 self.create_with_key(key).map_err(|e| e.to_string())
             }
-            Request::CreateKey { key_file } => {
-                let key = tools::new_credentials(None, Some(key_file))?;
+            Request::CreateKey { key } => {
+                let key = tools::new_credentials(Credential::KeyFile, key)?;
                 self.create_with_key(key).map_err(|e| e.to_string())
             }
             Request::NewKeyFile => Ok(tools::new_key_file()),
@@ -1400,9 +1488,9 @@ impl MobileState {
             }
             Request::RestoreBackup {
                 data,
-                password,
-                key_file,
-            } => self.restore_backup(&data, password, key_file),
+                credential,
+                key,
+            } => self.restore_backup(&data, credential, key),
             Request::BiometricMaterial => self.biometric_material(),
             _ => Err(MISROUTED.into()),
         }
@@ -1418,7 +1506,8 @@ impl MobileState {
                 Ok(json!(self.settings))
             }
             Request::Generate(options) => options.generate(&self.settings),
-            Request::Passcheck { password } => {
+            Request::Passcheck { key } => {
+                let password = tools::password(key)?;
                 let assessment = crate::password::assess(&password);
                 Ok(json!({
                     "assessment": assessment.report,
@@ -1592,11 +1681,11 @@ impl MobileState {
                 preview.unwrap_or(true),
                 review_token,
             ),
-            Request::BackupCreate { password, key_file } => {
-                self.backup_create(tools::new_credentials(password, key_file)?)
+            Request::BackupCreate { credential, key } => {
+                self.backup_create(tools::new_credentials(credential, key)?)
             }
-            Request::Rekey { password, key_file } => {
-                self.rekey(tools::new_credentials(password, key_file)?)
+            Request::Rekey { credential, key } => {
+                self.rekey(tools::new_credentials(credential, key)?)
             }
             Request::RekeyRecovery => self.rekey_recovery(),
             Request::DeleteRekeyRecovery { confirmed } => self.delete_rekey_recovery(confirmed),
@@ -1699,9 +1788,8 @@ impl MobileState {
     /// Reads the vault once: the header check, the staleness check and the
     /// decryption all use the same bytes, so no other file can be swapped in
     /// between them. No key derivation runs.
-    fn biometric_unlock(&mut self, name: &str, material: &str) -> Result<(), String> {
+    fn biometric_unlock(&mut self, name: &str, data: &[u8]) -> Result<(), String> {
         self.lock();
-        let data = Zeroizing::new(passkey::decode(material)?);
         let encrypted = self.read_vault_file(name)?;
         crate::encryption::validate_stored_vault_header(&encrypted)?;
         if data.len() != KEY_BYTES + HEADER_PREFIX_BYTES
@@ -1736,12 +1824,12 @@ impl MobileState {
         else {
             return Err(LOCKED.into());
         };
-        let mut material = Zeroizing::new(encryption_key.to_vec());
+        let mut material = Zeroizing::new(Vec::with_capacity(KEY_BYTES + HEADER_PREFIX_BYTES));
+        material.extend_from_slice(&encryption_key[..]);
         material.extend_from_slice(&encrypted[..HEADER_PREFIX_BYTES]);
-        Ok(json!({
-            "material": passkey::encode(&*material),
-            "vault": vault.metadata.filename,
-        }))
+        let mut reply = binary_reply(material);
+        reply["vault"] = json!(vault.metadata.filename);
+        Ok(reply)
     }
 
     /// IDs of logins with a password that may be filled for `origin`.
@@ -2269,9 +2357,48 @@ pub(super) mod test_support {
     pub fn created_vault() -> (tempfile::TempDir, MobileVault) {
         let temp = tempfile::tempdir().unwrap();
         let api = MobileVault::new(temp.path().into()).unwrap();
-        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
+        keyed(
+            &api,
+            json!({"op":"create","password":"Cedar-Lantern-Quartz-9274!"}),
+        )
+        .unwrap();
         (temp, api)
+    }
+
+    /// Sends `request` over the byte channel, as the app does. For brevity a
+    /// test writes key material into the request, and this moves it out:
+    /// `password` (text), `key_file` and `material` (base64url) become the
+    /// raw key bytes, with `credential` set for requests that need it. A
+    /// base64url `data` field becomes the raw content, and reply content
+    /// comes back base64url-encoded as `data`, as [`MobileVault::call`] does.
+    pub fn keyed(api: &MobileVault, mut request: Value) -> Result<Value, String> {
+        let fields = request.as_object_mut().expect("request object");
+        let op = fields["op"].as_str().unwrap_or_default().to_owned();
+        let decode =
+            |value: Value| Zeroizing::new(passkey::decode(value.as_str().unwrap()).unwrap());
+        let mut key = None;
+        if let Some(password) = fields.remove("password") {
+            key = Some(Zeroizing::new(
+                password.as_str().unwrap().as_bytes().to_vec(),
+            ));
+            fields.insert("credential".into(), json!("password"));
+        }
+        if let Some(file) = fields.remove("key_file") {
+            key = Some(decode(file));
+            fields.insert("credential".into(), json!("key_file"));
+        }
+        if let Some(material) = fields.remove("material") {
+            key = Some(decode(material));
+        }
+        if matches!(op.as_str(), "create" | "create_key" | "passcheck") {
+            fields.remove("credential");
+        }
+        let data = fields.remove("data").map(decode);
+        let (mut reply, content) = api.call_binary(&request.to_string(), Binary { data, key })?;
+        if let (Some(bytes), Value::Object(reply)) = (content, &mut reply) {
+            reply.insert("data".into(), json!(passkey::encode(&*bytes)));
+        }
+        Ok(reply)
     }
 
     pub fn vault_command(api: &mut MobileVault, command: ServerCommand) -> Result<Value, String> {
@@ -2485,17 +2612,19 @@ mod tests {
         };
         let locked = next(envelope(Some(&api), Err(LOCKED.into())));
         assert!(locked["session"].is_null());
-        let created = api
-            .call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
+        let created = keyed(
+            &api,
+            json!({"op":"create","password":"Cedar-Lantern-Quartz-9274!"}),
+        )
+        .unwrap();
         let first = next(envelope(Some(&api), Ok(json!({}))))["session"].clone();
         assert!(first.is_string());
         assert_eq!(next(envelope(Some(&api), Ok(json!({}))))["session"], first);
         api.lock();
         assert!(next(envelope(Some(&api), Err("refused".into())))["session"].is_null());
-        api.call(
-            &json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"})
-                .to_string(),
+        keyed(
+            &api,
+            json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"}),
         )
         .unwrap();
         let second = next(envelope(Some(&api), Ok(json!({}))))["session"].clone();
@@ -2527,9 +2656,11 @@ mod tests {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
         let api = MobileVault::new(temp.path().into()).unwrap();
-        let created = api
-            .call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
+        let created = keyed(
+            &api,
+            json!({"op":"create","password":"Cedar-Lantern-Quartz-9274!"}),
+        )
+        .unwrap();
         {
             let mut state = api.state();
             assert!(state.primary_unlock());
@@ -2542,12 +2673,15 @@ mod tests {
         }
         assert_eq!(envelope(Some(&api), Ok(json!({})))["primary"], json!(false));
         let material = {
-            api.call(&json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"}).to_string())
+            keyed(&api, json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"}))
                 .unwrap();
-            api.call(r#"{"op":"biometric_material"}"#).unwrap()
+            keyed(&api, json!({"op":"biometric_material"})).unwrap()
         };
-        api.call(&json!({"op":"biometric_unlock","vault":created["vault"],"material":material["material"]}).to_string())
-            .unwrap();
+        keyed(
+            &api,
+            json!({"op":"biometric_unlock","vault":created["vault"],"material":material["data"]}),
+        )
+        .unwrap();
         let state = api.state();
         let opened = state.opened().unwrap();
         assert!(!opened.primary && opened.import_review.is_none());
@@ -2695,24 +2829,30 @@ mod tests {
                     .contains("Invalid or unsupported mobile request")
             );
         };
-        invalid(api.call_binary(&add, None));
+        invalid(api.call_binary(&add, Binary::content(None)));
         invalid(
             api.call_binary(
                 &json!({ "op": "attachment_add", "id": 1, "name": "scan.png",
                 "data": passkey::encode(&content) })
                 .to_string(),
-                Some(Zeroizing::new(content.clone())),
+                Binary::content(Some(Zeroizing::new(content.clone()))),
             ),
         );
-        invalid(api.call_binary(r#"{"op":"status"}"#, Some(Zeroizing::new(vec![1]))));
+        invalid(api.call_binary(
+            r#"{"op":"status"}"#,
+            Binary::content(Some(Zeroizing::new(vec![1]))),
+        ));
         let (reply, outgoing) = api
-            .call_binary(&add, Some(Zeroizing::new(content.clone())))
+            .call_binary(&add, Binary::content(Some(Zeroizing::new(content.clone()))))
             .unwrap();
         assert!(outgoing.is_none());
         assert_eq!(reply["message"], "Attachment added.");
         // Content comes back as bytes, and the JSON call still encodes it.
         let (reply, outgoing) = api
-            .call_binary(r#"{"op":"attachment_data","id":1,"name":"scan.png"}"#, None)
+            .call_binary(
+                r#"{"op":"attachment_data","id":1,"name":"scan.png"}"#,
+                Binary::default(),
+            )
             .unwrap();
         assert_eq!(reply, json!({}));
         assert_eq!(*outgoing.unwrap(), content);
@@ -2721,16 +2861,21 @@ mod tests {
             .unwrap();
         assert_eq!(encoded["data"], passkey::encode(&content));
         // A round trip of the encrypted snapshot, imported as a separate vault file.
-        let (_, snapshot) = api.call_binary(r#"{"op":"snapshot"}"#, None).unwrap();
+        let (_, snapshot) = api
+            .call_binary(r#"{"op":"snapshot"}"#, Binary::content(None))
+            .unwrap();
         let (imported, _) = api
-            .call_binary(r#"{"op":"import_vault"}"#, snapshot)
+            .call_binary(r#"{"op":"import_vault"}"#, Binary::content(snapshot))
             .unwrap();
         assert!(imported["vault"].as_str().unwrap().ends_with(".enc"));
         // A failed request returns no content.
         api.lock();
         assert!(
-            api.call_binary(r#"{"op":"attachment_data","id":1,"name":"scan.png"}"#, None)
-                .is_err()
+            api.call_binary(
+                r#"{"op":"attachment_data","id":1,"name":"scan.png"}"#,
+                Binary::default()
+            )
+            .is_err()
         );
         assert!(take_outgoing().is_none());
     }
@@ -2826,8 +2971,11 @@ mod tests {
             api.call(r#"{"op":"typed_choices","kind":"payment-card"}"#)
                 .is_err()
         );
-        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
+        keyed(
+            &api,
+            json!({"op":"create","password":"Cedar-Lantern-Quartz-9274!"}),
+        )
+        .unwrap();
         vault_command(
             &mut api,
             ServerCommand::Add {
@@ -2897,8 +3045,11 @@ mod tests {
         let mut api = MobileVault::new(temp.path().into()).unwrap();
         let request = r#"{"op":"hostname_logins","origin":"https://accounts.example.com"}"#;
         assert!(api.call(request).is_err());
-        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
+        keyed(
+            &api,
+            json!({"op":"create","password":"Cedar-Lantern-Quartz-9274!"}),
+        )
+        .unwrap();
         for (name, url) in [
             ("Default", "https://accounts.example.com/login"),
             ("Other port", "https://accounts.example.com:8443"),
@@ -2988,8 +3139,11 @@ mod tests {
                 .is_err(),
             "requires an unlocked vault"
         );
-        api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
+        keyed(
+            &api,
+            json!({"op":"create","password":"Cedar-Lantern-Quartz-9274!"}),
+        )
+        .unwrap();
         for (name, username, password, origin) in [
             (
                 "Site",
@@ -3139,18 +3293,30 @@ mod tests {
             VaultCredentials::from(PasswordType::Key(key_path.to_string_lossy().into_owned()));
         persistence::write_vault_with_key(&vault, &mut key).unwrap();
         let mut mobile = MobileVault::new(directory.path().into()).unwrap();
-        mobile.call(&json!({"op":"unlock","vault":"key-vault.enc","key_file":passkey::encode(material)}).to_string()).unwrap();
-        assert!(mobile.call(r#"{"op":"biometric_material"}"#).is_ok());
-        assert!(mobile.call(&json!({"op":"unlock","vault":"key-vault.enc","key_file":passkey::encode([0;32])}).to_string()).is_err());
+        keyed(
+            &mobile,
+            json!({"op":"unlock","vault":"key-vault.enc","key_file":passkey::encode(material)}),
+        )
+        .unwrap();
+        assert!(keyed(&mobile, json!({"op":"biometric_material"})).is_ok());
+        assert!(
+            keyed(
+                &mobile,
+                json!({"op":"unlock","vault":"key-vault.enc","key_file":passkey::encode([0;32])})
+            )
+            .is_err()
+        );
         assert!(list(&mut mobile).is_err());
     }
     #[test]
     fn passkeys_survive_desktop_documents_backups_and_portable_exports() {
         let temp = tempfile::tempdir().unwrap();
         let mut api = MobileVault::new(temp.path().into()).unwrap();
-        let created = api
-            .call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
+        let created = keyed(
+            &api,
+            json!({"op":"create","password":"Cedar-Lantern-Quartz-9274!"}),
+        )
+        .unwrap();
         let registration = json!({"op":"passkey_create","origin":"https://example.com","request":{"rp":{"id":"example.com","name":"Example"},"user":{"id":passkey::encode(b"alice"),"name":"alice","displayName":"Alice"},"challenge":passkey::encode([4;32]),"pubKeyCredParams":[{"type":"public-key","alg":-7}]}});
         let response = api.call(&registration.to_string()).unwrap();
         let raw = fs::read(temp.path().join(created["vault"].as_str().unwrap())).unwrap();
@@ -3229,7 +3395,11 @@ mod tests {
             record.metadata.custom_fields[0].value
         );
         api.lock();
-        api.call(&json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"}).to_string()).unwrap();
+        keyed(
+            &api,
+            json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"}),
+        )
+        .unwrap();
         assert_eq!(
             api.call(r#"{"op":"passkeys"}"#)
                 .unwrap()
@@ -3291,12 +3461,104 @@ mod tests {
         );
     }
     #[test]
+    fn key_material_travels_only_as_raw_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let api = MobileVault::new(temp.path().into()).unwrap();
+        let binary = |request: Value, key: Option<&[u8]>| {
+            api.call_binary(
+                &request.to_string(),
+                Binary {
+                    data: None,
+                    key: key.map(|key| Zeroizing::new(key.to_vec())),
+                },
+            )
+        };
+        let password = "Cedar-Lantern-Quartz-9274!".as_bytes();
+        // Requests that take key material refuse it in the JSON text…
+        for request in [
+            json!({"op":"create","password":"Cedar-Lantern-Quartz-9274!"}),
+            json!({"op":"passcheck","password":"Cedar-Lantern-Quartz-9274!"}),
+        ] {
+            let error = api.call(&request.to_string()).unwrap_err();
+            assert!(!error.contains("Cedar"), "{error}");
+        }
+        // …and without the bytes, even on the byte channel.
+        for request in [
+            json!({"op":"create"}),
+            json!({"op":"unlock","vault":"a.enc","credential":"password"}),
+        ] {
+            assert_eq!(api.call(&request.to_string()).unwrap_err(), KEY_TEXT_PATH);
+            assert_eq!(binary(request, None).unwrap_err(), KEY_TEXT_PATH);
+        }
+        // Key bytes for a request that takes none are refused, not ignored.
+        assert!(binary(json!({"op":"status"}), Some(password)).is_err());
+        assert!(binary(json!({"op":"vaults"}), Some(password)).is_err());
+        // A password must be UTF-8; the request is refused without echoing it.
+        let error = binary(json!({"op":"create"}), Some(&[0xff, 0xfe, b'x'])).unwrap_err();
+        assert_eq!(error, "Password is not valid UTF-8");
+        assert!(binary(json!({"op":"create"}), Some(&vec![b'a'; MAX_KEY_BYTES + 1])).is_err());
+
+        let (created, _) = binary(json!({"op":"create"}), Some(password)).unwrap();
+        let vault = created["vault"].as_str().unwrap().to_owned();
+        let (assessed, _) = binary(json!({"op":"passcheck"}), Some(password)).unwrap();
+        assert!(assessed["master_problem"].is_null());
+        // Key material a request returns never comes back in JSON text.
+        for op in ["biometric_material", "new_key_file"] {
+            let request = json!({ "op": op }).to_string();
+            assert_eq!(api.call(&request).unwrap_err(), KEY_TEXT_PATH);
+            assert!(api.call_json(&request).contains(KEY_TEXT_PATH));
+        }
+        let (reply, material) = binary(json!({"op":"biometric_material"}), None).unwrap();
+        assert_eq!(reply, json!({ "vault": vault }));
+        let material = material.unwrap();
+        assert_eq!(material.len(), KEY_BYTES + HEADER_PREFIX_BYTES);
+        let (reply, key_file) = binary(json!({"op":"new_key_file"}), None).unwrap();
+        assert_eq!((reply, key_file.unwrap().len()), (json!({}), 32));
+
+        api.lock();
+        binary(
+            json!({"op":"biometric_unlock","vault":vault}),
+            Some(&material),
+        )
+        .unwrap();
+        api.lock();
+        assert!(
+            binary(
+                json!({"op":"unlock","vault":vault,"credential":"key_file"}),
+                Some(password)
+            )
+            .is_err()
+        );
+        binary(
+            json!({"op":"unlock","vault":vault,"credential":"password"}),
+            Some(password),
+        )
+        .unwrap();
+        assert_eq!(envelope(Some(&api), Ok(json!({})))["primary"], json!(true));
+    }
+
+    #[test]
+    fn key_material_converts_to_credentials_without_leaking() {
+        let wiped =
+            tools::password(Zeroizing::new("Pässwörd-ünïcode".as_bytes().to_vec())).unwrap();
+        assert_eq!(wiped.as_str(), "Pässwörd-ünïcode");
+        assert!(tools::password(Zeroizing::new(vec![0xc3])).is_err());
+        assert!(
+            tools::new_credentials(Credential::Password, Zeroizing::new(b"short".to_vec()))
+                .is_err()
+        );
+        assert!(tools::new_credentials(Credential::KeyFile, Zeroizing::new(vec![7; 32])).is_ok());
+    }
+
+    #[test]
     fn mobile_persists_existing_format_and_biometric_unlock_rejects_wrong_keys() {
         let temp = tempfile::tempdir().unwrap();
         let mut api = MobileVault::new(temp.path().into()).unwrap();
-        let created = api
-            .call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-            .unwrap();
+        let created = keyed(
+            &api,
+            json!({"op":"create","password":"Cedar-Lantern-Quartz-9274!"}),
+        )
+        .unwrap();
         save(
             &mut api,
             "Example",
@@ -3311,11 +3573,15 @@ mod tests {
             json!(true),
             "a created vault is a primary unlock"
         );
-        let material = api.call(r#"{"op":"biometric_material"}"#).unwrap();
+        let material = keyed(&api, json!({"op":"biometric_material"})).unwrap();
         api.lock();
         assert_eq!(primary(&api), json!(false), "locked");
         assert!(list(&mut api).is_err());
-        api.call(&json!({"op":"biometric_unlock","vault":created["vault"],"material":material["material"]}).to_string()).unwrap();
+        keyed(
+            &api,
+            json!({"op":"biometric_unlock","vault":created["vault"],"material":material["data"]}),
+        )
+        .unwrap();
         assert_eq!(list(&mut api).unwrap()["total"], 1);
         let reply = envelope(Some(&api), Err("refused".into()));
         assert!(reply["session"].is_string());
@@ -3327,15 +3593,19 @@ mod tests {
             json!({"op":"rekey","password":"Replacement-Lantern-Quartz-9274!"}),
             json!({"op":"delete_vault","confirmed":true}),
         ] {
-            assert!(api.call(&request.to_string()).is_err(), "{request}");
+            assert!(keyed(&api, request.clone()).is_err(), "{request}");
         }
         assert_eq!(list(&mut api).unwrap()["total"], 1);
         api.lock();
-        let mut bad = passkey::decode(material["material"].as_str().unwrap()).unwrap();
+        let mut bad = passkey::decode(material["data"].as_str().unwrap()).unwrap();
         bad[0] ^= 1;
-        assert!(api.call(&json!({"op":"biometric_unlock","vault":created["vault"],"material":passkey::encode(bad)}).to_string()).is_err());
+        assert!(keyed(&api, json!({"op":"biometric_unlock","vault":created["vault"],"material":passkey::encode(bad)})).is_err());
         assert!(list(&mut api).is_err());
-        api.call(&json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"}).to_string()).unwrap();
+        keyed(
+            &api,
+            json!({"op":"unlock","vault":created["vault"],"password":"Cedar-Lantern-Quartz-9274!"}),
+        )
+        .unwrap();
         assert_eq!(primary(&api), json!(true), "password unlock is primary");
         assert_eq!(
             api.call(r#"{"op":"login","origin":"https://evil.com","id":1}"#)

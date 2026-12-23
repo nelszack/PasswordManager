@@ -156,9 +156,11 @@ fn offline_conflicts_stale_reviews_and_lost_ack_preserve_data() {
     let right = tempfile::tempdir().unwrap();
     let mut a = MobileVault::new(left.path().into()).unwrap();
     let mut b = MobileVault::new(right.path().into()).unwrap();
-    let created = a
-        .call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-        .unwrap();
+    let created = keyed(
+        &a,
+        json!({"op":"create","password":"Cedar-Lantern-Quartz-9274!"}),
+    )
+    .unwrap();
     save(
         &mut a,
         "Example",
@@ -175,9 +177,9 @@ fn offline_conflicts_stale_reviews_and_lost_ack_preserve_data() {
     let downloaded = peer
         .call(&mut b, "cloud_download", json!({"id":id}))
         .unwrap();
-    b.call(
-        &json!({"op":"unlock","vault":downloaded["vault"],"password":"Cedar-Lantern-Quartz-9274!"})
-            .to_string(),
+    keyed(
+        &b,
+        json!({"op":"unlock","vault":downloaded["vault"],"password":"Cedar-Lantern-Quartz-9274!"}),
     )
     .unwrap();
     update(&mut a, 1, "Example", "remote-password").unwrap();
@@ -252,8 +254,11 @@ fn network_waits_release_the_vault_and_the_lock_signal_interrupts_them() {
     let directory = tempfile::tempdir().unwrap();
     let mut api = MobileVault::new(directory.path().into()).unwrap();
     api.set_cancellation(&CANCEL);
-    api.call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-        .unwrap();
+    keyed(
+        &api,
+        json!({"op":"create","password":"Cedar-Lantern-Quartz-9274!"}),
+    )
+    .unwrap();
     save(
         &mut api,
         "Example",
@@ -294,9 +299,11 @@ fn background_syncs_finish_their_upload_after_the_app_locks() {
     let directory = tempfile::tempdir().unwrap();
     let mut api = MobileVault::new(directory.path().into()).unwrap();
     api.set_cancellation(&CANCEL);
-    let created = api
-        .call(r#"{"op":"create","password":"Cedar-Lantern-Quartz-9274!"}"#)
-        .unwrap();
+    let created = keyed(
+        &api,
+        json!({"op":"create","password":"Cedar-Lantern-Quartz-9274!"}),
+    )
+    .unwrap();
     save(
         &mut api,
         "Example",

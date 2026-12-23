@@ -12,6 +12,8 @@ mod events;
 mod filters;
 mod node;
 mod rect;
+#[cfg(feature = "simplified-api")]
+pub mod simplified;
 mod text_attributes;
 mod util;
 

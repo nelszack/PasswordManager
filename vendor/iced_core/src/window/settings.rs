@@ -11,10 +11,15 @@ mod platform;
 #[path = "settings/linux.rs"]
 mod platform;
 
+#[cfg(target_arch = "wasm32")]
+#[path = "settings/wasm.rs"]
+mod platform;
+
 #[cfg(not(any(
     target_os = "windows",
     target_os = "macos",
-    target_os = "linux"
+    target_os = "linux",
+    target_arch = "wasm32"
 )))]
 #[path = "settings/other.rs"]
 mod platform;

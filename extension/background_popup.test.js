@@ -90,7 +90,7 @@ function environment({ url = "https://example.com/login", answer = { success: tr
 test("popup requests need the popup page as sender", async () => {
     const env = environment();
     const outsider = { id: EXTENSION, url: `chrome-extension://${EXTENSION}/picker.html` };
-    for (const method of ["open", "logins", "search", "copyItem", "copy", "copyGenerated", "save", "fill"]) {
+    for (const method of ["open", "logins", "search", "copyItem", "copy", "copyGenerated", "save", "fill", "duoCheck"]) {
         await assert.rejects(env.service[method]({ id: 4, field: "password" }, outsider), /Invalid popup request/);
     }
     assert.deepEqual(env.requests, []);
@@ -100,7 +100,7 @@ test("logins are listed for the active https origin only", async () => {
     const env = environment();
     const result = await env.service.logins({}, env.popup);
     assert.equal(result.site, "https://example.com");
-    assert.deepEqual(JSON.parse(JSON.stringify(result.items)), [{ id: 4, name: "Work", username: "w@corp", hasTotp: true }]);
+    assert.deepEqual(JSON.parse(JSON.stringify(result.items)), [{ id: 4, name: "Work", username: "w@corp", hasTotp: true, hasDuo: false }]);
     assert.equal(env.requests[0].domain, "https://example.com");
 
     const insecure = environment({ url: "http://router.local/" });
@@ -240,6 +240,21 @@ test("fills report pages without a form or content script", async () => {
     await assert.rejects(env.service.fill({ id: 4 }, env.popup), /not ready for filling/);
     env.setAnswer(undefined);
     await assert.rejects(env.service.fill({ id: 4 }, env.popup), /not ready for filling/);
+});
+
+test("a manual Duo check arms the active https page and reports pages it cannot reach", async () => {
+    const env = environment();
+    assert.equal((await env.service.duoCheck({}, env.popup)).success, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(env.requests)), [
+        { action: "tabs.sendMessage", id: 7, message: { action: "pmDuoArm", manual: true } },
+    ], "no vault request: the page's own report starts the usual Duo checks");
+    for (const answer of [new Error("Receiving end does not exist"), undefined, { success: false }]) {
+        env.setAnswer(answer);
+        await assert.rejects(env.service.duoCheck({}, env.popup), /cannot be checked/);
+    }
+    const insecure = environment({ url: "http://router.local/" });
+    await assert.rejects(insecure.service.duoCheck({}, insecure.popup), /HTTPS pages only/);
+    assert.deepEqual(insecure.requests, []);
 });
 
 test("vault-wide search returns metadata only and copies only listed results", async () => {

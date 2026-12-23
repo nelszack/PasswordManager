@@ -477,7 +477,16 @@ the app does not silently choose a winner. Use **Review sync conflicts** to choo
 local/cloud values per field, or use the desktop conflict review workflow. Reviews
 are bound to the local revision and remote version; stale reviews are rejected.
 Both original snapshots are saved before applying a merge. The server token is encrypted using a separate Android Keystore
-key. Android backup/device-transfer of this app's files is disabled.
+key that works only while the phone is unlocked, so a sync queued while it is
+locked waits for the next sync after you unlock. Without a screen lock there is
+no locked state, so the token uses a key without that rule; once you set a
+screen lock, the app moves it to the stricter key the next time it reads it.
+Until that succeeds the credential keeps working, the app tries again with each
+sync, and **Encrypted cloud sync** says the move is pending; saving the
+connection again also moves it. If you remove the screen lock later, Android 14
+and earlier delete the stricter key, so the app asks you to save the device
+credential again; Android 15 and later keep it working. Android backup/device-transfer
+of this app's files is disabled.
 
 Saving a connection clears the credential field before testing the server. New
 credentials are saved only after a successful test; paste them again after a
@@ -1184,7 +1193,13 @@ may have consumed the link; check device enrollment before retrying.
 
 Select this device at login, then check or monitor requests. In the browser
 extension, a detected Duo challenge opens a separate **Duo Push** window when a
-pending request is available. Review the application, account and location, then
+pending request is available. The extension looks for a challenge only on Duo's
+own pages (including embedded Duo frames), for five minutes in a tab where you
+chose or submitted a login that has Duo Push enrolled, and when you ask: if a
+site shows its own Duo step and no window opens, click **Check this page for a
+Duo request** in the popup (shown for sites with a Duo-enrolled login). That
+treats the page as showing a challenge for two minutes. Other pages are never
+scanned for Duo text. Review the application, account and location, then
 click **Approve** or **Deny** once. Verified Push requires typing the code from
 the login page into the window; the extension never extracts or supplies that code.
 **Dismiss** closes the window without answering and suppresses that same request
@@ -1487,7 +1502,11 @@ the server's vault is locked. Previews require a running server but do not promp
 for a new vault password or change the current lock state. A completed `--new`
 import leaves the new vault locked.
 `--key` is used only with `--new`, where it creates the new vault's external key.
-Import files are limited to 128 MiB and 100,000 items.
+Import files are limited to 128 MiB and 100,000 items. JSON imports are also
+refused when an item nests more than 32 levels deep, holds more than 16,384 JSON
+values, contains a string longer than a 5 MiB attachment in base64, or repeats a
+property (for example two `password` values), since which one counts would be
+ambiguous.
 
 `replace` preserves the existing stable ID and records a changed password in
 history, resetting its password age. `keep-both` adds a new stable ID and appends
@@ -1922,10 +1941,15 @@ user activation do not request account information.
 Terminal displays escape control characters in entry metadata. Explicit raw
 secret output to a pipe and plaintext exports preserve the stored values.
 
-The badge and any open popup track native-host, server, and vault lock state
-continuously, including changes made through the CLI and automatic locking.
-While a popup or manager window is open, the service pushes each change as it
-happens; if the live connection is refused, it checks every two seconds instead.
+The badge and any open popup show native-host, server, and vault lock state.
+The extension checks it when you open the popup, a login chooser or another
+extension window, and when a page needs it (a passkey or Duo request, saving a
+login). While one of its windows is open the service pushes each change as it
+happens, including changes made through the CLI and automatic locking; if the
+live connection is refused, it checks every two seconds instead. When none is
+open the extension stops following status, so an idle browser starts no
+native host: the badge keeps the last known state in grey ("last known" in its
+tooltip) until you open the popup again. It is empty after the browser starts.
 They also show a warning when the extension release, installed native host,
 and running password-manager server are not the same version. Restart the
 server and reinstall/reload the extension after an upgrade to clear it.

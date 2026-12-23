@@ -53,6 +53,17 @@ class SyntheticVaultRule(private val label: String) : ExternalResource() {
         return JSONObject(NativeBridge.request(context, directory.absolutePath, request.toString()))
     }
 
+    /** [reply] for a request taking key material, which only travels as raw bytes. */
+    fun replyWithKey(op: String, key: ByteArray, vararg args: Pair<String, Any?>): JSONObject {
+        val request = JSONObject().put("op", op)
+        args.forEach { (name, value) -> request.put(name, value) }
+        val frame =
+            NativeBridge.requestBytes(context, directory.absolutePath, request.toString(), null, key)
+        key.fill(0)
+        val length = java.nio.ByteBuffer.wrap(frame, 0, 4).int
+        return JSONObject(String(frame, 4, length, Charsets.UTF_8)).also { frame.fill(0) }
+    }
+
     fun requireUnlocked() {
         assertFalse(
             "Unlock the device for synthetic UI checks",

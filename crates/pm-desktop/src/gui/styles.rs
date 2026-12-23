@@ -5,13 +5,10 @@ use super::{
 };
 use iced::widget::{button as button_style, container, text};
 
-/// The bundled Material Icons subset (assets/material-icons.ttf, Apache 2.0).
-pub(super) const ICON_FONT: iced::Font = iced::Font::with_name("Material Icons");
-
 /// One icon glyph from [`super::icon_chars`], sized to sit beside 15-point text.
 pub(super) fn icon<'a>(glyph: char) -> iced::widget::Text<'a> {
     text(glyph.to_string())
-        .font(ICON_FONT)
+        .font(super::fonts::ICON_FONT)
         .size(17)
         .line_height(1.0)
 }

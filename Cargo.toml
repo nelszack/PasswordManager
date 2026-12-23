@@ -85,16 +85,21 @@ opt-level = 2
 [profile.dev.package.fontdb]
 opt-level = 2
 
-# Optimized builds: thin LTO and one codegen unit. Keep the default
-# `panic = "unwind"`: aborting would skip the drop-time wiping of secrets during
-# a panic. Optimized binaries drop symbol tables (panic messages keep file/line
-# locations) and keep integer overflow checks, turning a silent wraparound into
-# a panic. Shipped artifacts use the `dist` profile below.
+# Optimized builds: thin LTO and one codegen unit. A panic aborts the process:
+# `pm` disables core dumps and same-user inspection at startup
+# (pm-platform/src/process.rs) and the OS clears the memory of an ended
+# process, so unwinding to wipe secrets on the way out bought nothing and cost
+# about 2.5 MB of unwind tables. Clients treat a daemon that died this way like
+# a stopped one. Optimized binaries drop symbol tables (panic messages keep
+# file/line locations) and keep integer overflow checks, turning a silent
+# wraparound into a panic. Shipped artifacts use the `dist` profile below.
+# Test harnesses always unwind, whatever this says.
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
 overflow-checks = true
+panic = "abort"
 
 # Release archives and APKs: the release profile (including the per-package
 # opt-levels below) with whole-program (fat) LTO, which makes `pm` about 8%
@@ -103,6 +108,13 @@ overflow-checks = true
 [profile.dist]
 inherits = "release"
 lto = "fat"
+
+# Shipped Android libraries: the dist profile, but panics unwind so the JNI
+# adapter can catch them before they reach the JVM (`MobileVault::request`).
+# `pm-mobile` refuses to build for Android with `panic = "abort"`.
+[profile.android]
+inherits = "dist"
+panic = "unwind"
 
 # Code that runs once per window, command, connection or file is optimized for
 # size; everything else (the workspace crates, vault and transport encryption,
@@ -263,6 +275,7 @@ atspi-proxies = { path = "vendor/atspi-proxies" }
 accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
 accesskit_unix = { path = "vendor/accesskit_unix" }
 iced_core = { path = "vendor/iced_core" }
+iced_graphics = { path = "vendor/iced_graphics" }
 iced_widget = { path = "vendor/iced_widget" }
 iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
 iced_winit = { path = "vendor/iced_winit" }
@@ -271,7 +284,7 @@ fontdb = { path = "vendor/fontdb-compat" }
 [workspace]
 members = ["crates/pm-core", "crates/pm-service", "crates/pm-cli", "crates/pm-desktop", "crates/pm-contracts", "crates/pm-platform", "crates/pm-client", "crates/pm-mobile", "vendor/atspi-common", "fuzz"]
 default-members = ["."]
-exclude = ["vendor/iced_core", "vendor/iced_widget", "vendor/iced_winit", "vendor/iced_tiny_skia", "vendor/fontdb-compat", "vendor/accesskit_unix", "vendor/accesskit_atspi_common", "vendor/atspi-proxies"]
+exclude = ["vendor/iced_core", "vendor/iced_graphics", "vendor/iced_widget", "vendor/iced_winit", "vendor/iced_tiny_skia", "vendor/fontdb-compat", "vendor/accesskit_unix", "vendor/accesskit_atspi_common", "vendor/atspi-proxies"]
 
 [workspace.package]
 version = "0.1.0"

@@ -400,10 +400,11 @@ test("discovered roots stop listening after disposal", async (t) => {
   const env = await contentEnvironment(t);
   assert.deepEqual(env.controller.roots(), [env.document]);
   const observed = env.observers.flatMap((observer) => observer.observed);
+  assert.equal(observed.length, 1, "an ordinary top frame has one observer");
   assert.equal(
     observed[0].options.characterData,
-    true,
-    "the top frame also watches text for Duo",
+    undefined,
+    "an ordinary page's text is never watched for Duo",
   );
   env.controller.dispose();
   env.controller.dispose();

@@ -46,7 +46,7 @@ func recordHeader(version string, size int64) []byte {
 	return header
 }
 
-func (s *server) recordHead(dir, target string) (snapshot, error) {
+func recordHead(dir, target string) (snapshot, error) {
 	var h snapshot
 	if !strings.HasSuffix(target, ".vault") || !validID(strings.TrimSuffix(target, ".vault"), 16) {
 		return h, errors.New("invalid v2 snapshot link")

@@ -11,8 +11,9 @@ diff images for every screen that changed.
     python3 scripts/gui_screenshots.py --baseline main     # compare with main; exit 1 on changes
     python3 scripts/gui_screenshots.py --against DIR       # compare with an earlier --out DIR
 
-Baselines are rendered on the same machine rather than committed: text is drawn
-with system fonts, so pixels differ between machines but not between runs.
+Baselines are rendered on the same machine rather than committed. Text uses the
+bundled fonts, so renders match across machines except for characters drawn
+from a system fallback font (emoji, check marks, stars).
 Only synthetic fixtures are rendered; no vault is read.
 """
 import argparse

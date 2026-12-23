@@ -1,0 +1,38 @@
+# crates.io releases behind the generated trees in vendor/ (see vendor/README.md).
+# The checksum is the SHA-256 of the .crate file, as in the crates.io index.
+
+[accesskit_atspi_common]
+version = "0.18.1"
+checksum = "1e8c61bee90b42a772d39d06a740207dc71a4e780004ace1db8d99fb1baaa954"
+
+[accesskit_unix]
+version = "0.21.1"
+checksum = "b016ca8db0ea0ea2ceff29a9d6240391492d960716aa471967c00e8cc8cb197c"
+
+[atspi-common]
+version = "0.13.0"
+checksum = "20c5617155740c98003016429ad13fe43ce7a77b007479350a9f8bf95a29f63d"
+
+[atspi-proxies]
+version = "0.13.0"
+checksum = "2230e48787ed3eb4088996eab66a32ca20c0b67bbd4fd6cdfe79f04f1f04c9fc"
+
+[iced_core]
+version = "0.14.0"
+checksum = "91ab1937d699403e7e69252ae743a902bcee9f4ab2052cc4c9a46fcf34729d85"
+
+[iced_graphics]
+version = "0.14.0"
+checksum = "234ca1c2cec4155055f68fa5fad1b5242c496ac8238d80a259bca382fb44a102"
+
+[iced_tiny_skia]
+version = "0.14.1"
+checksum = "c267596d742714b1853cc10c3983a367762816fc4836bd3b79f76ce76787d6f8"
+
+[iced_widget]
+version = "0.14.2"
+checksum = "b1596afa0d3109c2618e8bc12bae6c11d3064df8f95c42dfce570397dbe957ab"
+
+[iced_winit]
+version = "0.14.1"
+checksum = "7589888c8e951899cc688247a69933bb7a0511f0b4b2e122ac3fcd5dacb37f72"

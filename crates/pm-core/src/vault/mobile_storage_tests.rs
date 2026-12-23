@@ -11,7 +11,7 @@ const PASSWORD: &str = "Cedar-Lantern-Quartz-9274!";
 const TAIL_BYTES: usize = 16 * 1024;
 
 fn request(api: &MobileVault, value: Value) -> Result<Value, String> {
-    api.call(&value.to_string())
+    keyed(api, value)
 }
 
 fn unlock(api: &MobileVault, name: &str) -> Result<Value, String> {
@@ -123,7 +123,7 @@ fn app_private_migrated_vaults_open_save_and_unlock_every_way() {
 
     // Biometric material binds the manifest's header and survives commits
     // and compaction; a biometric session saves through the log too.
-    let material = request(&api, json!({"op": "biometric_material"})).unwrap()["material"].clone();
+    let material = request(&api, json!({"op": "biometric_material"})).unwrap()["data"].clone();
     let biometric = json!({"op": "biometric_unlock", "vault": name, "material": material});
     api.lock();
     request(&api, biometric.clone()).unwrap();
@@ -140,13 +140,15 @@ fn app_private_migrated_vaults_open_save_and_unlock_every_way() {
     // The portable snapshot is a single file another device can import; the
     // manifest itself is refused as a picked document.
     unlock(&api, &name).unwrap();
-    let (_, snapshot) = api.call_binary(r#"{"op":"snapshot"}"#, None).unwrap();
+    let (_, snapshot) = api
+        .call_binary(r#"{"op":"snapshot"}"#, Binary::content(None))
+        .unwrap();
     let snapshot = snapshot.unwrap();
     crate::encryption::validate_vault_header(&snapshot).unwrap();
     let other = tempfile::tempdir().unwrap();
     let importer = MobileVault::new(other.path().into()).unwrap();
     let imported = importer
-        .call_binary(r#"{"op":"import_vault"}"#, Some(snapshot))
+        .call_binary(r#"{"op":"import_vault"}"#, Binary::content(Some(snapshot)))
         .unwrap()
         .0["vault"]
         .as_str()
@@ -157,7 +159,7 @@ fn app_private_migrated_vaults_open_save_and_unlock_every_way() {
     assert_eq!(data(&importer).unwrap().items, expected.items);
     let picked = Zeroizing::new(fs::read(&manifest).unwrap());
     let error = importer
-        .call_binary(r#"{"op":"import_vault"}"#, Some(picked))
+        .call_binary(r#"{"op":"import_vault"}"#, Binary::content(Some(picked)))
         .unwrap_err();
     assert_eq!(error, MANIFEST_IMPORT);
 }
@@ -179,7 +181,7 @@ fn biometric_material_from_before_migration_is_stale_and_key_files_unlock() {
         "https://example.invalid",
     )
     .unwrap();
-    let before = request(&api, json!({"op": "biometric_material"})).unwrap()["material"].clone();
+    let before = request(&api, json!({"op": "biometric_material"})).unwrap()["data"].clone();
     migrate(&api);
     update(&mut api, 1, "Migrated", "migrated-secret").unwrap();
     let expected = data(&api).unwrap();
@@ -424,23 +426,21 @@ fn mobile_storage_benchmarks() {
         persistence::write_vault_with_key(&vault, &mut key).unwrap();
         drop(vault);
         unlock(&api, &name).unwrap();
-        let material =
-            request(&api, json!({"op": "biometric_material"})).unwrap()["material"].clone();
-        let biometric =
-            json!({"op": "biometric_unlock", "vault": name, "material": material}).to_string();
+        let material = request(&api, json!({"op": "biometric_material"})).unwrap()["data"].clone();
+        let biometric = json!({"op": "biometric_unlock", "vault": name, "material": material});
         config.measure(
             "mobile",
             "biometric_unlock_before",
             size,
             || (),
-            |_| super::latency_tests::reference(|| api.call(&biometric).unwrap()),
+            |_| super::latency_tests::reference(|| keyed(&api, biometric.clone()).unwrap()),
         );
         config.measure(
             "mobile",
             "biometric_unlock_after",
             size,
             || (),
-            |_| api.call(&biometric).unwrap(),
+            |_| keyed(&api, biometric.clone()).unwrap(),
         );
         let mut counter = 0u64;
         let mut save_one = |api: &MobileVault| {
@@ -465,16 +465,14 @@ fn mobile_storage_benchmarks() {
             |_| save_one(&api),
         );
         // Biometric unlock of the migrated vault (manifest, checkpoint, log).
-        let material =
-            request(&api, json!({"op": "biometric_material"})).unwrap()["material"].clone();
-        let biometric =
-            json!({"op": "biometric_unlock", "vault": name, "material": material}).to_string();
+        let material = request(&api, json!({"op": "biometric_material"})).unwrap()["data"].clone();
+        let biometric = json!({"op": "biometric_unlock", "vault": name, "material": material});
         config.measure(
             "mobile",
             "biometric_unlock_transaction_log",
             size,
             || (),
-            |_| api.call(&biometric).unwrap(),
+            |_| keyed(&api, biometric.clone()).unwrap(),
         );
     }
 }

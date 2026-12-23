@@ -5,7 +5,6 @@
 //! `pm-service` re-exports these modules under their historical paths, so
 //! `pm_service::vault` (and the root package's `password_manager::vault`) is
 //! `pm_core::vault`.
-pub use pm_client as client;
 pub mod clipboard;
 pub mod clock;
 pub mod cloud;
@@ -17,13 +16,12 @@ pub use pm_contracts::item_profile;
 pub use pm_platform::file;
 /// In-process mobile API used by the Android JNI adapter.
 pub mod mobile {
-    pub use crate::vault::mobile::{Cancellation, MobileVault, envelope, wipe_response};
+    pub use crate::vault::mobile::{Binary, Cancellation, MobileVault, envelope, wipe_response};
 }
 pub mod operations;
 pub mod passkey;
 pub mod password;
-pub mod prompt;
-pub use pm_contracts::{protocol, secret, types};
+pub use pm_contracts::{protocol, secret, terminal, types};
 pub mod vault;
 pub mod vault_names;
 

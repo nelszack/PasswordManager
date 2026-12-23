@@ -10,15 +10,16 @@
 | [CLI/desktop/Android feature map](gui-cli-parity.md) | Routes for shared operations and platform-specific differences. |
 | [Cloud sync setup](cloud-sync.md) | Connect desktop/phone clients, enable/download vaults and troubleshoot credentials/connectivity. |
 | [Cloud CLI walkthrough](cloud-sync-cli.md) | Terminal connection, download, status and conflict resolution. |
-| [Cloud administration](cloud-sync-admin.md) | Server deployment, device enrollment/revocation, quotas, updates and recovery. |
+| [Cloud administration](cloud-sync-admin.md) | Server deployment, device enrollment/revocation, storage limits, updates and recovery. |
 | [Security policy](../SECURITY.md) | Threat model, Android trust boundaries, known limits and vulnerability reporting. |
 | [Contributor guide](development.md) | Architecture, build/testing, CI, Android development, releases and benchmarks. |
 | [Fuzzing](../fuzz/README.md) | Parser targets, pinned toolchain, synthetic seeds and reproductions. |
 | [Icons/assets](../assets/README.md) | Desktop/extension icon sources and regeneration. |
 
-Local dependency patch notes live in `vendor/*/README.pm.md` and
-[the font database bridge](../vendor/fontdb-compat/README.md). Upstream README and
-changelog files remain upstream reference material.
+Patched dependencies are upstream crates.io releases plus the patches in
+`vendor/patches/` ([how they are generated, checked and audited](../vendor/README.md));
+each crate's `vendor/patches/<crate>/README.md` explains its patches. The README
+and changelog files inside the generated `vendor/<crate>/` trees are upstream's.
 
 The desktop/CLI workspace version, the local protocol version, the encrypted
 vault format and the Android app version are independent. Passing automated tests

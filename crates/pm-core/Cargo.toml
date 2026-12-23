@@ -13,12 +13,10 @@ fixtures = []
 [dependencies]
 pm-contracts = { path = "../pm-contracts" }
 pm-platform = { path = "../pm-platform" }
-pm-client = { path = "../pm-client" }
 rand = "0.10"
 zxcvbn = { version = "3", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.1"
-rpassword = "7.5"
 zeroize = { version = "1.7", features = ["derive"] }
 rmp-serde = "1"
 # Derive raw keys directly; PHC password-hash strings are not used.
@@ -38,7 +36,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 subtle = "2"
 totp-rs = { version = "6", default-features = false, features = ["otpauth", "zeroize"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "form"] }
-base64 = "0.23"
+# Same major as hyper-util (via reqwest), so the lockfile carries one base64.
+base64 = "0.22"
 ssh-key = { version = "=0.7.0-rc.13", default-features = false, features = ["std", "ed25519", "encryption"] }
 signature = { version = "3", default-features = false }
 aws-lc-rs = "1.18"
@@ -46,6 +45,8 @@ pem-rfc7468 = { version = "1.0", features = ["alloc"] }
 html-escape = "0.3"
 
 [dev-dependencies]
+# Only the audit test renders a report the way the CLI does.
+pm-client = { path = "../pm-client" }
 pm-platform = { path = "../pm-platform", features = ["fixtures"] }
 # Property tests run in-process and do not use bit-set strategies.
 proptest = { version = "1", default-features = false, features = ["std"] }

@@ -65,7 +65,23 @@ systemctl --user enable --now pm-sync.service
 
 This starts with the user's systemd session. Configure unattended startup on
 the host if the server must run without an active login. Service logs contain
-startup/errors, not vault contents or tokens.
+startup and errors, and one line per commit with the vault ID, new version,
+record kind and size, and the committing device's credential ID (the ID
+`--revoke-device` takes); never vault contents or tokens.
+
+To confirm that the service running on a data directory is the installed
+executable (for example after an update), run on the server:
+
+```bash
+~/.local/bin/pm-sync --data ~/.local/share/pm-sync --health-check http://127.0.0.1:8788
+```
+
+It reads the running build and a random per-process instance ID from the
+data directory's lock file, which only the running server holds, and checks
+that the server answering at that address reports the same instance ID, so
+another process on the port cannot pass for it. `GET /v1/health` itself
+reports the protocol, features and instance ID to anyone, and the exact
+version and build only to requests with a registered device token.
 
 The unit is sandboxed: the filesystem is read-only except `~/.local/share/pm-sync`
 (change `ReadWritePaths` together with `--data` if you store vaults elsewhere),
@@ -207,27 +223,52 @@ the client downloads the current version to compare. Uploads larger than
 192 KiB first check the cloud version, so a stale upload is not transferred.
 
 Request headers must arrive within 10 seconds and ordinary requests finish
-within 60 seconds. Vault uploads and downloads instead fail only after 60
-seconds without progress (or after a size-based limit that assumes at least
-32 KiB/s), so large vaults work over slow links. Clients apply the same rule:
-small requests have a 35-second limit, transfers a 35-second idle limit.
+within 60 seconds. A vault transfer instead gets a budget from its size: 60
+seconds to get going, then an average of at least 32 KiB/s, and never more
+than 60 seconds without progress, so large vaults work over slow links while
+a client that trickles bytes is cut off after about a minute. Uploads must
+declare their size (`Content-Length`). Clients apply a similar rule: small
+requests have a 35-second limit, transfers a 35-second idle limit.
+
+The server runs at most 16 vault transfers (uploads and downloads with a
+body) at once and refuses more with `503`. One device credential may hold at
+most two of them and two waiting change notifications (`/v1/events`); beyond
+that it gets `429` with `Retry-After`, so a misbehaving or stolen credential
+cannot starve other devices. Version checks (`HEAD`, `304` answers) and vault
+listings take no transfer slot and never wait for a vault's lock. Only
+admitted transfers wait while another commit to the same vault is being
+written; such a wait ends when the client disconnects, or with `503` and
+`Retry-After` after 60 seconds.
 A failed upload reports its cause: `413` for a vault over the 128 MiB limit,
-`507` when the quota or the server's disk is full, `408` when the client
-stopped sending, and `400` for an interrupted or empty body.
+`507` when the server's disk is full or the vault limit is reached, `408` when
+the client stopped sending, `411` when it did not declare `Content-Length`, and
+`400` for an interrupted or empty body.
 
 ## Storage and recovery
 
-The default quota is 256 MiB across vault files, retained snapshots, and upload
-headroom. The service retains three snapshots per vault, including the current
-one. Individual encrypted vaults are limited to 128 MiB. Set `--max-storage BYTES`
-and `--keep COUNT` to change these limits. A new upload must fit before old
-versions are pruned; this keeps the previous current version available if saving
-fails. Quota and disk errors leave existing committed vaults intact.
+The server keeps the filesystem holding its data directory from filling up:
+an upload is accepted only if it leaves at least `--min-free BYTES` free
+(default 200 MiB), counting the uploads already in progress. When an upload
+does not fit, the server first deletes retained snapshots (and the deltas
+chained to them), oldest first across all vaults, and refuses the upload with
+`507` only if it still does not fit; current copies are never deleted. The
+service retains three snapshots per vault, including the current one
+(`--keep COUNT`), stores at most 64 vaults (`--max-vaults COUNT`), and limits
+each encrypted vault to 128 MiB and each delta to 16 MiB. A new upload is
+complete before old versions are pruned; this keeps the previous current
+version available if saving fails. Disk and limit errors leave existing
+committed vaults intact. The `--max-storage` byte quota of earlier servers no
+longer exists; remove it from service units before updating.
 
 Files live under `vaults/VAULT_ID/VERSION.vault`; `head.json` is the authoritative
 current version. Device records live under `devices/`. Only one server process
-can own a storage directory. Administrators can recover retained snapshots from
-the filesystem; there is no network history/restore API yet.
+can own a storage directory. At startup the server reads every vault's head and
+chain, verifies each record header, and then answers requests from that
+in-memory index, updating it on each commit; change files under `vaults/` only
+while the server is stopped. A vault that fails verification is logged at
+startup and is neither served nor overwritten (listing vaults fails) until it
+is repaired. Administrators can recover retained snapshots from the
+filesystem; there is no network history/restore API yet.
 
 Current servers store each snapshot as a v2 record: a 20-byte header (`PMS2`
 and a SHA-256 digest of the version and length, which detects torn or
