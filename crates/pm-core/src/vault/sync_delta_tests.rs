@@ -879,6 +879,30 @@ async fn a_compaction_keeps_the_sync_delta_base() {
     engine::sync(&a, None, Bind::Existing).await.unwrap();
     let before = histories(&a);
     {
+        // Unsynchronized changes that the compaction folds into the new
+        // checkpoint: a purged item and a new one.
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        assert!(vault.delete_entry(Target::Id(3), credentials).unwrap());
+        assert!(vault.purge_trash(None, credentials).unwrap());
+        vault
+            .add_entry(
+                crate::types::PasswordEntry {
+                    name: "Added before compaction".into(),
+                    username: None,
+                    password: "p".into(),
+                    url: None,
+                    notes: None,
+                    copy: false,
+                },
+                credentials,
+            )
+            .unwrap();
+        vault.compact_storage(credentials).unwrap();
+    }
+    assert_ne!(histories(&a), before, "the changes moved the history on");
+    let before = histories(&a);
+    {
         let mut guard = a.vault.lock().unwrap();
         let (vault, credentials) = &mut *guard;
         vault.compact_storage(credentials).unwrap();
@@ -893,6 +917,28 @@ async fn a_compaction_keeps_the_sync_delta_base() {
     );
     engine::sync(&b, None, Bind::Existing).await.unwrap();
     assert_eq!(data(&b), data(&a));
+    assert!(!data(&b).items.contains_key(&ItemId(3)));
+}
+
+/// A chain takes up to 1,024 deltas while they stay within half of its
+/// anchor, and no delta larger than a quarter of the anchor.
+#[test]
+fn a_chain_takes_up_to_1024_deltas_within_half_of_its_anchor() {
+    let anchor_bytes = 4 << 20;
+    let at = |seq, delta_bytes| Position {
+        anchor: [1; 32],
+        last: [2; 32],
+        seq,
+        delta_bytes,
+        anchor_bytes,
+    };
+    assert!(at(32, 32 << 10).room_for(1024));
+    assert!(at(1023, 0).room_for(1024));
+    assert!(!at(1024, 0).room_for(1024));
+    assert!(at(10, anchor_bytes / 2 - 1024).room_for(1024));
+    assert!(!at(10, anchor_bytes / 2 - 1023).room_for(1024));
+    assert!(at(0, 0).room_for(anchor_bytes as usize / 4));
+    assert!(!at(0, 0).room_for(anchor_bytes as usize / 4 + 1));
 }
 
 /// The edit that itself reaches the frame bound is written into the new
@@ -1368,8 +1414,13 @@ fn the_sync_base_is_sealed_compact_and_bound_to_its_checkpoint() {
             own,
         )
         .unwrap();
-    // A commit point, not an item list: its size does not grow with the vault.
-    assert!(sealed.len() < 400, "{} bytes", sealed.len());
+    // Two varints per item (ID step and revision): about two bytes each.
+    assert_eq!(state.items.len(), 1000);
+    assert!(
+        sealed.len() < 300 + 2 * 1000 + 100,
+        "{} bytes",
+        sealed.len()
+    );
     let opened = SyncBase::open(&credentials, &vault.data.vault_id, &sealed).unwrap();
     assert_eq!(
         (opened.state.clone(), opened.history),

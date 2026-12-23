@@ -411,8 +411,8 @@ device token alone cannot change a vault, and creating one needs a permit. `GET 
 Clients store nonsecret checkpoints next to each local vault as `.sync.json`,
 containing its server origin, expected identity, remote version, ciphertext
 hash and enable state, and an encrypted `.sync-base`. The base holds the
-chain position and transaction-log commit point of the synchronized state,
-from which the next delta is built. An interrupted upload acknowledgement is
+chain position and the item revisions of the synchronized state, from
+which the next delta is built. An interrupted upload acknowledgement is
 reconciled by checking whether the cloud bytes already equal the local
 bytes. In ambiguous cases the client preserves both copies and reports a
 conflict.

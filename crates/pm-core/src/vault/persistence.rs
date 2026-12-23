@@ -1,7 +1,6 @@
 use super::*;
 
 mod log;
-pub(crate) use log::CommitPoint;
 pub use log::LogStore;
 pub(super) use log::ScoreGuard;
 pub(crate) use log::blobs::BLOB_OVERHEAD;
@@ -713,24 +712,6 @@ impl VaultStore {
             _ => Err(VaultError::Persistence(
                 "Only saved vaults can synchronize".into(),
             )),
-        }
-    }
-    /// Where the committed state sits in the transaction log.
-    pub(super) fn commit_point(&self) -> Option<log::CommitPoint> {
-        match self {
-            Self::Log(store) => store.commit_point(),
-            _ => None,
-        }
-    }
-    /// Items changed by frames committed after `since` (see
-    /// [`LogStore::changed_since`]).
-    pub(super) fn changed_since(
-        &self,
-        since: log::CommitPoint,
-    ) -> Result<Option<std::collections::BTreeSet<ItemId>>, VaultError> {
-        match self {
-            Self::Log(store) => store.changed_since(since),
-            _ => Ok(None),
         }
     }
     /// Sync write keys of earlier data keys, newest first (transaction

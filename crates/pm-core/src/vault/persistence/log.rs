@@ -1009,16 +1009,6 @@ fn for_each_frame(
     Ok((sequence, previous))
 }
 
-/// Where a committed state sits in its layout's transaction log: what a
-/// sync base records so the next upload can be built from the frames
-/// committed since (docs/sync-deltas.md).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CommitPoint {
-    pub(crate) epoch: [u8; 16],
-    pub(crate) generation: [u8; 16],
-    pub(crate) sequence: u64,
-}
-
 /// Cached session state: the credentials this unlocked vault already holds
 /// and the commit it last observed. Wiped with the vault; never persisted.
 struct State {
@@ -1237,16 +1227,6 @@ impl LogStore {
         })
     }
 
-    /// The commit point of the state this session last committed or opened.
-    pub(super) fn commit_point(&self) -> Option<CommitPoint> {
-        let state = self.state().ok()?;
-        Some(CommitPoint {
-            epoch: state.commit.epoch,
-            generation: state.commit.generation,
-            sequence: state.commit.sequence,
-        })
-    }
-
     /// The sync write keys of earlier data keys this vault keeps, newest
     /// first (see [`WriteKeys`]).
     pub(super) fn write_keys(&self) -> Result<Vec<Zeroizing<[u8; 32]>>, VaultError> {
@@ -1268,46 +1248,6 @@ impl LogStore {
         if let Ok(mut state) = self.state() {
             state.confirmed_write_key = Some(id.to_owned());
         }
-    }
-
-    /// The IDs of the items that frames committed after `since` changed or
-    /// removed, up to the commit this session holds; `None` when the log no
-    /// longer has those frames (compacted into a new generation, another
-    /// epoch) or the layout changed outside this session.
-    pub(super) fn changed_since(
-        &self,
-        since: CommitPoint,
-    ) -> Result<Option<std::collections::BTreeSet<ItemId>>, VaultError> {
-        run_blocking_io(|| {
-            let paths = self.paths();
-            let state = self.state()?;
-            let mut key = state.credentials.clone();
-            let manifest = match read_manifest(&paths, &mut key) {
-                Ok(manifest) => manifest,
-                Err(VaultError::WrongKey) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            if manifest.commit() != state.commit
-                || manifest.epoch != since.epoch
-                || manifest.generation != since.generation
-                || since.sequence < manifest.base_sequence
-                || since.sequence > manifest.sequence
-            {
-                return Ok(None);
-            }
-            let blobs = state.blobs.clone();
-            drop(state);
-            let mut changed = std::collections::BTreeSet::new();
-            for_each_frame(&paths, &manifest, &key, |sequence, plain| {
-                if sequence > since.sequence {
-                    let (data, removed) = decode_stored_record(plain, manifest.vault_id, &blobs)?;
-                    changed.extend(data.items.keys().copied());
-                    changed.extend(removed);
-                }
-                Ok(())
-            })?;
-            Ok(Some(changed))
-        })
     }
 
     /// Authenticate the manifest under the lock and require that it is still

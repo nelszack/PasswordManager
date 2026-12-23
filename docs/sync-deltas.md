@@ -4,8 +4,8 @@ The cloud copy of a vault is a short **chain**: one full encrypted snapshot
 (the *anchor*) and at most 2,048 encrypted **delta records**, each holding only
 the items that changed. Protocol 2 makes every record content-addressed,
 proves knowledge of the vault key on every write, waits on the vault instead
-of polling, pads every record to a size bucket, builds deltas from the local
-transaction log and moves attachments as blobs that travel at most once.
+of polling, pads every record to a size bucket, builds deltas from item
+revisions and moves attachments as blobs that travel at most once.
 
 Implementation: `crates/pm-core/src/vault/sync_delta.rs` (records, chain
 verification, local sync base), `crates/pm-core/src/cloud.rs` and
@@ -213,35 +213,41 @@ A receiver accepts a record only if:
 - deletions name existing items and no item revision moves backward;
 - the summary matches.
 
-## Incremental sync from the transaction log
+## Incremental sync
 
 Each device keeps an encrypted **sync base** next to the vault
 (`<stem>.sync-base`) for the checkpoint `(version, digest)` it last
 synchronized. It records the chain position (anchor, last version, sequence,
 accumulated delta bytes and anchor size), the revision, the next item ID,
-the **commit point** of that state in the local transaction log (storage
-epoch, generation, sequence) and that state's authenticated **storage
-history** ([storage-log.md](storage-log.md), *Cloud and session lifetime*).
-It holds no item list, so its size (under 450 bytes) does not grow with the
-vault. A delta is derived only while the manifest's synced marker names the
-base's history, that is, while the local state descends from the base's: a
-restored older layout can repeat item revisions and log positions with other
-contents. A delta is applied only onto exactly the base's state (the storage
-history is the base's).
+the **revision of every item** of that state (ascending IDs, two varints per
+item: the ID step and the revision, about 2–4 bytes an item) and that
+state's authenticated **storage history** ([storage-log.md](storage-log.md),
+*Cloud and session lifetime*). A delta is derived only while the manifest's
+synced marker names the base's history, that is, while the local state
+descends from the base's: a restored older layout can repeat item revisions
+with other contents. A delta is applied only onto exactly the base's state
+(the storage history is the base's).
 
-To upload, the client reads the log frames committed after the base's commit
-point (`LogStore::changed_since`). Every item those transactions touched
-goes into the delta whole. A touched item that no longer exists is a
-deletion, unless it was created after the base. No two vault states are
-compared. If the log no longer holds those frames (compacted into a new
-generation, another epoch, or changed outside this session), the client
-uploads a full snapshot instead. It also uploads a full snapshot when:
+To upload, the client compares the vault's items with the base's list. An
+item whose revision differs, or that the base did not hold, goes into the
+delta whole; a base item that no longer exists is a deletion. Item
+revisions only grow and item IDs are never reused, so this is exactly what
+changed. It does not depend on how storage recorded the changes: a
+compaction, which rewrites the transaction log into a new checkpoint, still
+leaves the next upload a delta. The client uploads a full snapshot instead
+when:
 
 - it has no usable base;
 - the padded delta would exceed a quarter of the anchor;
-- the chain already holds 32 records, or its deltas would exceed half of the
-  anchor;
+- the chain already holds 1,024 records, or its deltas would exceed half of
+  the anchor;
 - the server answers `409`.
+
+The byte rules decide for most vaults: deltas are padded to at least 1 KiB,
+so a chain reaches 1,024 records only when its anchor exceeds 2 MiB. Either
+way a device that downloads the whole chain receives at most one and a half
+times the anchor, and a delta never costs more than a quarter of a full
+upload.
 
 The server refuses a delta (`409`) past 2,048 records, or when the chain's
 deltas would exceed the anchor's size.

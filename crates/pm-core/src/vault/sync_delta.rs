@@ -11,7 +11,7 @@ use super::*;
 use crate::encryption::{
     DELTA_PAD_FLOOR, Purpose, key_block, open_storage, pad, seal_storage, subkey, unpadded_len,
 };
-use persistence::{BlobDir, BlobId, BlobRef, CommitPoint};
+use persistence::{BlobDir, BlobId, BlobRef};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -33,8 +33,10 @@ const PREFIX: usize = 8 + 32;
 /// The most blobs one delta may reference (the server's limit too).
 const MAX_BLOBS: usize = 1024;
 /// A client uploads a full snapshot instead of a delta once the chain holds
-/// this many records (the server refuses more than 64).
-const SOFT_CHAIN: u32 = 32;
+/// this many records (the server refuses more than 2,048). The byte bounds
+/// of [`Position::room_for`] keep a chain cheaper to download than its
+/// anchor long before that.
+const SOFT_CHAIN: u32 = 1024;
 
 /// A cloud version: the SHA-256 of a record's bytes.
 pub(crate) type Version = [u8; 32];
@@ -81,15 +83,16 @@ impl Position {
     }
 }
 
-/// A synchronized state: where it is in the chain, its revision, and where
-/// it is in this device's transaction log (the next delta is built from
-/// the frames committed after it).
+/// A synchronized state: where it is in the chain, its revision, and the
+/// revision of each item it held (the next delta carries the items whose
+/// revision differs, whatever storage did in between).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BaseState {
     position: Position,
     revision: u64,
     next_item_id: u64,
-    commit: Option<CommitPoint>,
+    /// `(item ID, item revision)`, ascending by ID.
+    items: Vec<(u64, u64)>,
 }
 
 impl BaseState {
@@ -98,7 +101,12 @@ impl BaseState {
             position,
             revision: vault.data.revision,
             next_item_id: vault.data.next_item_id,
-            commit: vault.store.commit_point(),
+            items: vault
+                .data
+                .items
+                .iter()
+                .map(|(id, item)| (id.0, item.revision))
+                .collect(),
         }
     }
 }
@@ -332,7 +340,7 @@ impl SyncBase {
         let version = hex32(&self.version).ok_or("invalid sync version")?;
         let digest = hex32(&self.digest).ok_or("invalid sync digest")?;
         let state = &self.state;
-        let mut plain = Zeroizing::new(Vec::with_capacity(256));
+        let mut plain = Zeroizing::new(Vec::with_capacity(256 + 4 * state.items.len()));
         plain.extend_from_slice(&version);
         plain.extend_from_slice(&digest);
         plain.extend_from_slice(&self.history);
@@ -344,17 +352,15 @@ impl SyncBase {
             state.position.anchor_bytes,
             state.revision,
             state.next_item_id,
+            state.items.len() as u64,
         ] {
             plain.extend_from_slice(&value.to_be_bytes());
         }
-        match &state.commit {
-            Some(commit) => {
-                plain.push(1);
-                plain.extend_from_slice(&commit.epoch);
-                plain.extend_from_slice(&commit.generation);
-                put_varint(&mut plain, commit.sequence);
-            }
-            None => plain.push(0),
+        let mut previous = 0;
+        for &(id, revision) in &state.items {
+            put_varint(&mut plain, id - previous);
+            put_varint(&mut plain, revision);
+            previous = id;
         }
         let key = base_key(credentials, vault_id, &self.key_block)?;
         let aad = base_aad(vault_id, &self.key_block);
@@ -379,20 +385,26 @@ impl SyncBase {
         let anchor = take::<32>(&mut bytes)?;
         let last = take::<32>(&mut bytes)?;
         let seq = u32::from_be_bytes(take(&mut bytes)?);
-        let mut numbers = [0u64; 4];
+        let mut numbers = [0u64; 5];
         for value in &mut numbers {
             *value = u64::from_be_bytes(take(&mut bytes)?);
         }
-        let [delta_bytes, anchor_bytes, revision, next_item_id] = numbers;
-        let commit = match take::<1>(&mut bytes)? {
-            [0] => None,
-            [1] => Some(CommitPoint {
-                epoch: take(&mut bytes)?,
-                generation: take(&mut bytes)?,
-                sequence: take_varint(&mut bytes)?,
-            }),
-            _ => return None,
-        };
+        let [delta_bytes, anchor_bytes, revision, next_item_id, count] = numbers;
+        // Every entry takes at least two bytes, so the file bounds the count.
+        if count > (bytes.len() / 2) as u64 {
+            return None;
+        }
+        let mut items = Vec::with_capacity(count as usize);
+        let mut id = 0u64;
+        for _ in 0..count {
+            // Strictly ascending: every ID after the first is larger.
+            let step = take_varint(&mut bytes)?;
+            if step == 0 && !items.is_empty() {
+                return None;
+            }
+            id = id.checked_add(step)?;
+            items.push((id, take_varint(&mut bytes)?));
+        }
         bytes.is_empty().then_some(Self {
             version,
             digest,
@@ -408,7 +420,7 @@ impl SyncBase {
                 },
                 revision,
                 next_item_id,
-                commit,
+                items,
             },
         })
     }
@@ -741,12 +753,12 @@ impl Vault {
     /// The upload of this (committed, changed) state: the delta record and
     /// the base it leaves, and the write keys either it or a full snapshot
     /// needs. `base_file` is the sealed sync base and `checkpoint` the
-    /// binding's version and digest. A delta is built from the transactions
-    /// committed since the base, only from a base that belongs to the
-    /// checkpoint, only while the local state descends from the base's (the
-    /// manifest's synced marker names the base's history: commit points
-    /// alone cannot tell a restored older layout, edited since, from one
-    /// that went on from the base), and only while the chain stays short;
+    /// binding's version and digest. A delta carries what changed since the
+    /// base, only from a base that belongs to the checkpoint, only while the
+    /// local state descends from the base's (the manifest's synced marker
+    /// names the base's history: item revisions alone cannot tell a restored
+    /// older layout, edited since, from one that went on from the base), and
+    /// only while the chain stays cheap to download;
     /// otherwise the state travels as a full snapshot.
     pub(crate) fn prepare_sync_upload(
         &self,
@@ -767,20 +779,15 @@ impl Vault {
         Outgoing { delta, write }
     }
 
-    /// The delta from `base` to this state: every item a transaction
-    /// committed since `base` touched (from the local log, not by comparing
-    /// vaults). `None` when the log no longer holds those transactions.
+    /// The delta from `base` to this state: every item whose revision
+    /// differs from the base's (item revisions only grow, and IDs are never
+    /// reused), and a deletion for every base item that is gone. Storage
+    /// history is not consulted, so a compaction in between costs nothing.
     fn encode_delta(
         &self,
         credentials: &VaultCredentials,
         base: BaseState,
     ) -> Result<Option<OutgoingDelta>, VaultError> {
-        let Some(since) = base.commit else {
-            return Ok(None);
-        };
-        let Some(touched) = self.store.changed_since(since)? else {
-            return Ok(None);
-        };
         let blobs = self.store.blob_dir(credentials)?;
         let mut staged = empty(
             self.data.vault_id,
@@ -788,17 +795,19 @@ impl Vault {
             self.data.next_item_id,
         );
         let mut removed = Vec::new();
-        for id in touched {
-            match self.data.items.get(&id) {
-                Some(item) => {
-                    staged.items.insert(id, item.clone());
+        let mut old = base.items.iter().copied().peekable();
+        for (id, item) in &self.data.items {
+            while let Some((gone, _)) = old.next_if(|(old_id, _)| *old_id < id.0) {
+                removed.push(ItemId(gone));
+            }
+            match old.next_if(|(old_id, _)| *old_id == id.0) {
+                Some((_, revision)) if revision == item.revision => {}
+                _ => {
+                    staged.items.insert(*id, item.clone());
                 }
-                // An item created after the base and removed again never
-                // reached the cloud.
-                None if id.0 < base.next_item_id => removed.push(id),
-                None => {}
             }
         }
+        removed.extend(old.map(|(id, _)| ItemId(id)));
         let references: BTreeSet<BlobRef> = staged
             .items
             .values()
