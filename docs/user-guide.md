@@ -42,7 +42,10 @@ functionality and report that the desktop interface is unavailable.
 
 `pm kill` returns once the server has stopped accepting connections; it then
 finishes shutting down on its own, and a `pm start` or `pm unlock` right after
-`pm kill` waits up to ten seconds for that. On Windows, `pm kill` waits for the
+`pm kill` waits up to ten seconds for that. If the server cannot stop
+accepting connections within two seconds, `pm kill` fails (exit code 1) with a
+message that the server is still stopping; the vault is locked by then, and
+`pm status` shows when it has stopped. On Windows, `pm kill` waits for the
 server process to exit before reporting success. If shutdown takes more than ten seconds after acknowledgement, it
 reports that the server is still stopping. Pending cloud network requests are
 cancelled during shutdown; vault writes already in progress finish safely.

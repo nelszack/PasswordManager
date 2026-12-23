@@ -297,7 +297,12 @@ pub async fn server(
         let _ = ssh_agent::UNAVAILABLE
             .set("The SSH agent is not available on this platform yet.".into());
     }
-    let (kill_tx, kill_rx) = mpsc::channel::<StopRequest>(1);
+    let (stop_requests, stop_rx) = mpsc::channel::<StopRequest>(1);
+    let stop = Stopper {
+        requests: stop_requests,
+        endpoint: Some(listener.address()),
+        close_within: ENDPOINT_CLOSE_TIMEOUT,
+    };
     let connections =
         admission::Connections::new(MAX_CLIENT_CONNECTIONS, admission::RESERVED_CONNECTIONS);
     let memory = Arc::new(admission::Memory::default());
@@ -312,7 +317,7 @@ pub async fn server(
         pid: std::process::id(),
     });
 
-    accept_until_stopped(listener, kill_rx, |stream| {
+    let replied = accept_until_stopped(listener, stop_rx, |stream| {
         // Waiting here would also stop the accept loop from seeing a stop
         // request, so refuse a connection beyond the limit.
         let Some(slot) = connections.try_slot() else {
@@ -320,7 +325,7 @@ pub async fn server(
         };
         let state = ConnectionState {
             instance_lock: Some(Arc::clone(&instance_lock)),
-            kill_tx: kill_tx.clone(),
+            stop: stop.clone(),
             inactivity_timeout: Arc::clone(&inactivity_timeout),
             stopping: Arc::clone(&stopping),
             background_error: Arc::clone(&background_error),
@@ -361,16 +366,88 @@ pub async fn server(
     {
         let _ = crate::clipboard::clear_owned();
     }
+    // Exiting would cancel the stop request's connection before its reply is
+    // written, so wait for it (bounded, like any reply).
+    if let Some(replied) = replied {
+        let _ = tokio::time::timeout(CLIENT_IO_TIMEOUT, replied).await;
+    }
     Ok(())
 }
 
-/// Sent by the connection whose request stops the server; answered once the
-/// endpoint is closed, and only then is the reply sent.
-type StopRequest = tokio::sync::oneshot::Sender<()>;
+/// Sent by the connection whose request stops the server.
+struct StopRequest {
+    /// Answered once the endpoint is closed.
+    closed: tokio::sync::oneshot::Sender<()>,
+    /// Ends once the stop reply is written; the server exits only then.
+    replied: tokio::sync::oneshot::Receiver<()>,
+}
 
 /// Closing the endpoint takes no I/O wait; this only bounds how long a stop
-/// reply can be held back if the accept loop is somehow slow to see it.
+/// reply waits for it if the accept loop is held up, for example by
+/// failing accepts.
 const ENDPOINT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Reported when the endpoint did not close in time. The vault is locked and
+/// the server keeps stopping, but a client may still reach it for a moment.
+const STILL_STOPPING: &str = "The vault is locked and the server is stopping, but it did not stop accepting connections within 2 seconds. Run `pm status` in a moment to check that it has stopped.";
+
+/// How a connection's stop request reaches the accept loop.
+#[derive(Clone)]
+struct Stopper {
+    requests: mpsc::Sender<StopRequest>,
+    /// Taken away from new clients by the stop request itself, so even an
+    /// accept loop that is held up sends no new client to this server.
+    endpoint: Option<listener::Address>,
+    close_within: Duration,
+}
+
+impl Stopper {
+    /// Stop the server, ending `replied` once the reply is written. True
+    /// once the endpoint is closed; false if that was not confirmed within
+    /// `close_within`, while the server still stops.
+    async fn stop(&self, replied: tokio::sync::oneshot::Receiver<()>) -> bool {
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.withdraw();
+        }
+        let (closed, confirmed) = tokio::sync::oneshot::channel();
+        // Never waits: only one request can stop the server (it sets
+        // `stopping` first), so the channel has room unless it is gone.
+        if self
+            .requests
+            .try_send(StopRequest { closed, replied })
+            .is_err()
+        {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(self.close_within, confirmed).await,
+            Ok(Ok(()))
+        )
+    }
+}
+
+/// Write a diagnostic to stderr from one thread. When stderr is a pipe
+/// nobody reads, messages are dropped instead of blocking the accept loop
+/// or a connection.
+fn log(message: String) {
+    static LOG: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<String>>> =
+        std::sync::OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::sync_channel::<String>(64);
+        std::thread::Builder::new()
+            .name("pm-log".into())
+            .spawn(move || {
+                for message in receive {
+                    eprintln!("{message}");
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    if let Some(log) = log {
+        let _ = log.try_send(message);
+    }
+}
 
 /// Accept connections and pass each to `serve` until a stop request. Then
 /// close the endpoint, passing on the connections that had already arrived,
@@ -378,11 +455,13 @@ const ENDPOINT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// server stopped, no new connection can reach this server, so the next
 /// command finds no server (or a new one) rather than one that no longer
 /// accepts. The shutdown work comes after this.
+/// Returns the stop request's `replied`, so the server exits only after its
+/// reply is written.
 async fn accept_until_stopped(
     mut listener: listener::Listener,
     mut stop: mpsc::Receiver<StopRequest>,
     mut serve: impl FnMut(listener::Stream),
-) {
+) -> Option<tokio::sync::oneshot::Receiver<()>> {
     let request = loop {
         tokio::select! {
             request = stop.recv() => break request,
@@ -392,7 +471,7 @@ async fn accept_until_stopped(
                 Ok(Some(stream)) => serve(stream),
                 Ok(None) => {}
                 Err(error) => {
-                    eprintln!("Could not accept server connection: {error}");
+                    log(format!("Could not accept server connection: {error}"));
                     // A persistent error (no free handles) must not spin.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -403,9 +482,9 @@ async fn accept_until_stopped(
     for stream in listener.close().await {
         serve(stream);
     }
-    if let Some(closed) = request {
-        let _ = closed.send(());
-    }
+    let request = request?;
+    let _ = request.closed.send(());
+    Some(request.replied)
 }
 
 /// Concurrent requests per class. The accept loop only bounds connections; a
@@ -450,7 +529,7 @@ struct ConnectionState {
     // Accepted commands retain directory ownership through blocking work and
     // response delivery, even if the listener has already stopped.
     instance_lock: Option<Arc<fs::File>>,
-    kill_tx: mpsc::Sender<StopRequest>,
+    stop: Stopper,
     inactivity_timeout: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
     background_error: Arc<Mutex<Option<String>>>,
@@ -562,20 +641,25 @@ async fn handle_connection(
         return;
     }
     let _instance_lock = instance_lock;
-    let kill_tx = state.kill_tx.clone();
+    let stopper = state.stop.clone();
     let replies = Arc::clone(&state.memory);
-    let (reply, stop_server) = run_request(request, state, worker).await;
+    let request_id = request.request_id.clone();
+    let (mut reply, stop_server) = run_request(request, state, worker).await;
+    // Held until this function returns, after the reply is written.
+    let mut _replied = None;
     if stop_server {
-        let (closed, endpoint_closed) = tokio::sync::oneshot::channel();
-        let _ = tokio::time::timeout(ENDPOINT_CLOSE_TIMEOUT, async {
-            if kill_tx.send(closed).await.is_ok() {
-                let _ = endpoint_closed.await;
-            }
-        })
-        .await;
+        let (written, replied) = tokio::sync::oneshot::channel();
+        _replied = Some(written);
+        // Success means the next command finds no server, so it is
+        // reported only once the endpoint is closed.
+        if !stopper.stop(replied).await {
+            let mut failure = RpcResponse::message(ResponseCode::Failure, STILL_STOPPING);
+            failure.request_id = Some(request_id);
+            reply = Some(failure);
+        }
     }
     if let Err(error) = deliver_responses(reply, &mut stream, &replies.replies, control).await {
-        eprintln!("Could not deliver response: {error}");
+        log(format!("Could not deliver response: {error}"));
     }
     // The request's memory is returned only once its reply is written.
     drop(memory);

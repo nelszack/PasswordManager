@@ -45,10 +45,14 @@ fn test_endpoint(root: &std::path::Path) -> std::path::PathBuf {
     }
 }
 fn test_connection_state() -> ConnectionState {
-    let (kill_tx, _) = mpsc::channel(1);
+    let (requests, _) = mpsc::channel(1);
     ConnectionState {
         instance_lock: None,
-        kill_tx,
+        stop: Stopper {
+            requests,
+            endpoint: None,
+            close_within: ENDPOINT_CLOSE_TIMEOUT,
+        },
         inactivity_timeout: Arc::new(AtomicU64::new(0)),
         stopping: Arc::new(AtomicBool::new(false)),
         background_error: Arc::new(Mutex::new(None)),
@@ -341,7 +345,7 @@ async fn displayed_trash_ids_select_the_same_items_for_restore_and_purge() {
 async fn shutdown_rejects_already_open_connections() {
     let mut state = test_connection_state();
     let (kill_tx, mut kill_rx) = mpsc::channel(1);
-    state.kill_tx = kill_tx;
+    state.stop.requests = kill_tx;
     let worker = test_worker(VaultSession::Locked, &state);
     let (mut delayed, server) = pair();
     let task = tokio::spawn(handle_connection(
@@ -2653,17 +2657,21 @@ async fn commands_after_a_stop_reply_never_reach_the_stopping_server() {
     let data = root.path().join("data");
     fs::create_dir(&data).unwrap();
     let endpoint = test_endpoint(root.path());
+    let listener = listener::Listener::open(&endpoint).await.unwrap();
     let mut state = test_connection_state();
-    let (kill_tx, kill_rx) = mpsc::channel(1);
-    state.kill_tx = kill_tx;
+    let (requests, stop) = mpsc::channel(1);
+    state.stop = Stopper {
+        requests,
+        endpoint: Some(listener.address()),
+        close_within: ENDPOINT_CLOSE_TIMEOUT,
+    };
     state.instance_lock = Some(Arc::new(instance_lock::acquire_server_lock(&data).unwrap()));
     let worker = test_worker(VaultSession::Locked, &state);
     // The shutdown's lock step waits until the test lets it finish.
     let (finish_lock, lock_step) = std::sync::mpsc::channel::<()>();
-    let listener = listener::Listener::open(&endpoint).await.unwrap();
     let (accept_state, accept_worker) = (state.clone(), worker.clone());
     let stopping = tokio::spawn(async move {
-        accept_until_stopped(listener, kill_rx, move |stream| {
+        let replied = accept_until_stopped(listener, stop, move |stream| {
             tokio::spawn(handle_connection(
                 stream,
                 accept_state.clone(),
@@ -2678,6 +2686,8 @@ async fn commands_after_a_stop_reply_never_reach_the_stopping_server() {
             .unwrap()
             .unwrap();
         worker.lock().await;
+        // As the server does before it exits.
+        replied.expect("a stop request").await.unwrap_err();
         // The data directory is released last, as when the process exits.
         drop(state);
     });
@@ -2738,6 +2748,68 @@ async fn commands_after_a_stop_reply_never_reach_the_stopping_server() {
         .unwrap()
         .unwrap();
     assert_eq!(reply.code, ResponseCode::Success as i32);
+}
+
+/// A stop request whose endpoint does not close in time (here the accept
+/// loop is held, as by a blocked accept) is not reported as a success.
+/// New clients already find no server on Unix, and the shutdown goes on once
+/// the accept loop moves again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_is_reported_only_once_the_endpoint_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let endpoint = test_endpoint(root.path());
+    let listener = listener::Listener::open(&endpoint).await.unwrap();
+    let mut state = test_connection_state();
+    let (requests, stop) = mpsc::channel(1);
+    state.stop = Stopper {
+        requests,
+        endpoint: Some(listener.address()),
+        close_within: Duration::from_millis(50),
+    };
+    let worker = test_worker(VaultSession::Locked, &state);
+    // The accept loop stops in `serve` until the test releases it.
+    let (held_tx, held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let accepting = tokio::spawn(accept_until_stopped(listener, stop, move |_stream| {
+        let _ = held_tx.send(());
+        let _ = released.recv();
+    }));
+    let at = endpoint.clone();
+    let _holding = tokio::task::spawn_blocking(move || {
+        crate::endpoint::connect(&at, Duration::from_secs(5)).unwrap()
+    })
+    .await
+    .unwrap();
+    tokio::task::spawn_blocking(move || held.recv().unwrap())
+        .await
+        .unwrap();
+
+    let reply = request_over_connection(
+        &state,
+        worker.clone(),
+        RequestEnvelope::new(ServerCommand::Kill),
+    )
+    .await;
+    assert_eq!(reply.code, ResponseCode::Failure as i32);
+    assert!(response_text(&reply).contains("did not stop accepting connections"));
+    #[cfg(unix)]
+    {
+        assert!(!endpoint.exists());
+        let client = crate::client::AuthenticatedClient::at(endpoint.clone());
+        let failure = tokio::task::spawn_blocking(move || {
+            client.request_response_tracked(ServerCommand::Status)
+        })
+        .await
+        .unwrap()
+        .expect_err("a new client reached the stopping server");
+        assert!(failure.not_connected(), "{}", failure.message);
+    }
+
+    // Released, the accept loop sees the stop request and closes.
+    release.send(()).unwrap();
+    drop(release);
+    let replied = accepting.await.unwrap().expect("the stop request arrived");
+    replied.await.unwrap_err();
 }
 
 /// Connections that reached the endpoint before it closes are answered,

@@ -12,10 +12,37 @@ pub(crate) type Stream = tokio::net::windows::named_pipe::NamedPipeServer;
 #[cfg(unix)]
 pub(crate) struct Listener {
     listener: tokio::net::UnixListener,
+    address: Address,
+}
+
+/// Where new clients find a listener, so a stop request can take it away
+/// from them without waiting for the accept loop.
+#[derive(Clone)]
+pub(crate) struct Address {
+    #[cfg(unix)]
     path: PathBuf,
-    /// The socket file this listener created, so dropping it never removes
+    /// The socket file this listener created, so removing it never removes
     /// a socket a later server bound at the same path.
+    #[cfg(unix)]
     identity: (u64, u64),
+}
+
+impl Address {
+    /// Unix: remove the socket file if it is still this listener's, so new
+    /// clients find no server; those already queued stay queued. Windows:
+    /// nothing, since a pipe name lasts as long as its instances, which the
+    /// accept loop owns; a Windows client waits for the server to exit.
+    pub(crate) fn withdraw(&self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if std::fs::symlink_metadata(&self.path)
+                .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.identity)
+            {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -43,8 +70,10 @@ impl Listener {
         let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         Ok(Self {
             listener,
-            path: path.to_owned(),
-            identity: (metadata.dev(), metadata.ino()),
+            address: Address {
+                path: path.to_owned(),
+                identity: (metadata.dev(), metadata.ino()),
+            },
         })
     }
 
@@ -61,7 +90,7 @@ impl Listener {
     /// returned to be answered instead of being reset.
     pub(crate) async fn close(self) -> Vec<Stream> {
         use std::os::fd::AsFd;
-        self.unlink();
+        self.address.withdraw();
         let mut waiting = Vec::new();
         // A second handle to the same nonblocking socket: `accept` takes
         // what is queued and then fails with `WouldBlock`, never waiting.
@@ -90,21 +119,15 @@ impl Listener {
         }
     }
 
-    /// Remove the socket file if it is still the one this listener created.
-    fn unlink(&self) {
-        use std::os::unix::fs::MetadataExt;
-        if std::fs::symlink_metadata(&self.path)
-            .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.identity)
-        {
-            let _ = std::fs::remove_file(&self.path);
-        }
+    pub(crate) fn address(&self) -> Address {
+        self.address.clone()
     }
 }
 
 #[cfg(unix)]
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.unlink();
+        self.address.withdraw();
     }
 }
 
@@ -171,6 +194,10 @@ impl Listener {
             security,
             next,
         })
+    }
+
+    pub(crate) fn address(&self) -> Address {
+        Address {}
     }
 
     pub(crate) async fn accept(&mut self) -> std::io::Result<Option<Stream>> {
