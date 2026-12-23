@@ -142,7 +142,7 @@ async function popupEnvironment(responses) {
         "addForm", "addName", "addUsername", "addPassword", "addRegenerate", "addSave", "addCancel",
         "genUppercase", "genDigits", "genAmbiguous", "genSeparator", "shortcuts",
         "vaultSearch", "vaultQuery", "vaultResults", "vaultEmpty", "reconnectBtn",
-        "addOwn", "addOwnPassword", "addOwnRow", "addGeneratedRow", "siteMore"
+        "addOwn", "addOwnPassword", "addOwnRow", "addGeneratedRow", "siteMore", "duoCheck"
     ], responses);
     env.page = execute("popup.js", env.context);
     env.documentListeners.get("DOMContentLoaded")();
@@ -668,6 +668,24 @@ test("popup generator persists settings and copies the visible password", async 
     assert.equal(env.elements.neverCount.textContent, "1");
 });
 
+test("popup offers a manual Duo check for sites with a Duo-enrolled login", async () => {
+    const responses = {
+        getStatus: { native: true, running: true, locked: false },
+        popupLogins: { success: true, site: "https://vpn.example", items: [{ id: 4, name: "VPN", username: "me", hasTotp: false, hasDuo: true }] },
+        popupDuoCheck: { success: false, error: "This page cannot be checked; reload it and try again" },
+    };
+    const env = await popupEnvironment(responses);
+    await settle();
+    assert.equal(env.elements.duoCheck.hidden, false);
+    await env.elements.duoCheck.dispatch("click");
+    assert.equal(env.messages.at(-1).action, "popupDuoCheck");
+    assert.match(env.elements.output.innerText, /reload it/);
+    assert.equal(env.elements.output.className, "error");
+    responses.popupDuoCheck = { success: true };
+    await env.elements.duoCheck.dispatch("click");
+    assert.match(env.elements.output.innerText, /Checking this page for Duo requests/);
+});
+
 test("popup lists this site's logins and fills, copies, and adds through the worker", async () => {
     const items = [
         { id: 4, name: "Work", username: "w@corp", hasTotp: true },
@@ -690,6 +708,7 @@ test("popup lists this site's logins and fills, copies, and adds through the wor
     const workButtons = work.children[1].children;
     assert.deepEqual(workButtons.map(button => button.textContent), ["Fill", "Copy username", "Copy password", "Copy code"]);
     assert.deepEqual(spare.children[1].children.map(button => button.textContent), ["Fill", "Copy password"]);
+    assert.equal(env.elements.duoCheck.hidden, true, "the Duo check is offered only for a Duo-enrolled login");
     await workButtons[2].dispatch("click");
     assert.equal(JSON.stringify(env.messages.at(-1)), JSON.stringify({ action: "popupCopy", id: 4, field: "password" }));
     assert.match(env.elements.output.innerText, /clears in 30 seconds/);

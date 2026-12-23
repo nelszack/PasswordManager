@@ -77,7 +77,7 @@ module.exports.create = function create({
         return {
             success: true,
             site: site.origin,
-            items: items.map(({ id, name, username, hasTotp }) => ({ id, name, username, hasTotp })),
+            items: items.map(({ id, name, username, hasTotp, hasDuo }) => ({ id, name, username, hasTotp, hasDuo })),
         };
     }
 
@@ -269,6 +269,18 @@ module.exports.create = function create({
         return { success: true, payload };
     }
 
+    // The manual Duo fallback: the active page counts as showing a Duo challenge
+    // for two minutes (content_duo.js), for custom integrations the automatic
+    // detection misses. The background still requires a Duo-enrolled login for
+    // the page and shows each request for review.
+    async function duoCheck() {
+        const tab = await activeTab();
+        if (!siteOf(tab).origin) throw new Error("Duo requests can be checked on HTTPS pages only");
+        const answer = await chrome.tabs.sendMessage(tab.id, { action: "pmDuoArm", manual: true }).catch(() => null);
+        if (answer?.success !== true) throw new Error("This page cannot be checked; reload it and try again");
+        return { success: true };
+    }
+
     function invalidate() {
         generation++;
         pendingFills.clear();
@@ -285,6 +297,7 @@ module.exports.create = function create({
         copyGenerated: fromPopup(copyGenerated),
         save: fromPopup(save),
         fill: fromPopup(fill),
+        duoCheck: fromPopup(duoCheck),
         claim,
         invalidate,
     };

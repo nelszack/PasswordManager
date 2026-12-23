@@ -98,11 +98,13 @@ module.exports.create = function create({
     createGeneratorButton: (input) => fieldKit().generator.createGeneratorButton(input),
     removeGeneratorButton: (input) => kit?.generator.removeGeneratorButton(input),
   };
-  // Created before the observer, which dispatches page mutations to it.
+  // Duo detection watches only Duo pages and documents armed by a Duo-enrolled
+  // login or the popup; it keeps its own observer while it does.
+  // Its first check can find the extension context already gone, and disposal
+  // then reaches both before they exist.
   let observer = null;
   let duo = null;
-  duo = duoModule.create({ flushMutations: () => observer?.flush(), alive });
-  // Its first check can find the extension context already gone.
+  duo = duoModule.create({ alive });
   if (disposed) duo.dispose();
   observer = observerModule.create({
     controls,
@@ -110,12 +112,9 @@ module.exports.create = function create({
     autofill,
     onRoot: registerRoot,
     onRemoveRoot: unregisterRoot,
-    observeText: duo.enabled,
     onMutations(mutations) {
       if (!alive()) return;
-      duo.mutated();
-      const layout = mutations.filter((mutation) => mutation.type !== "characterData");
-      if (layout.length) kit?.controls.layoutChanged(layout.map((mutation) => mutation.target));
+      kit?.controls.layoutChanged(mutations.map((mutation) => mutation.target));
     },
   });
 
@@ -406,8 +405,6 @@ module.exports.create = function create({
     // Do not place plaintext vault credentials in every matching page at load.
     // Only the secure picker delivers a selected vault secret.
     observer.observeInputs();
-    // Page changes before observation began are not in any mutation record.
-    duo.mutated();
   }
 
   // Catch logins that navigate/redirect without a form submit event (e.g. fetch
