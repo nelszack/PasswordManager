@@ -470,15 +470,25 @@ fn no_write_makes_a_file_larger_than_a_read_accepts() {
     // One chunk of `capacity()` entries fits the limit; one more would not.
     assert!(size(capacity()) <= MAX_FILE && size(capacity() + 1) > MAX_FILE);
     assert!(capacity() < 246_721, "{}", capacity());
-    // The same rule under a limit small enough to reach.
+    // The same rule under a limit small enough to reach. Entries whose
+    // fingerprints sort above any real password's:
+    let high = |count: u32| -> Vec<(Fingerprint, zxcvbn::Score)> {
+        (0..count)
+            .map(|n| {
+                let mut fingerprint = [0xff; FINGERPRINT];
+                fingerprint[12..].copy_from_slice(&n.to_be_bytes());
+                (fingerprint, zxcvbn::Score::Three)
+            })
+            .collect()
+    };
     MAX_FILE_FOR_TEST.set(Some(size(10)));
     let (_directory, vault, _) = stored();
     let kept = file(&vault);
-    assert!(kept.rewrite(&synthetic(11)));
+    assert!(kept.rewrite(&high(11)));
     assert_eq!(fs::metadata(kept.path()).unwrap().len(), size(10));
     assert_eq!(kept.entries(), (10, true), "capped, and still read");
-    // An append that would pass the limit rewrites the file instead: the
-    // new scores first, then as many known ones as fit.
+    // An append that would pass the limit rewrites the file instead, with
+    // the smallest fingerprints of both: the four real ones and six others.
     assert_eq!(audit(&vault), (vec![1, 2, 3], 4));
     assert_eq!(kept.entries(), (10, true));
     assert!(
@@ -486,5 +496,26 @@ fn no_write_makes_a_file_larger_than_a_read_accepts() {
             .iter()
             .all(Option::is_some)
     );
+    MAX_FILE_FOR_TEST.set(None);
+}
+
+#[test]
+fn more_passwords_than_fit_keep_one_subset_and_rewrite_nothing() {
+    let size = |entries: usize| (HEADER + CHUNK_OVERHEAD + entries * ENTRY) as u64;
+    // Room for two of the four distinct passwords.
+    MAX_FILE_FOR_TEST.set(Some(size(2)));
+    let (directory, vault, _) = stored();
+    assert_eq!(audit(&vault), (vec![1, 2, 3], 4));
+    let kept = file(&vault);
+    assert_eq!(kept.entries(), (2, true));
+    let bytes = fs::read(kept.path()).unwrap();
+    drop(vault);
+    for _ in 0..3 {
+        // The same two are recalled every time; the other two are scored
+        // again and leave the file as it was (a rewrite would reseal it).
+        assert_eq!(audit(&reopen(directory.path())), (vec![1, 2, 3], 2));
+        assert_eq!(weak_list(&reopen(directory.path())), 2);
+        assert_eq!(fs::read(kept.path()).unwrap(), bytes, "nothing written");
+    }
     MAX_FILE_FOR_TEST.set(None);
 }

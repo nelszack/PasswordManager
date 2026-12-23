@@ -49,6 +49,18 @@ fn capacity() -> usize {
     (max_file() as usize).saturating_sub(HEADER + CHUNK_OVERHEAD) / ENTRY
 }
 
+/// What a file keeps of `entries` when not all fit: the [`capacity`]
+/// smallest fingerprints. Deterministic, so a vault with more distinct
+/// passwords than that keeps the same subset across unlocks, and a batch
+/// whose new scores all fall outside it writes nothing.
+fn select(entries: impl Iterator<Item = Entry>) -> Vec<Entry> {
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_unstable_by_key(|(fingerprint, _)| *fingerprint);
+    entries.dedup_by_key(|(fingerprint, _)| *fingerprint);
+    entries.truncate(capacity());
+    entries
+}
+
 /// The strength-score file of one layout, under the session's subkey for the
 /// layout's storage epoch. A new epoch (a rotated data key) makes every older
 /// chunk fail to open, so the file is rewritten for the new key, and the
@@ -194,11 +206,10 @@ impl StrengthFile {
         Ok(true)
     }
 
-    /// Replace the file with `entries`, as many as fit the size limit, in
-    /// order. Never creates the storage directory.
+    /// Replace the file with [`select`]`(entries)`. Never creates the
+    /// storage directory.
     fn rewrite(&self, entries: &[Entry]) -> bool {
-        let entries = &entries[..entries.len().min(capacity())];
-        let Some(chunk) = self.chunk(entries) else {
+        let Some(chunk) = self.chunk(&select(entries.iter().copied())) else {
             return false;
         };
         let mut bytes = Vec::with_capacity(HEADER + chunk.len());
@@ -219,7 +230,8 @@ impl StrengthFile {
 
     /// Keep a batch's scores, if the session's guard still allows it.
     /// `known` is what the file held: an append that would pass the size
-    /// limit rewrites it with the new scores first.
+    /// limit rewrites the file with [`select`] of both, and writes nothing if
+    /// that keeps exactly the scores the file holds.
     fn keep(&self, keep: Keep, known: HashMap<Fingerprint, zxcvbn::Score>) -> bool {
         #[cfg(test)]
         if let Some(hook) = BEFORE_WRITE.take() {
@@ -230,14 +242,18 @@ impl StrengthFile {
             Keep::Append(fresh) => match self.append(&fresh) {
                 Ok(true) => true,
                 Ok(false) => {
-                    let new: HashSet<_> =
-                        fresh.iter().map(|(fingerprint, _)| *fingerprint).collect();
-                    let mut all = fresh;
-                    all.extend(
+                    let all = select(
                         known
-                            .into_iter()
-                            .filter(|(fingerprint, _)| !new.contains(fingerprint)),
+                            .iter()
+                            .map(|(fingerprint, score)| (*fingerprint, *score))
+                            .chain(fresh),
                     );
+                    if all
+                        .iter()
+                        .all(|(fingerprint, _)| known.contains_key(fingerprint))
+                    {
+                        return true;
+                    }
                     self.rewrite(&all)
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.rewrite(&fresh),

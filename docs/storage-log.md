@@ -427,7 +427,10 @@ backup or export, and is never sent anywhere.
   next batch rewrites the file. A score above 4 is treated as absent; nothing
   in the file can make the vault unopenable. A file over 4 MiB is ignored, and
   no write makes one: a rewrite keeps at most as many entries as fit
-  (246,719), and an append that would pass the limit rewrites instead.
+  (246,719), and an append that would pass the limit rewrites instead. When
+  not all fit, the file keeps the scores with the smallest fingerprints, so a
+  vault with more distinct passwords keeps the same subset across unlocks, and
+  a batch whose new scores all fall outside it writes nothing.
 - **Written only by an audit or a weak list**, off the vault queue, with what
   it scored in one chunk per batch. Commits score nothing: a password written
   by an add, edit or import, or applied from another device, is scored by the
