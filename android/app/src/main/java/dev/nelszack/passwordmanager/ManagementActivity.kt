@@ -453,7 +453,8 @@ abstract class ManagementActivity : VaultActivity() {
                     android.text.InputType.TYPE_CLASS_TEXT or
                         android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
             for (input in listOf(name, username, password))
-                input.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_NEXT
+                input.imeOptions =
+                    input.imeOptions or android.view.inputmethod.EditorInfo.IME_ACTION_NEXT
             if (entry != null || !suggestions.keys.all(::untouched)) return
             for (row in suggestions.keys) {
                 fieldRows.removeView(row.name.parent.parent as android.view.View)
@@ -809,8 +810,9 @@ abstract class ManagementActivity : VaultActivity() {
             applyMode()
             generateNow()
             button("Check this password's strength") {
-                val supplied = result.text.toString()
-                task({ Vault.json("passcheck", "password" to supplied) }) {
+                keyTask(KeyMaterial.utf8(result.text), {
+                    Vault.requestWithKey("passcheck", it) as JSONObject
+                }) {
                     assessment.text = it.getString("assessment")
                 }
             }

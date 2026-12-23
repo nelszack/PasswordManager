@@ -183,38 +183,53 @@ impl GeneratorOptions {
     }
 }
 
+/// A new random key file, returned as raw reply content.
 pub(super) fn new_key_file() -> Value {
-    let key = Zeroizing::new(rand::random::<[u8; 32]>());
-    json!({ "data": passkey::encode(&key[..]) })
+    binary_reply(Zeroizing::new(rand::random::<[u8; 32]>().to_vec()))
+}
+
+/// A password sent as UTF-8 key material. The bytes move into the string
+/// without a copy, and are wiped if they are not valid UTF-8.
+pub(super) fn password(mut key: Payload) -> Result<Zeroizing<String>, String> {
+    String::from_utf8(std::mem::take(&mut *key))
+        .map(Zeroizing::new)
+        .map_err(|error| {
+            drop(Zeroizing::new(error.into_bytes()));
+            "Password is not valid UTF-8".to_owned()
+        })
+}
+
+fn password_credentials(mut password: Zeroizing<String>) -> VaultCredentials {
+    // The credentials own and wipe the string from here on.
+    PasswordType::Password(std::mem::take(&mut *password)).into()
 }
 
 /// Credentials for a new vault, backup, or rekey: a fresh key file or a
 /// password that meets the new-password policy.
 pub(super) fn new_credentials(
-    password: Option<SecretString>,
-    key_file: Option<SecretString>,
+    credential: Credential,
+    key: Payload,
 ) -> Result<VaultCredentials, String> {
-    if let Some(encoded) = key_file {
-        let bytes = Zeroizing::new(passkey::decode(&encoded)?);
-        return crate::encryption::new_keyfile_credentials(&bytes);
+    match credential {
+        Credential::KeyFile => crate::encryption::new_keyfile_credentials(&key),
+        Credential::Password => {
+            let password = password(key)?;
+            validate_new_password(&password)?;
+            Ok(password_credentials(password))
+        }
     }
-    let password = password.ok_or("Missing password")?;
-    validate_new_password(&password)?;
-    Ok(PasswordType::Password(password.expose_owned()).into())
 }
 
 /// Credentials that open existing encrypted bytes.
-fn existing_credentials(
-    password: Option<SecretString>,
-    key_file: Option<SecretString>,
+pub(super) fn existing_credentials(
+    credential: Credential,
+    key: Payload,
     encrypted: &[u8],
 ) -> Result<VaultCredentials, String> {
-    if let Some(encoded) = key_file {
-        let bytes = Zeroizing::new(passkey::decode(&encoded)?);
-        return crate::encryption::credentials_from_keyfile_bytes(encrypted, &bytes);
+    match credential {
+        Credential::KeyFile => crate::encryption::credentials_from_keyfile_bytes(encrypted, &key),
+        Credential::Password => Ok(password_credentials(password(key)?)),
     }
-    let password = password.ok_or("Missing password")?;
-    Ok(PasswordType::Password(password.expose_owned()).into())
 }
 
 fn transfer(bytes: Zeroizing<Vec<u8>>, what: &str) -> Result<Value, String> {
@@ -228,13 +243,13 @@ impl MobileState {
     pub(super) fn restore_backup(
         &mut self,
         bytes: &[u8],
-        password: Option<SecretString>,
-        key_file: Option<SecretString>,
+        credential: Credential,
+        key: Payload,
     ) -> Result<Value, String> {
         if bytes.len() < BACKUP_HEADER_BYTES {
             return Err("Invalid backup".into());
         }
-        let mut key = existing_credentials(password, key_file, &bytes[BACKUP_HEADER_BYTES..])?;
+        let mut key = existing_credentials(credential, key, &bytes[BACKUP_HEADER_BYTES..])?;
         let vault = backup::decode_backup(bytes, &mut key, self.directory.clone())
             .map_err(|e| e.to_string())?;
         let name = vault.metadata.filename.clone();
@@ -405,7 +420,7 @@ mod tests {
     use super::*;
     const PASSWORD: &str = "Synthetic-Mobile-Tools-9274!";
     fn request(api: &mut MobileVault, value: Value) -> Value {
-        api.call(&value.to_string()).unwrap()
+        keyed(api, value).unwrap()
     }
     fn command(api: &mut MobileVault, command: ServerCommand) -> Value {
         vault_command(api, command).unwrap()
@@ -634,8 +649,10 @@ mod tests {
             (&reply["code"], &reply["session"]),
             (&json!("locked"), &Value::Null)
         );
-        let wrong = api
-            .call(&json!({"op":"unlock","vault":name,"password":"not-the-password"}).to_string());
+        let wrong = keyed(
+            &api,
+            json!({"op":"unlock","vault":name,"password":"not-the-password"}),
+        );
         assert_eq!(
             crate::vault::mobile::envelope(Some(&api), wrong)["code"],
             "wrong_key"
@@ -839,10 +856,7 @@ mod tests {
             api.call(&json!({"op":"export_items","confirmed":true}).to_string())
                 .is_err()
         );
-        assert!(
-            api.call(&json!({"op":"rekey","password":PASSWORD}).to_string())
-                .is_err()
-        );
+        assert!(keyed(&api, json!({"op":"rekey","password":PASSWORD})).is_err());
         for locked in [
             ServerCommand::Trash,
             ServerCommand::History(Target::Id(1)),
@@ -954,8 +968,11 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            api.call(&json!({"op":"unlock","vault":restored,"password":PASSWORD}).to_string())
-                .is_err()
+            keyed(
+                &api,
+                json!({"op":"unlock","vault":restored,"password":PASSWORD})
+            )
+            .is_err()
         );
         drop(api);
         let mut reopened = MobileVault::new(directory.path().to_owned()).unwrap();
@@ -1053,16 +1070,19 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(
-            api.call(&json!({"op":"restore_backup","password":"wrong","data":data}).to_string())
-                .is_err()
+            keyed(
+                &api,
+                json!({"op":"restore_backup","password":"wrong","data":data})
+            )
+            .is_err()
         );
         let mut bytes = passkey::decode(&data).unwrap();
         let end = bytes.len() - 1;
         bytes[end] ^= 1;
         assert!(
-            api.call(
-                &json!({"op":"restore_backup","password":PASSWORD,"data":passkey::encode(&bytes)})
-                    .to_string()
+            keyed(
+                &api,
+                json!({"op":"restore_backup","password":PASSWORD,"data":passkey::encode(&bytes)})
             )
             .is_err()
         );

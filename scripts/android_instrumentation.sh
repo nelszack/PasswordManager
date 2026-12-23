@@ -63,6 +63,7 @@ run() {
 }
 
 run MobileIntegrationTest -e class "$app.MobileIntegrationTest"
+run SyncCredentialKeyTest -e class "$app.SyncCredentialKeyTest"
 run MobileParityNativeTest -e class "$app.MobileParityNativeTest"
 run ListPerformanceTest -e class "$app.ListPerformanceTest"
 run MobileParityTest -e class "$app.MobileParityTest"
@@ -70,6 +71,7 @@ run AutofillHostnameTest -e class "$app.AutofillHostnameTest"
 run AutofillSessionLifecycleTest -e class "$app.AutofillSessionLifecycleTest"
 run AutofillPresentationTest -e class "$app.AutofillPresentationTest"
 run AutofillDirectFillTest -e class "$app.AutofillDirectFillTest"
+run CredentialEntryTest -e class "$app.CredentialEntryTest"
 # The interactive fingerprint test skips itself without its opt-in argument.
 run BiometricUnlockTest -e class "$app.BiometricUnlockTest"
 for theme in light dark; do

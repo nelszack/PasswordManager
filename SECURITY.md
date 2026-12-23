@@ -250,8 +250,35 @@ in app-private storage. It does not expose the desktop server to the network or
 host a web vault. Screenshot capture and Android cloud/device-transfer backups
 are disabled. Explicit encrypted vault exports remain available.
 
+The sync device credential is wrapped by a separate Keystore key that needs an
+unlocked device when the phone has a secure screen lock. Without one there is no
+locked state (and some Android versions cannot create such keys), so it uses a
+key without that rule, replaced by the stricter key once a screen lock is set.
+That move happens when the app next reads the credential, under the same lock as
+saving it, so a new credential saved meanwhile is never overwritten by the old
+one. If the move fails, the credential stays usable on the weaker key so sync
+keeps working; the failure is logged, every later read tries again, and the
+sync settings say the move is pending until it succeeds.
+
+Each save wraps the credential with a new key under a fresh alias. The previous
+key and credential are deleted only after the new pair is committed, so a save
+that fails (for example because the phone locked meanwhile) leaves the previous
+credential readable. If the commit reports failure, its write may still land, so
+the app points the preferences back at the previous credential and deletes the
+new key only once that commit succeeds; if it fails too, both keys are kept
+until a later commit settles which one the stored credential names.
+
+Removing the screen lock makes the stricter key unusable before Android 15,
+which deletes it; Android 15 keeps it working. A credential whose key is gone or
+permanently invalidated or corrupted is reported as needing to be saved again (naming the
+removed screen lock when that is the cause). A credential that fails its
+integrity check is reported as damaged. Any other Keystore refusal, including
+one that wants a fresh authentication, is reported as possibly temporary rather
+than as a lost key.
+
 Optional biometric unlock stores a vault encryption key wrapped by an Android
-Keystore key requiring strong biometric authentication for each use. The prompt
+Keystore key requiring strong biometric authentication for each use and an
+unlocked device, backed by StrongBox where the phone has one. The prompt
 uses a CryptoObject; authentication authorizes the decryption itself. The wrapped
 key is bound to the local vault filename and its encryption header. It is not
 synchronized, and biometric enrollment changes invalidate its protecting key.
@@ -352,10 +379,18 @@ KDF or filesystem commit still reaches a safe boundary before native keys are
 dropped. A remote action may already have completed when cancellation arrives;
 inspect its outcome before retrying. Navigation also discards stale screen
 callbacks without granting another screen their results. Rust
-request/response buffers are wiped where owned; copies in Android/JVM strings
-remain subject to garbage collection. A compromised phone OS or app process is
-outside this protection boundary, just as a compromised desktop process is for
-the desktop client. Use a privately signed release build for long-term use;
+request/response buffers are wiped where owned. Key material (typed master and
+backup passwords, key files, biometric material) never becomes a JVM string:
+it is read from the field into a char array, encoded to UTF-8 bytes, passed to
+Rust as a byte array, and every array is wiped afterwards, as is the field's
+buffer. Secret fields keep no undo history (which would store typed and
+replaced text as strings) and ask the keyboard not to learn from them. A key
+file chosen before a reauthentication belongs to that pending operation and is
+wiped if it is cancelled or abandoned. Copies the keyboard or the platform text
+widgets keep, and other secrets that do cross as JSON strings (item fields, the
+sync credential), remain subject to garbage collection. A compromised phone OS
+or app process is outside this protection boundary, just as a compromised
+desktop process is for the desktop client. Use a privately signed release build for long-term use;
 debuggable APKs are development artifacts.
 
 Mobile document transfers are bounded to 16 MiB and use byte/stream APIs through

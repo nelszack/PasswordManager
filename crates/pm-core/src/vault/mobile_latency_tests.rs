@@ -308,6 +308,7 @@ fn typed_request_parsing_matches_the_generic_parser() {
         r#"{"op":"vault","command":{"operation":"list"}}"#,
         r#"{"op":"vault","command":{"operation":"list","arguments":{"query":1}}}"#,
         r#"{"op":"vault","command":"list"}"#,
+        r#"{"op":"unlock","vault":"a.enc","credential":"password"}"#,
         r#"{"op":"unlock","vault":"a.enc","password":"synthetic"}"#,
         r#"{"op":"lock"}"#,
         r#"{"op":null}"#,
@@ -329,9 +330,10 @@ fn typed_request_parsing_matches_the_generic_parser() {
     inputs.push(filtered.to_string());
     let mut parsed = 0;
     for input in &inputs {
-        for binary in [None, Some(None)] {
-            let fast = parse_request(input, binary.clone());
-            let generic = parse_payload_request(input, binary);
+        for binary in [false, true] {
+            let bytes = || binary.then(Binary::default);
+            let fast = parse_request(input, bytes());
+            let generic = parse_payload_request(input, bytes());
             match (&fast, &generic) {
                 (Ok(fast), Ok(generic)) => {
                     assert_eq!(fingerprint(fast), fingerprint(generic), "{input}");

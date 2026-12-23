@@ -134,6 +134,14 @@ The Rust workspace separates reusable contracts and client infrastructure:
   Requests are JSON. File content (imports, restores, attachments, exports,
   backups, snapshots) crosses as raw bytes through `NativeBridge.callBytes`;
   the plain `call` entry point still accepts and returns it as base64url `data`.
+  Key material never appears in JSON: master and backup passwords (as UTF-8,
+  read from the field with `KeyMaterial`, never as a `String`), key files and
+  biometric material travel only as `callBytes`' separate `key` byte array, with
+  a `credential` field (`password` or `key_file`) where the kind matters. Key
+  material Rust returns (`biometric_material`, `new_key_file`) comes back as the
+  reply content, and the text `call` path refuses every request that takes or
+  returns it. Kotlin wipes each key array once sent (`Vault.requestWithKey`,
+  `keyTask`), whether the work ran or was dropped.
 
 Exercise the extracted components with:
 
@@ -605,11 +613,16 @@ The helper runs Android JVM tests and lint. Shared Rust changes still need the
 normal root validation and `pm-mobile` checks; Kotlin/resource changes need the
 Android build and the relevant isolated instrumentation tests. A host build of
 `pm-mobile` does not compile its Android-only JNI module, so the helper also runs
-Clippy on it for the first Android target. The Android CI workflow
-builds both supported ABIs, runs JVM tests/lint, and uploads a debug APK. A second
+Clippy on it for the first Android target (`--lint-abi` lints further targets
+without building them). Release builds are arm64-v8a only; x86_64 is for
+emulators and debug builds. The Android CI workflow builds the x86_64 library the
+emulator needs, type-checks and lints arm64-v8a with Clippy, runs JVM
+tests/lint, and uploads an x86_64 debug APK. A second
 job installs the app and test APKs on an API 34 emulator and runs
 `scripts/android_instrumentation.sh`: every unattended instrumentation class in
-its own process, including the emulator-only `MobileIntegrationTest`, plus
+its own process, including the emulator-only `MobileIntegrationTest`,
+`SyncCredentialKeyTest` (sets and clears a test screen-lock PIN) and
+`CredentialEntryTest`, plus
 `MobileRedesignTest` in light and dark with screenshots. The screenshots and
 per-class logs are uploaded as the `android-instrumentation` artifact. The
 script keeps the emulator awake and unlocked, and runs a failed class once more

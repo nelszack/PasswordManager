@@ -9,11 +9,25 @@ internal class FileScreens(private val host: ManagementActivity) {
         host.contentResolver.openInputStream(uri)?.use { it.readBounded(Vault.transferLimit) }
             ?: error("Could not open selected file")
 
-    /** Sends the file at [uri] as the raw content of [op], wiping the bytes afterwards. */
-    private fun sendFile(uri: Uri, op: String, vararg args: Pair<String, Any?>): Any {
-        val bytes = readFile(uri)
+    /**
+     * Sends the file at [uri] as the raw content of [op], with any [key] material, wiping both
+     * afterwards.
+     */
+    private fun sendFile(
+        uri: Uri,
+        op: String,
+        vararg args: Pair<String, Any?>,
+        key: ByteArray? = null,
+    ): Any {
+        val bytes =
+            try {
+                readFile(uri)
+            } catch (error: Throwable) {
+                key?.fill(0)
+                throw error
+            }
         try {
-            val reply = Vault.transfer(op, bytes, *args)
+            val reply = Vault.transfer(op, bytes, *args, key = key)
             reply.wipe()
             return reply.data
         } finally {
@@ -21,9 +35,17 @@ internal class FileScreens(private val host: ManagementActivity) {
         }
     }
 
-    /** Runs a native operation that returns file content and writes it to [uri]. */
-    private fun writeResult(uri: Uri, op: String, vararg args: Pair<String, Any?>) {
-        val reply = Vault.transfer(op, null, *args)
+    /**
+     * Runs a native operation that returns file content and writes it to [uri]. [key] is any key
+     * material the operation takes; it is wiped once sent.
+     */
+    private fun writeResult(
+        uri: Uri,
+        op: String,
+        vararg args: Pair<String, Any?>,
+        key: ByteArray? = null,
+    ) {
+        val reply = Vault.transfer(op, null, *args, key = key)
         try {
             check(reply.size <= Vault.transferLimit) { "File exceeds the mobile transfer limit" }
             host.contentResolver.openOutputStream(uri, "wt")?.use { reply.writeTo(it) }
@@ -85,24 +107,24 @@ internal class FileScreens(private val host: ManagementActivity) {
             val password = edit("Backup password (at least 14 characters)", secret = true)
             val confirmation = edit("Confirm backup password", secret = true)
             button("Create password-protected backup") {
-                check(password.text.toString() == confirmation.text.toString()) {
-                    "Passwords do not match"
+                check(password.text.contentEquals(confirmation.text)) { "Passwords do not match" }
+                KeyMaterial.wipe(confirmation.text)
+                keyTask(KeyMaterial.take(password), {
+                    writeResult(uri, "backup_create", "credential" to "password", key = it)
+                }) {
+                    showHome()
                 }
-                val supplied = password.text.toString()
-                password.text.clear()
-                confirmation.text.clear()
-                task({ writeResult(uri, "backup_create", "password" to supplied) }) { showHome() }
             }
             button("Use existing backup key file") {
                 pickFile { key ->
                     // The picker may outlast the leave-lock delay; ensure the vault is unlocked again.
-                    val encoded = DeviceKeys.encode(key)
-                    key.fill(0)
-                    unlock({
-                        task({ writeResult(uri, "backup_create", "key_file" to encoded) }) {
+                    unlockWithKey(key) { held ->
+                        keyTask(held, {
+                            writeResult(uri, "backup_create", "credential" to "key_file", key = it)
+                        }) {
                             showHome()
                         }
-                    })
+                    }
                 }
             }
             button("Cancel") { showHome() }
@@ -118,20 +140,15 @@ internal class FileScreens(private val host: ManagementActivity) {
                     "Restores into a separate vault with a new identity. Existing vaults are preserved."
                 )
                 val password = edit("Backup password", secret = true)
-                fun restore(key: ByteArray? = null) {
-                    val supplied = password.text.toString()
-                    password.text.clear()
-                    val encoded = key?.let(DeviceKeys::encode)
-                    key?.fill(0)
+                fun restore(keyFile: ByteArray? = null) {
+                    val typed = KeyMaterial.take(password)
+                    val key = keyFile?.also { typed.fill(0) } ?: typed
+                    val credential = if (keyFile != null) "key_file" else "password"
                     // Restoring locks any open vault; the result still lands after that.
-                    sessionChangingTask({
-                        sendFile(
-                            uri,
-                            "restore_backup",
-                            "password" to supplied,
-                            "key_file" to encoded,
-                        ) as org.json.JSONObject
-                    }) {
+                    keyTask(key, {
+                        sendFile(uri, "restore_backup", "credential" to credential, key = it)
+                            as org.json.JSONObject
+                    }, changesSession = true) {
                         selectedVault = it.getString("vault")
                         showHome()
                     }
@@ -213,13 +230,9 @@ internal class FileScreens(private val host: ManagementActivity) {
             button("Create vault using saved key file") {
                 pickFile { bytes ->
                     // Creating opens the new vault, replacing any open session.
-                    sessionChangingTask({
-                        try {
-                            Vault.json("create_key", "key_file" to DeviceKeys.encode(bytes))
-                        } finally {
-                            bytes.fill(0)
-                        }
-                    }) {
+                    keyTask(bytes, {
+                        Vault.requestWithKey("create_key", it) as org.json.JSONObject
+                    }, changesSession = true) {
                         selectedVault = it.getString("vault")
                         showItems("Created external-key vault")
                     }

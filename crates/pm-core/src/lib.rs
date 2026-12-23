@@ -16,7 +16,7 @@ pub use pm_contracts::item_profile;
 pub use pm_platform::file;
 /// In-process mobile API used by the Android JNI adapter.
 pub mod mobile {
-    pub use crate::vault::mobile::{Cancellation, MobileVault, envelope, wipe_response};
+    pub use crate::vault::mobile::{Binary, Cancellation, MobileVault, envelope, wipe_response};
 }
 pub mod operations;
 pub mod passkey;

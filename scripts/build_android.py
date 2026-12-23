@@ -12,13 +12,53 @@ TARGETS = {
     "arm64-v8a": ("aarch64-linux-android", "aarch64-linux-android28-clang"),
     "x86_64": ("x86_64-linux-android", "x86_64-linux-android28-clang"),
 }
+# Release APKs are for phones only; x86_64 exists for emulators and debug builds.
+RELEASE_ABIS = ["arm64-v8a"]
+
+
+def target_env(parser, tools, ndk, abi):
+    """Environment that cross-compiles (and lints) the JNI library for `abi`."""
+    target, compiler = TARGETS[abi]
+    if not (tools / compiler).is_file():
+        parser.error(f"Missing NDK compiler: {tools / compiler}")
+    env = os.environ.copy()
+    slug = target.replace("-", "_")
+    env[f"CARGO_TARGET_{slug.upper()}_LINKER"] = str(tools / compiler)
+    env[f"CC_{slug}"] = str(tools / compiler)
+    env[f"AR_{slug}"] = str(tools / "llvm-ar")
+    env["ANDROID_NDK_HOME"] = str(ndk)
+    # Packed relocations (Android's APS2 format and RELR, read by the loader
+    # since API 23 and 28; minSdk is 28) shrink each library by about 650 KB.
+    env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + (
+        " -C link-arg=-Wl,-z,max-page-size=16384"
+        " -C link-arg=-Wl,--pack-dyn-relocs=android+relr -C link-arg=-Wl,--use-android-relr-tags")
+    return target, env
+
+
+def clippy(target, env):
+    # The JNI code compiles only for Android targets, so the desktop
+    # validator's Clippy run cannot see it; lint it here.
+    subprocess.run(["cargo", "clippy", "--locked", "-p", "pm-mobile", "--target", target,
+                    "--", "-D", "warnings"], cwd=ROOT, env=env, check=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--instrumentation", action="store_true", help="build the debug instrumentation APK in the same Gradle invocation")
-    parser.add_argument("--abi", choices=TARGETS, action="append")
+    parser.add_argument(
+        "--abi",
+        choices=TARGETS,
+        action="append",
+        help="ABI to build and package (repeatable); default: every ABI, or arm64-v8a only with --release",
+    )
+    parser.add_argument(
+        "--lint-abi",
+        choices=TARGETS,
+        action="append",
+        default=[],
+        help="also type-check and lint the JNI library for this ABI without building or packaging it",
+    )
     parser.add_argument("--install", action="store_true", help="install/update on the connected ADB device")
     parser.add_argument(
         "--device",
@@ -49,31 +89,20 @@ def main():
         missing = [key for key in ("PM_ANDROID_KEYSTORE", "PM_ANDROID_STORE_PASSWORD", "PM_ANDROID_KEY_ALIAS", "PM_ANDROID_KEY_PASSWORD") if not os.environ.get(key)]
         if missing:
             parser.error("Release signing requires: " + ", ".join(missing))
-    abis = args.abi or list(TARGETS)
+    abis = args.abi or (RELEASE_ABIS if args.release else list(TARGETS))
+    if args.release and set(abis) - set(RELEASE_ABIS):
+        parser.error("Release APKs are arm64-v8a only; build x86_64 (emulators) as debug")
     # Package only libraries built by this invocation, never stale ABIs.
     destination = ROOT / "android/app/src/main/jniLibs"
     if destination.exists():
         shutil.rmtree(destination)
+    for abi in dict.fromkeys(args.lint_abi):
+        if abi not in abis:
+            clippy(*target_env(parser, tools, ndk, abi))
     for abi in abis:
-        target, compiler = TARGETS[abi]
-        if not (tools / compiler).is_file():
-            parser.error(f"Missing NDK compiler: {tools / compiler}")
-        env = os.environ.copy()
-        slug = target.replace("-", "_")
-        env[f"CARGO_TARGET_{slug.upper()}_LINKER"] = str(tools / compiler)
-        env[f"CC_{slug}"] = str(tools / compiler)
-        env[f"AR_{slug}"] = str(tools / "llvm-ar")
-        env["ANDROID_NDK_HOME"] = str(ndk)
-        # Packed relocations (Android's APS2 format and RELR, read by the loader
-        # since API 23 and 28; minSdk is 28) shrink each library by about 650 KB.
-        env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + (
-            " -C link-arg=-Wl,-z,max-page-size=16384"
-            " -C link-arg=-Wl,--pack-dyn-relocs=android+relr -C link-arg=-Wl,--use-android-relr-tags")
+        target, env = target_env(parser, tools, ndk, abi)
         if abi == abis[0]:
-            # The JNI code compiles only for Android targets, so the desktop
-            # validator's Clippy run cannot see it; lint it here once.
-            subprocess.run(["cargo", "clippy", "--locked", "-p", "pm-mobile", "--target", target,
-                            "--", "-D", "warnings"], cwd=ROOT, env=env, check=True)
+            clippy(target, env)
         command = ["cargo", "build", "--locked", "-p", "pm-mobile", "--target", target]
         if args.release:
             # Shipped APKs use the fat-LTO, unwinding android profile (Cargo.toml).

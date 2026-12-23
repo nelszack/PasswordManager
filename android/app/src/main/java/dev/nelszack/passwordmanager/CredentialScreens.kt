@@ -17,10 +17,11 @@ internal class CredentialScreens(private val host: ManagementActivity) {
                     )
                     button("Choose replacement key file") {
                         pickFile { bytes ->
-                            val encoded = DeviceKeys.encode(bytes)
-                            bytes.fill(0)
-                            // Reauthenticate after returning from the key picker.
-                            unlockOriginal { rekey("key_file", encoded) }
+                            // Reauthenticate after returning from the key picker; the unlock
+                            // owns the chosen key until the rekey takes it.
+                            unlockWithKey(bytes, fresh = true, originalOnly = true) { key ->
+                                rekey("key_file", key)
+                            }
                         }
                     }
                     button("Cancel") { showHome() }
@@ -67,34 +68,34 @@ internal class CredentialScreens(private val host: ManagementActivity) {
             val password = edit("New master password", secret = true)
             val confirmation = edit("Confirm new password", secret = true)
             button("Change password") {
-                check(password.text.toString() == confirmation.text.toString()) {
-                    "Passwords do not match"
-                }
-                val supplied = password.text.toString()
-                password.text.clear()
-                confirmation.text.clear()
+                check(password.text.contentEquals(confirmation.text)) { "Passwords do not match" }
                 confirm(
                     "Re-encrypt this vault with the new password and disable its biometric enrollment?"
                 ) {
-                    rekey("password", supplied)
+                    KeyMaterial.wipe(confirmation.text)
+                    rekey("password", KeyMaterial.take(password))
                 }
             }
             button("Cancel") { showHome() }
         }
     }
 
-    private fun rekey(key: String, value: String) {
+    /** Re-encrypts with [key], a new password's UTF-8 bytes or a key file; wipes it. */
+    private fun rekey(credential: String, key: ByteArray) {
         with(host) {
-            check(Vault.primaryUnlock) { "Unlock with the original password or key file first" }
+            if (!Vault.primaryUnlock) {
+                key.fill(0)
+                error("Unlock with the original password or key file first")
+            }
             val vault = selectedVault
             val context = applicationContext
             // Rekeying locks the vault; the result still lands after the screen clears for it.
             // The biometric enrollment wraps the old credentials, so it goes once the rekey
             // succeeds, before anything else can fail; a failed rekey keeps it.
-            sessionChangingTask({
-                Vault.request("rekey", key to value)
+            keyTask(key, {
+                Vault.requestWithKey("rekey", it, "credential" to credential)
                 DeviceKeys.disable(context, vault)
-            }) {
+            }, changesSession = true) {
                 // Offer to delete the old-credential copy once the new credentials unlock it.
                 settings.edit().putString(RECOVERY_PROMPT, vault).apply()
                 Vault.lock()
