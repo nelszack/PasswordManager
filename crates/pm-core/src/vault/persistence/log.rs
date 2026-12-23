@@ -513,8 +513,9 @@ pub(in crate::vault) fn with_storage_fault<T>(
     let result = operation();
     (result, STEPS.get())
 }
+/// Run `operation` trying the writer lock `attempts` more times (10 ms apart).
 #[cfg(test)]
-fn with_lock_attempts<T>(attempts: u32, operation: impl FnOnce() -> T) -> T {
+pub(in crate::vault) fn with_lock_attempts<T>(attempts: u32, operation: impl FnOnce() -> T) -> T {
     let previous = LOCK_WAIT.replace(attempts);
     let result = operation();
     LOCK_WAIT.set(previous);

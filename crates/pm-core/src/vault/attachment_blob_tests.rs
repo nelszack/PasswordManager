@@ -4,7 +4,7 @@
 use super::*;
 use crate::vault::persistence::{
     BLOB_OVERHEAD, bytes_written, fail_next_sync_of, take_durability_events, take_reference_scans,
-    with_storage_fault,
+    with_lock_attempts, with_storage_fault,
 };
 use crate::vault::test::{key, persist_fixture};
 
@@ -1002,44 +1002,80 @@ fn blob_collection_keeps_strength_scores_and_a_rotation_drops_them_but_no_blob()
     assert!(strength_path(directory.path()).exists());
 }
 
-/// A score write and blob commits contend for the same writer lock, from two
-/// sessions of one vault: one thread audits (each time writing the score
-/// file), the other adds attachments. Neither waits on the other for longer
-/// than its own short critical section: every write lands, every commit
-/// succeeds, and every attachment reads afterwards.
+/// The writer lock of a layout, held as a commit or a score write holds it.
+fn hold_layout_lock(directory: &Path) -> fs::File {
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(directory.join("vault.enc.storage").join("lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    lock
+}
+
+/// A blob commit and a score write share the writer lock, in both orders,
+/// with no timing assumed. (1) Another session commits an attachment just
+/// before an audit's score write takes the lock: the commit succeeds and
+/// reads back, and the write lands after it. (2) A score write that finds
+/// the lock held (as during a commit) skips the write: the previous score
+/// file stays byte for byte, the next commit succeeds, and the skipped
+/// score only costs a rescore after the next unlock.
 #[test]
-fn score_writes_and_blob_commits_of_two_sessions_interleave() {
-    let (directory, mut writer, mut credentials) = stored(&["One", "Two"]);
-    let path = directory.path().to_owned();
-    let auditor = std::thread::spawn(move || {
-        for round in 0..20 {
-            let _ = fs::remove_file(strength_path(&path));
-            let vault = reopen(&path).unwrap();
-            assert_eq!(scored(&vault), 2, "round {round}");
-            assert!(strength_path(&path).exists(), "round {round}: written");
-        }
-    });
-    for round in 0..20u8 {
-        attach(
-            &mut writer,
-            &mut credentials,
-            1 + usize::from(round % 2),
-            &format!("{round}.bin"),
-            &content(round, 2000),
-        );
-    }
-    auditor.join().unwrap();
-    assert_eq!(blob_files(directory.path()).len(), 20);
+fn score_writes_and_blob_commits_take_the_writer_lock_in_either_order() {
+    let (directory, writer, credentials) = stored(&["One", "Two"]);
+    let auditor = reopen(directory.path()).unwrap();
+    let (sent, received) = std::sync::mpsc::channel();
+    let data = content(31, 2000);
+    let attached = data.clone();
+    super::strength::BEFORE_WRITE.set(Some(Box::new(move || {
+        let (mut writer, mut credentials) = (writer, credentials);
+        attach(&mut writer, &mut credentials, 1, "first.bin", &attached);
+        sent.send((writer, credentials)).unwrap();
+    })));
+    assert_eq!(scored(&auditor), 2);
+    let (mut writer, mut credentials) = received.try_recv().expect("the commit ran first");
+    let kept = fs::read(strength_path(directory.path())).expect("the write landed after it");
+    drop(auditor);
     let reopened = reopen(directory.path()).unwrap();
-    for round in 0..20u8 {
-        assert_eq!(
-            *reopened
-                .attachment_data(
-                    &Target::Id(1 + usize::from(round % 2)),
-                    &format!("{round}.bin")
-                )
-                .unwrap(),
-            *content(round, 2000)
-        );
-    }
+    assert_eq!(
+        *reopened
+            .attachment_data(&Target::Id(1), "first.bin")
+            .unwrap(),
+        *data
+    );
+    assert_eq!(scored(&reopened), 0, "the kept scores are recalled");
+    drop(reopened);
+
+    change_password(&mut writer, &mut credentials, 1, "synthetic-replaced-1");
+    let auditor = reopen(directory.path()).unwrap();
+    let lock = hold_layout_lock(directory.path());
+    assert_eq!(
+        with_lock_attempts(0, || scored(&auditor)),
+        1,
+        "scored in memory"
+    );
+    assert_eq!(
+        fs::read(strength_path(directory.path())).unwrap(),
+        kept,
+        "a skipped write leaves the previous file"
+    );
+    drop(lock);
+    let second = content(32, 2000);
+    attach(&mut writer, &mut credentials, 2, "second.bin", &second);
+    drop(auditor);
+    let reopened = reopen(directory.path()).unwrap();
+    assert_eq!(scored(&reopened), 1, "only the skipped score is redone");
+    assert_eq!(
+        *reopened
+            .attachment_data(&Target::Id(1), "first.bin")
+            .unwrap(),
+        *data
+    );
+    assert_eq!(
+        *reopened
+            .attachment_data(&Target::Id(2), "second.bin")
+            .unwrap(),
+        *second
+    );
+    assert_eq!(scored(&reopen(directory.path()).unwrap()), 0, "now kept");
 }

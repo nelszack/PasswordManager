@@ -12,7 +12,7 @@ pub(crate) use log::blobs::{BlobDir, BlobId, BlobRef, Staging};
 #[cfg(test)]
 pub(super) use log::{
     bytes_written, compact_frames, fail_next_sync_of, spill_frames, take_durability_events,
-    take_reference_scans, with_storage_fault, with_trace,
+    take_reference_scans, with_lock_attempts, with_storage_fault, with_trace,
 };
 
 /// New saves always use schema 3. Schema 2 remains readable for existing
