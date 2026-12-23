@@ -10,7 +10,8 @@
 //! base that its reply replaces.
 //!
 //! The disk decides: once another process changes or removes the checkpoint
-//! there, the held one no longer counts ([`Checkpoint::continues`]).
+//! there, the held one no longer counts ([`Checkpoint::continues`]) and is
+//! not saved ([`StagedCheckpoint::install_over`]).
 //!
 //! At most one checkpoint of a vault is held: the next received changes
 //! save it first ([`flush`]), because the step that their commit records
@@ -18,7 +19,7 @@
 use super::{Binding, StagedCheckpoint, binding_path, saved_binding};
 use std::{
     path::{Path, PathBuf},
-    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -36,7 +37,8 @@ struct Held {
     /// path or its `.enc` file, and both have one checkpoint.
     file: PathBuf,
     state: Binding,
-    base: Option<Vec<u8>>,
+    /// Shared: it can be large, and reading the checkpoint must not copy it.
+    base: Option<Arc<Vec<u8>>>,
     /// The checkpoint on disk that `state` replaces.
     replaces: Option<Binding>,
     /// Being written, without the lock.
@@ -58,7 +60,7 @@ fn position(held: &Registry, file: &Path) -> Option<usize> {
 /// What is held for a vault, as [`checkpoint`] found it.
 pub(super) struct Checkpoint {
     pub state: Binding,
-    pub base: Option<Vec<u8>>,
+    pub base: Option<Arc<Vec<u8>>>,
     pub replaces: Option<Binding>,
 }
 impl Checkpoint {
@@ -182,14 +184,10 @@ fn save(mut held: Registry, at: usize) -> Result<(), String> {
     let (vault, state, base) = (entry.vault.clone(), entry.state.clone(), entry.base.clone());
     let replaces = entry.replaces.clone();
     drop(held);
-    let staged = StagedCheckpoint::new(&vault, &state, base.as_deref())?;
+    let base = base.as_ref().map(|base| base.as_slice());
+    let staged = StagedCheckpoint::new(&vault, &state, base)?;
     staged.flush()?;
-    // Last, so that only the renames follow: another process may have
-    // synchronized the vault, changed its sync setting or deleted it.
-    if saved_binding(&vault)? != replaces {
-        return Ok(());
-    }
-    staged.install()
+    staged.install_over(&replaces)
 }
 
 /// Holds checkpoint `state` with its `base` for the vault at sync path
@@ -211,7 +209,7 @@ pub(crate) fn hold(vault: &Path, state: Binding, base: Option<Vec<u8>>, replaces
             vault: vault.to_owned(),
             file,
             state,
-            base,
+            base: base.map(Arc::new),
             replaces,
             saving: false,
         });

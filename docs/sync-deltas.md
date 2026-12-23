@@ -633,9 +633,11 @@ the next upload is one full snapshot.
 A held checkpoint counts only while the disk still has the one it replaces.
 If another process synchronized the vault, turned its sync off or removed its
 checkpoint, the disk decides, and the held one is dropped. The save compares
-the two after its files are flushed, directly before it renames them.
-Checkpoints have no lock between processes, so, as with every checkpoint
-save, a write that lands between that comparison and the rename is lost.
+the two and renames its files under a lock (`sync.lock` in the vault
+directory) that every write or removal of a checkpoint takes, so it never
+replaces one that another process has just written. Files are flushed before
+the lock is taken and the directory after it is released: nobody waits for a
+flush there.
 
 A full download takes the same steps, but saves its checkpoint before it
 lets go of the vault.

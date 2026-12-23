@@ -701,6 +701,64 @@ async fn a_held_checkpoint_yields_to_another_process() {
     }
 }
 
+/// Another process that writes or removes the checkpoint after the save
+/// compared it with the disk waits for the lock, so what it did stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_checkpoint_never_lands_on_another_process_s_change() {
+    for removed in [false, true] {
+        let ((_a_dir, a), (_b_dir, b), _remote) = edited_pair().await;
+        engine::sync(&a, None, Bind::Existing).await.unwrap();
+        let vault = path(&b);
+        delay_saves(&vault, HELD);
+        engine::sync(&b, None, Bind::Existing).await.unwrap();
+        // The other process has nothing held and writes through its own
+        // spelling of the path, which also keeps its steps out of `observe`.
+        let other_path = vault.with_extension("enc");
+        let mut other: crate::cloud::Binding =
+            serde_json::from_slice(&on_disk(&vault)[0].clone().unwrap()).unwrap();
+        other.enabled = false;
+        let expected = (!removed).then(|| other.clone());
+        let (done, finished) = std::sync::mpsc::channel();
+        let act = Mutex::new(Some(move || {
+            std::thread::spawn(move || {
+                if removed {
+                    crate::cloud::remove_saved(&other_path).unwrap();
+                } else {
+                    crate::cloud::write_binding(&other_path, &other).unwrap();
+                }
+                done.send(()).unwrap();
+            })
+        }));
+        let finished = Arc::new(Mutex::new(finished));
+        let waiting = finished.clone();
+        observe(
+            &vault,
+            Some(Arc::new(move |step| {
+                // Between the comparison and the checkpoint's rename.
+                if step == Step::Changed("sync-base")
+                    && let Some(act) = act.lock().unwrap().take()
+                {
+                    act();
+                    // It cannot finish before the save has.
+                    let _ = waiting
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_millis(200))
+                        .map(|()| panic!("changed the checkpoint during a save"));
+                }
+            })),
+        );
+        saving::flush(&vault).unwrap();
+        observe(&vault, None);
+        finished
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap();
+        assert_eq!(crate::cloud::binding(&vault).unwrap(), expected);
+    }
+}
+
 /// A credential change or a data-key rotation while a checkpoint is held,
 /// then a crash that loses it: the new key block and the received step are
 /// both kept, so the device goes on synchronizing.

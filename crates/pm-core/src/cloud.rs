@@ -6,8 +6,8 @@ pub(crate) mod saving;
 use crate::{
     config::SyncConfig,
     file::{
-        AtomicWriteMode, StagedFile, config_dir, flush_together, read_bounded_file, sync_parent,
-        write_private,
+        AtomicWriteMode, StagedFile, config_dir, flush_together, read_bounded_file,
+        set_private_perms, sync_parent, write_private,
     },
 };
 pub use recovery::{dismiss_recovery_notice, recovery_notice};
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use zeroize::Zeroizing;
@@ -301,7 +302,7 @@ pub(crate) fn read_base(vault: &Path) -> Option<Vec<u8>> {
     if let Some(held) = saving::checkpoint(vault)
         && saved_binding(vault).is_ok_and(|saved| held.continues(&saved))
     {
-        return held.base;
+        return held.base.map(Arc::unwrap_or_clone);
     }
     read_bounded_file(&base_path(vault), 64 * 1024 * 1024)
         .ok()
@@ -317,6 +318,12 @@ fn dismissed_path(vault: &Path) -> PathBuf {
 /// Every client's vault deletion calls this.
 pub(crate) fn remove_binding(vault: &Path) -> Result<(), String> {
     saving::discard(vault);
+    remove_saved(vault)
+}
+/// Removes the checkpoint on disk and the files that belong to it.
+pub(crate) fn remove_saved(vault: &Path) -> Result<(), String> {
+    let _lock = lock_checkpoints(vault)
+        .map_err(|_| "Vault removed, but its sync settings could not be removed")?;
     for path in [base_path(vault), dismissed_path(vault)] {
         match fs::remove_file(path) {
             Ok(()) => {}
@@ -366,23 +373,66 @@ fn saved_binding(vault: &Path) -> Result<Option<Binding>, String> {
     }
     Ok(Some(state))
 }
+/// The checkpoints' lock file in a vault directory. It stays in place:
+/// removing it would let two processes lock different files.
+const LOCK_FILE: &str = "sync.lock";
+/// Excludes every other process (and thread) that installs or removes a
+/// checkpoint in the directory of `vault`, until dropped. A checkpoint saved
+/// in the background ([`saving`]) can then not replace one that another
+/// process wrote after the comparison with the disk. Only renames happen
+/// under this lock, never a flush, so nobody waits noticeably.
+fn lock_checkpoints(vault: &Path) -> Result<fs::File, String> {
+    let path = vault.with_file_name(LOCK_FILE);
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let failed = |error| format!("Could not lock the sync checkpoint: {error}");
+    let file = options.open(&path).map_err(failed)?;
+    for _ in 0..2000 {
+        match file.try_lock() {
+            Ok(()) => {
+                set_private_perms(&path).map_err(failed)?;
+                return Ok(file);
+            }
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+            Err(fs::TryLockError::Error(error)) => return Err(failed(error)),
+        }
+    }
+    Err("Another process is saving the sync checkpoint".into())
+}
 pub fn save_binding(vault: &Path, state: &Binding) -> Result<(), String> {
     saving::supersede(vault, state, || write_binding(vault, state))
 }
-fn write_binding(vault: &Path, state: &Binding) -> Result<(), String> {
+pub(crate) fn write_binding(vault: &Path, state: &Binding) -> Result<(), String> {
     #[cfg(test)]
     if test_faults::binding_save_fails(vault) {
         return Err("injected checkpoint write failure".into());
     }
-    write_private(&binding_path(vault), &binding_bytes(state)?, true)?;
+    let path = binding_path(vault);
+    let staged = StagedFile::new(&path, &binding_bytes(state)?).map_err(|e| e.to_string())?;
+    flush_together(&[staged.file()]).map_err(|e| e.to_string())?;
     #[cfg(test)]
-    for step in [
-        test_faults::Step::Flushed(1),
-        test_faults::Step::Changed("sync.json"),
-        test_faults::Step::DirectorySynced,
-    ] {
-        test_faults::reached(vault, step);
-    }
+    test_faults::reached(vault, test_faults::Step::Flushed(1));
+    let lock = lock_checkpoints(vault)?;
+    install_binding(vault, staged, lock)
+}
+/// Renames a flushed checkpoint of `vault` into place, releases `lock` and
+/// flushes the directory.
+fn install_binding(vault: &Path, staged: StagedFile, lock: fs::File) -> Result<(), String> {
+    staged
+        .install(AtomicWriteMode::Replace)
+        .map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    test_faults::reached(vault, test_faults::Step::Changed("sync.json"));
+    drop(lock);
+    sync_parent(&binding_path(vault))
+        .map_err(|e| format!("file saved but durability uncertain: {e}"))?;
+    #[cfg(test)]
+    test_faults::reached(vault, test_faults::Step::DirectorySynced);
     Ok(())
 }
 fn binding_bytes(state: &Binding) -> Result<Vec<u8>, String> {
@@ -430,6 +480,20 @@ impl StagedCheckpoint {
     /// first. Both cases are safe: a base is used only with the checkpoint
     /// it names, so the pair is then a checkpoint without a base.
     pub(crate) fn install(self) -> Result<(), String> {
+        let lock = lock_checkpoints(&self.vault)?;
+        self.install_locked(lock)
+    }
+    /// [`Self::install`], unless the checkpoint on disk no longer is
+    /// `replaces`: another process then synchronized the vault, changed its
+    /// sync setting or deleted it, and that stays.
+    pub(crate) fn install_over(self, replaces: &Option<Binding>) -> Result<(), String> {
+        let lock = lock_checkpoints(&self.vault)?;
+        if saved_binding(&self.vault)? != *replaces {
+            return Ok(());
+        }
+        self.install_locked(lock)
+    }
+    fn install_locked(self, lock: fs::File) -> Result<(), String> {
         #[cfg(test)]
         if test_faults::binding_save_fails(&self.vault) {
             return Err("injected checkpoint write failure".into());
@@ -442,16 +506,7 @@ impl StagedCheckpoint {
         }
         #[cfg(test)]
         test_faults::reached(&self.vault, test_faults::Step::Changed("sync-base"));
-        self.binding
-            .install(AtomicWriteMode::Replace)
-            .map_err(|e| e.to_string())?;
-        #[cfg(test)]
-        test_faults::reached(&self.vault, test_faults::Step::Changed("sync.json"));
-        let path = binding_path(&self.vault);
-        sync_parent(&path).map_err(|e| format!("file saved but durability uncertain: {e}"))?;
-        #[cfg(test)]
-        test_faults::reached(&self.vault, test_faults::Step::DirectorySynced);
-        Ok(())
+        install_binding(&self.vault, self.binding, lock)
     }
 }
 pub(crate) fn verify_identity(vault: &Path, id: [u8; 16]) -> Result<(), String> {
