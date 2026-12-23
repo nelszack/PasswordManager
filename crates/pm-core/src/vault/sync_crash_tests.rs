@@ -483,7 +483,7 @@ async fn received_changes_are_visible_before_their_checkpoint_and_edits_wait_for
 }
 
 /// A sync abandoned while its checkpoint is being saved still saves it, and
-/// the next sync, a removal of the checkpoint and an exit wait for it.
+/// the next sync and an exit wait for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_abandoned_sync_still_saves_its_checkpoint() {
     let ((_a_dir, a), (_b_dir, b), remote) = edited_pair().await;
@@ -519,6 +519,37 @@ async fn an_abandoned_sync_still_saves_its_checkpoint() {
         "Vault is up to date"
     );
     assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(3))]);
+}
+
+/// Deleting a vault while its checkpoint is being saved waits for the save,
+/// so the checkpoint and the base do not reappear after they were removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_being_saved_does_not_outlive_its_vault() {
+    let ((_a_dir, a), (b_dir, b), remote) = edited_pair().await;
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    drop(remote);
+    let (arrival, release) = hold_save(&b);
+    let sync = tokio::time::timeout(
+        Duration::from_millis(500),
+        engine::sync(&b, None, Bind::Existing),
+    );
+    assert!(sync.await.is_err(), "the sync was abandoned");
+    arrival.recv().unwrap();
+    // Deletion names the vault by its file, a sync by its snapshot.
+    let vault = b_dir.path().join("device.enc");
+    assert_ne!(vault, path(&b));
+    std::thread::scope(|scope| {
+        let removing = scope.spawn(|| crate::cloud::remove_binding(&vault));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!removing.is_finished(), "the removal waits for the save");
+        drop(release);
+        removing.join().unwrap().unwrap();
+    });
+    crate::cloud::finish_saves();
+    observe(&path(&b), None);
+    for file in ["sync.json", "sync-base"] {
+        assert!(!vault.with_extension(file).exists(), "{file} came back");
+    }
 }
 
 /// A checkpoint that cannot be saved after the changes were applied fails

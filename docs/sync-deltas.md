@@ -610,10 +610,13 @@ the vault owner, so reads do not wait for them (`cloud::saving`):
 
 In the second row, an edit made after the crash and before the next sync
 cannot prove which cloud version it follows, so it ends in a conflict that
-keeps both copies. The running application never adds an edit to that state:
-every storage commit of the vault first waits for the checkpoint save, also
-from another unlock session. So do the next sync, any other write or the
-removal of the checkpoint, and the end of the process. A sync that is
+keeps both copies. The process that syncs never adds an edit to that state:
+each of its storage commits to the vault first waits for the checkpoint save,
+also from another unlock session. So do the next sync, any other write or the
+removal of the checkpoint, and the end of the process. Another process that
+opens the same vault does not wait. If it commits an edit during the save and
+the machine crashes before the save is durable, the next sync reports that
+same conflict. A sync that is
 abandoned still saves its checkpoint, and one whose checkpoint cannot be
 saved fails with the received changes in place.
 

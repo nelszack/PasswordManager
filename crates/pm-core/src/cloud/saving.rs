@@ -7,15 +7,16 @@
 //! disk between an applied change and its checkpoint, which a crash would
 //! turn into a needless conflict), the next sync's read of the checkpoint,
 //! any other write of it, and its removal.
-use super::{Binding, StagedCheckpoint};
+use super::{Binding, StagedCheckpoint, binding_path};
 use std::{
     path::{Path, PathBuf},
     sync::{Condvar, Mutex, MutexGuard, PoisonError, mpsc},
 };
 use tokio::sync::oneshot;
 
-/// The vaults (by sync path) whose checkpoint is being saved. Keyed by path,
-/// not by unlock session: a vault locked and unlocked meanwhile waits too.
+/// The checkpoint files being saved. Keyed by that file, not by unlock
+/// session: a vault locked and unlocked meanwhile waits too. Callers name a
+/// vault by its sync path or its `.enc` file; both have one checkpoint.
 static SAVING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static SAVED: Condvar = Condvar::new();
 
@@ -28,10 +29,11 @@ fn wait_while(busy: impl Fn(&[PathBuf]) -> bool) -> MutexGuard<'static, Vec<Path
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Waits until no checkpoint of the vault at sync path `vault` is being
-/// saved. At most a few disk flushes; returns at once otherwise.
+/// Waits until this process is not saving the checkpoint of `vault`. At most
+/// a few disk flushes; returns at once otherwise.
 pub(crate) fn wait(vault: &Path) {
-    drop(wait_while(|paths| paths.iter().any(|path| path == vault)));
+    let checkpoint = binding_path(vault);
+    drop(wait_while(|paths| paths.contains(&checkpoint)));
 }
 
 /// Waits for every checkpoint being saved, so that a process about to exit
@@ -45,9 +47,10 @@ pub fn finish_saves() {
 struct Saving(PathBuf);
 impl Saving {
     fn begin(vault: &Path) -> Self {
-        let mut paths = wait_while(|paths| paths.iter().any(|path| path == vault));
-        paths.push(vault.to_owned());
-        Self(vault.to_owned())
+        let checkpoint = binding_path(vault);
+        let mut paths = wait_while(|paths| paths.contains(&checkpoint));
+        paths.push(checkpoint.clone());
+        Self(checkpoint)
     }
 }
 impl Drop for Saving {
