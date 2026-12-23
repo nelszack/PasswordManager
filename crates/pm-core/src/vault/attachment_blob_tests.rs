@@ -414,6 +414,45 @@ fn only_a_commit_that_releases_a_reference_scans_for_garbage() {
     assert!(blob_files(directory.path()).is_empty());
 }
 
+/// Compaction runs only every 1,024 frames, but a replaced attachment's blob
+/// does not wait for one: replay reads no blob, so the commit that releases
+/// the last reference deletes it, and `blobs/` holds one blob throughout.
+#[test]
+fn replaced_attachments_are_collected_without_waiting_for_a_compaction() {
+    let (directory, mut vault, mut credentials) = stored(&["Holder"]);
+    let generation = checkpoint(directory.path());
+    for round in 0..40u8 {
+        if round > 0 {
+            vault
+                .remove_attachment(&Target::Id(1), "scan.bin", &mut credentials)
+                .unwrap();
+        }
+        attach(
+            &mut vault,
+            &mut credentials,
+            1,
+            "scan.bin",
+            &content(round, MIB),
+        );
+        let files = blob_files(directory.path());
+        assert_eq!(files.len(), 1, "round {round}");
+        assert_eq!(files[0].1, MIB as u64 + BLOB_OVERHEAD, "round {round}");
+    }
+    assert_eq!(
+        checkpoint(directory.path()),
+        generation,
+        "no compaction ran"
+    );
+    // Replay passes 79 frames, 78 of them naming collected blobs.
+    let reopened = reopen(directory.path()).unwrap();
+    assert_eq!(
+        *reopened
+            .attachment_data(&Target::Id(1), "scan.bin")
+            .unwrap(),
+        *content(39, MIB)
+    );
+}
+
 /// A failed commit can leave a published blob nothing references. The
 /// session remembers it, so the next compaction collects it even though
 /// that commit released nothing itself.
@@ -878,4 +917,129 @@ fn attachment_cost_measurements() {
         rss_after.saturating_sub(rss_before)
     );
     drop(reopened);
+}
+
+/// Passwords an audit scored, as `vault/audit.rs` counts them.
+fn scored(vault: &Vault) -> usize {
+    super::audit::SCORED.set(0);
+    let _ = vault
+        .audit_snapshot(&AuditOptions::default())
+        .findings(None, None);
+    super::audit::SCORED.take()
+}
+fn strength_path(directory: &Path) -> std::path::PathBuf {
+    directory.join("vault.enc.storage").join("strength")
+}
+fn unlock(directory: &Path, password: &PasswordType) -> Vault {
+    let mut credentials: VaultCredentials = password.clone().into();
+    persistence::lookup_vault_in(directory, &mut credentials, Some("vault.enc"))
+        .unwrap()
+        .unwrap()
+        .1
+}
+
+/// Kept strength scores (`strength`, derived data outside every commit) and
+/// blobs live side by side in the storage directory. A blob sweep and a
+/// compaction's collection leave the score file alone and never count it as
+/// a blob; a credential change keeps both (same data key); a data-key
+/// rotation drops the scores sealed under the old key and re-encrypts every
+/// blob, losing none.
+#[test]
+fn blob_collection_keeps_strength_scores_and_a_rotation_drops_them_but_no_blob() {
+    let (directory, mut vault, mut credentials) = stored(&["One", "Two", "Three"]);
+    let password = PasswordType::Password("Cedar-Lantern-Quartz-9274!".into());
+    vault.rekey(&mut credentials, password.clone()).unwrap();
+    let (first, second) = (content(21, 4000), content(22, 4000));
+    attach(&mut vault, &mut credentials, 1, "a.bin", &first);
+    attach(&mut vault, &mut credentials, 2, "b.bin", &second);
+    assert_eq!(scored(&vault), 3);
+    let scores = fs::read(strength_path(directory.path())).unwrap();
+
+    // Releasing a reference sweeps blobs/; a compaction also collects
+    // superseded generations and sweeps again.
+    vault
+        .remove_attachment(&Target::Id(1), "a.bin", &mut credentials)
+        .unwrap();
+    assert_eq!(blob_files(directory.path()).len(), 1);
+    vault.compact_storage(&mut credentials).unwrap();
+    assert_eq!(fs::read(strength_path(directory.path())).unwrap(), scores);
+    let blobs = blob_files(directory.path());
+    assert_eq!(blobs.len(), 1);
+    assert!(blobs.iter().all(|(name, _)| name.len() == 64));
+    let reopened = unlock(directory.path(), &password);
+    assert_eq!(scored(&reopened), 0, "the scores are recalled");
+    assert_eq!(
+        *reopened.attachment_data(&Target::Id(2), "b.bin").unwrap(),
+        *second
+    );
+    drop(reopened);
+
+    // A credential change keeps the data key: scores and blobs stay.
+    let changed = PasswordType::Password("Velvet-Orchard-Comet-5816?".into());
+    vault.rekey(&mut credentials, changed.clone()).unwrap();
+    assert_eq!(blob_files(directory.path()), blobs);
+    let reopened = unlock(directory.path(), &changed);
+    assert_eq!(scored(&reopened), 0, "still recalled");
+    assert_eq!(
+        *reopened.attachment_data(&Target::Id(2), "b.bin").unwrap(),
+        *second
+    );
+    drop(reopened);
+
+    // A rotation starts a new epoch: the old scores go, every blob is
+    // re-encrypted under a new ID, and none is lost.
+    vault.rotate_data_key(&mut credentials, &changed).unwrap();
+    assert!(!strength_path(directory.path()).exists());
+    let rotated = blob_files(directory.path());
+    assert_eq!(rotated.len(), 1);
+    assert_ne!(rotated[0].0, blobs[0].0);
+    let reopened = unlock(directory.path(), &changed);
+    assert_eq!(
+        *reopened.attachment_data(&Target::Id(2), "b.bin").unwrap(),
+        *second
+    );
+    assert_eq!(scored(&reopened), 3, "scored afresh under the new key");
+    assert!(strength_path(directory.path()).exists());
+}
+
+/// A score write and blob commits contend for the same writer lock, from two
+/// sessions of one vault: one thread audits (each time writing the score
+/// file), the other adds attachments. Neither waits on the other for longer
+/// than its own short critical section: every write lands, every commit
+/// succeeds, and every attachment reads afterwards.
+#[test]
+fn score_writes_and_blob_commits_of_two_sessions_interleave() {
+    let (directory, mut writer, mut credentials) = stored(&["One", "Two"]);
+    let path = directory.path().to_owned();
+    let auditor = std::thread::spawn(move || {
+        for round in 0..20 {
+            let _ = fs::remove_file(strength_path(&path));
+            let vault = reopen(&path).unwrap();
+            assert_eq!(scored(&vault), 2, "round {round}");
+            assert!(strength_path(&path).exists(), "round {round}: written");
+        }
+    });
+    for round in 0..20u8 {
+        attach(
+            &mut writer,
+            &mut credentials,
+            1 + usize::from(round % 2),
+            &format!("{round}.bin"),
+            &content(round, 2000),
+        );
+    }
+    auditor.join().unwrap();
+    assert_eq!(blob_files(directory.path()).len(), 20);
+    let reopened = reopen(directory.path()).unwrap();
+    for round in 0..20u8 {
+        assert_eq!(
+            *reopened
+                .attachment_data(
+                    &Target::Id(1 + usize::from(round % 2)),
+                    &format!("{round}.bin")
+                )
+                .unwrap(),
+            *content(round, 2000)
+        );
+    }
 }

@@ -111,7 +111,7 @@ fn generation_files(directory: &Path) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(paths(directory).root)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".checkpoint") || n.ends_with(".log"))
+        .filter(|n| n.ends_with(".checkpoint") || n.ends_with(".log") || n == "strength")
         .collect();
     names.sort();
     names
@@ -229,6 +229,24 @@ fn every_mutation_appends_one_frame_and_replays_exactly() {
 
 #[test]
 fn compaction_bounds_the_log_and_removes_superseded_generations() {
+    // A small vault reaches the byte floor first: it compacts before the
+    // frame bound, once the log holds `MIN_COMPACT_BYTES`.
+    let (directory, mut vault, mut credentials) = stored(3);
+    let mut round = 0;
+    while manifest(directory.path()).base_sequence == 0 {
+        let before = manifest(directory.path());
+        rename(&mut vault, &mut credentials, 3, &format!("Round {round}"));
+        round += 1;
+        if manifest(directory.path()).base_sequence != 0 {
+            let frames = before.sequence - before.base_sequence;
+            assert!(frames < COMPACT_RECORDS, "{frames}");
+            assert!(before.position + before.tail.len() as u64 >= MIN_COMPACT_BYTES);
+        }
+    }
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
+
+    // The frame bound, with that floor lifted.
+    compact_bytes_floor(u64::MAX);
     let (directory, mut vault, mut credentials) = stored(3);
     let first = generation_files(directory.path());
     for round in 0..=COMPACT_RECORDS {
@@ -326,6 +344,10 @@ fn rotation_rewrites_every_generation_under_a_new_data_key_and_epoch() {
     let password = PasswordType::Password(NEW_PASSWORD.into());
     vault.rekey(&mut credentials, password.clone()).unwrap();
     let old_session = credentials.clone();
+    // Strength scores kept under the old data key.
+    vault.audit_snapshot(&AuditOptions::default());
+    let strength = paths(directory.path()).strength();
+    let old_scores = fs::read(&strength).unwrap();
     let before = (
         read_manifest(&paths(directory.path()), &mut password.clone().into()).unwrap(),
         generation_files(directory.path()),
@@ -347,6 +369,7 @@ fn rotation_rewrites_every_generation_under_a_new_data_key_and_epoch() {
             .all(|n| !before.1.contains(n)),
         "every object under the old data key is gone"
     );
+    assert!(before.1.contains(&"strength".to_owned()) && !strength.exists());
     assert_eq!(
         open_with(directory.path(), password.clone().into())
             .unwrap()
@@ -360,9 +383,22 @@ fn rotation_rewrites_every_generation_under_a_new_data_key_and_epoch() {
     assert!(decrypt_file(&mut stale, &snapshot).is_err());
     rename(&mut vault, &mut credentials, 3, "After rotation");
     assert_eq!(
-        open_with(directory.path(), password.into()).unwrap().data,
+        open_with(directory.path(), password.clone().into())
+            .unwrap()
+            .data,
         vault.data
     );
+    // A rotation interrupted before its collection leaves the old scores;
+    // the next compaction's collection removes them, and keeps scores
+    // sealed for the current epoch.
+    fs::write(&strength, &old_scores).unwrap();
+    vault.compact_storage(&mut credentials).unwrap();
+    assert!(!strength.exists());
+    let reopened = open_with(directory.path(), password.into()).unwrap();
+    reopened.audit_snapshot(&AuditOptions::default());
+    let current = fs::read(&strength).unwrap();
+    vault.compact_storage(&mut credentials).unwrap();
+    assert_eq!(fs::read(&strength).unwrap(), current);
 }
 
 #[test]
@@ -930,4 +966,42 @@ fn the_synced_marker_names_only_this_sessions_line_of_commits() {
         vault.mark_synced(current.history).is_err(),
         "a stale session"
     );
+}
+
+/// A strength score is derived data: scoring and keeping it changes no item
+/// size, portable length or manifest, so the exact size accounting holds
+/// and the next commit sees the same `before` as without it.
+#[test]
+fn a_kept_strength_score_changes_no_size_or_manifest() {
+    let (directory, mut vault, mut credentials) = stored(5);
+    let lengths = |vault: &Vault| -> Vec<u64> {
+        vault
+            .data
+            .items
+            .iter()
+            .map(|(id, item)| item_len(*id, item).unwrap())
+            .collect()
+    };
+    let (before, portable_before, manifest_before) = (
+        lengths(&vault),
+        portable(&vault),
+        manifest(directory.path()),
+    );
+    let hint = encoded_size_hint(&vault.data);
+    let audit = vault.audit_snapshot(&AuditOptions::default());
+    assert_eq!(audit.findings(None, None).total, 4, "the active items");
+    assert!(
+        vault
+            .active_items()
+            .all(|item| item.strength.0.get().is_some())
+    );
+    assert_eq!(lengths(&vault), before);
+    assert_eq!(portable(&vault), portable_before);
+    assert_eq!(encoded_size_hint(&vault.data), hint);
+    assert_eq!(manifest(directory.path()), manifest_before);
+    rename(&mut vault, &mut credentials, 3, "After the audit");
+    let after = manifest(directory.path());
+    assert_eq!(after.portable_len(), portable(&vault));
+    assert_eq!(after.item_bytes, lengths(&vault).iter().sum::<u64>());
+    assert_eq!(reopen(directory.path()).unwrap().data, vault.data);
 }

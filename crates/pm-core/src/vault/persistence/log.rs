@@ -18,7 +18,7 @@ use std::{
     fs::OpenOptions,
     io::{Seek, SeekFrom},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 #[path = "blobs.rs"]
 pub(crate) mod blobs;
@@ -33,8 +33,10 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// commit costs one fsync; larger tails spill to the log file in one append.
 const MAX_TAIL_BYTES: usize = 16 * 1024;
 /// Compaction bounds the replay work at unlock: at most this many frames, and
-/// a log no larger than a quarter of the checkpoint (or this floor).
-const COMPACT_RECORDS: u64 = 256;
+/// a log no larger than a quarter of the checkpoint (or this floor). Each
+/// compaction rewrites the whole vault, so rarer ones save more writing than
+/// the longer replay costs (docs/storage-log.md, *Compaction and retention*).
+const COMPACT_RECORDS: u64 = 1024;
 const MIN_COMPACT_BYTES: u64 = 256 * 1024;
 /// Nonce and tag of a sealed storage object.
 const SEAL_OVERHEAD: u64 = 40;
@@ -415,6 +417,8 @@ thread_local! {
     static DURABLE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
     /// A directory whose next sync fails.
     static FAIL_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static COMPACT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(MIN_COMPACT_BYTES) };
+    static COMPACT_FRAMES: std::cell::Cell<u64> = const { std::cell::Cell::new(COMPACT_RECORDS) };
     /// Removal and directory-sync events, while a test records them.
     static TRACE: std::cell::RefCell<Option<Vec<&'static str>>> =
         const { std::cell::RefCell::new(None) };
@@ -459,6 +463,16 @@ pub(in crate::vault) fn with_trace<T>(operation: impl FnOnce() -> T) -> (T, Vec<
 #[cfg(test)]
 pub(in crate::vault) fn spill_frames(limit: usize) {
     TAIL_LIMIT.set(limit);
+}
+/// Tests of the frame bound lift the byte floor that small vaults reach first.
+#[cfg(test)]
+pub(in crate::vault) fn compact_bytes_floor(floor: u64) {
+    COMPACT_BYTES.set(floor);
+}
+/// Tests that reach the frame bound with a few commits lower it.
+#[cfg(test)]
+pub(in crate::vault) fn compact_frames(limit: u64) {
+    COMPACT_FRAMES.set(limit);
 }
 /// One injectable physical boundary: a fault behaves like a full disk or I/O error.
 fn step() -> Result<(), VaultError> {
@@ -536,6 +550,9 @@ impl Paths {
     fn snapshot_cache(&self) -> PathBuf {
         self.root.join("snapshot-cache")
     }
+    fn strength(&self) -> PathBuf {
+        self.root.join("strength")
+    }
     fn check_root(&self) -> Result<(), VaultError> {
         let metadata = fs::symlink_metadata(&self.root).map_err(io("open storage directory"))?;
         if metadata.file_type().is_dir() {
@@ -549,12 +566,20 @@ impl Paths {
 /// The layout's writer lock. The lock file is never replaced or removed while
 /// the layout exists, so every process contends on the same file.
 fn lock(paths: &Paths) -> Result<fs::File, VaultError> {
+    lock_layout(paths, true)
+}
+/// [`lock`], creating the lock file only with `create`.
+fn lock_layout(paths: &Paths, create: bool) -> Result<fs::File, VaultError> {
     let path = paths.root.join("lock");
     if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_file()) {
         return Err(invalid("transaction storage lock must be a regular file"));
     }
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -922,6 +947,10 @@ pub struct LogStore {
     directory: PathBuf,
     filename: String,
     state: Mutex<State>,
+    /// Whether this session is still unlocked, shared with its pending
+    /// strength-score writes ([`ScoreGuard`]). Cleared by a lock or when the
+    /// session ends; a score write holds it, so none lands after either.
+    unlocked: Arc<Mutex<bool>>,
 }
 impl Clone for LogStore {
     fn clone(&self) -> Self {
@@ -937,7 +966,13 @@ impl Clone for LogStore {
                 blobs_unswept: state.blobs_unswept,
                 lineage: state.lineage.clone(),
             }),
+            unlocked: Arc::new(Mutex::new(state.credentials.cached())),
         }
+    }
+}
+impl Drop for LogStore {
+    fn drop(&mut self) {
+        *self.unlocked.lock().unwrap_or_else(PoisonError::into_inner) = false;
     }
 }
 impl PartialEq for LogStore {
@@ -981,6 +1016,7 @@ impl LogStore {
             directory: directory.to_owned(),
             filename: filename.to_owned(),
             state: Mutex::new(State::new(credentials, commit, blobs)),
+            unlocked: Arc::new(Mutex::new(true)),
         }
     }
     fn paths(&self) -> Paths {
@@ -1014,6 +1050,8 @@ impl LogStore {
                 .map_or(0, |next| next.pending_bytes())
     }
     pub(super) fn wipe(&self) {
+        // Waits for a score write in progress, so none follows the lock.
+        *self.unlocked.lock().unwrap_or_else(PoisonError::into_inner) = false;
         if let Ok(mut state) = self.state.lock() {
             state.credentials = VaultCredentials::Locked;
             state.blobs.wipe();
@@ -1218,11 +1256,18 @@ impl LogStore {
             Change::Compact => true,
         };
         validate_encrypted_size(next.portable_len() as usize, 0, max_bytes, "vault")?;
+        #[cfg(test)]
+        let floor = COMPACT_BYTES.get();
+        #[cfg(not(test))]
+        let floor = MIN_COMPACT_BYTES;
+        #[cfg(test)]
+        let frames = COMPACT_FRAMES.get();
+        #[cfg(not(test))]
+        let frames = COMPACT_RECORDS;
         let compact = full
             || !same_key
-            || old.sequence - old.base_sequence >= COMPACT_RECORDS
-            || old.position + old.tail.len() as u64
-                >= MIN_COMPACT_BYTES.max(old.checkpoint_bytes / 4);
+            || old.sequence - old.base_sequence >= frames
+            || old.position + old.tail.len() as u64 >= floor.max(old.checkpoint_bytes / 4);
         let snapshot = match change {
             Change::Replace(_, snapshot) => snapshot,
             _ => None,
@@ -1472,6 +1517,35 @@ impl LogStore {
         })
     }
 
+    /// The password-strength score file under this session's keys for the
+    /// storage epoch it last observed, or `None` while locked. Scores are
+    /// derived data outside every commit (no manifest or frame); they are
+    /// written only through a [`ScoreGuard`].
+    pub(super) fn strength_file(
+        &self,
+        vault_id: [u8; 16],
+    ) -> Option<crate::vault::strength::StrengthFile> {
+        let state = self.state.lock().ok()?;
+        let key_block = crate::encryption::key_block(&state.credentials)?.digest();
+        let mut context = [0u8; 32];
+        context[..16].copy_from_slice(&vault_id);
+        context[16..].copy_from_slice(&state.commit.epoch);
+        let key = subkey(&state.credentials, Purpose::StorageStrength, &context).ok()?;
+        let guard = ScoreGuard {
+            directory: self.directory.clone(),
+            filename: self.filename.clone(),
+            unlocked: self.unlocked.clone(),
+            key_block,
+        };
+        Some(crate::vault::strength::StrengthFile::new(
+            self.paths().strength(),
+            key,
+            &context,
+            state.commit.epoch,
+            guard,
+        ))
+    }
+
     /// Bytes on disk, to size a writability probe.
     pub(super) fn footprint(&self) -> u64 {
         let paths = self.paths();
@@ -1646,21 +1720,26 @@ fn read_ciphertext(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Best-effort removal of superseded generations and interrupted temporary
-/// files, after the new manifest is durable. Interruption only retains
-/// encrypted files; the next compaction retries.
+/// Best-effort removal of superseded generations, a strength-score file of
+/// another epoch (sealed under a data key that was rotated away) and
+/// interrupted temporary files, after the new manifest is durable.
+/// Interruption only retains encrypted files; the next compaction retries.
 fn collect(paths: &Paths, manifest: &Manifest) {
     let keep = [paths.checkpoint(manifest), paths.log(manifest)];
     let Ok(entries) = fs::read_dir(&paths.root) else {
         return;
     };
+    let strength = paths.strength();
     let mut removed = false;
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let stale =
-            name.ends_with(".checkpoint") || name.ends_with(".log") || name.starts_with(".tmp");
+        let stale = name.ends_with(".checkpoint")
+            || name.ends_with(".log")
+            || name.starts_with(".tmp")
+            || (path == strength
+                && !crate::vault::strength::StrengthFile::of_epoch(&path, &manifest.epoch));
         if stale && !keep.contains(&path) && entry.file_type().is_ok_and(|t| t.is_file()) {
             removed |= step().is_ok() && fs::remove_file(&path).is_ok();
         }
@@ -1890,6 +1969,42 @@ fn create_layout(
         blobs.sweep(&blobs::references(data.items.values()));
     }
     result
+}
+
+/// What a strength-score write (vault/strength.rs) must find to proceed:
+/// the layout's writer lock, the session that read the scores still
+/// unlocked, and the manifest still present under the key block that
+/// session opened it with. A lock, sign-out, deletion, rotation or
+/// credential change, here or in another process, therefore leaves the
+/// score file as it was. Nothing is created but the score file itself.
+#[derive(Clone)]
+pub(in crate::vault) struct ScoreGuard {
+    directory: PathBuf,
+    filename: String,
+    unlocked: Arc<Mutex<bool>>,
+    key_block: [u8; 32],
+}
+impl ScoreGuard {
+    /// Run `write` if the layout is still the session's; returns whether it
+    /// ran and succeeded.
+    pub(in crate::vault) fn write(&self, write: impl FnOnce() -> bool) -> bool {
+        run_blocking_io(|| {
+            let paths = Paths::new(&self.directory, &self.filename);
+            if paths.check_root().is_err() {
+                return false;
+            }
+            let Ok(_lock) = lock_layout(&paths, false) else {
+                return false;
+            };
+            // Held through the write: a lock or sign-out waits for it.
+            let unlocked = self.unlocked.lock().unwrap_or_else(PoisonError::into_inner);
+            let current = crate::file::read_bounded_file(&paths.manifest, MAX_MANIFEST_BYTES)
+                .ok()
+                .and_then(|bytes| crate::encryption::file_key_block(&bytes))
+                .is_some_and(|block| block.digest() == self.key_block);
+            *unlocked && current && write()
+        })
+    }
 }
 
 /// Remove a deleted vault's storage directory and snapshot cache. Both are

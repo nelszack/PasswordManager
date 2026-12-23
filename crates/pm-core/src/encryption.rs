@@ -73,11 +73,12 @@ pub(crate) enum Purpose {
     Snapshot,
     /// Payload of a storage manifest.
     Manifest,
-    /// Storage checkpoints, transaction frames and the snapshot-cache record
-    /// (context: vault ID ‖ storage epoch).
+    /// Storage checkpoints, transaction frames, the snapshot-cache record and
+    /// the password-strength scores (context: vault ID ‖ storage epoch).
     StorageCheckpoint,
     StorageTransaction,
     StorageSnapshotCache,
+    StorageStrength,
     /// Cloud delta records (context: vault ID).
     SyncDelta,
     /// The local sync base (context: vault ID ‖ key-block digest), so a
@@ -107,6 +108,7 @@ impl Purpose {
             Self::StorageSnapshotCache => {
                 "password-manager 2026-12 vault v3 storage snapshot cache v1"
             }
+            Self::StorageStrength => "password-manager 2026-12 vault v3 storage strength v1",
             Self::SyncDelta => "password-manager 2026-12 vault v3 sync delta v1",
             Self::SyncBase => "password-manager 2026-12 vault v3 sync base v1",
             Self::PasskeyPin => "password-manager 2026-12 vault v3 passkey pin v1",
@@ -116,12 +118,13 @@ impl Purpose {
         }
     }
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Snapshot,
         Self::Manifest,
         Self::StorageCheckpoint,
         Self::StorageTransaction,
         Self::StorageSnapshotCache,
+        Self::StorageStrength,
         Self::SyncDelta,
         Self::SyncBase,
         Self::PasskeyPin,

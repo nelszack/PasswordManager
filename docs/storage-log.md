@@ -28,7 +28,7 @@ key file ──BLAKE3(keyfile) ‖ salt───┘                    │
    ┌──────────────┬──────────────┬───────────────────────┼──────────────────┬──────────────┬───────────────┐
  snapshot     manifest     storage checkpoint/      sync delta /         passkey PIN   attachment blob,
  payload      payload      transaction/snapshot     sync base                          attachment blob id,
-                           cache                                                       sync-write v1 (reserved)
+                           cache/strength                                              sync-write v1 (reserved)
 ```
 
 | Subkey (`<purpose>`) | Context | Encrypts |
@@ -36,6 +36,7 @@ key file ──BLAKE3(keyfile) ‖ salt───┘                    │
 | `snapshot` | — | the payload of a portable snapshot (header is AAD) |
 | `storage manifest` | — | the payload of the local manifest |
 | `storage checkpoint`, `storage transaction`, `storage snapshot cache` | vault ID ‖ storage epoch | storage objects (below) |
+| `storage strength` | vault ID ‖ storage epoch | kept password-strength scores ([below](#strength-scores)) |
 | `sync delta` | vault ID | cloud delta records ([sync-deltas.md](sync-deltas.md)) |
 | `sync base` | vault ID ‖ BLAKE3(key block) | this device's sealed sync base |
 | `passkey pin` | vault ID | this device's passkey PIN record |
@@ -295,6 +296,7 @@ setting and no migration command any more.
   snapshot-cache           sealed digest binding <stem>.snapshot to one commit
   blobs/                   private directory (0700), created with the first attachment
     <blob id, 64 hex>      one immutable sealed attachment blob
+  strength                 sealed password-strength scores (derived data, below)
 ```
 
 Only `<name>.enc` is listed as a vault. `<stem>.snapshot` sits beside it so the
@@ -328,7 +330,7 @@ committed sequence/position/digest, revision, next item ID, the portable
 item count and byte total, the attachment byte total, the **storage history**
 and the **synced marker** (below), and the **frame tail**: committed frames after the
 log's committed length, in the same encoding and chain (at most 16 KiB). It
-must satisfy `sequence − base_sequence ≤ 256` and
+must satisfy `sequence − base_sequence ≤ 1024` and
 `revision − base_revision ≥ sequence − base_sequence` (every frame advances
 the revision: a local transaction by exactly one, applied cloud changes to the
 sender's revision, which may be further ahead). Replay requires each frame to
@@ -378,7 +380,7 @@ log tail.
 
 ## Compaction and retention
 
-A commit compacts instead of appending when the log and tail hold 256 frames or
+A commit compacts instead of appending when the log and tail hold 1024 frames or
 more than `max(256 KiB, checkpoint/4)` bytes, when the data key changes
 (rotation, or a cloud snapshot of a vault rotated elsewhere and unlocked with
 its credentials), for complete replacements (cloud apply, full save) and on
@@ -388,6 +390,16 @@ fsynced) before the manifest commit; until then the old generation stays
 authoritative. After a durable commit, superseded generations and interrupted
 temporary files are unlinked (best effort; retried at the next compaction;
 interruption only retains encrypted files).
+
+The frame bound trades unlock time against rewriting: every compaction
+rewrites the whole vault, while an unlock replays at most 1024 frames
+(the `log_unlock_decode_full_log` storage benchmark). A compaction changes the
+generation but keeps the storage history, and with it the synced marker and the
+sync base, so cloud deltas continue across it. That includes the edit that
+itself triggers an automatic compaction: it is written into the new checkpoint
+rather than as a frame, but deltas are derived from item revisions against the
+sync base, not from frames, so it and the edits after it still upload as
+deltas (`an_edit_that_triggers_the_automatic_compaction_still_uploads_a_delta`).
 
 Unlinking removes old secrets from the active layout but is not secure erasure
 on SSDs, copy-on-write filesystems, snapshots or backups. Password history and
@@ -446,7 +458,11 @@ already decrypted). The committed session holds references only.
 commit (not after a durability error: the previous manifest may still be the
 one on disk). It removes every `blobs/` file named like a blob that the newly
 committed state does not reference, and interrupted temporary files; other
-names are left alone.
+names, and everything outside `blobs/` (such as `strength`), are left alone.
+Collection never waits for a compaction: replay reads no blob, so a blob only
+superseded frames still name is deleted by the commit that releases its last
+reference, and replaced or removed attachments cost no disk space beyond the
+committed state's blobs however long the log grows (up to 1,024 frames).
 
 Whether to collect is decided from the items the commit changed, so a commit
 costs nothing extra for the rest of the vault. A transaction can release only
@@ -460,7 +476,9 @@ commit released: set when it opens (another process may have crashed there),
 after a failed commit (it may have published blobs) and after an import,
 cleared by a complete sweep. While it is set, a compaction sweeps too. A
 session that knows `blobs/` is clean skips that sweep; such a leftover then
-costs disk space until the next collection, never a referenced blob. The committed state includes trashed items (restorable with their
+costs disk space until the next collection (the next commit that releases
+a reference, or compaction), never a referenced blob; only a failed attempt or
+a crash leaves one, at most its own new content. The committed state includes trashed items (restorable with their
 attachments); password history holds no attachments; superseded generations,
 the only other local states, are removed by the same commit. Portable copies
 (the sync snapshot, encrypted backups, exports, recovery copies, cloud
@@ -500,6 +518,60 @@ vault) and `Vault::import_blob` (verify, then store under the writer lock;
 the following commit must reference it or its sweep removes it) are the seam
 for transferring only missing blobs. Until then a delta for an edited item
 with attachments still carries their content.
+
+## Strength scores
+
+Password-strength scores (zxcvbn) decide the audit's and the weak list's
+*weak* findings. Scoring is most of an audit's cost (about 1.2 s for 10,000
+items), and in-memory scores end with the session, so `strength` keeps them
+between sessions. It is derived data: it is outside every commit, digest,
+revision, size (`item_bytes`, the portable length) and sync state, so writing it
+never changes the vault, never uploads and never makes two devices differ. The
+file stays inside the storage directory, never enters a portable snapshot,
+backup or export, and is never sent anywhere.
+
+- **Bound to the exact password.** Each entry is a 16-byte keyed fingerprint
+  of the password (BLAKE3 keyed by `derive_key("password-manager 2026-12 vault
+  v3 strength fingerprint v1", subkey)`) and its score, never an item ID. A
+  score is only ever used for the password it was computed from, whatever
+  path changed the item (edit, history restore, merge, applied cloud change,
+  import, trash restore). In memory, an item keeps its cached score only while
+  a transaction leaves its password unchanged; merges and applied changes
+  score afresh.
+- **Versioned.** Every chunk's associated data names the estimator version
+  (`ESTIMATOR` in `vault/strength.rs`, pinned by a test to the zxcvbn release in
+  `Cargo.lock`) with the vault ID and storage epoch. A chunk for another
+  estimator or epoch does not authenticate, so its scores are ignored and
+  recomputed. A data-key rotation's collection removes a file of another
+  epoch, like the superseded generations; if it was interrupted, the next
+  compaction's collection does.
+- **Format.** `PMSCORE1` and the 16-byte storage epoch, then chunks: a
+  big-endian `u32` length and one sealed object whose plaintext is a run of
+  17-byte entries (fingerprint, score). Reading stops at the first chunk that
+  does not authenticate (a torn append, another estimator or epoch) and the
+  next batch rewrites the file. A score above 4 is treated as absent; nothing
+  in the file can make the vault unopenable. A file over 4 MiB is ignored, and
+  no write makes one: a rewrite keeps at most as many entries as fit
+  (246,719), and an append that would pass the limit rewrites instead. When
+  not all fit, the file keeps the scores with the smallest fingerprints, so a
+  vault with more distinct passwords keeps the same subset across unlocks, and
+  a batch whose new scores all fall outside it writes nothing.
+- **Written only by an audit or a weak list**, off the vault queue, with what
+  it scored in one chunk per batch. Commits score nothing: a password written
+  by an add, edit or import, or applied from another device, is scored by the
+  next audit or weak list (or by `pm add`'s strength check, in memory only).
+  Appends are not synchronized: a lost one only costs a rescore. An audit that
+  scores every password it covers (the first after an unlock) rewrites the
+  file atomically to the vault's passwords, those of every item of any kind
+  and in the trash, once it holds more than twice as many entries plus 256,
+  dropping scores of passwords no longer present.
+- **Bound to the session.** A write happens only under the layout's writer
+  lock, while the session that read the scores is still unlocked (a lock or
+  sign-out waits for a write in progress and refuses later ones) and while the
+  manifest still exists under the key block that session opened it with. A
+  lock, sign-out, deletion, rotation or credential change between scoring and
+  writing, here or in another process, leaves the file as it was. A write never
+  creates the storage directory.
 
 ## Cloud and session lifetime
 
@@ -635,12 +707,21 @@ with exactly one credential and the session keeps working; a rewrap leaving
 checkpoint and log bytes identical; tampering, truncation, reordering,
 cross-vault files; torn tails; stale sessions, replayed manifests and the
 writer lock; snapshot equality with the portable format, cache stability and
-forgery; backup/restore; deletion; size limits), `sync.rs` and
+forgery; backup/restore; deletion; size limits; kept strength scores changing
+no size or manifest; a rotation collecting scores of the old epoch),
+`strength_tests.rs` (scores recalled after an unlock, kept per batch and never
+at write time, bound to the password across every path, other estimators,
+epochs, damage and out-of-range scores ignored, pruning that keeps every item
+kind and the trash, the size limit, and a lock, sign-out, deletion or rotation
+between scoring and writing),
+`sync.rs` and
 `sync_delta_tests.rs` (the engine over transaction storage; a credential change
 travelling as one full snapshot that the other device adopts, then deltas
 again; a rotation elsewhere refused without credentials; attachments between
 two devices, each storing its own blobs and collecting them after a remote
-removal), `attachment_blob_tests.rs` (blobs hold no plaintext and are read
+removal; kept scores never uploading and applied passwords rescored and kept;
+an edit that triggers the automatic compaction still uploading a delta),
+`attachment_blob_tests.rs` (blobs hold no plaintext and are read
 only on demand; a tampered, swapped, truncated, foreign or missing blob fails
 that attachment with a clear error while the vault opens, edits and the
 removal still work; deduplication, trash, purge and sweeping of orphans and

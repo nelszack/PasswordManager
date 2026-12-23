@@ -2,6 +2,7 @@ use super::*;
 
 mod log;
 pub use log::LogStore;
+pub(super) use log::ScoreGuard;
 #[cfg(test)]
 pub(super) use log::blobs::BLOB_OVERHEAD;
 #[cfg(feature = "fuzzing")]
@@ -10,8 +11,8 @@ pub(crate) use log::blobs::{BlobDir, BlobId, BlobRef, Staging};
 /// Storage fault injection for hosts' tests (mobile).
 #[cfg(test)]
 pub(super) use log::{
-    bytes_written, fail_next_sync_of, spill_frames, take_durability_events, take_reference_scans,
-    with_storage_fault, with_trace,
+    bytes_written, compact_frames, fail_next_sync_of, spill_frames, take_durability_events,
+    take_reference_scans, with_storage_fault, with_trace,
 };
 
 /// New saves always use schema 3. Schema 2 remains readable for existing
@@ -599,6 +600,13 @@ pub(super) fn decode_sync_record(
     log::decode_record(plain, vault_id)
 }
 impl VaultStore {
+    /// Where scores computed for this vault's passwords are kept, if anywhere.
+    pub(super) fn strength_file(&self, vault_id: [u8; 16]) -> Option<strength::StrengthFile> {
+        match self {
+            Self::Log(store) => store.strength_file(vault_id),
+            Self::Memory | Self::Detached => None,
+        }
+    }
     /// Plaintext bytes staged in the session's blob handles (current and
     /// next data key), for tests that check nothing outlives an attempt.
     #[cfg(test)]

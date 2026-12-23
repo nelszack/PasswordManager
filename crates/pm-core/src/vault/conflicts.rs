@@ -453,6 +453,89 @@ mod tests {
             .collect()
     }
     #[test]
+    fn a_merge_never_keeps_a_score_for_another_password() {
+        let (mut local, mut remote) = pair();
+        // An item both sides hold unchanged, scored here.
+        let mut unchanged = local.data.items[&ItemId(1)].clone();
+        unchanged.entry.id = 2;
+        unchanged.entry.name = "Unchanged".into();
+        unchanged.entry.password = "Unchanged-Lantern-Quartz-9274!".into();
+        unchanged.strength = CachedStrength::default();
+        for vault in [&mut local, &mut remote] {
+            vault.data.items.insert(ItemId(2), unchanged.clone());
+            vault.data.next_item_id = 3;
+        }
+        let kept = local.data.items[&ItemId(2)].password_score();
+        let score = |vault: &Vault| vault.data.items[&ItemId(1)].password_score();
+        let (local_score, remote_score) = (score(&local), score(&remote));
+        for side in [Side::Local, Side::Remote] {
+            let merged = merge(
+                &local.data,
+                &remote.data,
+                &choices(&local.data, &remote.data, side),
+            )
+            .unwrap();
+            let item = &merged.items[&ItemId(1)];
+            assert!(
+                item.strength.0.get().is_none(),
+                "merged items are scored afresh"
+            );
+            let expected = if side == Side::Local {
+                local_score
+            } else {
+                remote_score
+            };
+            assert_eq!(item.password_score(), expected);
+            // The unchanged item keeps its score: recalled, not rescored.
+            crate::vault::audit::SCORED.set(0);
+            assert_eq!(merged.items[&ItemId(2)].password_score(), kept);
+            assert_eq!(crate::vault::audit::SCORED.take(), 0);
+        }
+        // After an unlock, scores come from the score file, which knows
+        // passwords, not items: the merged-in password is scored, the
+        // unchanged ones are recalled.
+        let mut local = local;
+        for item in local.data.items.values_mut() {
+            item.strength = CachedStrength::default();
+        }
+        let (directory, stored, _) = crate::vault::test::persist_fixture(local, "vault.enc");
+        crate::vault::audit::SCORED.set(0);
+        stored.audit_snapshot(&AuditOptions::default());
+        assert_eq!(crate::vault::audit::SCORED.take(), 2, "and kept");
+        drop(stored);
+        let reopen = || {
+            persistence::lookup_vault_in(
+                directory.path(),
+                &mut crate::vault::test::key(42),
+                Some("vault.enc"),
+            )
+            .unwrap()
+            .unwrap()
+            .1
+        };
+        let mut vault = reopen();
+        let mut choices = choices(&vault.data, &remote.data, Side::Local);
+        choices
+            .iter_mut()
+            .find(|c| c.field == "password")
+            .unwrap()
+            .side = Side::Remote;
+        vault.data = merge(&vault.data, &remote.data, &choices).unwrap();
+        crate::vault::audit::SCORED.set(0);
+        vault.audit_snapshot(&AuditOptions::default());
+        assert_eq!(crate::vault::audit::SCORED.take(), 1, "only cloud-secret");
+        assert_eq!(vault.data.items[&ItemId(1)].password_score(), remote_score);
+        assert_eq!(vault.data.items[&ItemId(2)].password_score(), kept);
+        let unmerged = reopen();
+        crate::vault::audit::SCORED.set(0);
+        unmerged.audit_snapshot(&AuditOptions::default());
+        assert_eq!(crate::vault::audit::SCORED.take(), 0, "both recalled");
+        assert_eq!(
+            unmerged.data.items[&ItemId(1)].password_score(),
+            local_score
+        );
+    }
+    #[test]
     fn mixed_choices_preserve_selected_fields_and_redact_secrets() {
         let (local, remote) = pair();
         let serialized = serde_json::to_string(&compare(&local.data, &remote.data)).unwrap();
