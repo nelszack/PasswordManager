@@ -1111,6 +1111,52 @@ fn the_synced_marker_names_only_this_sessions_line_of_commits() {
     );
 }
 
+/// The step a cloud apply recorded ([`Received`]) belongs to its synced
+/// marker: local edits, compaction and reopening keep it, while a merge or
+/// a marker for another state clears it.
+#[test]
+fn the_received_step_lives_exactly_as_long_as_its_synced_marker() {
+    let step = Received {
+        after: [1; 32],
+        version: [2; 32],
+    };
+    for merge in [false, true] {
+        let (directory, mut vault, mut credentials) = stored(5);
+        let replace = |vault: &mut Vault, credentials: &mut VaultCredentials, applied| {
+            let mut data = vault.data.clone();
+            data.revision += 1;
+            let plain = encode_document(&data, None).unwrap().to_vec();
+            let bytes = try_encrypt_file_in_place(credentials, plain).unwrap();
+            vault
+                .store
+                .replace(&vault.data, &data, &bytes, applied, credentials)
+                .unwrap();
+            vault.data = data;
+        };
+        replace(&mut vault, &mut credentials, Some(Some(step)));
+        let applied = manifest(directory.path());
+        assert_eq!(
+            (applied.received, applied.synced),
+            (Some(step), applied.history)
+        );
+        rename(&mut vault, &mut credentials, 3, "Three");
+        vault.compact_storage(&mut credentials).unwrap();
+        let edited = manifest(directory.path());
+        assert_eq!(
+            (edited.received, edited.synced),
+            (Some(step), applied.synced)
+        );
+        let reopened = reopen(directory.path()).unwrap();
+        assert_eq!(reopened.store.received(), Some(step));
+        if merge {
+            replace(&mut vault, &mut credentials, None);
+        } else {
+            assert!(vault.mark_synced(edited.history).unwrap());
+        }
+        assert_eq!(manifest(directory.path()).received, None);
+    }
+}
+
 /// A strength score is derived data: scoring and keeping it changes no item
 /// size, portable length or manifest, so the exact size accounting holds
 /// and the next commit sees the same `before` as without it.

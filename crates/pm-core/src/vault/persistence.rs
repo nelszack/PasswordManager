@@ -2,6 +2,7 @@ use super::*;
 
 mod log;
 pub use log::LogStore;
+pub(crate) use log::Received;
 pub(super) use log::ScoreGuard;
 pub(crate) use log::blobs::BLOB_OVERHEAD;
 #[cfg(feature = "fuzzing")]
@@ -765,23 +766,23 @@ impl VaultStore {
         }
     }
     /// Replace the committed state with a complete document; `snapshot` is
-    /// its portable encrypted form. `synced` if it is the cloud's own state
-    /// (not a merge that is still to be uploaded).
+    /// its portable encrypted form.
+    /// `applied` if it is the cloud's own state (not a merge that is still
+    /// to be uploaded).
     pub(super) fn replace(
         &self,
         live: &VaultData,
         data: &VaultData,
         snapshot: &[u8],
-        synced: bool,
+        applied: Option<Option<log::Received>>,
         credentials: &mut VaultCredentials,
     ) -> Result<(), VaultError> {
         match self {
             Self::Log(store) => store.commit(
                 live,
-                if synced {
-                    log::Change::Adopt(data, snapshot)
-                } else {
-                    log::Change::Replace(data, Some(snapshot))
+                match applied {
+                    Some(received) => log::Change::Adopt(data, snapshot, received),
+                    None => log::Change::Replace(data, Some(snapshot)),
                 },
                 credentials,
                 active_vault_limit(),
@@ -796,12 +797,13 @@ impl VaultStore {
         live: &VaultData,
         staged: &VaultData,
         selected: &HashSet<ItemId>,
+        received: Option<log::Received>,
         credentials: &mut VaultCredentials,
     ) -> Result<(), VaultError> {
         match self {
             Self::Log(store) => store.commit(
                 live,
-                log::Change::Apply(staged, selected),
+                log::Change::Apply(staged, selected, received),
                 credentials,
                 active_vault_limit(),
             ),
@@ -827,6 +829,9 @@ impl VaultStore {
     /// The manifest's synced marker ([`log::LogStore::synced`]).
     pub(super) fn synced(&self) -> Option<[u8; 32]> {
         self.log().ok()?.synced()
+    }
+    pub(super) fn received(&self) -> Option<log::Received> {
+        self.log().ok()?.received()
     }
     /// See [`log::LogStore::mark_synced`].
     pub(super) fn mark_synced(

@@ -334,7 +334,7 @@ The manifest payload is a named MessagePack map: format, schema, vault ID,
 epoch, generation, checkpoint length and digest, base sequence/revision,
 committed sequence/position/digest, revision, next item ID, the portable
 item count and byte total, the attachment byte total, the **storage history**
-and the **synced marker** (below), the **frame tail**: committed frames after
+the **synced marker** and the **received step** (below), the **frame tail**: committed frames after
 the log's committed length, in the same encoding and chain (at most 16 KiB),
 and the **write-key history**: the sync write keys of earlier data keys, newest
 first, at most 16 (32 bytes each, absent when empty). A commit that changes
@@ -350,9 +350,8 @@ raise the revision and never lower the next item ID or an item's revision.
 
 ## Commit
 
-1. Wait for a sync checkpoint of this vault that is still being saved
-   (sync-deltas.md, *Flushes and crashes*), then take the layout lock (bounded
-   wait, then "another process is saving this vault"). Authenticate the manifest with the session's data key and require
+1. Take the layout lock (bounded wait, then "another process is saving this
+   vault"). Authenticate the manifest with the session's data key and require
    its commit identity `(epoch, generation, sequence, digest)` and revision to
    equal what this session last observed; otherwise fail with a conflict
    ("changed outside this session"). This rejects stale sessions in other
@@ -639,7 +638,10 @@ The **synced marker** in the manifest is the storage history of the newest
 synchronized state; the checkpoint and the sealed base record the same
 history. Before either is installed, `Vault::mark_synced` sets the marker with one
 manifest write that adds no frame and leaves the state and its history alone,
-or, for applied cloud changes, the apply commit sets it. It is set only for the
+or, for applied cloud changes, the apply commit sets it, together with the
+**received step**: the cloud version applied and the one before it, from
+which a sync restores a checkpoint that a crash lost (sync-deltas.md,
+*Flushes and crashes*). It is set only for the
 current state or one of the session's own earlier commits (an edit made during
 the upload), so the current state descends from it. Ordinary commits and
 compaction carry it. A delta is derived only while the marker equals the

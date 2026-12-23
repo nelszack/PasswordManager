@@ -298,6 +298,9 @@ pub(crate) fn base_path(vault: &Path) -> PathBuf {
 /// The sealed sync base, if any. A missing or unreadable base only means the
 /// next transfer is a full snapshot.
 pub(crate) fn read_base(vault: &Path) -> Option<Vec<u8>> {
+    if let Some(base) = saving::base(vault) {
+        return base;
+    }
     read_bounded_file(&base_path(vault), 64 * 1024 * 1024)
         .ok()
         .map(|mut bytes| std::mem::take(&mut *bytes))
@@ -311,7 +314,7 @@ fn dismissed_path(vault: &Path) -> PathBuf {
 /// so a later vault with the same file name never inherits its binding.
 /// Every client's vault deletion calls this.
 pub(crate) fn remove_binding(vault: &Path) -> Result<(), String> {
-    saving::wait(vault);
+    saving::discard(vault);
     for path in [base_path(vault), dismissed_path(vault)] {
         match fs::remove_file(path) {
             Ok(()) => {}
@@ -327,7 +330,16 @@ pub(crate) fn remove_binding(vault: &Path) -> Result<(), String> {
         Err(_) => Err("Vault removed, but its sync settings could not be removed".into()),
     }
 }
+/// The vault's checkpoint: the one on disk, or a newer one that this process
+/// is about to save ([`saving`]).
 pub fn binding(vault: &Path) -> Result<Option<Binding>, String> {
+    match saving::checkpoint(vault) {
+        Some(state) => Ok(Some(state)),
+        None => saved_binding(vault),
+    }
+}
+/// The checkpoint on disk.
+fn saved_binding(vault: &Path) -> Result<Option<Binding>, String> {
     let path = binding_path(vault);
     let bytes = match read_bounded_file(&path, 16 * 1024) {
         Ok(b) => b,
@@ -351,7 +363,9 @@ pub fn binding(vault: &Path) -> Result<Option<Binding>, String> {
     Ok(Some(state))
 }
 pub fn save_binding(vault: &Path, state: &Binding) -> Result<(), String> {
-    saving::wait(vault);
+    saving::supersede(vault, state, || write_binding(vault, state))
+}
+fn write_binding(vault: &Path, state: &Binding) -> Result<(), String> {
     #[cfg(test)]
     if test_faults::binding_save_fails(vault) {
         return Err("injected checkpoint write failure".into());
@@ -1109,6 +1123,18 @@ pub(crate) mod test_faults {
         if let Some(observer) = observer {
             observer(step);
         }
+    }
+    static SAVE_DELAYS: Mutex<Option<HashMap<PathBuf, std::time::Duration>>> = Mutex::new(None);
+    /// Holds checkpoints of received changes for `delay`, as outside tests.
+    /// Without this they are saved at once, so that tests find them on disk.
+    pub(crate) fn delay_saves(vault: &Path, delay: std::time::Duration) {
+        let mut delays = SAVE_DELAYS.lock().unwrap();
+        delays
+            .get_or_insert_default()
+            .insert(vault.to_owned(), delay);
+    }
+    pub(crate) fn save_delay(vault: &Path) -> Option<std::time::Duration> {
+        SAVE_DELAYS.lock().unwrap().as_ref()?.get(vault).copied()
     }
     /// Fails the next `count` checkpoint writes of `vault`.
     pub(crate) fn fail_binding_saves(vault: &Path, count: usize) {

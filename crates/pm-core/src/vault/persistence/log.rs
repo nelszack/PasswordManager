@@ -49,6 +49,32 @@ const KIND_SNAPSHOT: u8 = 3;
 const CHANGED: &str = "vault storage changed outside this session (another writer, or a \
                        restored older copy); reopen the vault before saving";
 
+/// Which cloud version the synced state is, recorded by the commit that
+/// applied it. The sync checkpoint is saved after that commit; if a crash
+/// loses it, this takes its place ([`crate::cloud::engine`]). Only a
+/// checkpoint still at `after` may be moved to `version`: a restored older
+/// layout names an earlier step, which proves nothing about a newer
+/// checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Received {
+    /// The cloud version (SHA-256) the checkpoint named before.
+    pub after: [u8; 32],
+    /// The cloud version whose state was applied.
+    pub version: [u8; 32],
+}
+impl Received {
+    /// The step from the checkpoint's version `after` to the cloud's
+    /// `version` (both hex).
+    pub(crate) fn step(after: Option<&str>, version: &str) -> Option<Self> {
+        let bytes = |version: &str| hex::decode(version).ok()?.try_into().ok();
+        Some(Self {
+            after: bytes(after?)?,
+            version: bytes(version)?,
+        })
+    }
+}
+
 /// The authenticated commit point. Everything else on disk is trusted only
 /// through the identities and digests named here.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -94,6 +120,10 @@ struct Manifest {
     /// layout carries an older value, and sync then never takes it for a
     /// successor of the newer checkpoint.
     synced: [u8; 32],
+    /// Set with `synced` by applied cloud changes; a merge or a marker for
+    /// another state clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    received: Option<Received>,
     /// Committed frames after `position`, carried in the manifest itself
     /// (same `len ‖ sealed` encoding and chain as the log file).
     #[serde(with = "tail_bytes")]
@@ -235,6 +265,7 @@ struct Commit {
     digest: [u8; 32],
     history: [u8; 32],
     synced: [u8; 32],
+    received: Option<Received>,
 }
 
 impl Manifest {
@@ -246,6 +277,7 @@ impl Manifest {
             digest: self.digest,
             history: self.history,
             synced: self.synced,
+            received: self.received,
         }
     }
     fn validate(&self) -> Result<(), VaultError> {
@@ -765,7 +797,7 @@ fn collect_blobs(
     new_generation: bool,
 ) {
     let (released, full) = match change {
-        Change::Overlay(staged, selected) | Change::Apply(staged, selected) => {
+        Change::Overlay(staged, selected) | Change::Apply(staged, selected, _) => {
             let before = blobs::references(
                 selected
                     .iter()
@@ -788,14 +820,18 @@ fn collect_blobs(
     #[cfg(test)]
     REFERENCE_SCANS.set(REFERENCE_SCANS.get() + 1);
     let reachable = match change {
-        Change::Overlay(staged, selected) | Change::Apply(staged, selected) => blobs::references(
-            live.items
-                .iter()
-                .filter(|(id, _)| !selected.contains(id) && !staged.items.contains_key(id))
-                .map(|(_, item)| item)
-                .chain(staged.items.values()),
-        ),
-        Change::Replace(data, _) | Change::Adopt(data, _) => blobs::references(data.items.values()),
+        Change::Overlay(staged, selected) | Change::Apply(staged, selected, _) => {
+            blobs::references(
+                live.items
+                    .iter()
+                    .filter(|(id, _)| !selected.contains(id) && !staged.items.contains_key(id))
+                    .map(|(_, item)| item)
+                    .chain(staged.items.values()),
+            )
+        }
+        Change::Replace(data, _) | Change::Adopt(data, ..) => {
+            blobs::references(data.items.values())
+        }
         Change::Compact => blobs::references(live.items.values()),
     };
     // A released reference another item still holds frees nothing.
@@ -1136,12 +1172,12 @@ pub(super) enum Change<'a> {
     /// Cloud changes applied as one transaction, like [`Change::Overlay`]
     /// but advancing the revision to the sender's, which may be more than
     /// one ahead (a delta carries every change since the last sync).
-    Apply(&'a VaultData, &'a HashSet<ItemId>),
+    Apply(&'a VaultData, &'a HashSet<ItemId>, Option<Received>),
     /// A complete replacement (cloud apply, full save). With bytes, they are
     /// the portable snapshot of exactly this state and become the sync cache.
     Replace(&'a VaultData, Option<&'a [u8]>),
     /// [`Change::Replace`] with the cloud's own state and its snapshot.
-    Adopt(&'a VaultData, &'a [u8]),
+    Adopt(&'a VaultData, &'a [u8], Option<Received>),
     /// Rewrite the current state as a fresh checkpoint.
     Compact,
 }
@@ -1305,8 +1341,6 @@ impl LogStore {
         max_bytes: u64,
     ) -> Result<(), VaultError> {
         run_blocking_io(|| {
-            // Never between applied cloud changes and their checkpoint.
-            crate::cloud::saving::wait(&self.paths().snapshot);
             let result = self.commit_locked(live, change, credentials, max_bytes);
             // Pending content belongs to this attempt only: published or
             // dropped. A new key's handle that this attempt did not adopt is
@@ -1367,7 +1401,7 @@ impl LogStore {
         drop(previous_write_key);
         let mut removed = Vec::new();
         let full = match change {
-            Change::Overlay(staged, selected) | Change::Apply(staged, selected) => {
+            Change::Overlay(staged, selected) | Change::Apply(staged, selected, _) => {
                 let advances = match change {
                     Change::Overlay(..) => Some(staged.revision) == next_revision(old.revision),
                     _ => staged.revision > old.revision && staged.revision <= MAX_ITEM_ID,
@@ -1416,7 +1450,7 @@ impl LogStore {
                 next.next_item_id = staged.next_item_id;
                 false
             }
-            Change::Replace(data, _) | Change::Adopt(data, _) => {
+            Change::Replace(data, _) | Change::Adopt(data, ..) => {
                 if data.vault_id != old.vault_id || data.revision < old.revision {
                     return Err(invalid(
                         "a replacement cannot move the vault revision backward",
@@ -1449,7 +1483,7 @@ impl LogStore {
             || old.position + old.tail.len() as u64 >= floor.max(old.checkpoint_bytes / 4);
         let snapshot = match change {
             Change::Replace(_, snapshot) => snapshot,
-            Change::Adopt(_, snapshot) => Some(snapshot),
+            Change::Adopt(_, snapshot, _) => Some(snapshot),
             _ => None,
         };
         // The cached snapshot never outlives the commit it was made for (its
@@ -1458,10 +1492,10 @@ impl LogStore {
         // Blobs first referenced by this change become durable before any
         // record names them.
         let changed: Box<dyn Iterator<Item = &Item>> = match change {
-            Change::Overlay(staged, _) | Change::Apply(staged, _) => {
+            Change::Overlay(staged, _) | Change::Apply(staged, ..) => {
                 Box::new(staged.items.values())
             }
-            Change::Replace(data, _) | Change::Adopt(data, _) => Box::new(data.items.values()),
+            Change::Replace(data, _) | Change::Adopt(data, ..) => Box::new(data.items.values()),
             Change::Compact => Box::new(live.items.values()),
         };
         blobs.publish(
@@ -1480,14 +1514,14 @@ impl LogStore {
             next.position = 0;
             next.tail.clear();
             let items = match change {
-                Change::Overlay(staged, selected) | Change::Apply(staged, selected) => {
+                Change::Overlay(staged, selected) | Change::Apply(staged, selected, _) => {
                     DocumentItems {
                         live,
                         overlay: Some((staged, selected)),
                         encoding,
                     }
                 }
-                Change::Replace(data, _) | Change::Adopt(data, _) => DocumentItems {
+                Change::Replace(data, _) | Change::Adopt(data, ..) => DocumentItems {
                     live: data,
                     overlay: None,
                     encoding,
@@ -1500,7 +1534,7 @@ impl LogStore {
             };
             write_checkpoint(&paths, &mut next, items, &candidate)?;
         } else {
-            let (Change::Overlay(staged, _) | Change::Apply(staged, _)) = change else {
+            let (Change::Overlay(staged, _) | Change::Apply(staged, ..)) = change else {
                 unreachable!("only transactions append");
             };
             let plain = encode_record(
@@ -1543,10 +1577,15 @@ impl LogStore {
         if !matches!(change, Change::Compact) {
             next.history = next_history(&old.history, &next);
         }
-        // Applied cloud changes are the state the sync base is sealed for
-        // next, so they mark it at no extra write.
-        if matches!(change, Change::Apply(..) | Change::Adopt(..)) {
-            next.synced = next.history;
+        match change {
+            // Applied cloud changes are the state the sync base is sealed for
+            // next, so they mark it at no extra write.
+            Change::Apply(_, _, received) | Change::Adopt(_, _, received) => {
+                next.synced = next.history;
+                next.received = received;
+            }
+            Change::Replace(..) => next.received = None,
+            Change::Overlay(..) | Change::Compact => {}
         }
         if let Some(bytes) = snapshot {
             install_snapshot_cache(&paths, &next, &candidate, bytes)?;
@@ -1591,6 +1630,12 @@ impl LogStore {
         Some(self.state().ok()?.commit.synced)
     }
 
+    /// Which cloud version that synchronized state is, when applying it
+    /// recorded so ([`Received`]).
+    pub(super) fn received(&self) -> Option<Received> {
+        self.state().ok()?.commit.received
+    }
+
     /// Records that the state with this `history` is synchronized: one
     /// manifest write without a frame, which leaves the state and its
     /// history as they are. Only if the vault is that state or one of this
@@ -1632,6 +1677,7 @@ impl LogStore {
             }
             let mut next = manifest;
             next.synced = history;
+            next.received = None;
             let result = commit_manifest(&paths, &next, &state.credentials, false, beside);
             if result.as_ref().map_or_else(VaultError::committed, |_| true) {
                 state.observe(next.commit());
@@ -2172,6 +2218,7 @@ fn create_layout(
         attachment_bytes: all.attachments,
         history: [0; 32],
         synced: [0; 32],
+        received: None,
         tail: Vec::new(),
         write_keys: WriteKeys::default(),
     };

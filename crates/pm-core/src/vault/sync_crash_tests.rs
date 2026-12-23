@@ -1,7 +1,10 @@
 //! What a crash can leave of a device's sync files, and what the next sync
 //! makes of it (docs/sync-deltas.md, "Flushes and crashes").
 use super::*;
-use crate::cloud::test_faults::{Step, fail_binding_saves, observe};
+use crate::cloud::{
+    saving,
+    test_faults::{Step, delay_saves, fail_binding_saves, observe},
+};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -33,7 +36,6 @@ struct Image {
     /// Which files, and whether the cloud copy, are not what they were when
     /// watching began.
     new_manifest: bool,
-    new_checkpoint: bool,
     new_cloud: bool,
     directory: tempfile::TempDir,
     remote: Remote,
@@ -54,16 +56,14 @@ impl Image {
     /// its own can need one:
     ///
     /// - an edit made before the received changes were applied is an ordinary
-    ///   concurrent edit, crash or not.
-    /// - an edit of applied changes whose checkpoint was not saved: nothing
-    ///   left proves which cloud version it follows. The running application
-    ///   never commits one (`cloud::saving`), so it needs a crash in between.
+    ///   concurrent edit, crash or not. One made after it never conflicts:
+    ///   the commit that applied them names their cloud version.
     /// - an upload that committed, overtaken by an edit, whose state storage
     ///   did not record as synchronized before the crash. Nothing proves it
     ///   either.
     fn conflicts(&self, role: Role, edited: bool) -> bool {
         match role {
-            Role::Receiving => edited && !self.new_checkpoint,
+            Role::Receiving => edited && !self.new_manifest,
             Role::Uploading => edited && self.new_cloud && !self.new_manifest,
             Role::Overtaken => !self.new_manifest,
         }
@@ -115,7 +115,7 @@ impl Disk {
     fn reached(&mut self, step: Step) {
         self.steps.push(step);
         match step {
-            Step::Flushed(files) => self.flushed = files,
+            Step::Flushed(files) => self.flushed += files,
             Step::Changed(file) => {
                 let mut bytes = std::fs::read(self.vault.with_extension(file)).ok();
                 if let Some(bytes) = &mut bytes {
@@ -169,7 +169,6 @@ impl Disk {
             self.images.push(Image {
                 label: format!("{:?}, renames kept {kept:b}", self.steps),
                 new_manifest: new("enc"),
-                new_checkpoint: new("sync.json"),
                 new_cloud: remote.version != self.before.1,
                 files,
                 directory,
@@ -185,6 +184,7 @@ fn images(host: &Host, disk: &Arc<Mutex<Disk>>) -> Vec<Image> {
     observe(&path(host), None);
     let mut disk = disk.lock().unwrap();
     assert!(disk.renamed.is_empty(), "the last save is durable");
+    assert_eq!(disk.flushed, 0, "every flush is accounted for");
     let last = disk.images.last().expect("a save");
     for file in FILES {
         assert_eq!(
@@ -217,6 +217,12 @@ fn open(directory: &Path, name: &str, host: &Host, url: &str) -> Host {
 /// copy ([`Image::conflicts`]): that sync changes neither copy.
 async fn recover(host: &Host, images: Vec<Image>, role: Role) {
     let expected = data(host);
+    let names = |data: &VaultData| -> BTreeMap<ItemId, String> {
+        let items = data.items.iter();
+        items
+            .map(|(id, item)| (*id, item.entry.name.clone()))
+            .collect()
+    };
     let original_url = host.url.clone();
     let name = host.vault.lock().unwrap().0.metadata.filename.clone();
     let states = images.len();
@@ -238,6 +244,9 @@ async fn recover(host: &Host, images: Vec<Image>, role: Role) {
                 drop(device);
                 device = open(directory.path(), &name, host, &url);
             }
+            // An edit of item 4 that raced the save is lost only with the
+            // commit that held it: what the device shows now has to stay.
+            let raced = data(&device).items[&ItemId(4)].entry.name.clone();
             let version = remote.lock().unwrap().version;
             let synced = engine::sync_checked(&device, None, Bind::Existing).await;
             if image.conflicts(role, edited) {
@@ -265,9 +274,15 @@ async fn recover(host: &Host, images: Vec<Image>, role: Role) {
                     "Edited after the crash",
                     "{label}"
                 );
-            } else {
+            } else if raced == expected.items[&ItemId(4)].entry.name {
                 assert_eq!(converged, expected, "{label}");
             }
+            let mut shown = names(&expected);
+            shown.insert(ItemId(4), raced);
+            if edited {
+                shown.insert(ItemId(5), "Edited after the crash".into());
+            }
+            assert_eq!(names(&converged), shown, "edited {edited}, {label}");
             assert!(
                 !converged.items.contains_key(&ItemId(3)),
                 "{label}: a deleted item came back"
@@ -323,6 +338,20 @@ async fn edited_pair() -> (
     ((a_dir, a), (b_dir, b), remote)
 }
 
+/// The pending record, before the upload; then everything after the reply is
+/// flushed at once, and the marker is durable before anything names it.
+const UPLOAD: [Step; 9] = [
+    Step::Flushed(1),
+    Step::Changed("sync.json"),
+    Step::DirectorySynced,
+    Step::Flushed(3),
+    Step::Changed("enc"),
+    Step::DirectorySynced,
+    Step::Changed("sync-base"),
+    Step::Changed("sync.json"),
+    Step::DirectorySynced,
+];
+
 /// The editing device: from the pending record before the upload to the
 /// checkpoint after its reply.
 #[tokio::test(flavor = "multi_thread")]
@@ -330,23 +359,7 @@ async fn every_crash_point_of_an_upload_recovers() {
     let ((_a_dir, a), _b, remote) = edited_pair().await;
     let disk = Disk::watch(&a, &remote);
     engine::sync(&a, None, Bind::Existing).await.unwrap();
-    assert_eq!(
-        disk.lock().unwrap().steps,
-        [
-            // The pending record, before the upload.
-            Step::Flushed(1),
-            Step::Changed("sync.json"),
-            Step::DirectorySynced,
-            // Everything after the reply is flushed at once; the marker is
-            // durable before anything names it.
-            Step::Flushed(3),
-            Step::Changed("enc"),
-            Step::DirectorySynced,
-            Step::Changed("sync-base"),
-            Step::Changed("sync.json"),
-            Step::DirectorySynced,
-        ]
-    );
+    assert_eq!(disk.lock().unwrap().steps, UPLOAD);
     let images = images(&a, &disk);
     recover(&a, images, Role::Uploading).await;
 }
@@ -385,18 +398,76 @@ const DOWNLOAD: [Step; 7] = [
     Step::DirectorySynced,
 ];
 
+/// Long enough that a held checkpoint is saved only when a test asks for it.
+const HELD: Duration = Duration::from_secs(3600);
+
 /// The receiving device: the applied deltas are durable first, then the
 /// base and the checkpoint together.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_crash_point_of_a_download_recovers() {
     let ((_a_dir, a), (_b_dir, b), remote) = edited_pair().await;
     engine::sync(&a, None, Bind::Existing).await.unwrap();
+    delay_saves(&path(&b), HELD);
     let disk = Disk::watch(&b, &remote);
     engine::sync(&b, None, Bind::Existing).await.unwrap();
-    assert_eq!(disk.lock().unwrap().steps, DOWNLOAD);
     assert_eq!(data(&b), data(&a));
+    assert_eq!(
+        disk.lock().unwrap().steps,
+        DOWNLOAD[..3],
+        "all it waits for"
+    );
+    saving::flush(&path(&b)).unwrap();
+    assert_eq!(disk.lock().unwrap().steps, DOWNLOAD);
     let images = images(&b, &disk);
     recover(&b, images, Role::Receiving).await;
+}
+
+/// More changes that arrive while the checkpoint of the last ones is held:
+/// it is saved before they are applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_crash_point_of_a_second_download_recovers() {
+    let ((_a_dir, a), (_b_dir, b), remote) = edited_pair().await;
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    delay_saves(&path(&b), HELD);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    rename(&a, 8, "Second change");
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    let disk = Disk::watch(&b, &remote);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        disk.lock().unwrap().steps,
+        [&DOWNLOAD[3..], &DOWNLOAD[..3]].concat()
+    );
+    saving::flush(&path(&b)).unwrap();
+    let images = images(&b, &disk);
+    recover(&b, images, Role::Receiving).await;
+}
+
+/// A receiving device is edited at once and uploads the edit. The held base
+/// never reaches the disk, as the upload replaces it.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_crash_point_of_an_upload_right_after_a_download_recovers() {
+    let ((_a_dir, a), (_b_dir, b), remote) = edited_pair().await;
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    delay_saves(&path(&b), HELD);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    rename(&b, 1, "Right after");
+    requests(&remote);
+    let disk = Disk::watch(&b, &remote);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(3))]
+    );
+    assert_eq!(disk.lock().unwrap().steps, UPLOAD);
+    let saved = std::fs::read(path(&b).with_extension("sync.json")).unwrap();
+    assert_eq!(
+        crate::cloud::binding(&path(&b)).unwrap(),
+        serde_json::from_slice(&saved).unwrap(),
+        "nothing is held"
+    );
+    let images = images(&b, &disk);
+    recover(&b, images, Role::Uploading).await;
 }
 
 /// A receiving device whose base is gone applies the full chain.
@@ -413,65 +484,55 @@ async fn every_crash_point_of_a_full_download_recovers() {
     recover(&b, images, Role::Receiving).await;
 }
 
-/// Holds the next checkpoint save of `host` that runs beside the vault
-/// owner once its files are flushed; dropping the sender releases it.
-fn hold_save(host: &Host) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
-    let (arrived, arrival) = mpsc::channel();
-    let (release, released) = mpsc::channel::<()>();
-    let released = Mutex::new(released);
+/// A receiving device that is edited while its checkpoint is being saved:
+/// the edit commits before the base and the checkpoint are installed.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_crash_point_of_a_download_edited_during_its_save_recovers() {
+    let ((_a_dir, a), (_b_dir, b), remote) = edited_pair().await;
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    let b = Arc::new(b);
+    delay_saves(&path(&b), HELD);
+    let disk = Disk::watch(&b, &remote);
+    let (watched, editor) = (disk.clone(), b.clone());
+    let edited = std::sync::atomic::AtomicBool::new(false);
     observe(
-        &path(host),
+        &path(&b),
         Some(Arc::new(move |step| {
-            if step == Step::Flushed(2) && arrived.send(()).is_ok() {
-                let _ = released.lock().unwrap().recv();
+            watched.lock().unwrap().reached(step);
+            if step == Step::Flushed(2) && !edited.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                rename(&editor, 4, "During the save");
             }
         })),
     );
-    (arrival, release)
+    engine::sync(&*b, None, Bind::Existing).await.unwrap();
+    saving::flush(&path(&b)).unwrap();
+    let images = images(&b, &disk);
+    assert_eq!(data(&b).items[&ItemId(4)].entry.name, "During the save");
+    recover(&b, images, Role::Receiving).await;
 }
 
-/// Received changes are visible before their checkpoint is saved. Commits
-/// wait for that save, also in a session opened meanwhile, so no edit is on
-/// disk without the checkpoint it follows; it then uploads as a delta.
+/// The checkpoint and the base on disk.
+fn on_disk(vault: &Path) -> [Option<Vec<u8>>; 2] {
+    ["sync.json", "sync-base"].map(|file| std::fs::read(vault.with_extension(file)).ok())
+}
+
+/// Received changes are visible, editable and uploaded as a delta while
+/// their checkpoint is held, also in a session opened meanwhile.
 #[tokio::test(flavor = "multi_thread")]
-async fn received_changes_are_visible_before_their_checkpoint_and_edits_wait_for_it() {
+async fn neither_reads_nor_edits_of_received_changes_wait_for_their_checkpoint() {
     for new_session in [false, true] {
         let ((_a_dir, a), (b_dir, b), remote) = edited_pair().await;
         engine::sync(&a, None, Bind::Existing).await.unwrap();
-        let before = crate::cloud::binding(&path(&b)).unwrap().unwrap();
-        let (arrival, release) = hold_save(&b);
-        let runtime = tokio::runtime::Handle::current();
-        let session = tokio::task::block_in_place(|| {
-            std::thread::scope(|scope| {
-                let syncing =
-                    scope.spawn(|| runtime.block_on(engine::sync(&b, None, Bind::Existing)));
-                arrival.recv_timeout(Duration::from_secs(20)).unwrap();
-                assert_eq!(data(&b), data(&a), "visible while the save is held");
-                assert_eq!(
-                    crate::cloud::binding(&path(&b)).unwrap().unwrap(),
-                    before,
-                    "the checkpoint is not saved yet"
-                );
-                let session = new_session.then(|| open(b_dir.path(), "device.enc", &b, &b.url));
-                let editor = session.as_ref().unwrap_or(&b);
-                std::thread::scope(|scope| {
-                    let editing = scope.spawn(|| rename(editor, 5, "Right after"));
-                    std::thread::sleep(Duration::from_millis(150));
-                    assert!(!editing.is_finished(), "the edit waits for the checkpoint");
-                    let manifest = open(b_dir.path(), "device.enc", &a, &b.url);
-                    assert_eq!(data(&manifest), data(&a), "nothing is on disk before it");
-                    drop(release);
-                    editing.join().unwrap();
-                });
-                let after = crate::cloud::binding(&path(&b)).unwrap().unwrap();
-                assert_ne!(after, before, "saved before the edit committed");
-                syncing.join().unwrap().unwrap();
-                session
-            })
-        });
-        observe(&path(&b), None);
-        requests(&remote);
+        let before = on_disk(&path(&b));
+        delay_saves(&path(&b), HELD);
+        engine::sync(&b, None, Bind::Existing).await.unwrap();
+        let session = new_session.then(|| open(b_dir.path(), "device.enc", &b, &b.url));
         let editor = session.as_ref().unwrap_or(&b);
+        assert_eq!(data(editor), data(&a));
+        rename(editor, 5, "Right after");
+        assert_eq!(on_disk(&path(&b)), before, "not saved yet");
+        requests(&remote);
         engine::sync(editor, None, Bind::Existing).await.unwrap();
         assert_eq!(
             requests(&remote),
@@ -482,38 +543,31 @@ async fn received_changes_are_visible_before_their_checkpoint_and_edits_wait_for
     }
 }
 
-/// A sync abandoned while its checkpoint is being saved still saves it, and
-/// the next sync and an exit wait for it.
+/// A held checkpoint is saved by itself after its delay, once.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_abandoned_sync_still_saves_its_checkpoint() {
+async fn a_held_checkpoint_is_saved_by_itself() {
     let ((_a_dir, a), (_b_dir, b), remote) = edited_pair().await;
     engine::sync(&a, None, Bind::Existing).await.unwrap();
-    let (arrival, release) = hold_save(&b);
-    let sync = tokio::time::timeout(
-        Duration::from_millis(500),
-        engine::sync(&b, None, Bind::Existing),
+    let before = on_disk(&path(&b));
+    delay_saves(&path(&b), Duration::from_millis(50));
+    let (saved, wait) = mpsc::channel();
+    observe(
+        &path(&b),
+        Some(Arc::new(move |step| {
+            let _ = saved.send(step);
+        })),
     );
-    assert!(sync.await.is_err(), "the sync was abandoned");
-    arrival.recv().unwrap();
-    requests(&remote);
-    std::thread::scope(|scope| {
-        let exiting = scope.spawn(crate::cloud::finish_saves);
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!exiting.is_finished(), "an exit waits for the save");
-        scope.spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            drop(release);
-        });
-        let snapshot = tokio::task::block_in_place(|| {
-            engine::Snapshot::of(&b.vault.lock().unwrap().0, "session".into()).unwrap()
-        });
-        assert_eq!(
-            snapshot.state.unwrap().version,
-            remote.lock().unwrap().head(),
-            "read only once saved"
-        );
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    tokio::task::block_in_place(|| {
+        for step in DOWNLOAD {
+            assert_eq!(wait.recv_timeout(Duration::from_secs(20)).unwrap(), step);
+        }
     });
+    assert_ne!(on_disk(&path(&b)), before);
+    saving::flush(&path(&b)).unwrap();
+    assert!(wait.try_recv().is_err(), "saved once");
     observe(&path(&b), None);
+    requests(&remote);
     assert_eq!(
         engine::sync(&b, None, Bind::Existing).await.unwrap(),
         "Vault is up to date"
@@ -521,54 +575,165 @@ async fn an_abandoned_sync_still_saves_its_checkpoint() {
     assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(3))]);
 }
 
-/// Deleting a vault while its checkpoint is being saved waits for the save,
-/// so the checkpoint and the base do not reappear after they were removed.
+/// A checkpoint written while one is held supersedes it. The held base is
+/// still saved later, beside the newer checkpoint.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_checkpoint_being_saved_does_not_outlive_its_vault() {
-    let ((_a_dir, a), (b_dir, b), remote) = edited_pair().await;
+async fn a_newer_checkpoint_keeps_the_held_base() {
+    let ((_a_dir, a), (_b_dir, b), _remote) = edited_pair().await;
     engine::sync(&a, None, Bind::Existing).await.unwrap();
-    drop(remote);
-    let (arrival, release) = hold_save(&b);
-    let sync = tokio::time::timeout(
-        Duration::from_millis(500),
-        engine::sync(&b, None, Bind::Existing),
+    delay_saves(&path(&b), HELD);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    let base = on_disk(&path(&b))[1].clone();
+    let mut state = crate::cloud::binding(&path(&b)).unwrap().unwrap();
+    state.enabled = false;
+    crate::cloud::save_binding(&path(&b), &state).unwrap();
+    let saved = on_disk(&path(&b));
+    assert_eq!(
+        saved,
+        [Some(serde_json::to_vec(&state).unwrap()), base.clone()]
     );
-    assert!(sync.await.is_err(), "the sync was abandoned");
-    arrival.recv().unwrap();
-    // Deletion names the vault by its file, a sync by its snapshot.
-    let vault = b_dir.path().join("device.enc");
-    assert_ne!(vault, path(&b));
-    std::thread::scope(|scope| {
-        let removing = scope.spawn(|| crate::cloud::remove_binding(&vault));
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!removing.is_finished(), "the removal waits for the save");
-        drop(release);
-        removing.join().unwrap().unwrap();
-    });
-    crate::cloud::finish_saves();
-    observe(&path(&b), None);
-    for file in ["sync.json", "sync-base"] {
-        assert!(!vault.with_extension(file).exists(), "{file} came back");
+    saving::flush(&path(&b)).unwrap();
+    let flushed = on_disk(&path(&b));
+    assert_eq!(flushed[0], saved[0]);
+    assert_ne!(flushed[1], base);
+}
+
+/// Deleting a vault drops its held checkpoint, or waits for one that is
+/// being saved: the checkpoint and the base do not reappear.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_checkpoint_does_not_outlive_its_vault() {
+    for saving in [false, true] {
+        let ((_a_dir, a), (b_dir, b), _remote) = edited_pair().await;
+        engine::sync(&a, None, Bind::Existing).await.unwrap();
+        delay_saves(&path(&b), HELD);
+        engine::sync(&b, None, Bind::Existing).await.unwrap();
+        // Deletion names the vault by its file, a sync by its snapshot.
+        let (vault, synced) = (b_dir.path().join("device.enc"), path(&b));
+        assert_ne!(vault, synced);
+        if saving {
+            let (arrived, arrival) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let released = Mutex::new(released);
+            observe(
+                &synced,
+                Some(Arc::new(move |step| {
+                    if step == Step::Flushed(2) {
+                        arrived.send(()).unwrap();
+                        let _ = released.lock().unwrap().recv();
+                    }
+                })),
+            );
+            std::thread::scope(|scope| {
+                scope.spawn(|| saving::flush(&synced).unwrap());
+                arrival.recv_timeout(Duration::from_secs(20)).unwrap();
+                let removing = scope.spawn(|| crate::cloud::remove_binding(&vault));
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(!removing.is_finished(), "the removal waits for the save");
+                drop(release);
+                removing.join().unwrap().unwrap();
+            });
+            observe(&synced, None);
+        } else {
+            crate::cloud::remove_binding(&vault).unwrap();
+        }
+        saving::flush(&synced).unwrap();
+        assert_eq!(on_disk(&vault), [None, None]);
+        assert_eq!(crate::cloud::binding(&vault).unwrap(), None);
     }
 }
 
-/// A checkpoint that cannot be saved after the changes were applied fails
-/// the sync. The changes stay, and the next sync catches up.
+/// Another process that synchronized the vault meanwhile left a newer
+/// checkpoint, which the held one does not replace.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_checkpoint_after_received_changes_is_reported_and_repaired() {
+async fn a_held_checkpoint_does_not_replace_another_process_s() {
+    let ((_a_dir, a), (_b_dir, b), _remote) = edited_pair().await;
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    delay_saves(&path(&b), HELD);
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    let mut newer = crate::cloud::binding(&path(&b)).unwrap().unwrap();
+    newer.version = Some("ab".repeat(32));
+    let file = path(&b).with_extension("sync.json");
+    std::fs::write(file, serde_json::to_vec(&newer).unwrap()).unwrap();
+    saving::flush(&path(&b)).unwrap();
+    assert_eq!(crate::cloud::binding(&path(&b)).unwrap(), Some(newer));
+}
+
+/// A checkpoint that cannot be saved after the changes were applied is
+/// restored from storage by the next sync. Only the base is gone, so one
+/// upload is a full snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_checkpoint_after_received_changes_is_restored() {
     let ((_a_dir, a), (_b_dir, b), remote) = edited_pair().await;
     engine::sync(&a, None, Bind::Existing).await.unwrap();
     fail_binding_saves(&path(&b), 1);
-    let error = engine::sync(&b, None, Bind::Existing).await.unwrap_err();
-    assert!(error.contains("injected"), "{error}");
-    assert_eq!(data(&b), data(&a));
+    let before = on_disk(&path(&b))[0].clone();
     engine::sync(&b, None, Bind::Existing).await.unwrap();
     assert_eq!(data(&b), data(&a));
-    rename(&b, 5, "From B");
+    assert_eq!(on_disk(&path(&b))[0], before, "it was not saved");
     requests(&remote);
-    engine::sync(&b, None, Bind::Existing).await.unwrap();
     assert_eq!(
-        requests(&remote),
-        [format!("PUT delta if-match {}", tag(3))]
+        engine::sync(&b, None, Bind::Existing).await.unwrap(),
+        "Vault is up to date"
     );
+    assert_eq!(requests(&remote), [format!("GET if-none-match {}", tag(3))]);
+    for (name, request) in [("From B", "PUT"), ("Again", "PUT delta")] {
+        rename(&b, 5, name);
+        let head = remote.lock().unwrap().version;
+        engine::sync(&b, None, Bind::Existing).await.unwrap();
+        assert_eq!(
+            requests(&remote),
+            [format!("{request} if-match {}", tag(head))]
+        );
+    }
+}
+
+/// A restored older layout also records a step it once received. It proves
+/// nothing about the newer checkpoint beside it: edited, it conflicts and
+/// uploads nothing; unedited, it takes the cloud copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_layout_does_not_move_a_newer_checkpoint() {
+    for edited in [false, true] {
+        let ((_a_dir, a), (b_dir, b), remote) = edited_pair().await;
+        engine::sync(&a, None, Bind::Existing).await.unwrap();
+        engine::sync(&b, None, Bind::Existing).await.unwrap();
+        let saved = tempfile::tempdir().unwrap();
+        for part in ["device.enc", "device.enc.storage"] {
+            copy_tree(&b_dir.path().join(part), &saved.path().join(part));
+        }
+        rename(&a, 6, "Later");
+        for host in [&a, &b] {
+            engine::sync(host, None, Bind::Existing).await.unwrap();
+        }
+        let checkpoint = crate::cloud::binding(&path(&b)).unwrap();
+        let (directory, url) = (b_dir.path(), b.url.clone());
+        let credentials = b.vault.lock().unwrap().1.clone();
+        let held = Host {
+            url: url.clone(),
+            vault: Mutex::new((Vault::from_entries(entries(1), None), credentials)),
+        };
+        drop(b);
+        std::fs::remove_dir_all(directory.join("device.enc.storage")).unwrap();
+        for part in ["device.enc", "device.enc.storage"] {
+            copy_tree(&saved.path().join(part), &directory.join(part));
+        }
+        let restored = open(directory, "device.enc", &held, &url);
+        if edited {
+            rename(&restored, 5, "On the restored copy");
+        }
+        requests(&remote);
+        let synced = engine::sync(&restored, None, Bind::Existing).await;
+        let sent = requests(&remote);
+        assert!(sent.iter().all(|sent| !sent.starts_with("PUT")), "{sent:?}");
+        if edited {
+            assert!(synced.unwrap_err().contains("Sync conflict"));
+            assert_eq!(
+                crate::cloud::binding(&path(&restored)).unwrap(),
+                checkpoint,
+                "the checkpoint stays"
+            );
+        } else {
+            synced.unwrap();
+            assert_eq!(data(&restored), data(&a));
+        }
+    }
 }

@@ -11,8 +11,8 @@ use super::{
 use crate::encryption::{KeyChoice, file_key_block, key_block};
 use crate::operations::VaultHost;
 use crate::vault::{
-    BaseState, BlobId, ChainError, Outgoing, Vault, VaultCredentials, VaultError, declared_blobs,
-    write_key_id,
+    BaseState, BlobId, ChainError, Outgoing, Received, SyncState, Vault, VaultCredentials,
+    VaultError, declared_blobs, write_key_id,
 };
 use std::{
     future::Future,
@@ -51,13 +51,18 @@ impl Snapshot {
     /// The open `vault`'s state and checkpoint for unlock `session`.
     pub fn of(vault: &Vault, session: String) -> Result<Self, String> {
         let path = vault.sync_path()?;
-        // A sync abandoned while its checkpoint was being saved.
-        saving::wait(&path);
-        let state = binding(&path)?;
+        let mut state = binding(&path)?;
         let sync = vault.sync_state()?;
+        let id = hex::encode(vault.vault_id());
+        if let Some(state) = &mut state
+            && state.vault_id == id
+            && catch_up(state, &sync)
+        {
+            save_binding(&path, state)?;
+        }
         Ok(Self {
             path,
-            id: hex::encode(vault.vault_id()),
+            id,
             session,
             token: sync.token,
             cached: sync.cached,
@@ -79,6 +84,28 @@ impl Snapshot {
                     .is_some_and(|(cached, _)| cached == digest)
         })
     }
+}
+
+/// Moves checkpoint `state` to the cloud version that storage applied last,
+/// if a crash came between that commit and the checkpoint that names it.
+/// Storage recorded the step in the commit itself ([`Received`]), so it is
+/// as certain as the saved checkpoint would have been, also after later
+/// edits. Only from exactly the version the step started at: a checkpoint
+/// that is already past it (a restored older layout) stays as it is.
+fn catch_up(state: &mut Binding, sync: &SyncState) -> bool {
+    let (Some(received), Some(synced)) = (sync.received, sync.synced) else {
+        return false;
+    };
+    if state.version != Some(hex::encode(received.after)) || recorded(state) == Some(synced) {
+        return false;
+    }
+    state.version = Some(hex::encode(received.version));
+    // Edited since: the state no longer is the one that was synchronized.
+    state.digest = (sync.history == Some(synced)).then(|| sync.token.clone());
+    state.history = Some(hex::encode(synced));
+    state.write_key = None;
+    state.pending.clear();
+    true
 }
 
 pub trait SyncHost: VaultHost {
@@ -828,6 +855,7 @@ async fn sync_attempt<H: SyncHost>(
         Comparison::Download => {}
     }
     let blobs = fetch_blobs(host, &client, &snap, &deltas).await?;
+    let step = Received::step(state.version.as_deref(), &version);
     // The version arrived with these records, so a concurrent upload cannot mismatch them.
     state.version = Some(version.clone());
     // The cloud copy's own data key is the one its uploader installed.
@@ -837,6 +865,8 @@ async fn sync_attempt<H: SyncHost>(
     let unchanged = local_digest.clone();
     let (directory, url, id) = (host.directory(), client.url, snap.id);
     let applied = with_unlocked(host, snap.session, move |vault, key| {
+        // The step this commit records starts at the checkpoint on disk.
+        saving::flush(&path)?;
         unchanged_from(vault, &path, &unchanged, checkpoint.as_ref())
             .map_err(|_| "Local vault changed during download; both copies preserved")?;
         // Applying replaces this device's key block with the cloud's. When
@@ -868,7 +898,7 @@ async fn sync_attempt<H: SyncHost>(
         // vault, so the copy is not announced, but the error names it. It is
         // never removed automatically (another session may have opened it);
         // it stays listed until the person deletes recovery copies.
-        let applied = match vault.apply_cloud_chain(key, &bytes, &deltas, &blobs) {
+        let applied = match vault.apply_cloud_chain(key, &bytes, &deltas, &blobs, step) {
             Ok(applied) => applied,
             Err(error) => {
                 return Ok(Err(match kept {
@@ -1154,6 +1184,7 @@ fn record(
     history: Option<[u8; 32]>,
     base: Option<(BaseState, [u8; 32])>,
 ) -> Result<(), String> {
+    saving::discard(path);
     if let Some(history) = history {
         state.history = Some(hex::encode(history));
         let base = base.and_then(|base| seal_base(vault, credentials, state, base));
@@ -1336,11 +1367,10 @@ async fn full_upload<H: SyncHost>(
 /// [`ChainError::Gap`] asks for the full chain.
 ///
 /// The change is visible once its storage commit is durable: the vault owner
-/// is released then, and the base and the checkpoint are saved beside it
-/// ([`saving`]). That commit also marks the state as synced, so a crash
-/// before the checkpoint is durable leaves an unchanged, synchronized state
-/// that the next sync finds equal to the cloud copy ([`Lineage::Behind`]).
-/// Local commits wait for the save, so none can be on disk without it.
+/// is released then, and the base and the checkpoint are saved a moment later
+/// ([`saving`]). The commit marks the state as synced and names the step it
+/// made ([`Received`]), from which the next sync restores a checkpoint that a
+/// crash lost ([`catch_up`]).
 async fn apply_deltas<H: SyncHost>(
     host: &H,
     snap: &Snapshot,
@@ -1352,6 +1382,8 @@ async fn apply_deltas<H: SyncHost>(
     let (path, token, cached) = (snap.path.clone(), snap.token.clone(), snap.cached.clone());
     let mut next = state.clone();
     let applied = with_unlocked(host, snap.session.clone(), move |vault, key| {
+        // The step this commit records starts at the checkpoint on disk.
+        saving::flush(&path)?;
         unchanged_from(vault, &path, &token, checkpoint.as_ref())
             .map_err(|_| "Local vault changed during download; both copies preserved")?;
         let base = read_base(&path);
@@ -1383,17 +1415,14 @@ async fn apply_deltas<H: SyncHost>(
                 .ok()
                 .and_then(|file| FileStamp::of(&file).ok()),
         };
-        let saved = saving::start(path, next.clone(), base);
-        Ok(Ok((next, local, applied.unconfirmed, saved)))
+        saving::hold(&path, next.clone(), base, checkpoint);
+        Ok(Ok((next, local, applied.unconfirmed)))
     })
     .await?;
-    let (binding, local, unconfirmed, saved) = match applied {
+    let (binding, local, unconfirmed) = match applied {
         Ok(applied) => applied,
         Err(error) => return Ok(Err(error)),
     };
-    saved
-        .await
-        .map_err(|_| "The sync checkpoint was not saved")??;
     if let Some(unconfirmed) = unconfirmed {
         return Err(format!(
             "Downloaded and applied cloud changes, but {unconfirmed}"

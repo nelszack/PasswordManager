@@ -562,16 +562,14 @@ it durable:
 | Pending record, before an upload | checkpoint → *dir* |
 | Server commit | record ‖ head → *dir* → reply |
 | After the reply | manifest (synced marker) ‖ base ‖ checkpoint → *dir* → *dir* |
-| Applying received deltas | manifest → *dir* → **visible** → base ‖ checkpoint → *dir* |
+| Applying received deltas | manifest → *dir* → **visible** |
+| Half a second later, if no upload came first | base ‖ checkpoint → *dir* |
 
 An edit therefore waits for eight flushes, one after the other, before it is
 visible on the next device: two each for the edit, the pending record, the
 server's commit and the receiver's apply. It was thirteen when the server
 flushed its two files in turn and the receiver saved its checkpoint before
-it showed the change. On a disk that needs about 55 ms per flush, with 1,000
-items, the median time from an edit to the other device fell from 807 ms to
-414 ms. The cost: an edit made on the receiving device right after a change
-appears waits for that checkpoint (226 ms instead of 99 ms).
+it showed the change.
 
 **What a crash can leave.** A flushed file keeps its contents and a flushed
 directory its names. Of the renames since the last directory flush, a device
@@ -596,29 +594,41 @@ storage does not record, and the next edit would end in a needless conflict.
 The base and the checkpoint need no order, since each is only used with the
 other.
 
-**The receiving device.** One manifest write carries the received changes and
-the synced marker, so they survive together or not at all. The changes are
-visible once it is durable. The base and the checkpoint are then saved beside
-the vault owner, so reads do not wait for them (`cloud::saving`):
+**The receiving device.** One manifest write carries the received changes,
+the synced marker and the **received step**: the cloud version that was
+applied and the version the checkpoint named before it. They survive together
+or not at all, and the changes are visible once that write is durable. Nothing
+waits for the base and the checkpoint: the process keeps them in memory, reads
+them from there, and saves them half a second later, so their flushes do not
+compete with an edit made right after the change appears (`cloud::saving`).
+An upload before that writes its pending record as usual, and its reply
+replaces both. What a crash can leave:
 
 | Manifest | Base | Checkpoint | Next sync |
 |---|---|---|---|
 | old | old | old | Downloads the changes again. An edit made meanwhile is an ordinary concurrent edit. |
-| new | old or new | old | The vault is unchanged since a synchronized state, but the checkpoint is behind. The sync downloads the full copy, finds it equal and records it. |
-| new | old | new | The base is ignored: the next transfer is a full one. |
+| new | old or new | old | The checkpoint still names the version the received step started at, so it is first moved along that step. Then the sync goes on as usual: an unchanged vault is up to date, an edited one uploads onto the version it received. |
+| new | old | new | The base is ignored: the next upload is a full snapshot. |
 | new | new | new | Complete. |
 
-In the second row, an edit made after the crash and before the next sync
-cannot prove which cloud version it follows, so it ends in a conflict that
-keeps both copies. The process that syncs never adds an edit to that state:
-each of its storage commits to the vault first waits for the checkpoint save,
-also from another unlock session. So do the next sync, any other write or the
-removal of the checkpoint, and the end of the process. Another process that
-opens the same vault does not wait. If it commits an edit during the save and
-the machine crashes before the save is durable, the next sync reports that
-same conflict. A sync that is
-abandoned still saves its checkpoint, and one whose checkpoint cannot be
-saved fails with the received changes in place.
+An edit made after the change is visible replaces the manifest again, whether
+the checkpoint is saved by then or not. That manifest carries the marker and
+the step along, so the table holds for it too, also when another process made
+the edit.
+
+The step is authenticated with the manifest and is only taken from exactly
+the version it started at. A restored older layout records an earlier step,
+which does not start at the newer checkpoint's version, so it stays an older
+state (*Lineage*). A merge, or a marker for another state, clears the step.
+Upload conditions do not change: the upload onto the received version still
+carries it as `If-Match`.
+
+At most one checkpoint is held: more received changes save it before they are
+applied, because their step must start at the version on disk. The end of the
+process saves it too, and a deleted vault drops it. A held checkpoint is not
+saved over one that another process wrote meanwhile. If it cannot be saved,
+the next sync restores it from the step. The cost of losing it is its base:
+the next upload is one full snapshot.
 
 A full download takes the same steps, but saves its checkpoint before it
 lets go of the vault.
@@ -635,8 +645,9 @@ The reply is sent only after the directory flush, so an acknowledged version
 is never lost.
 
 **Tests.** `vault/sync_crash_tests.rs` rebuilds every state in the first two
-tables from the steps the code really takes, starts a device from each, with
-and without an edit after the crash, and synchronizes it with the cloud. No
+tables from the steps the code really takes, also with an edit during the
+checkpoint save, an upload before it and a second download. It starts a device from each, with and without an edit after
+the crash, and synchronizes it with the cloud. No
 edit may be lost, no deleted item may return, and no upload may replace a
 cloud copy it does not follow. `sync-server/crash_test.go` does the same for
 the server's commit.
