@@ -31,11 +31,13 @@ import (
 // authenticated cleartext header names: clients chain records by the same
 // versions the server assigns, so the server checks every link itself.
 //
-// Commit order: stage and fsync the record, rename it into the vault
-// directory, write and fsync a new head file, rename it over head, then
-// fsync the vault directory before acknowledging. The head file carries the
-// vault's write-key hash, so replacing the head and the write key (a
-// data-key rotation) is one atomic rename.
+// Commit order: stage the record and a new head file, fsync both at the same
+// time, rename the record into the vault directory, rename the new head over
+// head, then fsync the vault directory before acknowledging. Nothing is
+// renamed until both files are durable, so a visible name never refers to
+// torn contents, and the record's name always precedes the head that names
+// it. The head file carries the vault's write-key hash, so replacing the
+// head and the write key (a data-key rotation) is one atomic rename.
 
 const (
 	// syncFeature is the protocol a client requests with syncAccept (and
@@ -264,26 +266,39 @@ func chain(dir, vault string, h snapshot) ([]snapshot, error) {
 	return records, nil
 }
 
-// publishHead atomically replaces the head file. The record is already
-// durable; syncing the directory commits both its name and the new head. A
-// failure after the rename has the same visible-but-uncertain semantics as
-// atomicWrite. Never prune anything after such a failure.
-func publishHead(dir, record string, writeKey [32]byte) error {
+// stageHead writes a new head file beside the one it will replace. The
+// caller flushes it, publishes it with publishHead, and removes it if it
+// never does.
+func stageHead(dir, record string, writeKey [32]byte) (*os.File, error) {
 	f, err := os.CreateTemp(dir, ".pending-")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(headBytes(record, writeKey)); err == nil {
-		err = syncFile(f)
+	if _, err = f.Write(headBytes(record, writeKey)); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, err
 	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if err := renameSnapshot(f.Name(), filepath.Join(dir, "head")); err != nil {
+	return f, nil
+}
+
+// syncTogether flushes both files at the same time (filesystems commit
+// concurrent flushes together, so this takes about as long as one) and
+// returns once both flushes ended.
+func syncTogether(a, b *os.File) error {
+	other := make(chan error, 1)
+	go func() { other <- syncFile(b) }()
+	err := syncFile(a)
+	return errors.Join(err, <-other)
+}
+
+// publishHead atomically replaces the head file with a flushed one from
+// stageHead. The record it names is durable and already renamed; syncing the
+// directory commits both names. A failure after the rename has the same
+// visible-but-uncertain semantics as atomicWrite. Never prune anything after
+// such a failure.
+func publishHead(dir, staged string) error {
+	if err := renameSnapshot(staged, filepath.Join(dir, "head")); err != nil {
 		return err
 	}
 	if err := syncDirectory(dir); err != nil {

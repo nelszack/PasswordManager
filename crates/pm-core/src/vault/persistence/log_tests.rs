@@ -1077,13 +1077,15 @@ fn a_commit_visits_only_the_items_it_changes() {
 /// commits (the current state or one it later committed on top of, as when
 /// an edit lands during an upload), costs one manifest write that leaves the
 /// state and history alone, and survives compaction and reopening. Another
-/// session, or a history it never committed, cannot set it.
+/// session, or a history it never committed, cannot set it; a history that
+/// it names already stays confirmed in every session.
 #[test]
 fn the_synced_marker_names_only_this_sessions_line_of_commits() {
     let (directory, mut vault, mut credentials) = stored(5);
     let first = vault.sync_history().unwrap();
     assert_eq!(manifest(directory.path()).synced, [0; 32]);
     rename(&mut vault, &mut credentials, 3, "Three");
+    let unmarked = vault.sync_history().unwrap();
     rename(&mut vault, &mut credentials, 4, "Four");
     let current = manifest(directory.path());
     assert!(vault.mark_synced(first).unwrap());
@@ -1099,12 +1101,60 @@ fn the_synced_marker_names_only_this_sessions_line_of_commits() {
     assert_eq!(manifest(directory.path()).history, current.history);
     let reopened = reopen(directory.path()).unwrap();
     assert_eq!(reopened.data, vault.data);
-    assert!(!reopened.mark_synced(first).unwrap(), "not its own line");
+    assert!(!reopened.mark_synced(unmarked).unwrap(), "not its own line");
+    assert_eq!(manifest(directory.path()).synced, first);
+    assert!(reopened.mark_synced(first).unwrap(), "marked already");
     assert!(reopened.mark_synced(current.history).unwrap());
     assert!(
         vault.mark_synced(current.history).is_err(),
         "a stale session"
     );
+}
+
+/// The step a cloud apply recorded ([`Received`]) belongs to its synced
+/// marker: local edits, compaction and reopening keep it, while a merge or
+/// a marker for another state clears it.
+#[test]
+fn the_received_step_lives_exactly_as_long_as_its_synced_marker() {
+    let step = Received {
+        after: [1; 32],
+        version: [2; 32],
+    };
+    for merge in [false, true] {
+        let (directory, mut vault, mut credentials) = stored(5);
+        let replace = |vault: &mut Vault, credentials: &mut VaultCredentials, applied| {
+            let mut data = vault.data.clone();
+            data.revision += 1;
+            let plain = encode_document(&data, None).unwrap().to_vec();
+            let bytes = try_encrypt_file_in_place(credentials, plain).unwrap();
+            vault
+                .store
+                .replace(&vault.data, &data, &bytes, applied, credentials)
+                .unwrap();
+            vault.data = data;
+        };
+        replace(&mut vault, &mut credentials, Some(Some(step)));
+        let applied = manifest(directory.path());
+        assert_eq!(
+            (applied.received, applied.synced),
+            (Some(step), applied.history)
+        );
+        rename(&mut vault, &mut credentials, 3, "Three");
+        vault.compact_storage(&mut credentials).unwrap();
+        let edited = manifest(directory.path());
+        assert_eq!(
+            (edited.received, edited.synced),
+            (Some(step), applied.synced)
+        );
+        let reopened = reopen(directory.path()).unwrap();
+        assert_eq!(reopened.store.received(), Some(step));
+        if merge {
+            replace(&mut vault, &mut credentials, None);
+        } else {
+            assert!(vault.mark_synced(edited.history).unwrap());
+        }
+        assert_eq!(manifest(directory.path()).received, None);
+    }
 }
 
 /// A strength score is derived data: scoring and keeping it changes no item

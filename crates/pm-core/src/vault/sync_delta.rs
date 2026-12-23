@@ -939,9 +939,10 @@ impl Vault {
         // under the lock before the record that names them; the guard drops
         // whatever this attempt did not publish.
         let staging = self.store.adopt(staged.items.values_mut(), &candidate)?;
+        let received = Received::step(checkpoint.0, &hex::encode(position.last));
         let result = self
             .store
-            .apply(&self.data, &staged, &selected, &mut candidate);
+            .apply(&self.data, &staged, &selected, received, &mut candidate);
         drop(staging);
         overlay.items = std::mem::take(&mut staged.items);
         if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
@@ -1039,9 +1040,10 @@ impl Vault {
         snapshot: &[u8],
         records: &[Vec<u8>],
         blobs: &[(BlobId, Vec<u8>)],
+        received: Option<Received>,
     ) -> Result<Applied, String> {
         if records.is_empty() {
-            let unconfirmed = self.apply_cloud_snapshot(credentials, snapshot)?;
+            let unconfirmed = self.apply_cloud_snapshot(credentials, snapshot, received)?;
             let base = self
                 .sync_base_at_anchor(&crate::cloud::version(snapshot), snapshot.len())
                 .expect("a SHA-256 version");
@@ -1064,8 +1066,9 @@ impl Vault {
         .map_err(|e| e.to_string())?;
         let bytes = try_encrypt_file_in_place(&mut key, std::mem::take(&mut *plaintext))
             .map_err(|e| e.to_string())?;
-        let unconfirmed = commit_status(self.persist_cloud_data(credentials, data, key, &bytes))
-            .map_err(|e| e.to_string())?;
+        let unconfirmed =
+            commit_status(self.persist_cloud_data(credentials, data, key, &bytes, Some(received)))
+                .map_err(|e| e.to_string())?;
         Ok(Applied {
             digest: self.state_token(),
             base: BaseState::of(self, position),

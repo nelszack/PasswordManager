@@ -259,7 +259,9 @@ derivation and of the associated data. Only a base naming the session's own
 key block is a delta base. The base has no say in which credentials a merge
 keeps: the key block's authenticated credential generation decides that
 ([storage-log.md](storage-log.md)). The base is sealed under the data key's
-`sync base` subkey and written atomically before the checkpoint it names:
+`sync base` subkey and saved together with the checkpoint it names
+(*Flushes and crashes*); a base whose version or digest is not the
+checkpoint's is ignored:
 
 - It is sealed only under the key block of the snapshot that was actually
   uploaded or applied. An upload that finishes after the session changed
@@ -320,8 +322,8 @@ layout is marked synced from its first commit and the checkpoint then names
 its history); and when an unchanged vault finds the cloud still at its
 version (`304`). A checkpoint left without one (the session ended before
 the upload's checkpoint was saved, or storage could not mark it) compares on
-the next changed sync. So does a crash between the marker and the
-checkpoint.
+the next changed sync. A crash between the marker and the checkpoint is
+covered in *Flushes and crashes*.
 
 ## Attachment blobs
 
@@ -485,10 +487,12 @@ The chain is the head record and the records its delta headers name, at most
 2,048. The server checks every link, sequence number and running total when it
 loads a vault. To commit, it:
 
-1. stages and fsyncs the record;
-2. renames it into the vault directory;
-3. writes and fsyncs a new `head` and renames it over the old one;
+1. stages the record and a new `head` and fsyncs both at the same time;
+2. renames the record into the vault directory;
+3. renames the new `head` over the old one;
 4. fsyncs the directory before acknowledging.
+
+Every crash point is covered in *Flushes and crashes*.
 
 The acknowledgement gets its own write deadline when it starts, after the
 commit: time spent waiting for the vault lock or flushing to disk never
@@ -543,6 +547,121 @@ Collection runs under the vault lock after each snapshot commit (or when
 the last download of the superseded chain ends), before a blob is refused
 over the per-vault bound, and at startup. A delta commit checks under the same lock that its blobs exist, so
 a committed record never names a collected blob.
+
+## Flushes and crashes
+
+A flush (`fsync`) is most of the time an edit needs to reach another device,
+so flushes that need no order between them run at the same time, and work
+nobody has to wait for happens after the change is visible. `‖` joins files
+flushed at the same time; *dir* is the flush that makes the renames before
+it durable:
+
+| Step | Flushes, in order |
+|---|---|
+| Local edit (storage-log.md) | manifest → *dir* |
+| Pending record, before an upload | checkpoint → *dir* |
+| Server commit | record ‖ head → *dir* → reply |
+| After the reply | manifest (synced marker) ‖ base ‖ checkpoint → *dir* → *dir* |
+| Applying received deltas | manifest → *dir* → **visible** |
+| Half a second later, if no upload came first | base ‖ checkpoint → *dir* |
+
+An edit therefore waits for eight flushes, one after the other, before it is
+visible on the next device: two each for the edit, the pending record, the
+server's commit and the receiver's apply. It was thirteen when the server
+flushed its two files in turn and the receiver saved its checkpoint before
+it showed the change.
+
+**What a crash can leave.** A flushed file keeps its contents and a flushed
+directory its names. Of the renames since the last directory flush, a device
+may keep any subset, in any order. The server assumes that one directory's
+renames survive in order (the last ones may be missing), as journaled Linux
+filesystems keep them. It always did: both of its renames have always shared
+one directory flush.
+
+**The uploading device.** The local edit and the pending record are durable
+before the upload starts. What a crash after the server's commit can leave:
+
+| Marker | Base | Checkpoint | Next sync |
+|---|---|---|---|
+| old | old | pending | The cloud head is a pending upload, so it is adopted (*Lost replies*). If the vault changed after the upload, nothing proves which cloud version it follows: it is compared, and a conflict keeps both copies. |
+| new | old or new | pending | Adopted the same way. The marker names the pending record's history, which also proves later edits. A new base names another checkpoint and is ignored. |
+| new | old | new | The base is ignored: the next upload is a full snapshot. |
+| new | new | new | Complete. |
+
+A new checkpoint without the new marker is impossible, because the directory
+is flushed between them. It must be: the checkpoint would name a history that
+storage does not record, and the next edit would end in a needless conflict.
+The base and the checkpoint need no order, since each is only used with the
+other.
+
+**The receiving device.** One manifest write carries the received changes,
+the synced marker and the **received step**: the cloud version that was
+applied and the version the checkpoint named before it. They survive together
+or not at all, and the changes are visible once that write is durable. Nothing
+waits for the base and the checkpoint: the process keeps them in memory, reads
+them from there, and saves them half a second later, so their flushes do not
+compete with an edit made right after the change appears (`cloud::saving`).
+An upload before that writes its pending record as usual, and its reply
+replaces both. What a crash can leave:
+
+| Manifest | Base | Checkpoint | Next sync |
+|---|---|---|---|
+| old | old | old | Downloads the changes again. An edit made meanwhile is an ordinary concurrent edit. |
+| new | old or new | old | The checkpoint still names the version the received step started at, so it is first moved along that step. Then the sync goes on as usual: an unchanged vault is up to date, an edited one uploads onto the version it received. |
+| new | old | new | The base is ignored: the next upload is a full snapshot. |
+| new | new | new | Complete. |
+
+An edit made after the change is visible replaces the manifest again, whether
+the checkpoint is saved by then or not. That manifest carries the marker and
+the step along, so the table holds for it too, also when another process made
+the edit.
+
+The step is authenticated with the manifest and is only taken from exactly
+the version it started at. A restored older layout records an earlier step,
+which does not start at the newer checkpoint's version, so it stays an older
+state (*Lineage*). A merge, or a marker for another state, clears the step;
+edits, credential changes and data-key rotations keep it with the marker.
+Upload conditions do not change: the upload onto the received version still
+carries it as `If-Match`.
+
+At most one checkpoint is held: more received changes save it before they are
+applied, because their step must start at the version on disk. The end of the
+process saves it too, and a deleted vault drops it. If it cannot be saved,
+the next sync restores it from the step. The cost of losing it is its base:
+the next upload is one full snapshot.
+
+A held checkpoint counts only while the disk still has the one it replaces.
+If another process synchronized the vault, turned its sync off or removed its
+checkpoint, the disk decides, and the held one is dropped. The save compares
+the two and renames its files under a lock (`sync.lock` in the vault
+directory) that every write or removal of a checkpoint takes, so it never
+replaces one that another process has just written. A checkpoint restored
+from the step is saved the same way, and restored again from the one on disk
+if that changed meanwhile. Files are flushed before
+the lock is taken and the directory after it is released: nobody waits for a
+flush there.
+
+A full download takes the same steps, but saves its checkpoint before it
+lets go of the vault.
+
+**The server.** Nothing is renamed before both files are flushed:
+
+| Record | Head | After a restart |
+|---|---|---|
+| staged | staged | The old version. Startup removes the staged files. |
+| renamed | old | The old version. The new record is in no chain. |
+| renamed | new | The new version, complete. The reply may be lost: the uploader finds its pending record. |
+
+The reply is sent only after the directory flush, so an acknowledged version
+is never lost.
+
+**Tests.** `vault/sync_crash_tests.rs` rebuilds every state in the first two
+tables from the steps the code really takes, also with an edit during the
+checkpoint save, an upload before it and a second download. It starts a device from each, with and without an edit after
+the crash, and synchronizes it with the cloud. No
+edit may be lost, no deleted item may return, and no upload may replace a
+cloud copy it does not follow. `sync-server/crash_test.go` does the same for
+the server's commit.
 
 ## Security analysis
 

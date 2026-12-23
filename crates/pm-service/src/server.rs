@@ -367,6 +367,8 @@ pub async fn server(
     {
         let _ = crate::clipboard::clear_owned();
     }
+    // Checkpoints of received changes that are not on disk yet.
+    let _ = tokio::task::spawn_blocking(crate::cloud::finish_saves).await;
     // Exiting would cancel the stop request's connection before its reply is
     // written, so wait for it (bounded, like any reply).
     if let Some(replied) = replied {

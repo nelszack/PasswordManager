@@ -124,7 +124,7 @@ type server struct {
 	fences map[string]*fenceState
 	// commitHook, when set (tests only), runs at points of a record commit:
 	// "locked" right after the vault lock is taken, "publishing" before the
-	// new head is written; and "streaming" when a chain download has
+	// new head is published; and "streaming" when a chain download has
 	// released the vault lock and starts sending its records.
 	commitHook func(point string, r *http.Request)
 	instance   string                 // This process's ID, as /v1/health and server.lock report it.
@@ -452,7 +452,7 @@ func snapshotFiles(files []os.DirEntry) []string {
 	return names
 }
 
-// removeStaging removes the staging files atomicWrite and publishHead left
+// removeStaging removes the staging files atomicWrite and stageHead left
 // in a vault directory, listed as files. The caller holds the vault lock
 // or runs offline.
 func removeStaging(dir string, files []os.DirEntry) error {
@@ -1073,11 +1073,15 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		}
 	}
 	name := recordName(version, delta)
-	if err = syncFile(f); err != nil {
+	pending, err := stageHead(dir, name, committedKey)
+	if err != nil {
 		http.Error(w, "could not save upload", 500)
 		return
 	}
-	if err = f.Close(); err != nil {
+	defer os.Remove(pending.Name())
+	// Both are durable before either gets its name. Until the renames,
+	// a failure leaves the vault exactly as it was.
+	if err = errors.Join(syncTogether(f, pending), f.Close(), pending.Close()); err != nil {
 		http.Error(w, "could not save upload", 500)
 		return
 	}
@@ -1089,7 +1093,7 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	if s.commitHook != nil {
 		s.commitHook("publishing", r)
 	}
-	if err = publishHead(dir, name, committedKey); err != nil {
+	if err = publishHead(dir, pending.Name()); err != nil {
 		if errors.Is(err, errNotDurable) {
 			// Visible on disk: readers must see what a restart would serve.
 			s.publish(id, committed)

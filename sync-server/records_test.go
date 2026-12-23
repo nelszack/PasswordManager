@@ -69,7 +69,8 @@ func TestRecordCommitBarriersAndWireRepresentation(t *testing.T) {
 	flushFile, flushDir := syncFile, syncDirectory
 	var files int
 	var dirs []string
-	syncFile = func(f *os.File) error { files++; return flushFile(f) }
+	var mu sync.Mutex // The record and the head are flushed at the same time.
+	syncFile = func(f *os.File) error { mu.Lock(); files++; mu.Unlock(); return flushFile(f) }
 	syncDirectory = func(dir string) error { dirs = append(dirs, dir); return flushDir(dir) }
 	t.Cleanup(func() { syncFile, syncDirectory = flushFile, flushDir })
 	first := localPut(s, token, id, "*", "opaque")
@@ -91,7 +92,7 @@ func TestRecordCommitBarriersAndWireRepresentation(t *testing.T) {
 }
 
 func TestCommitAcknowledgementWaitsForEachBarrier(t *testing.T) {
-	for _, barrier := range []string{"data", "head"} {
+	for _, barrier := range []string{"record", "head", "directory"} {
 		t.Run(barrier, func(t *testing.T) {
 			s, _, token := fixture(t)
 			id := strings.Repeat("2", 32)
@@ -99,9 +100,14 @@ func TestCommitAcknowledgementWaitsForEachBarrier(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})
 			defer close(release)
 			flushFile, flushDir := syncFile, syncDirectory
-			if barrier == "data" {
-				var once sync.Once
-				syncFile = func(f *os.File) error { once.Do(func() { close(entered); <-release }); return flushFile(f) }
+			if barrier != "directory" {
+				syncFile = func(f *os.File) error {
+					if stagedKind(f) == barrier {
+						close(entered)
+						<-release
+					}
+					return flushFile(f)
+				}
 			} else {
 				syncDirectory = func(dir string) error { close(entered); <-release; return flushDir(dir) }
 			}
@@ -125,6 +131,14 @@ func TestCommitAcknowledgementWaitsForEachBarrier(t *testing.T) {
 	}
 }
 
+// stagedKind names a staged file: a commit's "record" or its new "head".
+func stagedKind(f *os.File) string {
+	if strings.HasPrefix(filepath.Base(f.Name()), ".pending-") {
+		return "head"
+	}
+	return "record"
+}
+
 // Both snapshot and delta commits use the same barriers. Restore explicitly
 // before restarting, and through Cleanup even when an assertion aborts the case.
 func injectCommitFault(t *testing.T, phase string) func() {
@@ -139,6 +153,14 @@ func injectCommitFault(t *testing.T, phase string) func() {
 				return syscall.ENOSPC
 			}
 			return syscall.EIO
+		}
+	case "record-sync", "head-sync":
+		// Only one of the two concurrent flushes fails.
+		syncFile = func(f *os.File) error {
+			if stagedKind(f)+"-sync" == phase {
+				return syscall.EIO
+			}
+			return flush(f)
 		}
 	case "directory-sync":
 		syncDirectory = func(string) error { return syscall.EIO }
@@ -156,7 +178,7 @@ func injectCommitFault(t *testing.T, phase string) func() {
 }
 
 func TestRecordCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
-	for _, phase := range []string{"sync-enospc", "sync-eio", "snapshot-rename", "head-rename"} {
+	for _, phase := range []string{"sync-enospc", "sync-eio", "record-sync", "head-sync", "snapshot-rename", "head-rename"} {
 		t.Run(phase, func(t *testing.T) {
 			s, _, token := fixture(t)
 			id := strings.Repeat("3", 32)
