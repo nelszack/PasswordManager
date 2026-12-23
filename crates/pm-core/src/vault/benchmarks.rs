@@ -47,25 +47,14 @@ pub(in crate::vault) fn fixture(size: usize) -> Vault {
 }
 /// A cached session key with minimal KDF parameters: no Argon2 is timed.
 pub(in crate::vault) fn session_key() -> VaultCredentials {
-    VaultCredentials::Session {
-        encryption_key: [42; 32],
-        salt: [7; 16],
-        kdf: 1,
-        memory_kib: 8192,
-        iterations: 1,
-        parallelism: 1,
-    }
+    crate::encryption::synthetic_session(42, true)
 }
-/// `vault` written to a single file in a private temporary directory.
+/// `vault` saved in transaction storage in a private temporary directory.
 fn durable_store(vault: &Vault, filename: &str) -> (tempfile::TempDir, Vault, VaultCredentials) {
     let dir = tempfile::tempdir().unwrap();
     let mut value = vault.clone();
-    value.store = VaultStore::File {
-        directory: dir.path().into(),
-        filename: filename.into(),
-    };
     let mut key = session_key();
-    write_vault(&value, &mut key).unwrap();
+    value.install_new(dir.path(), filename, &mut key).unwrap();
     (dir, value, key)
 }
 fn filter() -> SearchFilter {

@@ -21,7 +21,7 @@ $ pm --password-stdin add --no-copy --name Example --username alice
 Added "Example".
 $ pm rekey --key {root}/new.key
 ? 0
-Vault re-encrypted with the new key.
+Vault credentials changed; the data key was rewrapped and no stored data was rewritten.
 $ pm lock
 ? 0
 Vault locked.

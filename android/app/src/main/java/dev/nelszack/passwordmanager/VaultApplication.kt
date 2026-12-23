@@ -248,12 +248,16 @@ object Vault {
             reply.optString("session").takeUnless { reply.isNull("session") || it.isEmpty() },
             if (reply.has("primary")) reply.optBoolean("primary") else null,
         )
-        if (!reply.getBoolean("ok"))
+        if (!reply.getBoolean("ok")) {
+            // A failed sync reply carries the credential notice too.
+            credentialNotices.note(reply.opt("notice"))
             throw VaultException(
                 reply.optString("code", "error"),
                 reply.optString("error", "Vault operation failed"),
             )
+        }
         val data = reply.get("data")
+        if (data is JSONObject) credentialNotices.note(data.opt("notice"))
         if (data is JSONObject && data.has("unlock_seconds") && data.has("clipboard_seconds")) {
             // Rust validated these against its settings table.
             val seconds = data.getLong("unlock_seconds")
@@ -360,6 +364,25 @@ object Vault {
         confirmed: Boolean = false,
         selected: Collection<Long>? = null,
     ) = command(command, expectedRevision, confirmed, selected) as JSONObject
+
+    /** Every reply's credential notice, from successful and failed replies alike ([handle]). */
+    private val credentialNotices = CredentialNotices()
+
+    /** The pending credential notice, once; report its dialog's end to [credentialNoticeClosed]. */
+    fun takeCredentialNotice(): String? = credentialNotices.take()
+
+    /**
+     * The dialog showing [notice] closed. A dismissal is recorded in Rust, which stops listing the
+     * copies [notice] names; if that fails, a later reply shows it again.
+     */
+    fun credentialNoticeClosed(notice: String, dismiss: Boolean) {
+        credentialNotices.closed(notice, dismiss)
+        if (!dismiss) return
+        worker.execute {
+            runCatching { json("dismiss_credential_notice", "notice" to notice) }
+                .onFailure { credentialNotices.undismiss(notice) }
+        }
+    }
 
     /**
      * Queues one sync after a change, coalescing changes made while it waits. Rust snapshots the
@@ -528,6 +551,29 @@ abstract class SecureActivity : FragmentActivity() {
     }
 
     /**
+     * Whether this screen shows credential notices. The autofill and passkey sheets leave them
+     * pending for the app's own screens.
+     */
+    protected open val showsCredentialNotices = true
+
+    /**
+     * Shows a pending credential notice ([CredentialNotices]) as a dialog: recovery copies open
+     * with a password or key file this vault no longer uses. OK dismisses it; closed any other way
+     * (the screen went away), it comes back with a later reply. Main thread.
+     */
+    internal fun showCredentialNotice() {
+        if (!showsCredentialNotices || isFinishing || isDestroyed) return
+        val notice = Vault.takeCredentialNotice() ?: return
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle("Recovery copies")
+            .setMessage(notice)
+            .setCancelable(false)
+            .setPositiveButton("OK") { _, _ -> Vault.credentialNoticeClosed(notice, dismiss = true) }
+            .setOnDismissListener { Vault.credentialNoticeClosed(notice, dismiss = false) }
+            .show()
+    }
+
+    /**
      * The screen keeps the vault and itself live when stopped: work in flight finishes and is not
      * mistaken for abandoned work (the autofill generate sheet, a completed autofill handoff).
      */
@@ -608,6 +654,7 @@ abstract class SecureActivity : FragmentActivity() {
         return when ((error as? VaultException)?.code) {
             "wrong_key" -> "That password or key file doesn't open this vault. Check it and try again."
             "locked" -> "Your vault locked. Unlock it, then try again."
+            "busy" -> "Too many unlock attempts are running. Wait a moment, then try again."
             "changed" -> "This changed since you opened it. Go back, review it, then try again."
             "unreachable" ->
                 "The sync server couldn't be reached. Check your connection; your local vault still works."

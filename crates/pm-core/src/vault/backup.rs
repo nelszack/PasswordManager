@@ -54,18 +54,18 @@ pub fn restore_encrypted_backup(path: &str, key: &mut PasswordType) -> Result<St
     let bytes = crate::file::read_bounded_file(Path::new(path), MAX_BACKUP_BYTES)
         .map_err(|e| VaultError::Persistence(e.to_string()))?;
     let mut candidate = VaultCredentials::from(key.clone());
-    let vault = decode_backup(&bytes, &mut candidate, data_dir())?;
-    let filename = vault.metadata.filename.clone();
-    write_vault_with_key(&vault, &mut candidate)?;
+    let filename = decode_backup(&bytes, &mut candidate, &data_dir())?;
     key.zeroize();
     Ok(filename)
 }
 
+/// Restore a backup as a new vault with its own identity in `directory`,
+/// keeping the backup's data key and credentials. Returns its filename.
 pub(super) fn decode_backup(
     bytes: &[u8],
     key: &mut VaultCredentials,
-    directory: std::path::PathBuf,
-) -> Result<Vault, VaultError> {
+    directory: &Path,
+) -> Result<String, VaultError> {
     if bytes.len() as u64 > MAX_BACKUP_BYTES
         || bytes.len() < 9
         || &bytes[..8] != BACKUP_MAGIC
@@ -75,13 +75,22 @@ pub(super) fn decode_backup(
             "unsupported encrypted backup format or size".into(),
         ));
     }
-    let plaintext = decrypt_file(key, &bytes[9..]).ok_or_else(|| {
-        VaultError::Validation("wrong backup password/key or modified backup".into())
+    let plaintext = decrypt_file(key, &bytes[9..]).map_err(|error| match error {
+        crate::encryption::DecryptError::WrongKey => {
+            VaultError::Validation("wrong backup password/key or modified backup".into())
+        }
+        other => other.into(),
     })?;
     let mut data = persistence::decode_document(&plaintext)?;
+    drop(plaintext);
     data.vault_id = rand::random();
     let filename = format!("{}.enc", hex::encode(data.vault_id));
-    Ok(Vault::file(data, directory, filename))
+    let mut vault = Vault {
+        data,
+        ..Vault::memory()
+    };
+    vault.install_new(directory, &filename, key)?;
+    Ok(filename)
 }
 
 #[cfg(test)]
@@ -188,35 +197,28 @@ mod tests {
         );
     }
     #[test]
-    fn production_argon_parameters_cover_unlock_rekey_backup_restore_and_tampering() {
-        use crate::encryption::{PRODUCTION_KDF_PARAMETERS, with_test_kdf_parameters};
-        with_test_kdf_parameters(PRODUCTION_KDF_PARAMETERS, || {
+    fn production_profile_covers_unlock_rekey_backup_restore_and_tampering() {
+        use crate::encryption::{KdfProfile, with_test_kdf_profile};
+        with_test_kdf_profile(KdfProfile::Argon2idV1, || {
             crate::file::init_test_data_dir();
             let directory = tempfile::tempdir().unwrap();
             let mut vault = source();
             vault.item_mut(9).unwrap().lifecycle = Lifecycle::Active;
-            vault.metadata.filename = "production.enc".into();
-            vault.store = VaultStore::File {
-                directory: directory.path().to_owned(),
-                filename: "production.enc".into(),
-            };
             let mut key = VaultCredentials::from(strong_password());
-            write_vault(&vault, &mut key).unwrap();
+            vault
+                .install_new(directory.path(), "production.enc", &mut key)
+                .unwrap();
             let old = fs::read(directory.path().join("production.enc")).unwrap();
-            assert_eq!(
-                u32::from_be_bytes(old[10..14].try_into().unwrap()),
-                PRODUCTION_KDF_PARAMETERS.memory_kib
-            );
-            assert_eq!(
+            assert_eq!(old[10], 1, "the production Argon2id profile");
+            let open = |password: &str| {
                 persistence::lookup_vault_in(
                     directory.path(),
-                    &mut strong_password().into(),
-                    Some("production.enc")
+                    &mut PasswordType::Password(password.into()).into(),
+                    Some("production.enc"),
                 )
-                .unwrap()
-                .unwrap()
-                .1
-                .data,
+            };
+            assert_eq!(
+                open("Cedar-Lantern-Quartz-9274!").unwrap().unwrap().1.data,
                 vault.data
             );
             vault
@@ -225,18 +227,12 @@ mod tests {
                     PasswordType::Password("Maple-Compass-Granite-5842!".into()),
                 )
                 .unwrap();
-            let bytes = fs::read(directory.path().join("production.enc")).unwrap();
-            assert!(decrypt_file(&mut strong_password().into(), &bytes).is_none());
             assert_eq!(
-                persistence::lookup_vault_in(
-                    directory.path(),
-                    &mut PasswordType::Password("Maple-Compass-Granite-5842!".into()).into(),
-                    Some("production.enc")
-                )
-                .unwrap()
-                .unwrap()
-                .1
-                .data,
+                open("Cedar-Lantern-Quartz-9274!").unwrap_err(),
+                VaultError::WrongKey
+            );
+            assert_eq!(
+                open("Maple-Compass-Granite-5842!").unwrap().unwrap().1.data,
                 vault.data
             );
             let path = directory.path().join("production.backup");
@@ -250,16 +246,13 @@ mod tests {
                     .unwrap()
                     .unwrap();
             assert_eq!(restored.data.items, vault.data.items);
-            fs::remove_file(data_dir().join(filename)).unwrap();
-            let mut tampered = bytes;
+            fs::remove_file(data_dir().join(&filename)).unwrap();
+            persistence::remove_transaction_storage(&data_dir(), &filename).unwrap();
+            let mut tampered = fs::read(&path).unwrap();
             let last = tampered.len() - 1;
             tampered[last] ^= 1;
             assert!(
-                decrypt_file(
-                    &mut PasswordType::Password("Maple-Compass-Granite-5842!".into()).into(),
-                    &tampered
-                )
-                .is_none()
+                decode_backup(&tampered, &mut strong_password().into(), directory.path()).is_err()
             );
         });
     }

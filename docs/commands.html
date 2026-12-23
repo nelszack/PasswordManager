@@ -99,7 +99,6 @@ Supplying no options displays the effective configuration. Boolean settings acce
         <dt><code>--ssh-agent &lt;SSH_AGENT&gt;</code></dt><dd>Serve Ed25519 SSH keys from the unlocked vault through a local SSH agent (restart the server to apply)</dd>
         <dt><code>--sync-automatic &lt;SYNC_AUTOMATIC&gt;</code></dt><dd>Let the running server synchronize sync-enabled vaults in the background (`pm sync now` still works when this is false)</dd>
         <dt><code>--default-vault &lt;DEFAULT_VAULT&gt;</code></dt><dd>Vault opened by default when unlocking: its .enc file from `pm vaults`</dd>
-        <dt><code>--new-vault-storage &lt;NEW_VAULT_STORAGE&gt;</code></dt><dd>Storage format of vaults created from now on. Transaction storage saves faster but older releases of this app cannot open it; existing vaults keep their format (see `pm storage migrate`)</dd>
       </dl>
     </section>
     <section class="command" id="pm-unlock">
@@ -126,38 +125,27 @@ Zero disables automatic locking for this unlock session. If omitted, uses the co
     </section>
     <section class="command" id="pm-storage">
       <h2><code>pm storage</code></h2>
-      <p>Show or change how the unlocked vault is saved on disk.
+      <p>Inspect or maintain how the unlocked vault is stored on disk.
 
-Single-file vaults rewrite the whole encrypted file on every save. Transaction storage saves each change as a small encrypted record and rewrites the vault only when it compacts. See `pm storage migrate --help`.</p>
+Every vault uses transaction storage: each save writes a small encrypted record, and the vault is rewritten only when it compacts or its data key is rotated. See `pm storage rotate-key --help`.</p>
       <pre><code>Usage: pm storage &lt;COMMAND&gt;</code></pre>
     </section>
     <section class="command" id="pm-storage-status">
       <h2><code>pm storage status</code></h2>
-      <p>Show the unlocked vault&#39;s storage format, size on disk, saves since the last compaction, and whether a pre-migration recovery copy is kept</p>
+      <p>Show the unlocked vault&#39;s file, size on disk and saves since the last compaction</p>
       <pre><code>Usage: pm storage status</code></pre>
-    </section>
-    <section class="command" id="pm-storage-migrate">
-      <h2><code>pm storage migrate</code></h2>
-      <p>Switch the unlocked vault to transaction storage (faster saves).
-
-Each later save writes one small encrypted record instead of rewriting the whole vault. The vault keeps its master password or key file and its file name; backups, exports and cloud sync still produce portable copies, which is how the Android app receives it. Older releases of this app cannot open a migrated vault, and there is no command to switch back (restore an encrypted backup to get a single-file vault). An encrypted copy of the vault as it was before migration is kept until `pm storage discard-recovery`. Asks you to type `yes` and to re-enter the vault&#39;s master password (or uses --key).</p>
-      <pre><code>Usage: pm storage migrate [OPTIONS]</code></pre>
-      <dl class="flags">
-        <dt><code>--key &lt;KEY&gt;</code></dt><dd>The unlocked vault&#39;s key file; otherwise prompts for its master password</dd>
-        <dt><code>--yes</code></dt><dd>Confirm without prompting (required for scripts)</dd>
-      </dl>
     </section>
     <section class="command" id="pm-storage-compact">
       <h2><code>pm storage compact</code></h2>
       <p>Rewrite transaction storage as one fresh checkpoint and remove the superseded log. Saves compact automatically; this is rarely needed</p>
       <pre><code>Usage: pm storage compact</code></pre>
     </section>
-    <section class="command" id="pm-storage-discard-recovery">
-      <h2><code>pm storage discard-recovery</code></h2>
-      <p>Delete the encrypted copy of the vault kept from before migration.
+    <section class="command" id="pm-storage-rotate-key">
+      <h2><code>pm storage rotate-key</code></h2>
+      <p>Replace the vault&#39;s random data key and rewrite everything under it.
 
-The copy still opens with the credentials the vault had before migration. Asks you to type `yes` and to re-enter the vault&#39;s master password (or uses --key).</p>
-      <pre><code>Usage: pm storage discard-recovery [OPTIONS]</code></pre>
+Changing the master password (`pm rekey`) only rewraps the data key, so someone who already copied the data key (for example from a stolen unlocked device) keeps access to later versions. Rotation creates a new data key, rewrites this device&#39;s storage under it and makes the next sync upload a full snapshot. Other devices then need the vault&#39;s password to download it again; backups and old server snapshots keep the old key. Asks you to type `yes` and to re-enter the vault&#39;s master password (or uses --key).</p>
+      <pre><code>Usage: pm storage rotate-key [OPTIONS]</code></pre>
       <dl class="flags">
         <dt><code>--key &lt;KEY&gt;</code></dt><dd>The unlocked vault&#39;s key file; otherwise prompts for its master password</dd>
         <dt><code>--yes</code></dt><dd>Confirm without prompting (required for scripts)</dd>
@@ -310,6 +298,16 @@ When a site asks for proof that it is you, the extension&#39;s passkey window ca
       <h2><code>pm sync now</code></h2>
       <p>Upload or download changes, preserving both copies on conflict</p>
       <pre><code>Usage: pm sync now</code></pre>
+    </section>
+    <section class="command" id="pm-sync-recovery-copies">
+      <h2><code>pm sync recovery-copies</code></h2>
+      <p>List this vault&#39;s recovery copies, which keep earlier passwords and key files usable</p>
+      <pre><code>Usage: pm sync recovery-copies [OPTIONS]</code></pre>
+      <dl class="flags">
+        <dt><code>--delete</code></dt><dd>Permanently delete them (asks for confirmation unless --yes)</dd>
+        <dt><code>--yes</code></dt><dd>Confirm the deletion without prompting</dd>
+        <dt><code>--dismiss</code></dt><dd>Stop showing the notice about them, and keep them</dd>
+      </dl>
     </section>
     <section class="command" id="pm-lock">
       <h2><code>pm lock</code></h2>
@@ -571,9 +569,9 @@ Without `--key`, securely prompts twice for a new master password of at least 14
     </section>
     <section class="command" id="pm-rekey">
       <h2><code>pm rekey</code></h2>
-      <p>Re-encrypt the unlocked vault with a new master password or key file.
+      <p>Protect the unlocked vault with a new master password or key file.
 
-Atomically replaces ciphertext at the same vault filename. Existing external key files are never overwritten or removed.</p>
+Rewraps the vault&#39;s data key under the new credentials: only the small key header is rewritten, so sync and passkey PINs keep working and other devices receive the change with the next full upload. Someone who already copied the data key keeps it; see `pm storage rotate-key`. Existing external key files are never overwritten or removed.</p>
       <pre><code>Usage: pm rekey [OPTIONS]</code></pre>
       <dl class="flags">
         <dt><code>--key &lt;KEY_PATH&gt;</code></dt><dd>Create a key outside application data; relative paths use the current directory</dd>

@@ -183,8 +183,8 @@ trash. They remain until you explicitly delete them.
 The resolved vault is saved locally and uploaded against the reviewed cloud
 version. A later remote edit is preserved as another conflict; an offline upload
 remains pending. Check current state before retrying an uncertain operation.
-If another device changed the password/key so this session cannot decrypt the
-cloud version, download an independent copy and unlock it with its current
+If another device rotated the vault's data key so this session cannot decrypt
+the cloud version, download an independent copy and unlock it with its current
 credentials:
 
 ```bash
@@ -193,11 +193,31 @@ pm sync pull CLOUD_VAULT_ID --copy
 
 Do not edit sync checkpoint files to bypass conflict checks.
 
-Changing a master password or external key uploads a new encrypted snapshot. An
-already-unlocked peer cannot decrypt it with its old cached key; it preserves its
-local vault and reports an error. Use `pull --copy` and unlock that copy with the
-new credentials to access the changed vault. Seamless remote rekey handling is
-not implemented yet.
+Changing a master password or external key only rewraps the vault's data key,
+then uploads one full encrypted snapshot carrying the new wrapping. A peer that
+holds the data key (an unlocked session) applies it like any other update, and
+from then on its local copy opens only with the new password or key file. Until
+a peer applies that snapshot, its local copy still opens with the old
+credentials.
+
+Each password or key change gets the next **credential generation**, an
+authenticated counter in the vault's key block. When two copies meet (a conflict
+resolution, or applying a cloud update), the higher generation's password or key
+file is kept, so a replayed, restored or withheld older copy never brings back an
+older password. If two devices changed the password at the same time (the same
+generation), every device settles on the same one of the two. The device whose
+change lost shows a notice naming the recovery copy that its password or key
+file still opens: the resolution message (CLI and desktop), the desktop's cloud
+warning after a background sync, or a dialog in the Android app. Unlock with the
+password that won from then on.
+
+A password change does **not** revoke anyone who already obtained
+the data key, for example with the old password and an older snapshot, recovery
+copy or backup: run `pm storage rotate-key` on one device to replace the data
+key itself. After a rotation, other devices cannot decrypt the new snapshot with
+their session; they preserve their local vault and report an error. Use `pull
+--copy` and unlock that copy with the vault's current credentials, then delete
+the stale local vault.
 
 The server cannot forge authenticated vault contents, but it can withhold or
 replay old encrypted data. Every saved change, conflict resolution, and password

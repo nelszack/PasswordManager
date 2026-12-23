@@ -120,7 +120,6 @@ fn updates_persist_all_fields_and_boundary_values() {
                 },
                 desktop: DesktopConfig::default(),
                 sync: SyncConfig::default(),
-                storage: StorageConfig::default(),
             },
             "{label}"
         );
@@ -348,8 +347,6 @@ close_action="ask"
 [sync]
 server_url=""
 automatic=true
-[storage]
-new_vaults="single-file"
 "#,
         crate::protocol::DEFAULT_PORT
     );
@@ -404,33 +401,15 @@ fn desktop_preferences_persist_without_changing_cli_defaults() {
 }
 
 #[test]
-fn new_vault_storage_defaults_to_single_file_and_is_opt_in() {
-    use crate::types::StorageFormat;
+fn a_removed_storage_section_is_ignored_and_dropped_on_rewrite() {
     let directory = tempfile::tempdir().unwrap();
     let config_path = directory.path().join("config.toml");
-    // Files written before the setting existed gain the single-file default.
-    std::fs::write(&config_path, "[server]\nport = 7878\n").unwrap();
-    assert_eq!(
-        read_config(&config_path).storage.new_vaults,
-        StorageFormat::SingleFile
-    );
+    // Every vault uses transaction storage; the old format setting is inert.
+    std::fs::write(&config_path, "[storage]\nnew_vaults = \"single-file\"\n").unwrap();
+    read_config(&config_path);
     assert!(
-        std::fs::read_to_string(&config_path)
+        !std::fs::read_to_string(&config_path)
             .unwrap()
-            .contains("[storage]\nnew_vaults = \"single-file\"")
+            .contains("[storage]")
     );
-    update(
-        read_config(&config_path),
-        ConfigChanges {
-            new_vault_storage: Some(StorageFormat::Transaction),
-            ..ConfigChanges::default()
-        },
-        &config_path,
-    );
-    let config = read_config(&config_path);
-    assert_eq!(config.storage.new_vaults, StorageFormat::Transaction);
-    // The format of new vaults is read when one is created: no restart.
-    assert!(!Config::default().restart_required_by(&config));
-    std::fs::write(&config_path, "[storage]\nnew_vaults = \"log\"\n").unwrap();
-    assert!(try_read_config(&config_path).is_err());
 }

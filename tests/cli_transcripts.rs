@@ -324,11 +324,31 @@ fn substitute(sandbox: &Sandbox, value: &str) -> String {
         .replace("{port}", &sandbox.port.to_string())
 }
 
+/// Runs one step. Another process can take the port between `unused_port`
+/// and the server's bind; then no server of this sandbox listens (pm reuses
+/// its own), so only this step runs again, on a new port. No transcript
+/// expects that error.
+fn run_step(sandbox: &mut Sandbox, args: &[String], stdin: &str) -> (Option<i32>, String, String) {
+    let run = |sandbox: &Sandbox| {
+        let args: Vec<String> = args.iter().map(|a| substitute(sandbox, a)).collect();
+        sandbox.run(&args, &substitute(sandbox, stdin))
+    };
+    let mut result = run(sandbox);
+    for _ in 0..2 {
+        if !result.2.contains("is already in use by another process") {
+            break;
+        }
+        sandbox.port = unused_port();
+        result = run(sandbox);
+    }
+    result
+}
+
 /// Runs one transcript; returns failure descriptions and, when blessing, new file text.
 fn run_transcript(path: &Path) -> (Vec<String>, Option<String>) {
     let text = std::fs::read_to_string(path).unwrap();
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
-    let sandbox = Sandbox::new();
+    let mut sandbox = Sandbox::new();
     let mut failures = Vec::new();
     let mut replacements = Vec::new();
     for item in parse(&text) {
@@ -339,8 +359,7 @@ fn run_transcript(path: &Path) -> (Vec<String>, Option<String>) {
                 std::fs::write(target, substitute(&sandbox, &contents)).unwrap();
             }
             Item::Step(step) => {
-                let args: Vec<String> = step.args.iter().map(|a| substitute(&sandbox, a)).collect();
-                let (code, stdout, stderr) = sandbox.run(&args, &substitute(&sandbox, &step.stdin));
+                let (code, stdout, stderr) = run_step(&mut sandbox, &step.args, &step.stdin);
                 let code = code.unwrap_or(-1);
                 let mut actual: Vec<String> = sandbox
                     .normalize(&stdout)
@@ -495,6 +514,16 @@ fn leaf_commands(sandbox: &Sandbox, path: Vec<String>, leaves: &mut BTreeSet<Str
         leaves.insert(path.join(" "));
     }
     true
+}
+
+#[test]
+fn a_step_whose_port_another_process_holds_runs_again_on_a_new_port() {
+    let mut sandbox = Sandbox::new();
+    let taken = TcpListener::bind(("127.0.0.1", sandbox.port)).unwrap();
+    let (code, stdout, stderr) = run_step(&mut sandbox, &["start".to_owned()], "");
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stdout.starts_with("Server started"), "{stdout}{stderr}");
+    assert_ne!(sandbox.port, taken.local_addr().unwrap().port());
 }
 
 #[test]

@@ -128,15 +128,15 @@ fn test_delete_vault_keep_key_requires_a_key_file() {
 }
 
 #[test]
-fn storage_commands_parse_and_migration_keys_are_optional() {
+fn storage_commands_parse_and_rotation_keys_are_optional() {
     use crate::cli::StorageCommands;
     for (args, expected) in [
         (vec!["pm", "storage", "status"], "status"),
         (vec!["pm", "storage", "compact"], "compact"),
-        (vec!["pm", "storage", "migrate", "--yes"], "migrate"),
+        (vec!["pm", "storage", "rotate-key", "--yes"], "rotate"),
         (
-            vec!["pm", "storage", "discard-recovery", "--key", "a.key"],
-            "discard",
+            vec!["pm", "storage", "rotate-key", "--key", "a.key"],
+            "rotate with key",
         ),
     ] {
         let Some(CliCommands::Storage { command }) = Cli::try_parse_from(args).unwrap().command
@@ -146,28 +146,28 @@ fn storage_commands_parse_and_migration_keys_are_optional() {
         let name = match command {
             StorageCommands::Status => "status",
             StorageCommands::Compact => "compact",
-            StorageCommands::Migrate {
+            StorageCommands::RotateKey {
                 key: None,
                 yes: true,
-            } => "migrate",
-            StorageCommands::DiscardRecovery {
+            } => "rotate",
+            StorageCommands::RotateKey {
                 key: Some(_),
                 yes: false,
-            } => "discard",
+            } => "rotate with key",
             other => panic!("unexpected {other:?}"),
         };
         assert_eq!(name, expected);
     }
     assert!(Cli::try_parse_from(["pm", "storage"]).is_err());
     assert!(Cli::try_parse_from(["pm", "storage", "compact", "--yes"]).is_err());
-    let cli = Cli::try_parse_from(["pm", "config", "--new-vault-storage", "transaction"]).unwrap();
-    let Some(CliCommands::Config(args)) = cli.command else {
-        panic!("expected config");
-    };
-    assert_eq!(
-        args.new_vault_storage,
-        Some(crate::types::StorageFormat::Transaction)
-    );
+    // Vaults are always transaction storage: the old switches are gone.
+    for args in [
+        vec!["pm", "storage", "migrate", "--yes"],
+        vec!["pm", "storage", "discard-recovery"],
+        vec!["pm", "config", "--new-vault-storage", "transaction"],
+    ] {
+        assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+    }
 }
 
 #[test]
@@ -644,7 +644,6 @@ fn config_arguments_map_to_the_same_config_changes() {
         ("--ssh-agent", "true"),
         ("--sync-automatic", "false"),
         ("--default-vault", "work.enc"),
-        ("--new-vault-storage", "transaction"),
     ];
     for (flag, value) in settings {
         let Some(CliCommands::Config(args)) = Cli::try_parse_from(["pm", "config", flag, value])
@@ -679,9 +678,5 @@ fn config_arguments_map_to_the_same_config_changes() {
     assert_eq!(changes.ssh_agent, Some(true));
     assert_eq!(changes.sync_automatic, Some(false));
     assert_eq!(changes.default_vault.as_deref(), Some("work.enc"));
-    assert_eq!(
-        changes.new_vault_storage,
-        Some(crate::types::StorageFormat::Transaction)
-    );
     assert!(changes.desktop_appearance.is_none() && changes.sync_server_url.is_none());
 }

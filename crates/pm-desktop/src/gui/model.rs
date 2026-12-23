@@ -485,6 +485,7 @@ impl Draft {
                     favorite: self.favorite,
                 },
                 copy_timeout: 0,
+                check_strength: false,
             })
         }
     }
@@ -499,6 +500,7 @@ impl Draft {
         if let ServerCommand::Add {
             entry,
             copy_timeout,
+            ..
         } = command
         {
             entry.entry.copy = self
@@ -686,6 +688,7 @@ mod tests {
                     let ServerCommand::Add {
                         entry,
                         copy_timeout,
+                        ..
                     } = command
                     else {
                         panic!()
@@ -711,6 +714,7 @@ mod tests {
         let ServerCommand::Add {
             entry,
             copy_timeout,
+            ..
         } = command
         else {
             panic!()

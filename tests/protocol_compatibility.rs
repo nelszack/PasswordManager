@@ -44,7 +44,7 @@ fn unsupported_versions_missing_identity_and_unknown_operations_fail_closed() {
 #[test]
 fn storage_commands_have_explicit_tags_and_redact_reverification_keys() {
     use password_manager::types::{PasswordType, StorageCommand};
-    let command = ServerCommand::Storage(StorageCommand::Migrate {
+    let command = ServerCommand::Storage(StorageCommand::RotateKey {
         key: PasswordType::Password("synthetic-reverify".into()),
     });
     assert!(command.is_mutation());
@@ -53,14 +53,14 @@ fn storage_commands_have_explicit_tags_and_redact_reverification_keys() {
     assert_eq!(json["operation"], "storage");
     assert_eq!(
         json["arguments"],
-        serde_json::json!({"migrate": {"key": {"Password": "synthetic-reverify"}}})
+        serde_json::json!({"rotate_key": {"key": {"Password": "synthetic-reverify"}}})
     );
     let status = serde_json::to_value(ServerCommand::Storage(StorageCommand::Status)).unwrap();
     assert_eq!(status["arguments"], "status");
     assert!(!ServerCommand::Storage(StorageCommand::Status).is_mutation());
     let mut wiped = command;
     zeroize::Zeroize::zeroize(&mut wiped);
-    let ServerCommand::Storage(StorageCommand::Migrate {
+    let ServerCommand::Storage(StorageCommand::RotateKey {
         key: PasswordType::Password(value),
     }) = &wiped
     else {

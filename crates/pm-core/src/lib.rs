@@ -12,6 +12,7 @@ pub mod config;
 mod duo;
 pub mod encryption;
 mod http;
+mod kdf;
 pub use pm_contracts::item_profile;
 pub use pm_platform::file;
 /// In-process mobile API used by the Android JNI adapter.
@@ -39,6 +40,8 @@ pub mod fixtures {
     pub mod duo {
         pub use crate::duo::{PreparedRequest, crypto};
     }
+    #[cfg(debug_assertions)]
+    pub use crate::kdf::{Saturated, saturate_for_tests};
 }
 
 #[cfg(test)]

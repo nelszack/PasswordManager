@@ -31,9 +31,6 @@ close_action = "ask"
 [sync]
 server_url = ""
 automatic = true
-
-[storage]
-new_vaults = "single-file"
 $ pm config --length 12
 ? 0
 [genpass]
@@ -66,9 +63,6 @@ close_action = "ask"
 [sync]
 server_url = ""
 automatic = true
-
-[storage]
-new_vaults = "single-file"
 ! Saved: genpass.length = 12.
 $ pm --json genpass --no-copy --no-stats --no-symbols
 ? 0
@@ -111,9 +105,6 @@ close_action = "ask"
 [sync]
 server_url = ""
 automatic = true
-
-[storage]
-new_vaults = "single-file"
 ! Saved: genpass.length = 30.
 $ pm config --reset
 ? 0
@@ -147,9 +138,6 @@ close_action = "ask"
 [sync]
 server_url = ""
 automatic = true
-
-[storage]
-new_vaults = "single-file"
 ! Saved: genpass.length = 20.
 $ pm config
 ? 0
@@ -183,6 +171,3 @@ close_action = "ask"
 [sync]
 server_url = ""
 automatic = true
-
-[storage]
-new_vaults = "single-file"
