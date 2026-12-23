@@ -238,7 +238,8 @@ leaves the next upload a delta. The client uploads a full snapshot instead
 when:
 
 - it has no usable base;
-- the padded delta would exceed a quarter of the anchor;
+- the padded delta would exceed a quarter of the anchor, or 16 MiB, the
+  largest delta the server accepts;
 - the chain already holds 1,024 records, or its deltas would exceed half of
   the anchor;
 - the server answers `409`.

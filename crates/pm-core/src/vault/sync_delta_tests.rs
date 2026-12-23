@@ -920,18 +920,32 @@ async fn a_compaction_keeps_the_sync_delta_base() {
     assert!(!data(&b).items.contains_key(&ItemId(3)));
 }
 
-/// A chain takes up to 1,024 deltas while they stay within half of its
-/// anchor, and no delta larger than a quarter of the anchor.
-#[test]
-fn a_chain_takes_up_to_1024_deltas_within_half_of_its_anchor() {
-    let anchor_bytes = 4 << 20;
-    let at = |seq, delta_bytes| Position {
+fn chain_at(seq: u32, delta_bytes: u64, anchor_bytes: u64) -> Position {
+    Position {
         anchor: [1; 32],
         last: [2; 32],
         seq,
         delta_bytes,
         anchor_bytes,
-    };
+    }
+}
+
+/// A quarter of a large anchor exceeds what the server accepts as one
+/// delta. Such a change must become a full snapshot: the server would refuse
+/// the delta on every retry.
+#[test]
+fn a_delta_never_exceeds_the_servers_limit() {
+    let at = chain_at(0, 0, 100 << 20);
+    assert!(at.room_for(MAX_DELTA as usize));
+    assert!(!at.room_for(MAX_DELTA as usize + 1));
+}
+
+/// A chain takes up to 1,024 deltas while they stay within half of its
+/// anchor, and no delta larger than a quarter of the anchor.
+#[test]
+fn a_chain_takes_up_to_1024_deltas_within_half_of_its_anchor() {
+    let anchor_bytes = 4 << 20;
+    let at = |seq, delta_bytes| chain_at(seq, delta_bytes, anchor_bytes);
     assert!(at(32, 32 << 10).room_for(1024));
     assert!(at(1023, 0).room_for(1024));
     assert!(!at(1024, 0).room_for(1024));

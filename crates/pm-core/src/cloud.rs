@@ -1050,6 +1050,17 @@ mod tests {
             MAX_CHAIN, max_chain,
             "clients accept the server's whole chain"
         );
+        let max_delta = records
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("maxDelta = "))
+            .and_then(|value| value.split_once(" << "))
+            .and_then(|(n, shift)| Some(n.parse::<u64>().ok()? << shift.parse::<u32>().ok()?))
+            .expect("sync-server/records.go declares maxDelta");
+        assert_eq!(
+            crate::vault::MAX_DELTA,
+            max_delta,
+            "clients never send a delta the server refuses for its size"
+        );
     }
 
     /// The longest chain the server serves parses within the download limit,

@@ -32,6 +32,9 @@ const SEAL: usize = 40;
 const PREFIX: usize = 8 + 32;
 /// The most blobs one delta may reference (the server's limit too).
 const MAX_BLOBS: usize = 1024;
+/// The largest delta record a client sends (the server's limit too): a
+/// larger change travels as a full snapshot.
+pub(crate) const MAX_DELTA: u64 = 16 << 20;
 /// A client uploads a full snapshot instead of a delta once the chain holds
 /// this many records (the server refuses more than 2,048). The byte bounds
 /// of [`Position::room_for`] keep a chain cheaper to download than its
@@ -74,10 +77,12 @@ impl Position {
         }
     }
     /// Whether one more record of `len` bytes keeps the chain cheap to
-    /// download: short, and its deltas well below one full snapshot.
+    /// download (short, and its deltas well below one full snapshot) and
+    /// within what the server accepts.
     fn room_for(&self, len: usize) -> bool {
         let len = len as u64;
         self.seq < SOFT_CHAIN
+            && len <= MAX_DELTA
             && len <= self.anchor_bytes / 4
             && self.delta_bytes + len <= self.anchor_bytes / 2
     }

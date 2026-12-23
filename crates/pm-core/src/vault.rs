@@ -75,6 +75,8 @@ pub use persistence::{LogStore, VaultStore};
 pub(crate) use persistence::{SYNC_RECOVERY_PREFIXES, sync_recovery_copies};
 pub use persistence::{create_vault, delete_recovery_copies, delete_vault, recovery_copies};
 pub use persistence::{list_vaults, validate_vault_filename};
+#[cfg(test)]
+pub(crate) use sync_delta::MAX_DELTA;
 pub(crate) use sync_delta::{
     BaseState, ChainError, Outgoing, OutgoingDelta, declared_blobs, is_delta, write_key,
     write_key_id,
