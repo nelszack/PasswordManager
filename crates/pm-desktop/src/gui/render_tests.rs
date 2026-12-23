@@ -28,23 +28,12 @@ impl widget::Operation for Controls {
     }
 }
 
-/// The window loads the icon font at startup; offscreen renders need it too.
-pub(super) fn load_icon_font() {
-    iced::advanced::graphics::text::font_system()
-        .write()
-        .expect("font system")
-        .load_font(std::borrow::Cow::Borrowed(include_bytes!(
-            "../../../../assets/material-icons.ttf"
-        )));
-}
-
 fn render(app: &App, name: &str, width: u32, height: u32, scale: f32) -> Controls {
     use renderer::{Headless, Renderer as _};
-    load_icon_font();
     let size = Size::new(width as f32 / scale, height as f32 / scale);
     let viewport = Rectangle::with_size(size);
     let theme = app.theme();
-    let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+    let mut renderer = super::fonts::test_renderer();
     renderer.reset(viewport);
     let mut element = app.view();
     let mut tree = widget::Tree::new(&element);
@@ -119,7 +108,7 @@ fn render(app: &App, name: &str, width: u32, height: u32, scale: f32) -> Control
 
 fn accessibility_tree(app: &App, focus: Option<&str>) -> iced_winit::a11y::A11yTree {
     use renderer::Renderer as _;
-    let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+    let mut renderer = super::fonts::test_renderer();
     let size = Size::new(1060.0, 760.0);
     renderer.reset(Rectangle::with_size(size));
     let mut element = app.view();
@@ -647,7 +636,7 @@ fn dynamic_banners_preserve_editor_focus_across_view_updates() {
     app.connection.session = Some("synthetic-session".into());
     app.vault.editor = Editor::new(Draft::default());
     let size = Size::new(1060.0, 760.0);
-    let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+    let mut renderer = super::fonts::test_renderer();
     renderer.reset(Rectangle::with_size(size));
     let mut tree = widget::Tree::empty();
     for pass in 0..3 {

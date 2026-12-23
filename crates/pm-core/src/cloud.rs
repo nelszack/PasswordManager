@@ -21,7 +21,7 @@ pub use pm_contracts::cloud::{
 
 pub const MAX_BYTES: u64 = pm_contracts::vault::MAX_VAULT_BYTES;
 /// Total deadline for small requests (metadata, acknowledgements, events).
-/// It must exceed the sync server's event long-poll (`events` in
+/// It must exceed the sync server's event long-poll (`eventsLongPoll` in
 /// `sync-server/main.go`, 25 s), so a quiet wait ends normally; a test checks.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
 /// A vault transfer fails only when no progress is made for this long, so a
@@ -752,12 +752,15 @@ mod tests {
             "sync-server/main.go maxVault must equal pm_contracts::vault::MAX_VAULT_BYTES"
         );
         let long_poll = server
-            .split("time.NewTimer(")
-            .nth(1)
-            .and_then(|rest| rest.split_once(" * time.Second)"))
-            .and_then(|(seconds, _)| seconds.parse::<u64>().ok())
-            .expect("the event long-poll timer");
-        assert!(Duration::from_secs(long_poll) < REQUEST_TIMEOUT);
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("const eventsLongPoll = "))
+            .and_then(|value| value.strip_suffix(" * time.Second"))
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .expect("sync-server/main.go declares eventsLongPoll in seconds");
+        assert!(
+            Duration::from_secs(long_poll) < REQUEST_TIMEOUT,
+            "the server's event long-poll must end before the client's request timeout"
+        );
     }
 
     use super::*;

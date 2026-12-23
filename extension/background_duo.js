@@ -30,23 +30,170 @@ module.exports.create = function create({ chrome, security, protocol, detection,
     const requestKey = r => JSON.stringify([r.entryId, r.id, r.fingerprint]);
     const trusted = windows.owns;
 
+    // Content scripts watch for a challenge only in Duo-hosted documents and in
+    // documents armed here (content_duo.js). A Duo-enrolled login selected or
+    // submitted in a tab arms that tab's top-level document for five minutes:
+    // the current document is notified at once ("pmDuoArm") and asks back, and
+    // every later top-level document asks when it starts (armState). Asking
+    // costs one message per top-level document and no native request; it replaces a
+    // tabs.onUpdated listener, which woke the worker for every title, favicon
+    // and audio change in any tab, and webNavigation, which needs another
+    // permission and cannot leave out subframes when it registers.
+    //
+    // Armed tabs are kept in storage.session (trusted extension contexts only:
+    // nothing calls setAccessLevel), so a worker stopped between the sign-in and
+    // the Duo step still arms the next document and still finds the login for a
+    // Duo-hosted redirect. Every change to them waits for the stored ones to be
+    // read, so a change made meanwhile is applied to, and saved with, the full set.
+    const ARM_RETRIES = 4,
+        ARM_RETRY_MS = 500,
+        ARMED_KEY = "pmDuoArmedTabs";
+    const session = chrome.storage?.session;
+    const armed = tabId => recentLogins.get(tabId)?.expiresAt > Date.now();
+    function arm(tabId, retries = ARM_RETRIES) {
+        if (!armed(tabId)) return;
+        Promise.resolve()
+            // Only a notice: the document asks back (armState), which checks its
+            // browser-reported origin, since the tab may have moved on to another site.
+            .then(() => chrome.tabs.sendMessage(tabId, { action: "pmDuoArm" }))
+            .then(answer => {
+                if (answer?.success !== true) throw new Error("Not armed");
+            })
+            // The sign-in page may be giving way to the next one; if the next
+            // one starts first it asks for itself.
+            .catch(() => {
+                if (retries > 0) setTimeout(() => arm(tabId, retries - 1), ARM_RETRY_MS);
+            });
+    }
+    function persistArmed() {
+        session?.set({ [ARMED_KEY]: Object.fromEntries(recentLogins) }, () => {
+            const error = chrome.runtime.lastError;
+            if (error) console.warn("Password Manager: could not save Duo sign-in state:", error.message);
+        });
+    }
+    function expireAt(tabId, record) {
+        setTimeout(() => forgetLogin(tabId, record), Math.max(0, record.expiresAt - Date.now()));
+    }
+    const validItem = item =>
+        Number.isSafeInteger(item?.id) &&
+        typeof item.name === "string" &&
+        (item.sessionId == null || typeof item.sessionId === "string");
+    const validRecord = record =>
+        typeof record?.origin === "string" &&
+        Array.isArray(record.items) &&
+        record.items.length > 0 &&
+        record.items.every(validItem) &&
+        (record.sessionId == null || typeof record.sessionId === "string") &&
+        Number.isFinite(record.expiresAt) &&
+        record.expiresAt > Date.now() &&
+        record.expiresAt <= Date.now() + lifetime;
+    let restoring = true;
+    const restoreEpoch = generation;
+    const restored = !session
+        ? Promise.resolve()
+        : new Promise(resolve => {
+              session.get(ARMED_KEY, stored => {
+                  const error = chrome.runtime.lastError;
+                  if (error) console.warn("Password Manager: could not read Duo sign-in state:", error.message);
+                  // A lock before the read discards what a previous worker left.
+                  if (generation === restoreEpoch) {
+                      for (const [key, record] of Object.entries(stored?.[ARMED_KEY] || {})) {
+                          const tabId = Number(key);
+                          if (!Number.isSafeInteger(tabId) || !validRecord(record)) continue;
+                          recentLogins.set(tabId, record);
+                          expireAt(tabId, record);
+                      }
+                  }
+                  resolve();
+              });
+          }).finally(() => {
+              restoring = false;
+          });
+    // Runs a change to the armed tabs after the stored ones are read, in call
+    // order, unless the vault locked in the meantime.
+    function afterRestore(change) {
+        const run = () => {
+            try {
+                change();
+            } catch (error) {
+                console.error("Password Manager: Duo sign-in state change failed:", error);
+            }
+        };
+        if (!restoring) return run();
+        const epoch = generation;
+        return restored.then(() => {
+            if (epoch === generation) run();
+        });
+    }
+    function forgetLogin(tabId, record) {
+        if (record && recentLogins.get(tabId) !== record) return;
+        if (recentLogins.delete(tabId)) persistArmed();
+    }
+    // Registered when the worker starts, so a restarted worker hears them too.
+    // A replaced tab (prerendering) keeps its arming under its new ID.
+    chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
+        afterRestore(() => {
+            const record = recentLogins.get(removedTabId);
+            if (!record) return;
+            recentLogins.delete(removedTabId);
+            recentLogins.set(addedTabId, record);
+            persistArmed();
+            expireAt(addedTabId, record);
+            arm(addedTabId);
+        });
+    });
+    chrome.tabs.onRemoved?.addListener(tabId => {
+        afterRestore(() => forgetLogin(tabId));
+    });
+    // A top-level document asks when it starts whether its tab is armed.
+    // Only a document of the sign-in's own origin is armed; another site the tab
+    // moved on to, or an opaque origin, is not (a Duo-hosted page watches by
+    // itself). A prerendered page asks once it is shown, as frame 0.
+    async function armState(_request, sender) {
+        const tabId = sender?.tab?.id;
+        const origin = security.senderOrigin(sender);
+        if (!Number.isInteger(tabId) || sender.frameId !== 0 || !origin) return { armed: false };
+        await restored;
+        const record = recentLogins.get(tabId);
+        if (!armed(tabId) || record.origin !== origin) return { armed: false };
+        return { armed: true, remainingMs: record.expiresAt - Date.now() };
+    }
+    // Arming recorded in another unlock session (a previous worker's) ends at
+    // the first status that names the current session; the native checks would
+    // refuse its requests anyway.
+    function statusChanged(status) {
+        if (!status?.sessionId) return;
+        afterRestore(() => {
+            let changed = false;
+            for (const [tabId, record] of recentLogins) {
+                if (record.sessionId && record.sessionId !== status.sessionId) {
+                    recentLogins.delete(tabId);
+                    changed = true;
+                }
+            }
+            if (changed) persistArmed();
+        });
+    }
+
     // Accounts are vault_items.js summaries with the session that listed them.
     function rememberLogin({ sender, accounts }) {
         const items = accounts
             .filter(item => item.hasDuo === true)
             .map(({ id, name, sessionId }) => ({ id, name, sessionId }));
         if (!Number.isInteger(sender?.tab?.id)) return;
+        const tabId = sender.tab.id;
         // A new login context can enroll a Duo-hosted page in this tab.
-        for (const key of unenrolled.keys()) if (JSON.parse(key)[0] === sender.tab.id) unenrolled.delete(key);
-        if (!items.length) {
-            recentLogins.delete(sender.tab.id);
-            return;
-        }
-        const record = { origin: security.senderOrigin(sender), items, expiresAt: Date.now() + lifetime };
-        recentLogins.set(sender.tab.id, record);
-        setTimeout(() => {
-            if (recentLogins.get(sender.tab.id) === record) recentLogins.delete(sender.tab.id);
-        }, lifetime);
+        for (const key of unenrolled.keys()) if (JSON.parse(key)[0] === tabId) unenrolled.delete(key);
+        const origin = security.senderOrigin(sender);
+        afterRestore(() => {
+            if (!items.length) return forgetLogin(tabId);
+            const record = { origin, items, sessionId: items[0].sessionId || null, expiresAt: Date.now() + lifetime };
+            recentLogins.set(tabId, record);
+            persistArmed();
+            expireAt(tabId, record);
+            // A sign-in that shows its Duo step without a page load.
+            arm(tabId);
+        });
     }
     function dismiss(session) {
         for (const r of session.requests) session.dismissed.add(requestKey(r));
@@ -60,7 +207,11 @@ module.exports.create = function create({ chrome, security, protocol, detection,
         generation++;
         for (const session of sessions.values()) dismiss(session);
         sessions.clear();
-        recentLogins.clear();
+        // Also clears armed tabs a previous worker left and this one has not read yet.
+        if (recentLogins.size || restoring) {
+            recentLogins.clear();
+            persistArmed();
+        }
         windows.invalidate();
         unenrolled.clear();
     }
@@ -125,6 +276,8 @@ module.exports.create = function create({ chrome, security, protocol, detection,
     async function beginObserve(_request, sender) {
         const origin = security.senderDocument(sender)?.origin;
         if (!origin) throw new Error("Invalid Duo page request");
+        // A Duo-hosted redirect can depend on a login remembered by a previous worker.
+        await restored;
         const key = keyFor(sender);
         const existing = sessions.get(key);
         // While a Duo window is open it polls for itself; a failed decision
@@ -310,5 +463,5 @@ module.exports.create = function create({ chrome, security, protocol, detection,
         }
     }
     const windowRemoved = windows.windowRemoved;
-    return { observe, data, complete, rememberLogin, invalidate, windowRemoved };
+    return { observe, data, complete, rememberLogin, armState, statusChanged, invalidate, windowRemoved };
 };

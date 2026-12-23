@@ -12,16 +12,16 @@ pub mod terminal;
 pub mod traits;
 pub mod window;
 pub use event_body::{
-    EventBody, EventBodyBorrowed, EventBodyOwned, EventBodyQtBorrowed, EventBodyQtOwned,
+	EventBody, EventBodyBorrowed, EventBodyOwned, EventBodyQtBorrowed, EventBodyQtOwned,
 };
 #[cfg(feature = "wrappers")]
 pub use event_wrappers::{
-    CacheEvents, DocumentEvents, Event, EventListenerEvents, FocusEvents, KeyboardEvents,
-    MouseEvents, ObjectEvents, TerminalEvents, WindowEvents,
+	CacheEvents, DocumentEvents, Event, EventListenerEvents, FocusEvents, KeyboardEvents,
+	MouseEvents, ObjectEvents, TerminalEvents, WindowEvents,
 };
 pub use traits::{
-    DBusInterface, DBusMatchRule, DBusMember, DBusProperties, EventProperties, EventTypeProperties,
-    RegistryEventString,
+	DBusInterface, DBusMatchRule, DBusMember, DBusProperties, EventProperties, EventTypeProperties,
+	RegistryEventString,
 };
 #[cfg(feature = "zbus")]
 pub use traits::{MessageConversion, MessageConversionExt};

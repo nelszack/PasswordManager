@@ -1,0 +1,13 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 45aae44..6668980 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -50,7 +50,7 @@ unconditional-rendering = []
+ wayland = [
+     "winit/wayland",
+     "winit/wayland-dlopen",
+-    "winit/wayland-csd-adwaita",
++    "winit/wayland-csd-adwaita-crossfont",
+     "window_clipboard/wayland",
+ ]
+ x11 = [
