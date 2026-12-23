@@ -1299,7 +1299,8 @@ single and two-item mutations, the same mutation in an attachment-heavy vault
 (20 × 1 MiB), a durable import of 1,000 logins, a password edit, post-KDF unlock
 (cached session key, so no Argon2), the first audit after an unlock with the
 scores an earlier session kept (docs/storage-log.md, *Strength scores*), unlock with a
-maximal 1024-frame log (the most an unlock replays), explicit compaction, a
+maximal 1024-frame log (the most an unlock replays; the byte bound is lifted
+so that every fixture size reaches it), explicit compaction, a
 full 1025-commit cycle including its compaction (divide by 1025 for the
 amortized cost), and snapshot
 materialization for sync. Fixture layouts are created outside timings. Run it like the command above with

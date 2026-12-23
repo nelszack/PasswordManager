@@ -149,8 +149,10 @@ fn storage_benchmarks() {
             );
         }
         // The replay bound: a log of `COMPACT_RECORDS` frames, the most any
-        // unlock replays (the next commit compacts).
+        // unlock replays (the next commit compacts). The byte bound is lifted
+        // so that a small fixture reaches it too.
         let (directory, mut value, mut key) = stored(&plain);
+        compact_bytes_floor(u64::MAX);
         for round in 0..COMPACT_RECORDS {
             let mut update = change(1 + round as usize % size);
             update.entry.update.name = Some(format!("Round {round}"));
@@ -158,6 +160,10 @@ fn storage_benchmarks() {
                 .update_typed_entry_with_limit(update, &mut key, 10)
                 .unwrap();
         }
+        compact_bytes_floor(MIN_COMPACT_BYTES);
+        let manifest =
+            read_manifest(&Paths::new(directory.path(), "benchmark.enc"), &mut key).unwrap();
+        assert_eq!(manifest.sequence - manifest.base_sequence, COMPACT_RECORDS);
         config.measure(
             "storage",
             "log_unlock_decode_full_log",
