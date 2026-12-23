@@ -110,12 +110,7 @@ fn start_server(binary: &Path) -> Server {
     let child = Command::new(binary)
         .arg("--data")
         .arg(data.path().join("store"))
-        .args([
-            "--listen",
-            &format!("127.0.0.1:{port}"),
-            "--max-storage",
-            &(8u64 << 30).to_string(),
-        ])
+        .args(["--listen", &format!("127.0.0.1:{port}")])
         .spawn()
         .unwrap();
     // Owned before waiting, so a failed start still reaps the child.

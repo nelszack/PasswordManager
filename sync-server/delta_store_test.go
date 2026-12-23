@@ -113,7 +113,7 @@ func TestDeltaChainCommitsAndServesOnlyMissingRecords(t *testing.T) {
 	if len(parts) != 1 || parts[0].kind != 1 || parts[0].body != "compacted" {
 		t.Fatalf("new chain: %+v", parts)
 	}
-	checkAccounting(t, s)
+	checkStorage(t, s)
 }
 
 // HEAD reports the current version and its anchor's size; downloads must ask
@@ -130,6 +130,14 @@ func TestHeadReportsTheAnchorAndDownloadsRequireChains(t *testing.T) {
 	if w.Code != 200 || etag(w) != head || w.Header().Get("Content-Length") != "50" {
 		t.Fatalf("HEAD: %d %s %s", w.Code, etag(w), w.Header().Get("Content-Length"))
 	}
+	// Listing agrees with HEAD: the head version and the anchor's size.
+	r = httptest.NewRequest("GET", "/v1/vaults", nil)
+	requestHeaders(r, token, "")
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if want := `[{"id":"` + id + `","version":"` + unquote(head) + `","size":50}]` + "\n"; w.Code != 200 || w.Body.String() != want {
+		t.Fatalf("list: %d %s, want %s", w.Code, w.Body, want)
+	}
 	r = httptest.NewRequest("GET", "/v1/vaults/"+id, nil)
 	requestHeaders(r, token, "")
 	r.Header.Del(chainAccept)
@@ -144,7 +152,7 @@ func TestHeadReportsTheAnchorAndDownloadsRequireChains(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"features":"chain-v1"`) {
 		t.Fatalf("health: %s", w.Body)
 	}
-	checkAccounting(t, s)
+	checkStorage(t, s)
 }
 
 func TestDeltaLimitsRequireSnapshots(t *testing.T) {
@@ -190,7 +198,7 @@ func TestSnapshotsStartNewChainsAndPruneDeltasWithTheirAnchor(t *testing.T) {
 	if snapshots, _ := filepath.Glob(filepath.Join(dir, "*.vault")); len(snapshots) != 3 || countDeltas() != 4 {
 		t.Fatalf("retained %d snapshots %d deltas", len(snapshots), countDeltas())
 	}
-	checkAccounting(t, s)
+	checkStorage(t, s)
 }
 
 func TestTamperedOrBrokenDeltaChainsAreNeverServed(t *testing.T) {
@@ -222,9 +230,16 @@ func TestTamperedOrBrokenDeltaChainsAreNeverServed(t *testing.T) {
 				os.Remove(filepath.Join(dir, "head.json"))
 				os.Symlink("../"+strings.Repeat("0", 32)+".delta", filepath.Join(dir, "head.json"))
 			}
-			w := chainGet(s, token, id, "")
+			// A missing or truncated record is caught when it is opened;
+			// every header and link is verified when the server starts.
+			if attack == "truncate" || attack == "drop" {
+				if w := chainGet(s, token, id, ""); w.Code != 500 || strings.Contains(w.Body.String(), "second") {
+					t.Fatalf("served a broken chain: %d", w.Code)
+				}
+			}
+			w := chainGet(restart(t, s), token, id, "")
 			if w.Code != 500 || strings.Contains(w.Body.String(), "second") {
-				t.Fatalf("served a broken chain: %d", w.Code)
+				t.Fatalf("served a broken chain after a restart: %d", w.Code)
 			}
 		})
 	}
@@ -248,11 +263,8 @@ func TestDeltaCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
 			if err := removeAbandoned(s.root); err != nil {
 				t.Fatal(err)
 			}
-			checkAccounting(t, s)
-			restarted, err := newServer(s.root, s.budget, s.keep)
-			if err != nil {
-				t.Fatal(err)
-			}
+			checkStorage(t, s)
+			restarted := restart(t, s)
 			got := chainGet(restarted, token, id, base)
 			if phase == "directory-sync" {
 				// Visible but not confirmed durable: the client was told the
@@ -288,7 +300,7 @@ func TestOnlyOneDeltaWriterCommitsTheSameBase(t *testing.T) {
 		switch code := <-results; code {
 		case 200:
 			committed++
-		case 412, 503:
+		case 412, 429: // Losers, and racers past this device's transfer limit.
 		default:
 			t.Fatalf("racer: %d", code)
 		}
@@ -296,7 +308,7 @@ func TestOnlyOneDeltaWriterCommitsTheSameBase(t *testing.T) {
 	if committed != 1 {
 		t.Fatalf("%d writers committed one base", committed)
 	}
-	checkAccounting(t, s)
+	checkStorage(t, s)
 }
 
 func TestStartupRemovesDeltasWithoutAnchors(t *testing.T) {
@@ -319,5 +331,39 @@ func TestStartupRemovesDeltasWithoutAnchors(t *testing.T) {
 	}
 	if w := chainGet(s, token, id, ""); w.Code != 200 || etag(w) != head {
 		t.Fatal(w.Code)
+	}
+}
+
+// The index answers every request from memory and always equals what a
+// restart reads back from disk: snapshots, deltas, a new chain, pruning,
+// and several vaults.
+func TestIndexMatchesDiskAfterEveryCommitAndRestart(t *testing.T) {
+	s, _, token := fixture(t)
+	s.limits.keep = 2
+	ids := []string{strings.Repeat("1", 32), strings.Repeat("2", 32)}
+	heads := map[string]string{}
+	for round := 0; round < 3; round++ {
+		for _, id := range ids {
+			base := heads[id]
+			if base == "" {
+				base = "*"
+			}
+			heads[id] = etag(localPut(s, token, id, base, strings.Repeat("s", 100+round)))
+			checkIndex(t, s)
+			for i := 0; i < 3; i++ {
+				heads[id] = etag(deltaPut(s, token, id, heads[id], "delta"))
+				checkIndex(t, s)
+			}
+		}
+	}
+	restarted := restart(t, s)
+	for _, id := range ids {
+		state := restarted.state(id)
+		if state == nil || `"`+state.head().Version+`"` != heads[id] || len(state.records) != 4 {
+			t.Fatalf("restart: %+v", state)
+		}
+		if parts := parseChain(t, chainGet(restarted, token, id, "")); len(parts) != 4 {
+			t.Fatalf("chain after restart: %d records", len(parts))
+		}
 	}
 }
