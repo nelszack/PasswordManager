@@ -259,7 +259,9 @@ derivation and of the associated data. Only a base naming the session's own
 key block is a delta base. The base has no say in which credentials a merge
 keeps: the key block's authenticated credential generation decides that
 ([storage-log.md](storage-log.md)). The base is sealed under the data key's
-`sync base` subkey and written atomically before the checkpoint it names:
+`sync base` subkey and saved together with the checkpoint it names
+(*Flushes and crashes*); a base whose version or digest is not the
+checkpoint's is ignored:
 
 - It is sealed only under the key block of the snapshot that was actually
   uploaded or applied. An upload that finishes after the session changed
@@ -320,8 +322,8 @@ layout is marked synced from its first commit and the checkpoint then names
 its history); and when an unchanged vault finds the cloud still at its
 version (`304`). A checkpoint left without one (the session ended before
 the upload's checkpoint was saved, or storage could not mark it) compares on
-the next changed sync. So does a crash between the marker and the
-checkpoint.
+the next changed sync. A crash between the marker and the checkpoint is
+covered in *Flushes and crashes*.
 
 ## Attachment blobs
 
@@ -485,10 +487,12 @@ The chain is the head record and the records its delta headers name, at most
 2,048. The server checks every link, sequence number and running total when it
 loads a vault. To commit, it:
 
-1. stages and fsyncs the record;
-2. renames it into the vault directory;
-3. writes and fsyncs a new `head` and renames it over the old one;
+1. stages the record and a new `head` and fsyncs both at the same time;
+2. renames the record into the vault directory;
+3. renames the new `head` over the old one;
 4. fsyncs the directory before acknowledging.
+
+Every crash point is covered in *Flushes and crashes*.
 
 The acknowledgement gets its own write deadline when it starts, after the
 commit: time spent waiting for the vault lock or flushing to disk never
@@ -543,6 +547,96 @@ Collection runs under the vault lock after each snapshot commit (or when
 the last download of the superseded chain ends), before a blob is refused
 over the per-vault bound, and at startup. A delta commit checks under the same lock that its blobs exist, so
 a committed record never names a collected blob.
+
+## Flushes and crashes
+
+A flush (`fsync`) is most of the time an edit needs to reach another device,
+so flushes that need no order between them run at the same time, and work
+nobody has to wait for happens after the change is visible. `‖` joins files
+flushed at the same time; *dir* is the flush that makes the renames before
+it durable:
+
+| Step | Flushes, in order |
+|---|---|
+| Local edit (storage-log.md) | manifest → *dir* |
+| Pending record, before an upload | checkpoint → *dir* |
+| Server commit | record ‖ head → *dir* → reply |
+| After the reply | manifest (synced marker) ‖ base ‖ checkpoint → *dir* → *dir* |
+| Applying received deltas | manifest → *dir* → **visible** → base ‖ checkpoint → *dir* |
+
+An edit therefore waits for eight flushes, one after the other, before it is
+visible on the next device: two each for the edit, the pending record, the
+server's commit and the receiver's apply. It was thirteen when the server
+flushed its two files in turn and the receiver saved its checkpoint before
+it showed the change. On a disk that needs about 55 ms per flush, with 1,000
+items, the median time from an edit to the other device fell from 807 ms to
+414 ms. The cost: an edit made on the receiving device right after a change
+appears waits for that checkpoint (226 ms instead of 99 ms).
+
+**What a crash can leave.** A flushed file keeps its contents and a flushed
+directory its names. Of the renames since the last directory flush, a device
+may keep any subset, in any order. The server assumes that one directory's
+renames survive in order (the last ones may be missing), as journaled Linux
+filesystems keep them. It always did: both of its renames have always shared
+one directory flush.
+
+**The uploading device.** The local edit and the pending record are durable
+before the upload starts. What a crash after the server's commit can leave:
+
+| Marker | Base | Checkpoint | Next sync |
+|---|---|---|---|
+| old | old | pending | The cloud head is a pending upload, so it is adopted (*Lost replies*). If the vault changed after the upload, nothing proves which cloud version it follows: it is compared, and a conflict keeps both copies. |
+| new | old or new | pending | Adopted the same way. The marker names the pending record's history, which also proves later edits. A new base names another checkpoint and is ignored. |
+| new | old | new | The base is ignored: the next upload is a full snapshot. |
+| new | new | new | Complete. |
+
+A new checkpoint without the new marker is impossible, because the directory
+is flushed between them. It must be: the checkpoint would name a history that
+storage does not record, and the next edit would end in a needless conflict.
+The base and the checkpoint need no order, since each is only used with the
+other.
+
+**The receiving device.** One manifest write carries the received changes and
+the synced marker, so they survive together or not at all. The changes are
+visible once it is durable. The base and the checkpoint are then saved beside
+the vault owner, so reads do not wait for them (`cloud::saving`):
+
+| Manifest | Base | Checkpoint | Next sync |
+|---|---|---|---|
+| old | old | old | Downloads the changes again. An edit made meanwhile is an ordinary concurrent edit. |
+| new | old or new | old | The vault is unchanged since a synchronized state, but the checkpoint is behind. The sync downloads the full copy, finds it equal and records it. |
+| new | old | new | The base is ignored: the next transfer is a full one. |
+| new | new | new | Complete. |
+
+In the second row, an edit made after the crash and before the next sync
+cannot prove which cloud version it follows, so it ends in a conflict that
+keeps both copies. The running application never adds an edit to that state:
+every storage commit of the vault first waits for the checkpoint save, also
+from another unlock session. So do the next sync, any other write or the
+removal of the checkpoint, and the end of the process. A sync that is
+abandoned still saves its checkpoint, and one whose checkpoint cannot be
+saved fails with the received changes in place.
+
+A full download takes the same steps, but saves its checkpoint before it
+lets go of the vault.
+
+**The server.** Nothing is renamed before both files are flushed:
+
+| Record | Head | After a restart |
+|---|---|---|
+| staged | staged | The old version. Startup removes the staged files. |
+| renamed | old | The old version. The new record is in no chain. |
+| renamed | new | The new version, complete. The reply may be lost: the uploader finds its pending record. |
+
+The reply is sent only after the directory flush, so an acknowledged version
+is never lost.
+
+**Tests.** `vault/sync_crash_tests.rs` rebuilds every state in the first two
+tables from the steps the code really takes, starts a device from each, with
+and without an edit after the crash, and synchronizes it with the cloud. No
+edit may be lost, no deleted item may return, and no upload may replace a
+cloud copy it does not follow. `sync-server/crash_test.go` does the same for
+the server's commit.
 
 ## Security analysis
 

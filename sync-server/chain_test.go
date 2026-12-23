@@ -355,7 +355,7 @@ func TestDeltasMustContinueTheCurrentChain(t *testing.T) {
 // Every barrier of a delta commit: a failure before the head is published
 // leaves the previous acknowledgement current, also after a restart.
 func TestDeltaCommitFaultsPreserveLastAcknowledgement(t *testing.T) {
-	for _, phase := range []string{"sync-enospc", "sync-eio", "delta-rename", "head-rename", "directory-sync"} {
+	for _, phase := range []string{"sync-enospc", "sync-eio", "record-sync", "head-sync", "delta-rename", "head-rename", "directory-sync"} {
 		t.Run(phase, func(t *testing.T) {
 			s, _, token := fixture(t)
 			id := strings.Repeat("3", 32)

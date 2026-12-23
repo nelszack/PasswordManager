@@ -1739,8 +1739,8 @@ cargo test --locked --release -p pm-core --lib sync_benchmarks -- --ignored --no
 ```
 
 Snapshot commits use the v2 record layout (see `sync-server/snapshot_store.go`
-and docs/cloud-sync-admin.md): a commit to an existing vault costs one file and
-one directory fsync.
+and docs/cloud-sync-admin.md): a commit to an existing vault fsyncs its record
+and head at the same time, then the directory.
 
 Reports go to a new directory under `test-results/benchmarks/` (gitignored), with
 per-suite logs/JSONL, a machine/runtime/build manifest and source fingerprint, and

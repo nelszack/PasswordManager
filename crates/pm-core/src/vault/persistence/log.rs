@@ -22,6 +22,9 @@ use std::{
 };
 #[path = "blobs.rs"]
 pub(crate) mod blobs;
+#[cfg(test)]
+use crate::cloud::test_faults::{Step, reached};
+use crate::file::flush_together;
 use blobs::BlobDir;
 
 /// Layout format; bumped for any incompatible change to files or framing.
@@ -773,7 +776,7 @@ fn collect_blobs(
             let released: Vec<_> = before.difference(&after).copied().collect();
             (released, new_generation && state.blobs_unswept)
         }
-        Change::Replace(..) | Change::Compact => (Vec::new(), true),
+        Change::Replace(..) | Change::Adopt(..) | Change::Compact => (Vec::new(), true),
     };
     if released.is_empty() && !full {
         return;
@@ -792,7 +795,7 @@ fn collect_blobs(
                 .map(|(_, item)| item)
                 .chain(staged.items.values()),
         ),
-        Change::Replace(data, _) => blobs::references(data.items.values()),
+        Change::Replace(data, _) | Change::Adopt(data, _) => blobs::references(data.items.values()),
         Change::Compact => blobs::references(live.items.values()),
     };
     // A released reference another item still holds frees nothing.
@@ -803,12 +806,15 @@ fn collect_blobs(
 
 /// The commit point: replace the manifest atomically, then sync its directory.
 /// Once replaced, every error reports a committed state.
-/// With `create`, the manifest must not exist yet (a new vault).
+/// With `create`, the manifest must not exist yet (a new vault). `beside`
+/// are other files to flush at the same time as the manifest, which the
+/// caller installs after this commit.
 fn commit_manifest(
     paths: &Paths,
     manifest: &Manifest,
     credentials: &VaultCredentials,
     create: bool,
+    beside: &[&fs::File],
 ) -> Result<(), VaultError> {
     let mut plain = SecretBuffer::default();
     rmp_serde::encode::write_named(&mut plain, manifest)
@@ -822,7 +828,12 @@ fn commit_manifest(
     file.write_all(&bytes).map_err(io("write manifest"))?;
     count_written(bytes.len());
     step()?;
-    file.as_file().sync_all().map_err(io("sync manifest"))?;
+    let flushing: Vec<_> = std::iter::once(file.as_file())
+        .chain(beside.iter().copied())
+        .collect();
+    flush_together(&flushing).map_err(io("sync manifest"))?;
+    #[cfg(test)]
+    reached(&paths.snapshot, Step::Flushed(flushing.len()));
     step()?;
     before_vault_replace()?;
     if create {
@@ -833,7 +844,10 @@ fn commit_manifest(
             .map_err(|e| io("commit manifest")(e.error))?;
     }
     #[cfg(test)]
-    DURABLE.with_borrow_mut(|events| events.push(paths.manifest.clone()));
+    {
+        DURABLE.with_borrow_mut(|events| events.push(paths.manifest.clone()));
+        reached(&paths.snapshot, Step::Changed("enc"));
+    }
     step()
         .and_then(|()| sync_vault_parent(&paths.manifest).map_err(io("sync vault directory")))
         .map_err(|error| {
@@ -841,7 +855,10 @@ fn commit_manifest(
                 "vault change committed, but durability could not be confirmed: {error}; the new \
                  state is active; do not blindly retry this operation"
             ))
-        })
+        })?;
+    #[cfg(test)]
+    reached(&paths.snapshot, Step::DirectorySynced);
+    Ok(())
 }
 
 fn read_manifest(
@@ -1123,6 +1140,8 @@ pub(super) enum Change<'a> {
     /// A complete replacement (cloud apply, full save). With bytes, they are
     /// the portable snapshot of exactly this state and become the sync cache.
     Replace(&'a VaultData, Option<&'a [u8]>),
+    /// [`Change::Replace`] with the cloud's own state and its snapshot.
+    Adopt(&'a VaultData, &'a [u8]),
     /// Rewrite the current state as a fresh checkpoint.
     Compact,
 }
@@ -1286,6 +1305,8 @@ impl LogStore {
         max_bytes: u64,
     ) -> Result<(), VaultError> {
         run_blocking_io(|| {
+            // Never between applied cloud changes and their checkpoint.
+            crate::cloud::saving::wait(&self.paths().snapshot);
             let result = self.commit_locked(live, change, credentials, max_bytes);
             // Pending content belongs to this attempt only: published or
             // dropped. A new key's handle that this attempt did not adopt is
@@ -1395,7 +1416,7 @@ impl LogStore {
                 next.next_item_id = staged.next_item_id;
                 false
             }
-            Change::Replace(data, _) => {
+            Change::Replace(data, _) | Change::Adopt(data, _) => {
                 if data.vault_id != old.vault_id || data.revision < old.revision {
                     return Err(invalid(
                         "a replacement cannot move the vault revision backward",
@@ -1428,6 +1449,7 @@ impl LogStore {
             || old.position + old.tail.len() as u64 >= floor.max(old.checkpoint_bytes / 4);
         let snapshot = match change {
             Change::Replace(_, snapshot) => snapshot,
+            Change::Adopt(_, snapshot) => Some(snapshot),
             _ => None,
         };
         // The cached snapshot never outlives the commit it was made for (its
@@ -1439,7 +1461,7 @@ impl LogStore {
             Change::Overlay(staged, _) | Change::Apply(staged, _) => {
                 Box::new(staged.items.values())
             }
-            Change::Replace(data, _) => Box::new(data.items.values()),
+            Change::Replace(data, _) | Change::Adopt(data, _) => Box::new(data.items.values()),
             Change::Compact => Box::new(live.items.values()),
         };
         blobs.publish(
@@ -1465,7 +1487,7 @@ impl LogStore {
                         encoding,
                     }
                 }
-                Change::Replace(data, _) => DocumentItems {
+                Change::Replace(data, _) | Change::Adopt(data, _) => DocumentItems {
                     live: data,
                     overlay: None,
                     encoding,
@@ -1523,13 +1545,13 @@ impl LogStore {
         }
         // Applied cloud changes are the state the sync base is sealed for
         // next, so they mark it at no extra write.
-        if matches!(change, Change::Apply(..)) {
+        if matches!(change, Change::Apply(..) | Change::Adopt(..)) {
             next.synced = next.history;
         }
         if let Some(bytes) = snapshot {
             install_snapshot_cache(&paths, &next, &candidate, bytes)?;
         }
-        let result = commit_manifest(&paths, &next, &candidate, false);
+        let result = commit_manifest(&paths, &next, &candidate, false, &[]);
         if result.as_ref().map_or_else(VaultError::committed, |_| true) {
             state.credentials = candidate.clone();
             state.observe(next.commit());
@@ -1573,11 +1595,20 @@ impl LogStore {
     /// manifest write without a frame, which leaves the state and its
     /// history as they are. Only if the vault is that state or one of this
     /// session's own later commits (an edit made during the upload), so the
-    /// current state descends from it. Returns whether the manifest records it.
+    /// current state descends from it; a marker that names `history` already
+    /// proves the same, whichever session made the later commits. Returns
+    /// whether the manifest records it.
+    ///
+    /// `beside` are the files that will name `history` as synchronized: the
+    /// manifest write flushes them with its own file. The marker is durable
+    /// when this returns `true`, so the caller may then install them. When
+    /// the manifest records `history` already, nothing is written, and they
+    /// are flushed here all the same.
     pub(super) fn mark_synced(
         &self,
         data: &VaultData,
         history: [u8; 32],
+        beside: &[&fs::File],
     ) -> Result<bool, VaultError> {
         run_blocking_io(|| {
             let paths = self.paths();
@@ -1588,15 +1619,20 @@ impl LogStore {
                 return Err(VaultError::Locked);
             }
             let manifest = self.current(&paths, &state, data)?;
+            if manifest.synced == history {
+                flush_together(beside).map_err(io("sync checkpoint"))?;
+                #[cfg(test)]
+                if !beside.is_empty() {
+                    reached(&paths.snapshot, Step::Flushed(beside.len()));
+                }
+                return Ok(true);
+            }
             if !state.lineage.contains(&history) {
                 return Ok(false);
             }
-            if manifest.synced == history {
-                return Ok(true);
-            }
             let mut next = manifest;
             next.synced = history;
-            let result = commit_manifest(&paths, &next, &state.credentials, false);
+            let result = commit_manifest(&paths, &next, &state.credentials, false, beside);
             if result.as_ref().map_or_else(VaultError::committed, |_| true) {
                 state.observe(next.commit());
             }
@@ -2173,7 +2209,13 @@ fn create_layout(
         }
         install_snapshot_cache(paths, &manifest, credentials, original)?;
     }
-    let result = commit_manifest(paths, &manifest, credentials, matches!(origin, Origin::New));
+    let result = commit_manifest(
+        paths,
+        &manifest,
+        credentials,
+        matches!(origin, Origin::New),
+        &[],
+    );
     if result.as_ref().map_or_else(VaultError::committed, |_| true) {
         let directory = paths.manifest.parent().expect("vault paths have a parent");
         let filename = paths

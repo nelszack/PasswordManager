@@ -5,8 +5,8 @@
 use super::{
     Binding, BlobStored, CREATE_REFUSED, CloudClient, ConflictReview, DIRECT_UPLOAD_BYTES,
     DeltaUploaded, Fetched, MAX_BYTES, MAX_PENDING, PendingUpload, Remote, RemoteVault, Resolution,
-    Uploaded, WRITE_REFUSED, WriteAuth, base_path, binding, digest, install_download, read_base,
-    recovery, save_binding, version,
+    StagedCheckpoint, Uploaded, WRITE_REFUSED, WriteAuth, base_path, binding, digest,
+    install_download, read_base, recovery, save_binding, saving, version,
 };
 use crate::encryption::{KeyChoice, file_key_block, key_block};
 use crate::operations::VaultHost;
@@ -51,6 +51,8 @@ impl Snapshot {
     /// The open `vault`'s state and checkpoint for unlock `session`.
     pub fn of(vault: &Vault, session: String) -> Result<Self, String> {
         let path = vault.sync_path()?;
+        // A sync abandoned while its checkpoint was being saved.
+        saving::wait(&path);
         let state = binding(&path)?;
         let sync = vault.sync_state()?;
         Ok(Self {
@@ -881,11 +883,8 @@ async fn sync_attempt<H: SyncHost>(
         // From here on the cloud copy is active. Every later failure keeps
         // the recovery copy, which the notice on this reply already lists.
         state.digest = Some(vault.sync_token());
-        mark_synced(vault, &mut state, vault.sync_history());
-        if let Some(adopted) = session_key(key) {
-            write_base(vault, key, &path, &state, applied.base, adopted);
-        }
-        save_binding(&path, &state)?;
+        let base = session_key(key).map(|adopted| (applied.base, adopted));
+        record(vault, key, &path, &mut state, vault.sync_history(), base)?;
         if let Some(unconfirmed) = applied.unconfirmed {
             return Err(format!(
                 "Downloaded and applied cloud changes, but {unconfirmed}"
@@ -1122,25 +1121,53 @@ async fn repair<H: SyncHost>(
 /// history storage records as synced ([`mark_synced`]), so deltas are
 /// derived from the base only while the vault descends from it. Best effort:
 /// a missing base only costs a full transfer (it has no say in which
-/// credentials a merge keeps). Written before the checkpoint, so a base
-/// never names a checkpoint that was not saved after it.
-fn write_base(
+/// credentials a merge keeps).
+fn seal_base(
+    vault: &Vault,
+    credentials: &VaultCredentials,
+    state: &Binding,
+    (base, cloud_key): (BaseState, [u8; 32]),
+) -> Option<Vec<u8>> {
+    let (version, digest) = (state.version.as_ref()?, state.digest.as_ref()?);
+    let history = recorded(state)?;
+    vault
+        .seal_sync_base(credentials, version, digest, (base, history), cloud_key)
+        .ok()
+}
+
+/// Under the vault owner: records in storage that the state with storage
+/// `history` is synchronized ([`Vault::mark_synced`]) and saves checkpoint
+/// `state`, which then names that history, with `base` (and the digest of
+/// the cloud's key block) as its sync base. Without a recorded history the
+/// checkpoint names none and has no base.
+///
+/// The manifest, the base and the checkpoint are written first and flushed
+/// at once. The marker is then made durable before the checkpoint is
+/// installed: a checkpoint naming a history that storage does not record
+/// would make an edit made after a crash a needless conflict. The base and
+/// the checkpoint need no order ([`StagedCheckpoint::install`]).
+fn record(
     vault: &Vault,
     credentials: &VaultCredentials,
     path: &Path,
-    state: &Binding,
-    base: BaseState,
-    cloud_key: [u8; 32],
-) {
-    if let (Some(version), Some(digest), Some(history)) =
-        (&state.version, &state.digest, recorded(state))
-        && let Ok(sealed) =
-            vault.seal_sync_base(credentials, version, digest, (base, history), cloud_key)
-        && crate::file::write_private(&base_path(path), &sealed, true).is_ok()
-    {
-        return;
+    state: &mut Binding,
+    history: Option<[u8; 32]>,
+    base: Option<(BaseState, [u8; 32])>,
+) -> Result<(), String> {
+    if let Some(history) = history {
+        state.history = Some(hex::encode(history));
+        let base = base.and_then(|base| seal_base(vault, credentials, state, base));
+        let staged = StagedCheckpoint::new(path, state, base.as_deref())?;
+        if vault
+            .mark_synced_beside(history, &staged.files())
+            .unwrap_or(false)
+        {
+            return staged.install();
+        }
     }
+    state.history = None;
     let _ = std::fs::remove_file(base_path(path));
+    save_binding(path, state)
 }
 
 /// The session's key block digest, which a download or apply just adopted.
@@ -1204,29 +1231,21 @@ async fn seal<H: SyncHost>(
         if let Some(installed) = &saved.write_key {
             vault.confirm_write_key(installed);
         }
+        let base = uploaded_key
+            .filter(|uploaded| session_key(credentials) == Some(*uploaded))
+            .and_then(|uploaded| {
+                let base = match base {
+                    Base::Known(base) => base,
+                    // The same state means the session holds exactly the
+                    // synchronized one.
+                    Base::Anchor((digest, len)) => (vault.sync_token() == token)
+                        .then(|| vault.sync_base_at_anchor(&digest, len))
+                        .flatten(),
+                };
+                Some((base?, uploaded))
+            });
         // Also with another key block: the state reached the cloud.
-        mark_synced(vault, &mut saved, history);
-        let Some(uploaded) = uploaded_key else {
-            let _ = std::fs::remove_file(base_path(&path));
-            return save_binding(&path, &saved).map(|()| saved);
-        };
-        let base = (session_key(credentials) == Some(uploaded))
-            .then(|| match base {
-                Base::Known(base) => base,
-                // The same state means the session holds exactly the
-                // synchronized one.
-                Base::Anchor((digest, len)) => (vault.sync_token() == token)
-                    .then(|| vault.sync_base_at_anchor(&digest, len))
-                    .flatten(),
-            })
-            .flatten();
-        match base {
-            Some(base) => write_base(vault, credentials, &path, &saved, base, uploaded),
-            None => {
-                let _ = std::fs::remove_file(base_path(&path));
-            }
-        }
-        save_binding(&path, &saved).map(|()| saved)
+        record(vault, credentials, &path, &mut saved, history, base).map(|()| saved)
     })
     .await;
     match written {
@@ -1315,6 +1334,13 @@ async fn full_upload<H: SyncHost>(
 /// Applies delta records that follow the synchronized version, from the
 /// sealed base or the cached snapshot of this state. `Err` with
 /// [`ChainError::Gap`] asks for the full chain.
+///
+/// The change is visible once its storage commit is durable: the vault owner
+/// is released then, and the base and the checkpoint are saved beside it
+/// ([`saving`]). That commit also marks the state as synced, so a crash
+/// before the checkpoint is durable leaves an unchanged, synchronized state
+/// that the next sync finds equal to the cloud copy ([`Lineage::Behind`]).
+/// Local commits wait for the save, so none can be on disk without it.
 async fn apply_deltas<H: SyncHost>(
     host: &H,
     snap: &Snapshot,
@@ -1325,7 +1351,7 @@ async fn apply_deltas<H: SyncHost>(
 ) -> Result<Result<Synced, (String, ChainError)>, String> {
     let (path, token, cached) = (snap.path.clone(), snap.token.clone(), snap.cached.clone());
     let mut next = state.clone();
-    with_unlocked(host, snap.session.clone(), move |vault, key| {
+    let applied = with_unlocked(host, snap.session.clone(), move |vault, key| {
         unchanged_from(vault, &path, &token, checkpoint.as_ref())
             .map_err(|_| "Local vault changed during download; both copies preserved")?;
         let base = read_base(&path);
@@ -1348,15 +1374,8 @@ async fn apply_deltas<H: SyncHost>(
         next.write_key = None;
         next.pending.clear();
         mark_synced(vault, &mut next, vault.sync_history());
-        if let Some(adopted) = session_key(key) {
-            write_base(vault, key, &path, &next, applied.base, adopted);
-        }
-        save_binding(&path, &next)?;
-        if let Some(unconfirmed) = applied.unconfirmed {
-            return Err(format!(
-                "Downloaded and applied cloud changes, but {unconfirmed}"
-            ));
-        }
+        let base = session_key(key)
+            .and_then(|adopted| seal_base(vault, key, &next, (applied.base, adopted)));
         let local = Local::Replaced {
             revision: vault.vault_revision(),
             file: vault
@@ -1364,14 +1383,28 @@ async fn apply_deltas<H: SyncHost>(
                 .ok()
                 .and_then(|file| FileStamp::of(&file).ok()),
         };
-        Ok(Ok(Synced {
-            message: "Downloaded and applied cloud changes".to_owned(),
-            notice: None,
-            binding: next,
-            local,
-        }))
+        let saved = saving::start(path, next.clone(), base);
+        Ok(Ok((next, local, applied.unconfirmed, saved)))
     })
-    .await
+    .await?;
+    let (binding, local, unconfirmed, saved) = match applied {
+        Ok(applied) => applied,
+        Err(error) => return Ok(Err(error)),
+    };
+    saved
+        .await
+        .map_err(|_| "The sync checkpoint was not saved")??;
+    if let Some(unconfirmed) = unconfirmed {
+        return Err(format!(
+            "Downloaded and applied cloud changes, but {unconfirmed}"
+        ));
+    }
+    Ok(Ok(Synced {
+        message: "Downloaded and applied cloud changes".to_owned(),
+        notice: None,
+        binding,
+        local,
+    }))
 }
 
 /// Whether both copies a stuck sync compared are still unchanged. Costs one

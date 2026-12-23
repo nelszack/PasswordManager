@@ -765,18 +765,24 @@ impl VaultStore {
         }
     }
     /// Replace the committed state with a complete document; `snapshot` is
-    /// its portable encrypted form when the caller already has it.
+    /// its portable encrypted form. `synced` if it is the cloud's own state
+    /// (not a merge that is still to be uploaded).
     pub(super) fn replace(
         &self,
         live: &VaultData,
         data: &VaultData,
         snapshot: &[u8],
+        synced: bool,
         credentials: &mut VaultCredentials,
     ) -> Result<(), VaultError> {
         match self {
             Self::Log(store) => store.commit(
                 live,
-                log::Change::Replace(data, Some(snapshot)),
+                if synced {
+                    log::Change::Adopt(data, snapshot)
+                } else {
+                    log::Change::Replace(data, Some(snapshot))
+                },
                 credentials,
                 active_vault_limit(),
             ),
@@ -827,8 +833,9 @@ impl VaultStore {
         &self,
         data: &VaultData,
         history: [u8; 32],
+        beside: &[&fs::File],
     ) -> Result<bool, VaultError> {
-        self.log()?.mark_synced(data, history)
+        self.log()?.mark_synced(data, history, beside)
     }
     /// The session's key block digest and the storage history of the
     /// commit it last observed ([`log::LogStore::history`]).

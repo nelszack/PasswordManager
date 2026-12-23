@@ -6,6 +6,9 @@ use crate::vault::sync::engine_tests::{
 };
 use std::sync::{Arc, Mutex};
 
+#[path = "sync_crash_tests.rs"]
+mod crashes;
+
 fn entries(count: usize) -> Vec<VaultEntry> {
     (1..=count)
         .map(|id| VaultEntry {

@@ -141,8 +141,18 @@ impl Vault {
     /// a later sync, like a delta from the sync base, takes the vault for a
     /// successor of the checkpoint only while storage still records it.
     pub(crate) fn mark_synced(&self, history: [u8; 32]) -> Result<bool, String> {
+        self.mark_synced_beside(history, &[])
+    }
+    /// [`Self::mark_synced`], flushing `beside` (the checkpoint files that
+    /// will name `history`) together with the manifest. `true` means they
+    /// may be installed: they are flushed and the marker is durable.
+    pub(crate) fn mark_synced_beside(
+        &self,
+        history: [u8; 32],
+        beside: &[&std::fs::File],
+    ) -> Result<bool, String> {
         self.store
-            .mark_synced(&self.data, history)
+            .mark_synced(&self.data, history, beside)
             .map_err(|error| error.to_string())
     }
     /// The [`Vault::state_token`] of the committed state.
@@ -192,8 +202,14 @@ impl Vault {
         }
         check_fresh(&self.data, &data)?;
         check_cloud_key(credentials, &key)?;
-        super::sync_delta::commit_status(self.persist_cloud_data(credentials, data, key, bytes))
-            .map_err(|error| error.to_string())
+        super::sync_delta::commit_status(self.persist_cloud_data(
+            credentials,
+            data,
+            key,
+            bytes,
+            true,
+        ))
+        .map_err(|error| error.to_string())
     }
     pub(crate) fn apply_prepared_cloud(
         &mut self,
@@ -205,18 +221,23 @@ impl Vault {
             prepared.data,
             prepared.credentials,
             &prepared.bytes,
+            false,
         )
     }
+    /// `synced`: whether `data` is the cloud's state, not a merge with it.
     pub(super) fn persist_cloud_data(
         &mut self,
         credentials: &mut VaultCredentials,
         mut data: VaultData,
         key: VaultCredentials,
         bytes: &[u8],
+        synced: bool,
     ) -> Result<(), VaultError> {
         let mut candidate = key;
         let staging = self.store.adopt(data.items.values_mut(), &candidate)?;
-        let result = self.store.replace(&self.data, &data, bytes, &mut candidate);
+        let result = self
+            .store
+            .replace(&self.data, &data, bytes, synced, &mut candidate);
         drop(staging);
         if result.as_ref().map_or_else(|e| e.committed(), |_| true) {
             // A snapshot replacement invalidates every prior Duo review, even

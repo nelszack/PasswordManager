@@ -2,11 +2,16 @@
 //! No password or decrypted entry is sent to the server.
 pub mod engine;
 pub(crate) mod recovery;
+pub(crate) mod saving;
 use crate::{
     config::SyncConfig,
-    file::{config_dir, read_bounded_file, write_private},
+    file::{
+        AtomicWriteMode, StagedFile, config_dir, flush_together, read_bounded_file, sync_parent,
+        write_private,
+    },
 };
 pub use recovery::{dismiss_recovery_notice, recovery_notice};
+pub use saving::finish_saves;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -306,6 +311,7 @@ fn dismissed_path(vault: &Path) -> PathBuf {
 /// so a later vault with the same file name never inherits its binding.
 /// Every client's vault deletion calls this.
 pub(crate) fn remove_binding(vault: &Path) -> Result<(), String> {
+    saving::wait(vault);
     for path in [base_path(vault), dismissed_path(vault)] {
         match fs::remove_file(path) {
             Ok(()) => {}
@@ -345,15 +351,90 @@ pub fn binding(vault: &Path) -> Result<Option<Binding>, String> {
     Ok(Some(state))
 }
 pub fn save_binding(vault: &Path, state: &Binding) -> Result<(), String> {
+    saving::wait(vault);
     #[cfg(test)]
     if test_faults::binding_save_fails(vault) {
         return Err("injected checkpoint write failure".into());
     }
-    write_private(
-        &binding_path(vault),
-        &serde_json::to_vec(state).map_err(|e| e.to_string())?,
-        true,
-    )
+    write_private(&binding_path(vault), &binding_bytes(state)?, true)?;
+    #[cfg(test)]
+    for step in [
+        test_faults::Step::Flushed(1),
+        test_faults::Step::Changed("sync.json"),
+        test_faults::Step::DirectorySynced,
+    ] {
+        test_faults::reached(vault, step);
+    }
+    Ok(())
+}
+fn binding_bytes(state: &Binding) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(state).map_err(|e| e.to_string())
+}
+
+/// A checkpoint and its sync base, written beside their destinations and
+/// not yet flushed or installed (docs/sync-deltas.md, "Flushes and
+/// crashes").
+pub(crate) struct StagedCheckpoint {
+    vault: PathBuf,
+    binding: StagedFile,
+    base: Option<StagedFile>,
+}
+impl StagedCheckpoint {
+    /// Writes `state`, and `base` as its sync base. Without one the old base
+    /// is removed by [`Self::install`], so the next upload is a full
+    /// snapshot. A base that cannot be written is left out the same way.
+    pub(crate) fn new(vault: &Path, state: &Binding, base: Option<&[u8]>) -> Result<Self, String> {
+        Ok(Self {
+            vault: vault.to_owned(),
+            binding: StagedFile::new(&binding_path(vault), &binding_bytes(state)?)
+                .map_err(|e| e.to_string())?,
+            base: base.and_then(|bytes| StagedFile::new(&base_path(vault), bytes).ok()),
+        })
+    }
+    /// The files to flush before [`Self::install`]. The caller may flush
+    /// others with them.
+    pub(crate) fn files(&self) -> Vec<&fs::File> {
+        std::iter::once(&self.binding)
+            .chain(&self.base)
+            .map(StagedFile::file)
+            .collect()
+    }
+    /// Flushes both files at once.
+    pub(crate) fn flush(&self) -> Result<(), String> {
+        let files = self.files();
+        flush_together(&files).map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        test_faults::reached(&self.vault, test_faults::Step::Flushed(files.len()));
+        Ok(())
+    }
+    /// Installs the flushed files with one directory flush. A crash before
+    /// it may keep either file without the other, whichever was renamed
+    /// first. Both cases are safe: a base is used only with the checkpoint
+    /// it names, so the pair is then a checkpoint without a base.
+    pub(crate) fn install(self) -> Result<(), String> {
+        #[cfg(test)]
+        if test_faults::binding_save_fails(&self.vault) {
+            return Err("injected checkpoint write failure".into());
+        }
+        if !self
+            .base
+            .is_some_and(|base| base.install(AtomicWriteMode::Replace).is_ok())
+        {
+            let _ = fs::remove_file(base_path(&self.vault));
+        }
+        #[cfg(test)]
+        test_faults::reached(&self.vault, test_faults::Step::Changed("sync-base"));
+        self.binding
+            .install(AtomicWriteMode::Replace)
+            .map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        test_faults::reached(&self.vault, test_faults::Step::Changed("sync.json"));
+        let path = binding_path(&self.vault);
+        sync_parent(&path).map_err(|e| format!("file saved but durability uncertain: {e}"))?;
+        #[cfg(test)]
+        test_faults::reached(&self.vault, test_faults::Step::DirectorySynced);
+        Ok(())
+    }
 }
 pub(crate) fn verify_identity(vault: &Path, id: [u8; 16]) -> Result<(), String> {
     if let Some(state) = binding(vault)?
@@ -994,6 +1075,41 @@ pub(crate) mod test_faults {
         sync::Mutex,
     };
     static BINDING_SAVES: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+
+    /// A physical step of saving a vault's synchronized state, reported
+    /// right after it happened.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Step {
+        /// This many files staged for the changes that follow are flushed.
+        Flushed(usize),
+        /// The file with this extension beside the vault was replaced or
+        /// removed (`enc` for the manifest); not durable yet.
+        Changed(&'static str),
+        /// The directory was flushed: every change so far is durable.
+        DirectorySynced,
+    }
+    type Observer = std::sync::Arc<dyn Fn(Step) + Send + Sync>;
+    static OBSERVERS: Mutex<Option<HashMap<PathBuf, Observer>>> = Mutex::new(None);
+    /// Calls `observer` at every [`Step`] of saving `vault`, on the thread
+    /// that makes it (which waits), until it is replaced or `None`.
+    pub(crate) fn observe(vault: &Path, observer: Option<Observer>) {
+        let mut observers = OBSERVERS.lock().unwrap();
+        let observers = observers.get_or_insert_default();
+        match observer {
+            Some(observer) => observers.insert(vault.to_owned(), observer),
+            None => observers.remove(vault),
+        };
+    }
+    pub(crate) fn reached(vault: &Path, step: Step) {
+        let observer = OBSERVERS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|observers| observers.get(vault).cloned());
+        if let Some(observer) = observer {
+            observer(step);
+        }
+    }
     /// Fails the next `count` checkpoint writes of `vault`.
     pub(crate) fn fail_binding_saves(vault: &Path, count: usize) {
         BINDING_SAVES

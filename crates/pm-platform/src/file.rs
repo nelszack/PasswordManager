@@ -546,32 +546,97 @@ pub fn atomic_write_private(
     bytes: &[u8],
     mode: AtomicWriteMode,
 ) -> Result<(), AtomicWriteError> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let before = |phase, source| AtomicWriteError {
-        phase,
-        source,
-        committed: false,
-    };
-    let mut file = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| before("create private temporary file", e))?;
-    set_private_perms(file.path()).map_err(|e| before("protect private temporary file", e))?;
-    file.write_all(bytes)
-        .map_err(|e| before("write private temporary file", e))?;
-    file.as_file()
-        .sync_all()
-        .map_err(|e| before("sync private temporary file", e))?;
-    match mode {
-        AtomicWriteMode::Replace => file.persist(path),
-        AtomicWriteMode::CreateNew => file.persist_noclobber(path),
-    }
-    .map_err(|e| before("install private file", e.error))?;
+    let staged = StagedFile::new(path, bytes)?;
+    flush_together(&[staged.file()]).map_err(|e| before("sync private temporary file", e))?;
+    staged.install(mode)?;
     sync_parent(path).map_err(|source| AtomicWriteError {
         phase: "sync parent directory",
         source,
         committed: true,
+    })
+}
+
+fn before(phase: &'static str, source: io::Error) -> AtomicWriteError {
+    AtomicWriteError {
+        phase,
+        source,
+        committed: false,
+    }
+}
+
+/// A complete private file beside its destination, for callers that install
+/// several files with fewer flushes than [`atomic_write_private`] each. It
+/// is removed if dropped before [`StagedFile::install`]. The caller flushes
+/// it ([`flush_together`]) before installing it, and the directory
+/// ([`sync_parent`]) after.
+#[derive(Debug)]
+pub struct StagedFile {
+    file: tempfile::NamedTempFile,
+    path: PathBuf,
+}
+
+impl StagedFile {
+    /// Writes `bytes` to a private temporary file in the directory of `path`.
+    pub fn new(path: &Path, bytes: &[u8]) -> Result<Self, AtomicWriteError> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|e| before("create private temporary file", e))?;
+        set_private_perms(file.path()).map_err(|e| before("protect private temporary file", e))?;
+        file.write_all(bytes)
+            .map_err(|e| before("write private temporary file", e))?;
+        Ok(Self {
+            file,
+            path: path.to_owned(),
+        })
+    }
+    /// The file to flush.
+    pub fn file(&self) -> &fs::File {
+        self.file.as_file()
+    }
+    /// Renames the file to its destination. Atomic, but durable only once
+    /// the directory is synced; until then a crash may keep or lose it
+    /// independently of other renames in the directory.
+    pub fn install(self, mode: AtomicWriteMode) -> Result<(), AtomicWriteError> {
+        match mode {
+            AtomicWriteMode::Replace => self.file.persist(&self.path),
+            AtomicWriteMode::CreateNew => self.file.persist_noclobber(&self.path),
+        }
+        .map(drop)
+        .map_err(|e| before("install private file", e.error))
+    }
+}
+
+/// Flushes `files` to stable storage at the same time, so waiting for
+/// several costs little more than waiting for one (filesystems commit
+/// concurrent flushes together). Returns once every flush has ended, with
+/// the first failure if any failed.
+pub fn flush_together(files: &[&fs::File]) -> io::Result<()> {
+    let Some((first, rest)) = files.split_first() else {
+        return Ok(());
+    };
+    std::thread::scope(|scope| {
+        let others: Vec<_> = rest
+            .iter()
+            .map(|file| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || file.sync_all())
+                    .map_err(|_| *file)
+            })
+            .collect();
+        let mut result = first.sync_all();
+        for other in others {
+            result = result.and(match other {
+                Ok(flushing) => flushing
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("flush did not finish"))),
+                // No thread to spare: one after the other, never skipped.
+                Err(file) => file.sync_all(),
+            });
+        }
+        result
     })
 }
 
@@ -733,6 +798,56 @@ pub fn list_vault_files(directory: &std::path::Path) -> std::io::Result<Vec<Stri
 mod test {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn staged_files_appear_only_when_installed_and_leave_nothing_when_dropped() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("state");
+        fs::write(&path, "old").unwrap();
+        let (kept, dropped) = (
+            StagedFile::new(&path, b"new").unwrap(),
+            StagedFile::new(&path, b"dropped").unwrap(),
+        );
+        flush_together(&[kept.file(), dropped.file()]).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        drop(dropped);
+        let refused = StagedFile::new(&path, b"refused").unwrap();
+        let error = refused.install(AtomicWriteMode::CreateNew).unwrap_err();
+        assert!(!error.committed);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        kept.install(AtomicWriteMode::Replace).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    /// A file that cannot be flushed.
+    fn unflushable(_root: &Path) -> fs::File {
+        #[cfg(unix)]
+        return fs::File::from(std::os::fd::OwnedFd::from(std::io::pipe().unwrap().1));
+        #[cfg(windows)]
+        {
+            let path = _root.join("read-only");
+            fs::write(&path, "x").unwrap();
+            fs::File::open(path).unwrap()
+        }
+    }
+
+    #[test]
+    fn flushing_together_reports_a_failure_of_any_file() {
+        let root = TempDir::new().unwrap();
+        let good = [
+            tempfile::tempfile_in(root.path()).unwrap(),
+            tempfile::tempfile_in(root.path()).unwrap(),
+        ];
+        let bad = unflushable(root.path());
+        flush_together(&[]).unwrap();
+        flush_together(&[&good[0]]).unwrap();
+        flush_together(&[&good[0], &good[1]]).unwrap();
+        flush_together(&[&bad]).unwrap_err();
+        flush_together(&[&bad, &good[0], &good[1]]).unwrap_err();
+        flush_together(&[&good[0], &bad, &good[1]]).unwrap_err();
+        flush_together(&[&good[0], &good[1], &bad]).unwrap_err();
+    }
 
     #[test]
     fn absolute_unicode_paths_preserve_names_without_requiring_an_existing_file() {

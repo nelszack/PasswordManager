@@ -1064,8 +1064,9 @@ impl Vault {
         .map_err(|e| e.to_string())?;
         let bytes = try_encrypt_file_in_place(&mut key, std::mem::take(&mut *plaintext))
             .map_err(|e| e.to_string())?;
-        let unconfirmed = commit_status(self.persist_cloud_data(credentials, data, key, &bytes))
-            .map_err(|e| e.to_string())?;
+        let unconfirmed =
+            commit_status(self.persist_cloud_data(credentials, data, key, &bytes, true))
+                .map_err(|e| e.to_string())?;
         Ok(Applied {
             digest: self.state_token(),
             base: BaseState::of(self, position),
