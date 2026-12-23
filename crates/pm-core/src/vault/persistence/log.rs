@@ -1584,8 +1584,10 @@ impl LogStore {
                 next.synced = next.history;
                 next.received = received;
             }
-            Change::Replace(..) => next.received = None,
-            Change::Overlay(..) | Change::Compact => {}
+            // A merge with the cloud copy; a full save (such as a data-key
+            // rotation) goes on from the same state.
+            Change::Replace(_, Some(_)) => next.received = None,
+            Change::Replace(_, None) | Change::Overlay(..) | Change::Compact => {}
         }
         if let Some(bytes) = snapshot {
             install_snapshot_cache(&paths, &next, &candidate, bytes)?;

@@ -619,16 +619,23 @@ the edit.
 The step is authenticated with the manifest and is only taken from exactly
 the version it started at. A restored older layout records an earlier step,
 which does not start at the newer checkpoint's version, so it stays an older
-state (*Lineage*). A merge, or a marker for another state, clears the step.
+state (*Lineage*). A merge, or a marker for another state, clears the step;
+edits, credential changes and data-key rotations keep it with the marker.
 Upload conditions do not change: the upload onto the received version still
 carries it as `If-Match`.
 
 At most one checkpoint is held: more received changes save it before they are
 applied, because their step must start at the version on disk. The end of the
-process saves it too, and a deleted vault drops it. A held checkpoint is not
-saved over one that another process wrote meanwhile. If it cannot be saved,
+process saves it too, and a deleted vault drops it. If it cannot be saved,
 the next sync restores it from the step. The cost of losing it is its base:
 the next upload is one full snapshot.
+
+A held checkpoint counts only while the disk still has the one it replaces.
+If another process synchronized the vault, turned its sync off or removed its
+checkpoint, the disk decides, and the held one is dropped. The save compares
+the two after its files are flushed, directly before it renames them.
+Checkpoints have no lock between processes, so, as with every checkpoint
+save, a write that lands between that comparison and the rename is lost.
 
 A full download takes the same steps, but saves its checkpoint before it
 lets go of the vault.

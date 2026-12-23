@@ -3,11 +3,14 @@
 //! The storage commit that applies cloud changes records which cloud version
 //! it applied, so a checkpoint that a crash loses can be restored from it
 //! ([`crate::cloud::engine`]). Nothing has to wait for that checkpoint then:
-//! it is kept here, where this process reads it ([`checkpoint`], [`base`]),
-//! and saved with its base a moment later, so its flushes do not compete
-//! with an edit made right after the changes appeared. A checkpoint written
-//! before that supersedes the held one ([`supersede`]); an upload then never
-//! waits for a base that its reply replaces.
+//! it is kept here, where this process reads it ([`checkpoint`]), and saved
+//! with its base a moment later, so its flushes do not compete with an edit
+//! made right after the changes appeared. A checkpoint written before that
+//! supersedes the held one ([`supersede`]); an upload then never waits for a
+//! base that its reply replaces.
+//!
+//! The disk decides: once another process changes or removes the checkpoint
+//! there, the held one no longer counts ([`Checkpoint::continues`]).
 //!
 //! At most one checkpoint of a vault is held: the next received changes
 //! save it first ([`flush`]), because the step that their commit records
@@ -52,17 +55,33 @@ fn position(held: &Registry, file: &Path) -> Option<usize> {
     held.1.iter().position(|held| held.file == file)
 }
 
-/// The held checkpoint of `vault`, which is newer than the one on disk.
-pub(super) fn checkpoint(vault: &Path) -> Option<Binding> {
-    let (held, file) = (held(), binding_path(vault));
-    position(&held, &file).map(|at| held.1[at].state.clone())
+/// What is held for a vault, as [`checkpoint`] found it.
+pub(super) struct Checkpoint {
+    pub state: Binding,
+    pub base: Option<Vec<u8>>,
+    pub replaces: Option<Binding>,
+}
+impl Checkpoint {
+    /// Whether `saved`, the checkpoint on disk, is still the one this
+    /// replaces, or already this one. Otherwise another process saved a
+    /// newer one (or removed it), and this one no longer counts.
+    pub fn continues(&self, saved: &Option<Binding>) -> bool {
+        self.replaces == *saved || Some(&self.state) == saved.as_ref()
+    }
 }
 
-/// The sync base of the held checkpoint of `vault`; `Some(None)` if that
-/// checkpoint has none.
-pub(super) fn base(vault: &Path) -> Option<Option<Vec<u8>>> {
+/// The held checkpoint of `vault`. It counts only while the disk still has
+/// the one it replaces.
+pub(super) fn checkpoint(vault: &Path) -> Option<Checkpoint> {
     let (held, file) = (held(), binding_path(vault));
-    position(&held, &file).map(|at| held.1[at].base.clone())
+    position(&held, &file).map(|at| {
+        let held = &held.1[at];
+        Checkpoint {
+            state: held.state.clone(),
+            base: held.base.clone(),
+            replaces: held.replaces.clone(),
+        }
+    })
 }
 
 /// Forgets the held checkpoint of `vault`, for a caller that replaces or
@@ -89,6 +108,11 @@ pub(super) fn supersede(
     state: &Binding,
     write: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    if checkpoint(vault)
+        .is_some_and(|held| !saved_binding(vault).is_ok_and(|saved| held.continues(&saved)))
+    {
+        discard(vault);
+    }
     let file = binding_path(vault);
     let mut held = held();
     let id = loop {
@@ -158,13 +182,13 @@ fn save(mut held: Registry, at: usize) -> Result<(), String> {
     let (vault, state, base) = (entry.vault.clone(), entry.state.clone(), entry.base.clone());
     let replaces = entry.replaces.clone();
     drop(held);
-    // Another process synchronized the vault meanwhile: its checkpoint is
-    // the newer one.
+    let staged = StagedCheckpoint::new(&vault, &state, base.as_deref())?;
+    staged.flush()?;
+    // Last, so that only the renames follow: another process may have
+    // synchronized the vault, changed its sync setting or deleted it.
     if saved_binding(&vault)? != replaces {
         return Ok(());
     }
-    let staged = StagedCheckpoint::new(&vault, &state, base.as_deref())?;
-    staged.flush()?;
     staged.install()
 }
 

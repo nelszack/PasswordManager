@@ -298,8 +298,10 @@ pub(crate) fn base_path(vault: &Path) -> PathBuf {
 /// The sealed sync base, if any. A missing or unreadable base only means the
 /// next transfer is a full snapshot.
 pub(crate) fn read_base(vault: &Path) -> Option<Vec<u8>> {
-    if let Some(base) = saving::base(vault) {
-        return base;
+    if let Some(held) = saving::checkpoint(vault)
+        && saved_binding(vault).is_ok_and(|saved| held.continues(&saved))
+    {
+        return held.base;
     }
     read_bounded_file(&base_path(vault), 64 * 1024 * 1024)
         .ok()
@@ -330,13 +332,15 @@ pub(crate) fn remove_binding(vault: &Path) -> Result<(), String> {
         Err(_) => Err("Vault removed, but its sync settings could not be removed".into()),
     }
 }
-/// The vault's checkpoint: the one on disk, or a newer one that this process
-/// is about to save ([`saving`]).
+/// The vault's checkpoint: the one on disk, or the one that this process is
+/// about to replace it with ([`saving`]).
 pub fn binding(vault: &Path) -> Result<Option<Binding>, String> {
-    match saving::checkpoint(vault) {
-        Some(state) => Ok(Some(state)),
-        None => saved_binding(vault),
-    }
+    let held = saving::checkpoint(vault);
+    let saved = saved_binding(vault)?;
+    Ok(match held {
+        Some(held) if held.replaces == saved => Some(held.state),
+        _ => saved,
+    })
 }
 /// The checkpoint on disk.
 fn saved_binding(vault: &Path) -> Result<Option<Binding>, String> {

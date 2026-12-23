@@ -642,20 +642,103 @@ async fn a_held_checkpoint_does_not_outlive_its_vault() {
     }
 }
 
-/// Another process that synchronized the vault meanwhile left a newer
-/// checkpoint, which the held one does not replace.
+/// What another process does to the checkpoint on disk counts, not the held
+/// one: before the save, and while its files are being flushed.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_held_checkpoint_does_not_replace_another_process_s() {
-    let ((_a_dir, a), (_b_dir, b), _remote) = edited_pair().await;
-    engine::sync(&a, None, Bind::Existing).await.unwrap();
-    delay_saves(&path(&b), HELD);
-    engine::sync(&b, None, Bind::Existing).await.unwrap();
-    let mut newer = crate::cloud::binding(&path(&b)).unwrap().unwrap();
-    newer.version = Some("ab".repeat(32));
-    let file = path(&b).with_extension("sync.json");
-    std::fs::write(file, serde_json::to_vec(&newer).unwrap()).unwrap();
-    saving::flush(&path(&b)).unwrap();
-    assert_eq!(crate::cloud::binding(&path(&b)).unwrap(), Some(newer));
+async fn a_held_checkpoint_yields_to_another_process() {
+    for (removed, during) in [(false, false), (false, true), (true, false), (true, true)] {
+        let ((_a_dir, a), (_b_dir, b), remote) = edited_pair().await;
+        engine::sync(&a, None, Bind::Existing).await.unwrap();
+        delay_saves(&path(&b), HELD);
+        engine::sync(&b, None, Bind::Existing).await.unwrap();
+        let [_, base] = on_disk(&path(&b));
+        // Disabling sync there reads the checkpoint on disk, not the held one.
+        let file = path(&b).with_extension("sync.json");
+        let mut other: crate::cloud::Binding =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        other.enabled = false;
+        let expected = (!removed).then(|| other.clone());
+        let act = move || {
+            if removed {
+                std::fs::remove_file(&file).unwrap();
+            } else {
+                std::fs::write(&file, serde_json::to_vec(&other).unwrap()).unwrap();
+            }
+        };
+        if during {
+            observe(
+                &path(&b),
+                Some(Arc::new(move |step| {
+                    if step == Step::Flushed(2) {
+                        act();
+                    }
+                })),
+            );
+        } else {
+            act();
+            assert_eq!(crate::cloud::binding(&path(&b)).unwrap(), expected);
+            rename(&b, 5, "Not to be uploaded");
+            requests(&remote);
+            let error = engine::sync(&b, None, Bind::Existing).await.unwrap_err();
+            let refusal = if removed { "not connected" } else { "disabled" };
+            assert!(error.contains(refusal), "{error}");
+            assert_eq!(requests(&remote), [""; 0]);
+        }
+        saving::flush(&path(&b)).unwrap();
+        observe(&path(&b), None);
+        let [_, kept] = on_disk(&path(&b));
+        assert!(kept == base, "the held base was saved");
+        let kept = crate::cloud::binding(&path(&b)).unwrap();
+        if during {
+            assert_eq!(kept, expected);
+        } else {
+            // The refused sync may have moved it on to the received version.
+            assert_eq!(
+                kept.map(|kept| kept.enabled),
+                expected.map(|other| other.enabled)
+            );
+        }
+    }
+}
+
+/// A credential change or a data-key rotation while a checkpoint is held,
+/// then a crash that loses it: the new key block and the received step are
+/// both kept, so the device goes on synchronizing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_change_keeps_the_step_of_a_lost_checkpoint() {
+    for rotated in [false, true] {
+        let ((_a_dir, a), (b_dir, b), remote) = edited_pair().await;
+        engine::sync(&a, None, Bind::Existing).await.unwrap();
+        delay_saves(&path(&b), HELD);
+        engine::sync(&b, None, Bind::Existing).await.unwrap();
+        rekey(&b, &PasswordType::Password(ROTATION_PASSWORD.into()));
+        if rotated {
+            rotate(&b);
+        }
+        rename(&b, 5, "After the change");
+        // The power goes: what is on disk is all there is.
+        let crashed = tempfile::tempdir().unwrap();
+        for entry in std::fs::read_dir(b_dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            copy_tree(&entry.path(), &crashed.path().join(entry.file_name()));
+        }
+        let device = open(crashed.path(), "device.enc", &b, &b.url);
+        requests(&remote);
+        engine::sync(&device, None, Bind::Existing).await.unwrap();
+        assert!(
+            requests(&remote)
+                .iter()
+                .all(|sent| sent.starts_with(&format!("PUT if-match {}", tag(3)))),
+            "uploaded onto the received version"
+        );
+        assert_eq!(installed(&remote), Some(own_write_key(&device)));
+        let (_other_dir, other) = fresh_device(&device).await;
+        assert_eq!(data(&other), data(&device));
+        assert_eq!(
+            data(&other).items[&ItemId(5)].entry.name,
+            "After the change"
+        );
+    }
 }
 
 /// A checkpoint that cannot be saved after the changes were applied is
