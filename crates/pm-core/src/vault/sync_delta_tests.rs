@@ -1726,6 +1726,60 @@ async fn attachments_travel_once_as_blobs_and_deltas_only_reference_them() {
     assert_eq!(blobs(b_dir.path(), "device.enc"), 0);
 }
 
+/// An attachment removed while the delta that adds it is in flight deletes
+/// its blob in the removing commit. The server then asks for the blob, which
+/// this device no longer has: the server keeps nothing of that delta, and
+/// the next sync uploads the state without the attachment.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attachment_removed_during_its_upload_is_never_half_sent() {
+    let (a_dir, a, remote) = connected(20).await;
+    let (_b_dir, b) = second_device(&a, &a.url);
+    let content = Zeroizing::new((0..50_000u32).map(|i| (i % 241) as u8).collect::<Vec<_>>());
+    {
+        let mut guard = a.vault.lock().unwrap();
+        let (vault, credentials) = &mut *guard;
+        vault
+            .add_attachment(&Target::Id(4), "scan.pdf", content, credentials)
+            .unwrap();
+    }
+    assert_eq!(blob_count(a_dir.path(), "a.enc"), 1);
+    requests(&remote);
+    let (arrived, arrival) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    remote.lock().unwrap().hold = Some((arrived, released));
+    let (synced, ()) = tokio::join!(engine::sync(&a, None, Bind::Existing), async {
+        tokio::task::spawn_blocking(move || arrival.recv().unwrap())
+            .await
+            .unwrap();
+        {
+            let mut guard = a.vault.lock().unwrap();
+            let (vault, credentials) = &mut *guard;
+            vault
+                .remove_attachment(&Target::Id(4), "scan.pdf", credentials)
+                .unwrap();
+        }
+        release.send(()).unwrap();
+    });
+    assert!(synced.is_err(), "{synced:?}");
+    assert_eq!(blob_count(a_dir.path(), "a.enc"), 0);
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(1))]
+    );
+    {
+        let remote = remote.lock().unwrap();
+        assert!(remote.blobs.is_empty() && remote.deltas.is_empty());
+    }
+    engine::sync(&a, None, Bind::Existing).await.unwrap();
+    assert_eq!(
+        requests(&remote),
+        [format!("PUT delta if-match {}", tag(1))]
+    );
+    engine::sync(&b, None, Bind::Existing).await.unwrap();
+    assert_eq!(data(&b), data(&a));
+    assert!(data(&b).items[&ItemId(4)].attachments.is_empty());
+}
+
 /// The blob files in the storage of the vault file `name` in `directory`.
 fn blob_count(directory: &std::path::Path, name: &str) -> usize {
     std::fs::read_dir(directory.join(format!("{name}.storage")).join("blobs"))
