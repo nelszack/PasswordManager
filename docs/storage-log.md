@@ -555,7 +555,9 @@ backup or export, and is never sent anywhere.
   (246,719), and an append that would pass the limit rewrites instead. When
   not all fit, the file keeps the scores with the smallest fingerprints, so a
   vault with more distinct passwords keeps the same subset across unlocks, and
-  a batch whose new scores all fall outside it writes nothing.
+  a batch whose new scores all fall outside it writes nothing. An audit whose
+  new scores do not fit first drops the scores of passwords no longer in the
+  vault, so they never keep live ones out.
 - **Written only by an audit or a weak list**, off the vault queue, with what
   it scored in one chunk per batch. Commits score nothing: a password written
   by an add, edit or import, or applied from another device, is scored by the
