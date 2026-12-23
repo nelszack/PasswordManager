@@ -31,7 +31,7 @@ const SEAL: usize = 40;
 /// base_revision and summary before the record in the plaintext.
 const PREFIX: usize = 8 + 32;
 /// The most blobs one delta may reference (the server's limit too).
-const MAX_BLOBS: usize = 1024;
+const MAX_BLOBS: usize = crate::cloud::MAX_DELTA_BLOBS;
 /// The largest delta record a client sends (the server's limit too): a
 /// larger change travels as a full snapshot.
 pub(crate) const MAX_DELTA: u64 = 16 << 20;

@@ -54,6 +54,11 @@ const WRITE_KEY_HEADER: &str = "pm-write-key";
 const NEW_WRITE_KEY_HEADER: &str = "pm-new-write-key";
 /// The server's limit on records after one full snapshot.
 const MAX_CHAIN: usize = 2048;
+/// The most blobs one delta may reference (the server's `maxDeltaBlobs`).
+pub(crate) const MAX_DELTA_BLOBS: usize = 1024;
+/// The longest missing-blob list (`{"missing":["<64 hex>",...]}`), at 67
+/// bytes per blob.
+const MAX_MISSING_BODY: u64 = 67 * MAX_DELTA_BLOBS as u64 + 64;
 /// The largest chain download: its snapshot, deltas that never exceed it
 /// (the server refuses more), and the framing of every record.
 const MAX_CHAIN_BODY: u64 = 2 * MAX_BYTES + 4 + 41 * (MAX_CHAIN as u64 + 1);
@@ -719,18 +724,7 @@ impl CloudClient {
             409 => return Ok(DeltaUploaded::Snapshot),
             403 => return Ok(DeltaUploaded::Refused(installed_key(&response))),
             424 => {
-                #[derive(Deserialize)]
-                struct Missing {
-                    missing: Vec<String>,
-                }
-                let body: Missing = serde_json::from_slice(&Self::read(response, 64 * 1024).await?)
-                    .map_err(|_| "Invalid missing-blob list")?;
-                let ids = body
-                    .missing
-                    .iter()
-                    .map(|id| hex::decode(id).ok().and_then(|id| id.try_into().ok()))
-                    .collect::<Option<Vec<_>>>()
-                    .filter(|ids| !ids.is_empty() && ids.len() <= 1024)
+                let ids = missing_blobs(&Self::read(response, MAX_MISSING_BODY).await?)
                     .ok_or("Invalid missing-blob list")?;
                 return Ok(DeltaUploaded::MissingBlobs(ids));
             }
@@ -848,6 +842,20 @@ impl CloudClient {
         }
         Self::read(Self::checked(response)?, MAX_BLOB).await
     }
+}
+
+/// The blobs a refused delta still needs, from the server's `424` body.
+fn missing_blobs(body: &[u8]) -> Option<Vec<crate::vault::BlobId>> {
+    #[derive(Deserialize)]
+    struct Missing {
+        missing: Vec<String>,
+    }
+    let body: Missing = serde_json::from_slice(body).ok()?;
+    body.missing
+        .iter()
+        .map(|id| hex::decode(id).ok()?.try_into().ok())
+        .collect::<Option<Vec<_>>>()
+        .filter(|ids| !ids.is_empty() && ids.len() <= MAX_DELTA_BLOBS)
 }
 
 /// The message for an upload refused with a 4xx status.
@@ -1061,6 +1069,30 @@ mod tests {
             max_delta,
             "clients never send a delta the server refuses for its size"
         );
+        assert!(
+            records.contains(&format!("maxDeltaBlobs = {MAX_DELTA_BLOBS}\n")),
+            "sync-server/records.go maxDeltaBlobs must equal MAX_DELTA_BLOBS"
+        );
+    }
+
+    /// A delta that references as many blobs as allowed, all missing, gets a
+    /// list the client reads: refusing it would fail every retry too.
+    #[test]
+    fn the_longest_missing_blob_list_fits_its_limit() {
+        // As Go's json.Encoder writes it: compact, with a final newline.
+        let list = |count: usize| {
+            let ids: Vec<_> = (0..count).map(|n| format!("\"{n:064x}\"")).collect();
+            format!("{{\"missing\":[{}]}}\n", ids.join(","))
+        };
+        let longest = list(MAX_DELTA_BLOBS);
+        assert!(longest.len() as u64 <= MAX_MISSING_BODY);
+        assert_eq!(
+            missing_blobs(longest.as_bytes()).map(|ids| ids.len()),
+            Some(MAX_DELTA_BLOBS)
+        );
+        assert_eq!(missing_blobs(list(MAX_DELTA_BLOBS + 1).as_bytes()), None);
+        assert_eq!(missing_blobs(list(0).as_bytes()), None);
+        assert_eq!(missing_blobs(b"{\"missing\":[\"00\"]}"), None);
     }
 
     /// The longest chain the server serves parses within the download limit,
