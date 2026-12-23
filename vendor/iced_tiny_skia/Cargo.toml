@@ -39,10 +39,12 @@ default = [
     "x11",
     "wayland",
 ]
-# Pruned from this local copy (see README.pm.md); enabling one is a compile error.
-geometry = []
-image = []
-svg = []
+geometry = ["iced_graphics/geometry"]
+image = ["iced_graphics/image"]
+svg = [
+    "iced_graphics/svg",
+    "resvg",
+]
 wayland = [
     "softbuffer/wayland",
     "softbuffer/wayland-dlopen",
@@ -74,6 +76,10 @@ version = "0.10"
 
 [dependencies.log]
 version = "0.4"
+
+[dependencies.resvg]
+version = "0.45"
+optional = true
 
 [dependencies.rustc-hash]
 version = "2.0"

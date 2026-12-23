@@ -5,11 +5,7 @@ mod connection;
 mod discovery;
 mod editor;
 mod file_picker;
-#[cfg(all(
-    unix,
-    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-))]
-mod font_prefetch;
+mod fonts;
 mod generator;
 #[rustfmt::skip]
 mod icon_chars;
@@ -63,15 +59,18 @@ pub fn run(conf: Config, client: AuthenticatedClient, open: Option<usize>) -> Re
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return Err("No desktop display is available. Run pm --help for CLI commands.".into());
     }
-    prepare_fonts();
+    fonts::install();
     iced::application(
         move || App::boot(conf.clone(), client.clone(), open),
         App::update_and_publish,
         App::view,
     )
     .title("Password Manager")
-    // Icons on buttons, tabs and lists (a 5 KB Material Icons subset).
-    .font(include_bytes!("../../../../assets/material-icons.ttf").as_slice())
+    // The UI font, and the icons on buttons, tabs and lists (a 5 KB Material
+    // Icons subset). Other fonts load only for characters these lack.
+    .font(fonts::UI_FONT_BYTES)
+    .font(fonts::ICON_FONT_BYTES)
+    .default_font(fonts::UI_FONT)
     .theme(App::theme)
     .scale_factor(App::scale_factor)
     .window(iced::window::Settings {
@@ -97,25 +96,6 @@ pub fn run(conf: Config, client: AuthenticatedClient, open: Option<usize>) -> Re
     .subscription(App::subscription)
     .run()
     .map_err(|error| format!("could not open the desktop interface: {error}"))
-}
-
-/// Scan the system fonts on a worker thread while the window, renderer and
-/// service connection start. The first text layout waits for this scan (the
-/// font system is a process-wide `OnceLock`), so overlapping it with the rest
-/// of startup brings the first frame forward. When the font files are not yet
-/// in the page cache, the scan is bound by disk reads; on Linux they are also
-/// read ahead in parallel (see [`font_prefetch`]).
-fn prepare_fonts() {
-    #[cfg(all(
-        unix,
-        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-    ))]
-    font_prefetch::start();
-    let _ = std::thread::Builder::new()
-        .name("pm-font-scan".into())
-        .spawn(|| {
-            let _ = iced::advanced::graphics::text::font_system();
-        });
 }
 
 fn window_size_path() -> Option<std::path::PathBuf> {
