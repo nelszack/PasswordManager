@@ -709,6 +709,10 @@ combined with passphrase generation.
 pm add --name "github.com" --username "user@email.com" --generate-password --copy
 ```
 
+A login password typed at the prompt is checked as it is saved: if it is weak,
+`pm add` prints a warning after the save (on standard error, so `--json`
+output is unchanged) with a `pm update NAME --generate` command to replace it.
+
 Login items are the default. Repeat `--url` to associate several sites with the
 same login; the first URL is primary and every additional URL participates in
 search and browser-extension matching:

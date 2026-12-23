@@ -152,6 +152,12 @@ pub enum ServerCommand {
     Add {
         entry: TypedEntry,
         copy_timeout: u8,
+        /// Return the new login password's strength score in the reply
+        /// ([`crate::protocol::RpcResponse::password_score`]), so the CLI can
+        /// warn about a weak password without scoring it itself. Only the
+        /// CLI asks; no other reply carries a score.
+        #[serde(default)]
+        check_strength: bool,
     },
     Get {
         target: Target,

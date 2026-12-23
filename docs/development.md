@@ -809,7 +809,7 @@ cannot silently turn a persistent write into a memory-only success.
 
 Every saved vault is transaction storage (`VaultStore::Log`): each
 transaction is one authenticated, chained log frame and an atomic manifest
-replacement, compacting into a fresh checkpoint every 256 frames, on data-key
+replacement, compacting into a fresh checkpoint every 1024 frames, on data-key
 rotation, or on full replacement. New, restored and imported vaults are created
 as layouts (`Vault::install_new`); a portable snapshot found at a vault name (a
 download or recovery copy) converts on its first unlock. Every object is
@@ -1297,9 +1297,13 @@ cargo test --locked --release -p pm-core --lib \
 `storage_benchmarks` (`crates/pm-core/src/vault/persistence/log_benchmarks.rs`, suite
 `storage`) runs transaction storage (`log_*`) on the core fixture: durable
 single and two-item mutations, the same mutation in an attachment-heavy vault
-(20 × 1 MiB), post-KDF unlock (cached session key, so no Argon2), unlock with a
-maximal 255-frame log, explicit compaction, a full 257-commit cycle including
-its compaction (divide by 257 for the amortized cost), and snapshot
+(20 × 1 MiB), a durable import of 1,000 logins, a password edit, post-KDF unlock
+(cached session key, so no Argon2), the first audit after an unlock with the
+scores an earlier session kept (docs/storage-log.md, *Strength scores*), unlock with a
+maximal 1024-frame log (the most an unlock replays; the byte bound is lifted
+so that every fixture size reaches it), explicit compaction, a
+full 1025-commit cycle including its compaction (divide by 1025 for the
+amortized cost), and snapshot
 materialization for sync. Fixture layouts are created outside timings. Run it like the command above with
 `storage_benchmarks` as the filter.
 

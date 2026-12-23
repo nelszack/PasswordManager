@@ -258,17 +258,18 @@ impl Output {
         client: &AuthenticatedClient,
         command: ServerCommand,
     ) -> Result<(), i32> {
-        self.send_command_with_hint(client, command, None)
+        self.send_command_with_hint(client, command, None).map(drop)
     }
 
     /// Like [`Self::send_command`]; `empty_hint` replaces the empty-vault text
-    /// when a search or filtered list returns nothing.
+    /// when a search or filtered list returns nothing. A success returns the
+    /// password score an `add` asked for.
     pub fn send_command_with_hint(
         &self,
         client: &AuthenticatedClient,
         command: ServerCommand,
         empty_hint: Option<&str>,
-    ) -> Result<(), i32> {
+    ) -> Result<Option<u8>, i32> {
         let envelope = zeroize::Zeroizing::new(RequestEnvelope::new(command));
         let operation_id = envelope.operation_id.clone();
         let response = match super::request(client, &envelope, self) {
@@ -286,6 +287,7 @@ impl Output {
         };
         let code = response.code;
         let notice = response.notice.clone();
+        let password_score = response.password_score;
         // A copy you asked for that failed is a failure in every output mode.
         if self.json
             && code == 0
@@ -380,6 +382,10 @@ impl Output {
         if copy_failed {
             return Err(1);
         }
-        if code == 0 { Ok(()) } else { Err(code) }
+        if code == 0 {
+            Ok(password_score)
+        } else {
+            Err(code)
+        }
     }
 }

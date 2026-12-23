@@ -442,6 +442,7 @@ mod tests {
             ServerCommand::Add {
                 entry,
                 copy_timeout: 0,
+                check_strength: false,
             },
         );
         list(api).unwrap()["items"]
@@ -909,6 +910,7 @@ mod tests {
                 ServerCommand::Add {
                     entry: copying,
                     copy_timeout: 0,
+                    check_strength: false,
                 }
             )
             .is_err()
@@ -934,6 +936,7 @@ mod tests {
                 ServerCommand::Add {
                     entry: copying,
                     copy_timeout: 10,
+                    check_strength: false,
                 }
             )
             .is_err()

@@ -113,6 +113,7 @@ impl AuditEntrySnapshot {
 }
 
 mod audit;
+mod strength;
 pub use audit::{PendingAudit, PendingScores};
 pub(crate) mod attachments;
 pub mod passkey_pin;
@@ -368,10 +369,11 @@ impl Item {
             .map_or(self.entry.created.as_str(), Timestamp::as_str)
     }
     fn password_score(&self) -> zxcvbn::Score {
-        *self
-            .strength
-            .0
-            .get_or_init(|| run_blocking_io(|| zxcvbn::zxcvbn(&self.entry.password, &[]).score()))
+        *self.strength.0.get_or_init(|| {
+            #[cfg(test)]
+            audit::SCORED.set(audit::SCORED.get() + 1);
+            run_blocking_io(|| zxcvbn::zxcvbn(&self.entry.password, &[]).score())
+        })
     }
     fn view(&self) -> EntryView<'_> {
         EntryView {

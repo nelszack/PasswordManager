@@ -100,6 +100,49 @@ fn storage_benchmarks() {
                 || (),
                 |_| open(directory.path()),
             );
+            // A durable import of 1,000 new logins (left for the next audit
+            // to score).
+            let imported: String = std::iter::once("name,url,username,password\n".to_owned())
+                .chain((1..=1000).map(|n| {
+                    format!("Imported {n},https://imported-{n}.example.invalid,someone,import-secret-{n}\n")
+                }))
+                .collect();
+            config.measure(
+                "storage",
+                &name("import_durable"),
+                size,
+                || stored(&plain),
+                |(_, value, key)| {
+                    value
+                        .import_contents(&imported, ConflictPolicy::Skip, false, None, 10, key)
+                        .unwrap()
+                },
+            );
+            // A single edit that changes the password: no score is computed
+            // or kept at write time.
+            config.measure(
+                "storage",
+                &name("password_mutation_durable"),
+                size,
+                || stored(&plain),
+                |(_, value, key)| {
+                    let mut update = change(1);
+                    update.entry.password = Some("Changed-Synthetic-Lantern-4410".into());
+                    value
+                        .update_typed_entry_with_limit(update, key, 10)
+                        .unwrap()
+                },
+            );
+            // The first audit after an unlock, once an earlier session's
+            // audit has run: every score is cold in memory.
+            black_box(open(directory.path()).audit_snapshot(&AuditOptions::default()));
+            config.measure(
+                "storage",
+                &name("audit_after_unlock"),
+                size,
+                || open(directory.path()),
+                |value| black_box(value.audit_snapshot(&AuditOptions::default())),
+            );
             let (heavy_directory, _, _) = stored(&heavy);
             config.measure(
                 "storage",
@@ -109,8 +152,11 @@ fn storage_benchmarks() {
                 |_| open(heavy_directory.path()),
             );
         }
-        // The replay bound: one frame short of compaction.
+        // The replay bound: a log of `COMPACT_RECORDS` frames, the most any
+        // unlock replays (the next commit compacts). The byte bound is lifted
+        // so that a small fixture reaches it too.
         let (directory, mut value, mut key) = stored(&plain);
+        compact_bytes_floor(u64::MAX);
         for round in 0..COMPACT_RECORDS {
             let mut update = change(1 + round as usize % size);
             update.entry.update.name = Some(format!("Round {round}"));
@@ -118,6 +164,10 @@ fn storage_benchmarks() {
                 .update_typed_entry_with_limit(update, &mut key, 10)
                 .unwrap();
         }
+        compact_bytes_floor(MIN_COMPACT_BYTES);
+        let manifest =
+            read_manifest(&Paths::new(directory.path(), "benchmark.enc"), &mut key).unwrap();
+        assert_eq!(manifest.sequence - manifest.base_sequence, COMPACT_RECORDS);
         config.measure(
             "storage",
             "log_unlock_decode_full_log",
@@ -135,7 +185,7 @@ fn storage_benchmarks() {
         // Amortized: a full compaction cycle of single-item commits.
         config.measure(
             "storage",
-            "log_mutation_cycle_257",
+            "log_mutation_cycle_1025",
             size,
             || stored(&plain),
             |(_, value, key)| {

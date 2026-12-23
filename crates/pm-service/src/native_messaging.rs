@@ -956,6 +956,7 @@ fn command_for_request(request: &mut NativeRequest) -> Result<ServerCommand, Str
                 favorite: false,
             },
             copy_timeout: 0,
+            check_strength: false,
         }),
         NativeAction::UpdateCredentials => {
             // The page origin authorizes the browser selection; updating a

@@ -502,6 +502,10 @@ pub struct RpcResponse {
     /// addition to its result (for example, a vault format upgrade).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// The zxcvbn score (0–4) of a login password just added, only when the
+    /// `add` asked for it (`check_strength`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_score: Option<u8>,
 }
 impl RpcResponse {
     pub fn new(code: ResponseCode, payload: ResponsePayload) -> Self {
@@ -515,6 +519,7 @@ impl RpcResponse {
             changes: None,
             vault_revision: None,
             notice: None,
+            password_score: None,
         }
     }
     pub fn success(payload: ResponsePayload) -> Self {

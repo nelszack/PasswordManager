@@ -96,6 +96,22 @@ Trash purged.
 $ pm trash
 ? 0
 Trash is empty.
+# A weak typed login password is reported after the save, from the score the
+# server computed; --json output stays the same and the warning goes to stderr.
+$ pm --password-stdin add --no-copy --name "Weak one"
+< password
+? 0
+Added "Weak one".
+! Warning: this password is weak (Very weak, 0/4). Replace it with `pm update "Weak one" --generate`.
+$ pm --json --password-stdin add --no-copy --name "Weak two"
+< password
+? 0
+{"data":"Added “Weak two”.","ok":true,"operation":[..]}
+! Warning: this password is weak (Very weak, 0/4). Replace it with `pm update "Weak two" --generate`.
+$ pm --password-stdin add --no-copy --name "Strong one"
+< Cedar-Lantern-Quartz-9274!
+? 0
+Added "Strong one".
 $ pm lock
 ? 0
 Vault locked.
