@@ -33,7 +33,7 @@ class SyncConnectivityTest {
                     .put("server", server)
                     .put("token", "0".repeat(64))
             val reply =
-                JSONObject(NativeBridge.call(context, directory.absolutePath, request.toString()))
+                JSONObject(NativeBridge.request(context, directory.absolutePath, request.toString()))
             assertFalse("The diagnostic token must not authorize access", reply.getBoolean("ok"))
             assertEquals(
                 reply.optString("error"),
@@ -41,7 +41,7 @@ class SyncConnectivityTest {
                 reply.optString("error"),
             )
         } finally {
-            directory.deleteRecursively()
+            SyntheticStorage.remove(context, directory)
         }
     }
 }
