@@ -48,7 +48,15 @@ with a certificate your devices trust. Common choices:
 
 Use the resulting HTTPS URL, including any nondefault port, on clients. If the
 proxy runs in a different network namespace or host, make sure it can reach the
-service's listen address. Clients need only that URL and a separately issued
+service's listen address.
+
+**Idle timeouts.** Automatic sync keeps one waiting download per armed vault
+open for up to 270 seconds with no bytes flowing (see *Transfers and
+timeouts*). Many reverse proxies end such a request after 60 seconds: with
+nginx, set `proxy_read_timeout 300s;` (and `proxy_send_timeout 300s;`) for the
+sync location. Caddy's `reverse_proxy` has no such default. Clients notice a
+cut wait and fall back to 25-second waits for an hour, which works through a
+60-second limit at about ten times the idle request rate. Clients need only that URL and a separately issued
 device token, as shown below.
 Desktop/CLI clients permit localhost HTTP for development; Android's connection
 form requires HTTPS. Clients do not follow
@@ -126,11 +134,43 @@ Keystore instead of the desktop token file. Every enrolled device has access
 to all vaults on this personal server; multi-user vault access controls are not
 implemented.
 
-Revoke a device immediately, without restarting the server:
+Revoke a device immediately, without restarting the server. A waiting
+download the device already holds ends within 10 seconds, and never delivers
+a change committed after the revocation:
 
 ```bash
 ~/.local/bin/pm-sync --data ~/.local/share/pm-sync --revoke-device ID_PRINTED_DURING_ENROLLMENT
 ```
+
+### Creation permits
+
+The first snapshot of a vault ID registers that vault's write key, so the
+server accepts it only from a device that holds a **creation permit**.
+Otherwise any enrolled (or stolen) device token that knows a vault ID could
+create it first, for example after the upgrade below moves the old vaults
+aside, and lock its owner out. Before a device's first `pm sync enable` of a
+new vault, allow it:
+
+```bash
+~/.local/bin/pm-sync --data ~/.local/share/pm-sync --allow-create DEVICE_ID \
+  [--vault VAULT_ID] [--permit-ttl 1h]
+```
+
+`DEVICE_ID` is the revocation ID printed at enrollment. A permit is for one
+device and, with `--vault`, for one vault ID. It expires after `--permit-ttl`
+(default one hour), and the first vault the device creates uses it up.
+Granting again replaces the device's permit, and revoking the device removes
+it. Permits are files in `permits/` and take effect without a restart.
+
+A creation durably marks the permit as claimed for its vault before the commit
+starts, so one permit never creates two vaults, even at the same time. After
+the commit publishes, the permit is removed; if the commit fails, the claim is
+released. If the server stops in between, startup removes a claimed permit
+whose vault's head verifies and releases one whose vault has no head. A
+permit claimed for a vault that fails verification or cannot be read stays
+claimed until a start can tell. A permit that could not be removed
+is logged and stays claimed (unusable) until the next start.
+Writes to an existing vault need no permit: its write key authorizes them.
 
 Enrollment is an administration command, not an unauthenticated network endpoint.
 Transfer each device credential privately. There is no client-side SSH enrollment
@@ -243,7 +283,14 @@ the client downloads the current version to compare. Uploads larger than
 192 KiB first check the cloud version, so a stale upload is not transferred.
 
 Request headers must arrive within 10 seconds and ordinary requests finish
-within 60 seconds. A vault transfer instead gets a budget from its size: 60
+within 60 seconds. The exception is a waiting download (`Prefer: wait=N`, at
+most 270 seconds): the server answers it when the vault changes or the wait
+ends, extends that request's own deadlines for the wait, and gives the reply
+an ordinary deadline again. Clients ask for the whole 270 seconds, about 0.22
+requests per minute per idle device and vault, and allow for the wait on that
+request only. TCP keepalive (every 15 s when idle on the client, 30 s on the
+server) notices a connection that died without a close within about a
+minute. Keepalive probes are packets on the open connection, not requests. A vault transfer instead gets a budget from its size: 60
 seconds to get going, then an average of at least 32 KiB/s, and never more
 than 60 seconds without progress, so large vaults work over slow links while
 a client that trickles bytes is cut off after about a minute. Uploads must
@@ -252,15 +299,22 @@ requests have a 35-second limit, transfers a 35-second idle limit.
 
 The server runs at most 16 vault transfers (uploads and downloads with a
 body) at once and refuses more with `503`. One device credential may hold at
-most two of them and two waiting change notifications (`/v1/events`); beyond
+most two of them and two waiting downloads (`Prefer: wait`); beyond
 that it gets `429` with `Retry-After`, so a misbehaving or stolen credential
-cannot starve other devices. Version checks (`HEAD`, `304` answers) and vault
+cannot starve other devices. A device that comes back after its connections
+dropped without a close (sleep, a network change) is not refused until its
+old waits expire: at the limit, its newest wait for a vault replaces its
+oldest wait for the same vault. Stopping the server (`SIGTERM` or `SIGINT`)
+ends every waiting download at once with `503` and `Retry-After`, and lets
+transfers in progress finish for up to 15 seconds. Version checks (`HEAD`, `304` answers) and vault
 listings take no transfer slot and never wait for a vault's lock. Only
 admitted transfers wait while another commit to the same vault is being
 written; such a wait ends when the client disconnects, or with `503` and
 `Retry-After` after 60 seconds.
 A failed upload reports its cause: `413` for a vault over the 128 MiB limit,
-`507` when the server's disk is full or the vault limit is reached, `408` when
+`507` when the server's disk is full or the vault limit is reached, `503` when
+the device gave up on the upload (it disconnected, or downloaded the vault in
+full since: see the fence in [docs/sync-deltas.md](sync-deltas.md)), `408` when
 the client stopped sending, `411` when it did not declare `Content-Length`, and
 `400` for an interrupted or empty body.
 
@@ -280,41 +334,114 @@ version available if saving fails. Disk and limit errors leave existing
 committed vaults intact. The `--max-storage` byte quota of earlier servers no
 longer exists; remove it from service units before updating.
 
-Files live under `vaults/VAULT_ID/VERSION.vault`; `head.json` is the authoritative
-current version. Device records live under `devices/`. Only one server process
-can own a storage directory. At startup the server reads every vault's head and
-chain, verifies each record header, and then answers requests from that
-in-memory index, updating it on each commit; change files under `vaults/` only
-while the server is stopped. A vault that fails verification is logged at
-startup and is neither served nor overwritten (listing vaults fails) until it
-is repaired. Administrators can recover retained snapshots from the
-filesystem; there is no network history/restore API yet.
+Files live under `vaults/VAULT_ID/` (storage layout v4,
+[docs/sync-deltas.md](sync-deltas.md#server-storage-layout-v4)):
 
-Current servers store each snapshot as a v2 record: a 20-byte header (`PMS2`
-and a SHA-256 digest of the version and length, which detects torn or
-truncated records) followed by the unchanged client ciphertext, and
-`head.json` is a symbolic link to the current record. A commit is acknowledged
-only after the record and the directory holding the link are flushed to disk.
-To recover a retained v2 snapshot by hand, drop the header:
-`tail -c +21 VERSION.vault > recovered.vault`. The server, CLI, desktop app,
-extension and Android app are released together; run the same version of each.
+- `VERSION.vault` holds a full snapshot and `VERSION.delta` a delta record,
+  each stored exactly as the client sent it, where `VERSION` is the SHA-256
+  of the file's bytes;
+- `head` names the current record and holds the SHA-256 of the vault's
+  write key;
+- `blobs/` holds attachment blobs.
 
-Servers and clients also exchange **delta records**
-([docs/sync-deltas.md](sync-deltas.md)): after a full snapshot, a client uploads
-only the items that changed, end-to-end encrypted and chained to that snapshot,
-as `VERSION.delta` files (a 64-byte header, `PMD1`, then the opaque record);
-`head.json` then links to the newest delta. At most 64 deltas follow one
-snapshot, and their total never exceeds the snapshot's size, so clients upload a
-new full snapshot regularly; deltas are pruned with their snapshot. `GET
-/v1/health` reports `"features": "chain-v1"`, and vault downloads must request
-that format.
+Device records live under `devices/`. Only one server process can own a
+storage directory. At startup the server reads every vault's head, rehashes
+the records of its chain and checks every link. It then answers requests
+from that in-memory index, updating it on each commit, so change files
+under `vaults/` only while the server is stopped. A vault that fails
+verification is logged at startup and is neither served nor overwritten
+(listing vaults fails) until it is repaired. Nothing of such a vault is
+deleted, not by startup cleanup, retention or freeing space: its files stay
+exactly as they are for the repair.
+
+A vault directory without a `head` keeps every file too, since its head
+may have been lost after uploads were acknowledged; startup logs "vault ID
+has no head" for it. Only a directory that holds nothing but staging files
+(`.pending-*`) is removed. If it holds a delta or a blob, it is treated like
+a vault that fails verification. If it holds only snapshots, the vault is
+absent to devices (`404`, not listed) but still counts against
+`--max-vaults`, and freeing space never removes its snapshots. A device
+that synchronized such a vault reports "Cloud vault is missing; local vault
+preserved" and uploads nothing.
+
+To recover a vault without a head that holds only snapshots, issue a
+creation permit for the owner's device and vault
+(`pm-sync --data <data> --allow-create DEVICE_ID --vault VAULT_ID`). On that
+device, delete `<vault>.sync.json` and `<vault>.sync-base` next to the vault
+and run `pm sync enable`. That first upload continues the existing
+directory: once its head is durable, the staging files go, and the old
+snapshots count as previous snapshots for `--keep`, the newest kept first.
+The other devices then sync as after any full snapshot from another device:
+they compare it with their copy, and a conflict keeps both copies. For a vault with a lost head that still holds
+deltas or blobs, stop the server, copy out what you need (see below) and
+move the directory aside before the same steps.
+
+Administrators can recover
+retained snapshots from the filesystem; there is no network history or
+restore API yet. A retained `VERSION.vault` is a complete encrypted vault:
+copy it out and open it with its password or external key. A commit is
+acknowledged only after the record, the new `head` and the directory are
+flushed to disk. The server, CLI, desktop app, extension and Android app are
+released together; run the same version of each.
+
+After a full snapshot, clients upload only the items that changed, as
+end-to-end encrypted delta records chained to that snapshot. At most 2,048
+deltas follow one snapshot and their total never exceeds the snapshot's
+size, so clients upload a new full snapshot regularly. Each delta is a file
+of at least one filesystem block: plan for up to about 2,050 files and, with
+4 KiB blocks, 8 MiB of small deltas per vault on top of its snapshots. A
+full snapshot removes every delta of the chains it supersedes, except a
+chain a download is still reading, which goes when that download ends (at
+most 16 such chains server-wide, 2 per device); a restart removes them all once the current chain has
+verified.
+Deltas reference
+attachments as blobs that are uploaded once per vault. The server keeps a
+blob while a retained delta declares it, or for an hour after its upload,
+and limits a vault's blobs to 128 MiB. That cap is checked when a blob
+commits, under the vault's lock, so space is not reserved per device. A blob
+past it is refused with `409` (not `507`). The client then uploads a full
+snapshot, after which the superseded blobs are collected. A device can stage at most two
+transfers at a time (each blob at most 5 MiB), so one device cannot hold the
+staging space of a vault. Every write must carry the vault's write key, a key
+derived from the vault's data key whose hash the first upload stores; a
+device token alone cannot change a vault, and creating one needs a permit. `GET /v1/health` reports
+`"features": "sync-v2"` and `pm-sync-server --version` reports
+`"protocol": 2`.
 
 Clients store nonsecret checkpoints next to each local vault as `.sync.json`,
-containing its server origin, expected identity, remote version, ciphertext hash,
-and enable state, and an encrypted `.sync-base` (the chain position, item IDs and
-item revisions of the synchronized state, from which the next delta is derived). An interrupted upload acknowledgement is reconciled by checking
-whether the cloud bytes already equal the local bytes. In ambiguous cases the
-client preserves both copies and reports a conflict.
+containing its server origin, expected identity, remote version, ciphertext
+hash and enable state, and an encrypted `.sync-base`. The base holds the
+chain position and the item revisions of the synchronized state, from
+which the next delta is built. An interrupted upload acknowledgement is
+reconciled by checking whether the cloud bytes already equal the local
+bytes. In ambiguous cases the client preserves both copies and reports a
+conflict.
+
+### Upgrading to sync protocol 2
+
+Protocol 2 changes the wire format, the version format and the storage
+layout, and protocol 1 clients cannot talk to it. Upgrade the server and
+every client together:
+
+1. Make sure every device has synchronized and has no conflict, then stop
+   automatic sync, or quit the desktop apps and the extension's native host.
+2. Stop the server and move the old storage aside, for example
+   `mv /var/lib/pm-sync/vaults /var/lib/pm-sync/vaults.v3`. Keep
+   `devices/`: device tokens stay valid. A protocol 2 server does not read
+   layout v3 vaults.
+3. Install and start the new server, then update the CLI, desktop app,
+   extension host and Android app on every device.
+4. On each device, delete the stale checkpoint and base next to the vault
+   (`<vault>.sync.json` and `<vault>.sync-base`). A cached snapshot from the
+   earlier release is regenerated automatically. Allow the first device to
+   create each vault (`pm-sync --allow-create DEVICE_ID --vault VAULT_ID`,
+   see *Creation permits*). Then, on that device, run `pm sync enable` (or
+   turn on sync in Settings), which uploads its vault as the first protocol 2
+   snapshot and registers its write key. On the other
+   devices, download that copy with `pm sync pull VAULT_ID`, or run
+   `pm sync enable` with their checkpoints deleted, which reports a conflict
+   to review instead of overwriting.
+5. Once every device syncs, delete `vaults.v3`.
 
 Back up the server directory and keep separate encrypted client backups. Sync
 replicates changes and does not replace backups.

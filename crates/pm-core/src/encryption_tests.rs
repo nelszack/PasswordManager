@@ -161,7 +161,8 @@ fn new_vaults_get_a_random_data_key_wrapped_by_a_salted_credential_key() {
 #[test]
 fn in_place_encryption_reuses_a_sufficiently_sized_buffer() {
     let expected = b"plaintext kept in the original allocation";
-    let mut plaintext = Vec::with_capacity(expected.len() + ENCRYPTED_FILE_OVERHEAD);
+    // Room for the header, tag and padding to the size bucket.
+    let mut plaintext = Vec::with_capacity(expected.len() + snapshot_overhead(expected.len()));
     plaintext.extend_from_slice(expected);
     let allocation = plaintext.as_ptr();
     let mut pass = password("test123");
@@ -171,6 +172,50 @@ fn in_place_encryption_reuses_a_sufficiently_sized_buffer() {
         decrypt_file(&mut pass, &encrypted).unwrap().as_slice(),
         expected
     );
+    assert_eq!(
+        encrypted.len(),
+        SNAPSHOT_PAD_FLOOR,
+        "padded to the smallest bucket"
+    );
+}
+
+#[test]
+fn padding_buckets_bound_the_overhead_and_round_trip() {
+    let cap = 1 << 30;
+    let mut previous = 0;
+    for len in [
+        0,
+        1,
+        1000,
+        65_535,
+        65_536,
+        65_537,
+        100_000,
+        1 << 20,
+        (1 << 20) + 1,
+        5 << 20,
+    ] {
+        let padded = padded_len(len, SNAPSHOT_PAD_FLOOR, cap);
+        assert!(padded >= len && padded >= SNAPSHOT_PAD_FLOOR, "{len}");
+        // At most a quarter above the floor: four buckets per doubling.
+        if len >= SNAPSHOT_PAD_FLOOR {
+            assert!(padded - len <= len / 4 + 1, "{len} -> {padded}");
+        }
+        assert!(padded >= previous);
+        previous = padded;
+    }
+    // Lengths in one bucket are indistinguishable.
+    assert_eq!(
+        padded_len(70_000, SNAPSHOT_PAD_FLOOR, cap),
+        padded_len(80_000, SNAPSHOT_PAD_FLOOR, cap)
+    );
+    assert_eq!(padded_len(cap - 2, SNAPSHOT_PAD_FLOOR, cap), cap);
+    let mut buffer = SecretBuffer::with_capacity(16);
+    buffer.extend_from_slice(b"record\x80");
+    pad(&mut buffer, 40, DELTA_PAD_FLOOR);
+    assert_eq!(buffer.len() + 40, DELTA_PAD_FLOOR);
+    assert_eq!(unpadded_len(&buffer), Some(7));
+    assert_eq!(unpadded_len(&[0; 8]), None);
 }
 
 #[test]

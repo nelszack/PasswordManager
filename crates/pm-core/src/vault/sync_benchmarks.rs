@@ -98,6 +98,20 @@ fn start_server(binary: &Path) -> Server {
         .output()
         .unwrap();
     assert!(status.status.success(), "{status:?}");
+    // The benchmark device creates the vault, which needs a creation permit
+    // for its credential ID ("Revoke with --revoke-device <ID>").
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    let device = stdout
+        .split_whitespace()
+        .last()
+        .expect("pm-sync --add-device prints the credential ID");
+    let permit = Command::new(binary)
+        .arg("--data")
+        .arg(data.path().join("store"))
+        .args(["--allow-create", device])
+        .output()
+        .unwrap();
+    assert!(permit.status.success(), "{permit:?}");
     let token = std::fs::read_to_string(&token_file)
         .unwrap()
         .trim()
@@ -253,12 +267,15 @@ fn sync_benchmarks() {
         let snapshot_bytes = tree_bytes(&a_dir.path().join("a.enc"))
             + tree_bytes(&a_dir.path().join("a.enc.storage"));
         let b_dir = tempfile::tempdir().unwrap();
-        // Device B starts as a byte copy of A: manifest, transaction storage
-        // and sync state.
+        // Device B starts as a byte copy of A: manifest, transaction storage,
+        // the cloud snapshot cache and sync state (checkpoint and base), so
+        // it is in sync from the start.
         for (from, to) in [
             ("a.enc", "b.enc"),
             ("a.enc.storage", "b.enc.storage"),
+            ("a.snapshot", "b.snapshot"),
             ("a.sync.json", "b.sync.json"),
+            ("a.sync-base", "b.sync-base"),
         ] {
             copy_tree(&a_dir.path().join(from), &b_dir.path().join(to));
         }
@@ -271,14 +288,13 @@ fn sync_benchmarks() {
                 credentials.clone(),
             )),
         };
-        // B's first sync of the copy may upload a snapshot of its own; A
-        // takes it, so the measurements start with both devices settled.
-        runtime
-            .block_on(engine::sync(&b, None, Bind::Existing))
-            .unwrap();
-        runtime
-            .block_on(engine::sync(&a, None, Bind::Existing))
-            .unwrap();
+        // A faithful clone has nothing to upload.
+        assert_eq!(
+            runtime
+                .block_on(engine::sync(&b, None, Bind::Existing))
+                .unwrap(),
+            "Vault is up to date"
+        );
         record("snapshot_bytes", size, "bytes", vec![snapshot_bytes as f64]);
 
         let reset = || {

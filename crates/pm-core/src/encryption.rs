@@ -52,6 +52,56 @@ const WRAPPED_AT: usize = NONCE_AT + NONCE_LEN;
 const HEADER_LEN: usize = 8 + 1 + 1 + KEY_BLOCK_LEN + NONCE_LEN;
 pub(crate) const ENCRYPTED_FILE_OVERHEAD: usize = HEADER_LEN + TAG_LEN;
 
+/// Size padding (docs/sync-deltas.md, "Padding"). Records that leave the
+/// device (portable snapshots and cloud deltas) are padded inside their AEAD
+/// so their length reveals only a size class: everything up to `floor`
+/// looks the same, and above it each power of two is split into four equal
+/// steps (at most 25% overhead, about 12% on average). The plaintext ends in
+/// `0x80` followed by zeros; unpadding strips the zeros and requires the
+/// marker, so the padding is authenticated and unambiguous.
+pub(crate) const SNAPSHOT_PAD_FLOOR: usize = 64 * 1024;
+pub(crate) const DELTA_PAD_FLOOR: usize = 1024;
+const PAD_MARKER: u8 = 0x80;
+
+/// The padded length of a record of `len` bytes, never above `cap` unless
+/// `len` already is.
+pub(crate) fn padded_len(len: usize, floor: usize, cap: usize) -> usize {
+    let target = if len <= floor {
+        floor
+    } else {
+        let step = 1usize << (usize::BITS - 1 - len.leading_zeros()).saturating_sub(2);
+        len.div_ceil(step).saturating_mul(step)
+    };
+    target.min(cap).max(len)
+}
+
+/// Appends the marker and zeros so the record that `buffer` becomes, with
+/// `outside` more bytes around it (header, nonce, tag), is padded.
+pub(crate) fn pad(buffer: &mut SecretBuffer, outside: usize, floor: usize) {
+    const ZEROS: [u8; 4096] = [0; 4096];
+    let unpadded = buffer.len() + 1 + outside;
+    let target = padded_len(
+        unpadded,
+        floor,
+        pm_contracts::vault::MAX_VAULT_BYTES as usize,
+    );
+    buffer.reserve(target - unpadded + 1 + TAG_LEN);
+    buffer.extend_from_slice(&[PAD_MARKER]);
+    let mut remaining = target - unpadded;
+    while remaining > 0 {
+        let n = remaining.min(ZEROS.len());
+        buffer.extend_from_slice(&ZEROS[..n]);
+        remaining -= n;
+    }
+}
+
+/// The length of the payload of authenticated padded plaintext, or `None`
+/// if the padding is malformed.
+pub(crate) fn unpadded_len(plaintext: &[u8]) -> Option<usize> {
+    let marker = plaintext.iter().rposition(|&byte| byte != 0)?;
+    (plaintext[marker] == PAD_MARKER).then_some(marker)
+}
+
 /// Shown for files written by releases before format 3.
 pub(crate) const LEGACY_FORMAT: &str = "this vault file uses an encrypted format from an earlier \
 release that this version no longer opens; export it as portable JSON with that release (`pm \
@@ -869,7 +919,7 @@ pub fn try_encrypt_file_in_place(
 ) -> Result<Vec<u8>, VaultError> {
     let mut plaintext = Zeroizing::new(plaintext);
     let len = plaintext.len();
-    if plaintext.capacity() - len >= ENCRYPTED_FILE_OVERHEAD {
+    if plaintext.capacity() - len >= snapshot_overhead(len) {
         // Frame within the caller's allocation: no copy or reallocation.
         plaintext.resize(len + HEADER_LEN, 0);
         plaintext.copy_within(..len, HEADER_LEN);
@@ -885,10 +935,21 @@ pub fn try_encrypt_file_in_place(
 /// `payload_capacity` bytes plus the tag, so encryption neither moves nor
 /// reallocates the serialized document.
 pub(crate) fn framed_plaintext(payload_capacity: usize) -> SecretBuffer {
-    let mut framed =
-        SecretBuffer::with_capacity(payload_capacity.saturating_add(ENCRYPTED_FILE_OVERHEAD));
+    let mut framed = SecretBuffer::with_capacity(
+        payload_capacity.saturating_add(snapshot_overhead(payload_capacity)),
+    );
     framed.extend_from_slice(&[0; HEADER_LEN]);
     framed
+}
+
+/// The bytes a portable snapshot adds to a payload of `len` bytes: header,
+/// padding and tag.
+pub(crate) fn snapshot_overhead(len: usize) -> usize {
+    padded_len(
+        len.saturating_add(ENCRYPTED_FILE_OVERHEAD + 1),
+        SNAPSHOT_PAD_FLOOR,
+        pm_contracts::vault::MAX_VAULT_BYTES as usize,
+    ) - len
 }
 
 /// Encrypt a storage manifest under the session's data key and key block.
@@ -936,6 +997,8 @@ fn encrypt_framed(
     let purpose = if kind == KIND_MANIFEST {
         Purpose::Manifest
     } else {
+        // Portable snapshots leave the device: pad them to a size class.
+        pad(&mut framed, TAG_LEN, SNAPSHOT_PAD_FLOOR);
         Purpose::Snapshot
     };
     let cipher = XChaCha20Poly1305::new((&*subkey_of(data_key, purpose, &[])).into());
@@ -1018,7 +1081,7 @@ fn decrypt_kind(
     } else {
         Purpose::Snapshot
     };
-    let plaintext = Zeroizing::new(
+    let mut plaintext = Zeroizing::new(
         XChaCha20Poly1305::new((&*subkey_of(data_key, purpose, &[])).into())
             .decrypt(
                 &header.nonce,
@@ -1029,6 +1092,11 @@ fn decrypt_kind(
             )
             .map_err(|_| DecryptError::WrongKey)?,
     );
+    if kind == KIND_SNAPSHOT {
+        let len = unpadded_len(&plaintext)
+            .ok_or(DecryptError::Invalid("invalid encrypted vault padding"))?;
+        plaintext.truncate(len);
+    }
     *key_pass = session;
     Ok(plaintext)
 }

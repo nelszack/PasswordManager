@@ -14,8 +14,14 @@ use std::{
 #[derive(Default)]
 struct Remote {
     bytes: Vec<u8>,
+    /// Committed uploads; the version on the wire is the content digest.
     version: u64,
     lose_ack: bool,
+}
+impl Remote {
+    fn tag(&self) -> String {
+        crate::cloud::version(&self.bytes)
+    }
 }
 struct Peer {
     url: String,
@@ -82,9 +88,9 @@ impl Peer {
                     "HEAD" | "GET" if remote.version == 0 => (404, vec![]),
                     "HEAD" => (200, vec![]),
                     "GET" => {
-                        // One chain-v1 snapshot record (docs/sync-deltas.md).
-                        let mut body = b"PMC1\x01".to_vec();
-                        body.extend(hex::decode(format!("{:032x}", remote.version)).unwrap());
+                        // One sync-v2 snapshot record (docs/sync-deltas.md).
+                        let mut body = b"PMC2\x01".to_vec();
+                        body.extend(crate::cloud::version_of(&remote.bytes));
                         body.extend((remote.bytes.len() as u64).to_be_bytes());
                         body.extend_from_slice(&remote.bytes);
                         (200, body)
@@ -95,9 +101,9 @@ impl Peer {
                         let expected = if remote.version == 0 {
                             "if-none-match: *".into()
                         } else {
-                            format!("if-match: \"{:032x}\"", remote.version)
+                            format!("if-match: \"{}\"", remote.tag())
                         };
-                        if !lower.contains(&expected) {
+                        if !lower.contains(&expected) || !lower.contains("pm-write-key: ") {
                             (412, vec![])
                         } else {
                             remote.bytes = body;
@@ -108,9 +114,7 @@ impl Peer {
                             }
                             (
                                 200,
-                                json!({"version":format!("{:032x}",remote.version)})
-                                    .to_string()
-                                    .into_bytes(),
+                                json!({ "version": remote.tag() }).to_string().into_bytes(),
                             )
                         }
                     }
@@ -123,8 +127,8 @@ impl Peer {
                 };
                 let header = format!(
                     "HTTP/1.1 {code} Result\r\nConnection: close\r\nContent-Length: \
-                     {size}\r\nETag: \"{:032x}\"\r\n\r\n",
-                    remote.version
+                     {size}\r\nETag: \"{}\"\r\n\r\n",
+                    remote.tag()
                 );
                 let _ = stream.write_all(header.as_bytes());
                 let _ = stream.write_all(&response);
@@ -315,6 +319,18 @@ fn background_syncs_finish_their_upload_after_the_app_locks() {
     peer.call(&mut api, "sync_enabled", json!({"enabled":true}))
         .unwrap();
     save(&mut api, "Second", "bob", "secret", "https://example.org").unwrap();
+    // Without a sync base the upload is a full snapshot, built before its
+    // request is sent (this peer refuses deltas, and a snapshot built only
+    // after such a refusal needs the session the lock below ends).
+    for entry in std::fs::read_dir(directory.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "sync-base")
+        {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
     let uploads = peer.requests.load(Ordering::SeqCst);
     let held = peer.state.lock().unwrap();
     let api = &api;

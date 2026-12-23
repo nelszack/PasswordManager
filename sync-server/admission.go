@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
+	"sync"
 	"time"
 )
 
@@ -23,7 +25,8 @@ var (
 // Admission limits. Transfer slots bound concurrent storage work across the
 // server; a device (one credential) may hold only a few of them, and only a
 // few event long-polls, so one misbehaving or stolen credential cannot
-// starve the others. Excess requests are refused, never queued.
+// starve the others. Excess requests are refused, never queued (a device's
+// newest wait for a vault may replace its oldest one: admitWait).
 const (
 	transferSlots   = 16
 	deviceTransfers = 2
@@ -65,53 +68,86 @@ func (r *rateReader) Read(p []byte) (int, error) {
 
 // deviceUse counts what one device credential holds; entries exist only
 // while nonzero.
-type deviceUse struct{ transfers, waits int }
+type deviceUse struct {
+	transfers int
+	waits     []*waiting // Oldest first.
+}
 
-// admitDevice takes one of a device's transfer slots (or, with wait, one of
-// its event long-polls). It returns nil, and the status to refuse with, when
-// the device or the server is at its limit.
-func (s *server) admitDevice(device string, wait bool) (release func(), status int) {
+// waiting is one admitted waiting download.
+type waiting struct {
+	vault string
+	// replaced is closed when a newer wait of the same device and vault
+	// takes this one's place (admitWait).
+	replaced chan struct{}
+}
+
+// admitDevice takes one of a device's transfer slots. It returns nil, and
+// the status to refuse with, when the device or the server is at its limit.
+func (s *server) admitDevice(device string) (release func(), status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	use := s.devices[device]
 	if use == nil {
 		use = &deviceUse{}
 	}
-	if wait {
-		if use.waits >= s.deviceWaits {
-			return nil, http.StatusTooManyRequests
-		}
-		use.waits++
-	} else {
-		if use.transfers >= s.deviceTransfers {
-			return nil, http.StatusTooManyRequests
-		}
-		select {
-		case s.slots <- struct{}{}:
-		default:
-			return nil, http.StatusServiceUnavailable
-		}
-		use.transfers++
+	if use.transfers >= s.deviceTransfers {
+		return nil, http.StatusTooManyRequests
 	}
+	select {
+	case s.slots <- struct{}{}:
+	default:
+		return nil, http.StatusServiceUnavailable
+	}
+	use.transfers++
 	s.devices[device] = use
-	released := false
-	return func() {
+	return sync.OnceFunc(func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if released {
-			return
+		use.transfers--
+		<-s.slots
+		s.forget(device, use)
+	}), 0
+}
+
+// admitWait takes one of a device's waiting downloads for vault. A device
+// whose connections dropped without a close (sleep, a network change, a
+// NAT timeout) comes back while its old waits still count: at the limit,
+// the newest wait for a vault replaces the device's oldest wait for that
+// vault, whose replaced channel is closed. Waits for other vaults are never
+// replaced; with none for this vault, the request is refused (status).
+func (s *server) admitWait(device, vault string) (release func(), replaced <-chan struct{}, status int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	use := s.devices[device]
+	if use == nil {
+		use = &deviceUse{}
+	}
+	if len(use.waits) >= s.deviceWaits {
+		oldest := slices.IndexFunc(use.waits, func(w *waiting) bool { return w.vault == vault })
+		if oldest < 0 {
+			return nil, nil, http.StatusTooManyRequests
 		}
-		released = true
-		if wait {
-			use.waits--
-		} else {
-			use.transfers--
-			<-s.slots
+		close(use.waits[oldest].replaced)
+		use.waits = slices.Delete(use.waits, oldest, oldest+1)
+	}
+	w := &waiting{vault: vault, replaced: make(chan struct{})}
+	use.waits = append(use.waits, w)
+	s.devices[device] = use
+	return sync.OnceFunc(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if i := slices.Index(use.waits, w); i >= 0 {
+			use.waits = slices.Delete(use.waits, i, i+1)
 		}
-		if use.waits == 0 && use.transfers == 0 {
-			delete(s.devices, device)
-		}
-	}, 0
+		s.forget(device, use)
+	}), w.replaced, 0
+}
+
+// forget drops a device's entry once it holds nothing. The caller holds s.mu.
+func (s *server) forget(device string, use *deviceUse) {
+	if len(use.waits) == 0 && use.transfers == 0 && s.devices[device] == use {
+		delete(s.devices, device)
+	}
 }
 
 // refuse answers a request admitDevice turned away.

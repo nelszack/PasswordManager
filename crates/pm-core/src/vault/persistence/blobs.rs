@@ -143,6 +143,10 @@ impl BlobDir {
     fn path(&self, id: &BlobId) -> PathBuf {
         self.root.join(hex::encode(id))
     }
+    /// Whether a blob with this ID is stored (not verified: reading it is).
+    pub(crate) fn contains(&self, id: &BlobId) -> bool {
+        self.path(id).is_file()
+    }
     fn aad(&self, reference: &BlobRef) -> [u8; 64] {
         let mut aad = [0u8; 64];
         aad[..8].copy_from_slice(MAGIC);
