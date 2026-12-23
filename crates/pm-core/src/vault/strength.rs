@@ -309,7 +309,14 @@ impl StrengthFile {
                     live.entry(*fingerprint).or_insert(score);
                 }
             }
-            (!known.appendable || known.entries + fresh.len() > 2 * live.len() + SLACK)
+            // Without room for the new scores, dead ones must go: they would
+            // otherwise keep their places in a full file (see [`select`]).
+            let crowded = || {
+                !fresh.is_empty()
+                    && known.entries + fresh.len() > capacity()
+                    && known.scores.keys().any(|known| !live.contains_key(known))
+            };
+            (!known.appendable || known.entries + fresh.len() > 2 * live.len() + SLACK || crowded())
                 .then(|| Keep::Replace(live.into_iter().collect()))
         } else if !known.appendable {
             let mut all = known.scores.clone();

@@ -489,7 +489,8 @@ fn no_write_makes_a_file_larger_than_a_read_accepts() {
     assert_eq!(kept.entries(), (10, true), "capped, and still read");
     // An append that would pass the limit rewrites the file instead, with
     // the smallest fingerprints of both: the four real ones and six others.
-    assert_eq!(audit(&vault), (vec![1, 2, 3], 4));
+    // (A weak list, which does not know which scores are dead.)
+    assert_eq!(weak_list(&vault), 4);
     assert_eq!(kept.entries(), (10, true));
     assert!(
         kept.lookup(&["password1", "letmein", STRONG, OTHER_STRONG])
@@ -515,6 +516,32 @@ fn more_passwords_than_fit_keep_one_subset_and_rewrite_nothing() {
         // again and leave the file as it was (a rewrite would reseal it).
         assert_eq!(audit(&reopen(directory.path())), (vec![1, 2, 3], 2));
         assert_eq!(weak_list(&reopen(directory.path())), 2);
+        assert_eq!(fs::read(kept.path()).unwrap(), bytes, "nothing written");
+    }
+    MAX_FILE_FOR_TEST.set(None);
+}
+
+#[test]
+fn dead_scores_do_not_keep_live_ones_out_of_a_full_file() {
+    let size = |entries: usize| (HEADER + CHUNK_OVERHEAD + entries * ENTRY) as u64;
+    // Room for two entries, both taken by passwords no longer in the vault
+    // whose fingerprints sort below any real one's.
+    MAX_FILE_FOR_TEST.set(Some(size(2)));
+    let (directory, vault, _) = stored();
+    let kept = file(&vault);
+    let dead = |n: u8| {
+        let mut fingerprint = [0; FINGERPRINT];
+        fingerprint[FINGERPRINT - 1] = n;
+        (fingerprint, zxcvbn::Score::Three)
+    };
+    assert!(kept.rewrite(&[dead(0), dead(1)]));
+    assert_eq!(audit(&vault), (vec![1, 2, 3], 4), "no score is known yet");
+    drop(vault);
+    // That audit dropped them, so two of the four are recalled from now on,
+    // and nothing more is written.
+    let bytes = fs::read(kept.path()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(audit(&reopen(directory.path())), (vec![1, 2, 3], 2));
         assert_eq!(fs::read(kept.path()).unwrap(), bytes, "nothing written");
     }
     MAX_FILE_FOR_TEST.set(None);
