@@ -489,8 +489,9 @@ after a failed commit (it may have published blobs) and after an import,
 cleared by a complete sweep. While it is set, a compaction sweeps too. A
 session that knows `blobs/` is clean skips that sweep; such a leftover then
 costs disk space until the next collection (the next commit that releases
-a reference, or compaction), never a referenced blob; only a failed attempt or
-a crash leaves one, at most its own new content. The committed state includes trashed items (restorable with their
+a reference, or compaction), never a referenced blob. Only a failed attempt or
+a crash leaves leftovers, each at most that attempt's own new content; there
+is no fixed total, so repeated failures add up until that collection. The committed state includes trashed items (restorable with their
 attachments); password history holds no attachments; superseded generations,
 the only other local states, are removed by the same commit. Portable copies
 (the sync snapshot, encrypted backups, exports, recovery copies and cloud
