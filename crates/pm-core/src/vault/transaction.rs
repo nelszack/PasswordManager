@@ -46,19 +46,25 @@ impl Vault {
         if !changed {
             return Ok(result);
         }
+        // New attachment content becomes a pending blob of this vault.
+        let staging = self.store.adopt(staged.data.items.values_mut(), key)?;
         staged.data.revision = next_revision(self.data.revision)
             .ok_or_else(|| VaultError::Conflict("vault revision exhausted".into()))?;
+        // A strength score belongs to exactly one password: an item keeps its
+        // cache only while the password is unchanged.
         for (id, item) in &mut staged.data.items {
             let old = self.data.items.get(id);
-            if let Some(old) = old {
-                if old.entry.password == item.entry.password {
+            match old {
+                Some(old) if old.entry.password == item.entry.password => {
                     item.strength = old.strength.clone();
                 }
-                if old.entry.url == item.entry.url
-                    && old.metadata.additional_urls == item.metadata.additional_urls
-                {
-                    item.sites = old.sites.clone();
-                }
+                _ => item.strength = CachedStrength::default(),
+            }
+            if let Some(old) = old
+                && old.entry.url == item.entry.url
+                && old.metadata.additional_urls == item.metadata.additional_urls
+            {
+                item.sites = old.sites.clone();
             }
             if old != Some(item) {
                 item.revision = old
@@ -69,6 +75,7 @@ impl Vault {
         let write = self
             .store
             .commit_overlay(&self.data, &staged.data, &selected, key);
+        drop(staging);
         if write
             .as_ref()
             .map_or_else(|error| error.committed(), |_| true)
@@ -128,7 +135,7 @@ impl Vault {
             Ok((changed, changed))
         })
     }
-    pub(super) fn next_entry_id(&self) -> Result<usize, VaultError> {
+    pub(crate) fn next_entry_id(&self) -> Result<usize, VaultError> {
         ItemId::try_from(self.data.next_item_id)
             .map_err(|e| VaultError::Validation(e.into()))?
             .public()

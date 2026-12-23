@@ -361,6 +361,8 @@ impl Vault {
                     cached: Some(slot.value.clone()),
                 },
                 cold: Vec::new(),
+                file: None,
+                live: None,
             };
         }
         if !cache.initialized {
@@ -456,14 +458,45 @@ impl Vault {
             expires,
             value: value.clone(),
         });
+        let file = (!cold.is_empty())
+            .then(|| self.store.strength_file(self.data.vault_id))
+            .flatten()
+            .map(Box::new);
+        // Every audited password is cold right after an unlock, so the score
+        // file may then be pruned to the vault's passwords: these and those
+        // of every other item, of any kind and in the trash, which the weak
+        // list scores too. Only fingerprints are taken from the others.
+        let live = file
+            .as_ref()
+            .filter(|_| cold.len() == entries.len())
+            .map(|file| {
+                self.data
+                    .items
+                    .values()
+                    .filter(|item| !(item.active() && audited(item)))
+                    .filter(|item| !item.entry.password.is_empty())
+                    .map(|item| {
+                        (
+                            file.fingerprint(&item.entry.password),
+                            item.strength.0.get().copied(),
+                        )
+                    })
+                    .collect()
+            });
         PendingAudit {
             revision: self.vault_revision(),
             snapshot: AuditSnapshot {
                 entries,
                 cached: Some(value),
             },
+            file,
+            live,
             cold,
         }
+    }
+    /// The strength score of item `id`'s password: cached, or scored now.
+    pub(crate) fn password_score(&self, id: usize) -> Option<u8> {
+        self.item(id).map(|item| u8::from(item.password_score()))
     }
     /// Cold scores a weak-password list needs, or `None` when all are cached.
     pub(crate) fn prepare_weak_list(&self, filter: &SearchFilter) -> Option<PendingScores> {
@@ -476,7 +509,10 @@ impl Vault {
             .filter(|item| !item.entry.password.is_empty() && item.strength.0.get().is_none())
             .map(|item| (item.entry.password.clone(), item.strength.clone()))
             .collect();
-        (!cold.is_empty()).then_some(PendingScores(cold))
+        (!cold.is_empty()).then(|| PendingScores {
+            file: self.store.strength_file(self.data.vault_id).map(Box::new),
+            cold,
+        })
     }
 }
 
@@ -485,6 +521,11 @@ pub struct PendingAudit {
     pub(crate) revision: u64,
     snapshot: AuditSnapshot,
     cold: Vec<(usize, SecretString, CachedStrength)>,
+    /// Where scores are recalled from and kept.
+    file: Option<Box<strength::StrengthFile>>,
+    /// When `cold` is every audited password: every other item's password
+    /// fingerprint and cached score, so the file may be pruned.
+    live: Option<Vec<(strength::Fingerprint, Option<zxcvbn::Score>)>>,
 }
 impl PendingAudit {
     pub(crate) fn finish(
@@ -496,7 +537,12 @@ impl PendingAudit {
             .iter()
             .map(|(_, password, cache)| (password, cache))
             .collect();
-        score_passwords(&scored, cancelled)?;
+        match &self.file {
+            Some(file) => file
+                .fill(&scored, cancelled, self.live.as_deref())
+                .map(drop)?,
+            None => score_passwords(&scored, cancelled)?,
+        }
         let scores: HashMap<_, _> = self
             .cold
             .drain(..)
@@ -518,23 +564,36 @@ impl PendingAudit {
     }
 }
 
-/// Cold strength scores for a weak-password list, computed outside the vault queue.
-pub struct PendingScores(Vec<(SecretString, CachedStrength)>);
+/// Cold strength scores for a weak-password list, computed outside the vault
+/// queue (or recalled from the score file) and kept for later sessions.
+pub struct PendingScores {
+    cold: Vec<(SecretString, CachedStrength)>,
+    file: Option<Box<strength::StrengthFile>>,
+}
 impl PendingScores {
     pub(crate) fn finish(self, cancelled: impl Fn() -> bool) -> Result<(), &'static str> {
         let scored: Vec<_> = self
-            .0
+            .cold
             .iter()
             .map(|(password, cache)| (password, cache))
             .collect();
-        score_passwords(&scored, cancelled)
+        match &self.file {
+            Some(file) => file.fill(&scored, cancelled, None).map(drop),
+            None => score_passwords(&scored, cancelled),
+        }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Passwords scored by zxcvbn on this thread (helpers count with their caller).
+    pub(super) static SCORED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Score cold passwords on every available core. Reused passwords are scored
 /// once. Only the calling thread polls `cancelled`; helpers stop before their
 /// next password once it reports a change. No password is copied here.
-fn score_passwords(
+pub(super) fn score_passwords(
     cold: &[(&SecretString, &CachedStrength)],
     cancelled: impl Fn() -> bool,
 ) -> Result<(), &'static str> {
@@ -550,6 +609,8 @@ fn score_passwords(
     let groups: Vec<&[usize]> = order
         .chunk_by(|&a, &b| cold[a].0.expose() == cold[b].0.expose())
         .collect();
+    #[cfg(test)]
+    SCORED.set(SCORED.get() + groups.len());
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let work = |poll: &dyn Fn() -> bool| {

@@ -37,9 +37,13 @@ browser extension and its native-messaging bridge (`pm-bridge`). Websites, page 
 messages, and network responses are untrusted inputs.
 
 Vaults and backups authenticate their ciphertext and format metadata with
-XChaCha20-Poly1305. Password keys use Argon2id with a fresh random salt when a
-password-encryption key is created; BLAKE3 derives keys. A versioned authenticated
-header records the format and exact KDF parameters for the cached session key.
+XChaCha20-Poly1305 and 192-bit random nonces. Each vault has a random 256-bit
+data key; the master password (Argon2id with a fresh random salt) or key file
+(BLAKE3) only derives a key-encryption key that wraps it in the authenticated
+header, and BLAKE3 derives a separate subkey of the data key for every kind of
+stored object. Headers name a KDF profile from a fixed allowlist rather than
+raw parameters, and every Argon2 run shares one process-wide memory budget
+([key layout](docs/storage-log.md#keys)).
 Vault filenames are random and password-independent. External key files must be
 kept separately from application data. Vault, key and token files use owner-only
 `0600` permissions on Linux/macOS and current-user-only ACLs on Windows.
@@ -161,15 +165,25 @@ executables at 250 ms intervals. These notifications and checks supplement the
 inactivity timer and cannot guarantee delivery before a forced suspend or process
 termination. Resume notifications also request locking.
 
-Vault mutations stage complete affected items and use atomic file replacement.
-A pre-replacement failure discards the staged change. A directory-sync failure
-after replacement retains the committed
-memory state and reports uncertain durability; the operation must not be blindly
-retried. Rekeying replaces ciphertext at the same opaque vault filename. After an
-interruption there is one vault file, holding either the old or new ciphertext.
-If power fails before directory sync completes, which version survives depends
-on the filesystem. Keep both credentials until the rekey succeeds durably, or
-verify which credential opens the file after an interrupted operation.
+Vault mutations stage complete affected items and commit with an atomic
+manifest replacement ([transaction storage](docs/storage-log.md)). A
+pre-replacement failure discards the staged change. A directory-sync failure
+after replacement retains the committed memory state and reports uncertain
+durability; the operation must not be blindly retried. Rekeying rewraps the data
+key in the manifest at the same opaque vault filename; after an interruption
+exactly one of the old and new credentials opens the vault. If power fails
+before directory sync completes, which one survives depends on the filesystem.
+Keep both credentials until the rekey succeeds durably, or verify which
+credential opens the vault after an interrupted operation.
+
+Attachments are separate immutable encrypted blobs that items reference by a
+keyed content digest ([attachment blobs](docs/storage-log.md#attachment-blobs)).
+An unlocked vault holds no attachment plaintext; content is decrypted from its
+blob only to view, save, export, back up or synchronize it, and that copy is
+wiped after use. A blob is written before the manifest that first references
+it and removed only after a durable commit no longer references it. Removing
+an attachment unlinks its blob, which, as for other storage files, is not
+secure erasure on SSDs or copy-on-write filesystems.
 
 Mutation IDs provide bounded duplicate suppression within the current daemon,
 and expected item revisions prevent stale edits. The daemon retains at
@@ -220,9 +234,13 @@ provide exactly-once guarantees for external Duo actions or clipboard effects.
   Auto-clear cannot retract those copies. CLI-generated copies have a separate
   detached owner and timeout; locking the server does not cancel these helpers.
   Process termination or an unavailable clipboard can prevent cleanup.
-- Old backups, filesystem snapshots, and historical copies remain decryptable
-  with their original credentials after rekeying. Rekeying does not securely
-  erase storage blocks or detect rollback to an older authenticated vault.
+- Rekeying changes the credential, not the data key. Old backups, cloud
+  snapshots, recovery copies, filesystem snapshots and historical copies remain
+  decryptable with their original credentials, and the data key recovered from
+  any of them (or from an unlocked device's memory) also decrypts current and
+  future data until `pm storage rotate-key` replaces it. Rotation cannot reach
+  copies made before it. Neither operation securely erases storage blocks or
+  detects rollback to an older authenticated vault.
 - CSV and portable JSON exports contain plaintext secrets. Protect their storage
   and handle them separately from encrypted backups. Portable JSON and encrypted
   backups include Duo Push credentials; CSV omits OTP and Duo credentials.
@@ -233,8 +251,10 @@ provide exactly-once guarantees for external Duo actions or clipboard effects.
   This client cannot provide mobile hardware attestation. Locking cannot recall
   an already-sent decision; a failed decision response can have an unknown outcome.
   Enrollment can consume an activation link even if the result cannot be saved.
-- Encrypted-header resource limits bound individual KDF requests, but availability
-  under hostile local files or authenticated clients is not guaranteed.
+- The KDF profile allowlist bounds what one header can demand, and the
+  process-wide budget refuses derivations beyond it with a "try again" error;
+  availability under hostile local files or authenticated clients is still not
+  guaranteed.
 
 ## Security regression testing
 
@@ -255,10 +275,39 @@ in app-private storage. It does not expose the desktop server to the network or
 host a web vault. Screenshot capture and Android cloud/device-transfer backups
 are disabled. Explicit encrypted vault exports remain available.
 
-Optional biometric unlock stores a vault encryption key wrapped by an Android
-Keystore key requiring strong biometric authentication for each use. The prompt
+The sync device credential is wrapped by a separate Keystore key that needs an
+unlocked device when the phone has a secure screen lock. Without one there is no
+locked state (and some Android versions cannot create such keys), so it uses a
+key without that rule, replaced by the stricter key once a screen lock is set.
+That move happens when the app next reads the credential, under the same lock as
+saving it, so a new credential saved meanwhile is never overwritten by the old
+one. If the move fails, the credential stays usable on the weaker key so sync
+keeps working; the failure is logged, every later read tries again, and the
+sync settings say the move is pending until it succeeds.
+
+Each save wraps the credential with a new key under a fresh alias. The previous
+key and credential are deleted only after the new pair is committed, so a save
+that fails (for example because the phone locked meanwhile) leaves the previous
+credential readable. If the commit reports failure, its write may still land, so
+the app points the preferences back at the previous credential and deletes the
+new key only once that commit succeeds; if it fails too, both keys are kept
+until a later commit settles which one the stored credential names.
+
+Removing the screen lock makes the stricter key unusable before Android 15,
+which deletes it; Android 15 keeps it working. A credential whose key is gone or
+permanently invalidated or corrupted is reported as needing to be saved again (naming the
+removed screen lock when that is the cause). A credential that fails its
+integrity check is reported as damaged. Any other Keystore refusal, including
+one that wants a fresh authentication, is reported as possibly temporary rather
+than as a lost key.
+
+Optional biometric unlock stores the vault's data key wrapped by an Android
+Keystore key requiring strong biometric authentication for each use and an
+unlocked device, backed by StrongBox where the phone has one. The prompt
 uses a CryptoObject; authentication authorizes the decryption itself. The wrapped
-key is bound to the local vault filename and its encryption header. It is not
+material names its vault ID, opens only that vault through the vault's own key
+block, and is stale after a data-key rotation; the app also retires it after an
+in-app credential change. It is not
 synchronized, and biometric enrollment changes invalidate its protecting key.
 The original password or external key remains necessary for recovery and new
 devices. A phone enrolled this way can unlock without presenting the external
@@ -338,8 +387,8 @@ and unlock session, valid for 60 seconds, and only redeeming it sets the flag.
 Otherwise the vault reports user presence only, and requests that require
 verification are refused. Wrong PINs share the unlock slowdown. The PIN is stored
 as a keyed check value in `passkey-pins.json` in the data directory, keyed by a
-value derived from the vault's encryption key, so the file alone does not allow
-offline guessing; changing the vault credentials retires it. Any process of the
+subkey of the vault's data key, so the file alone does not allow offline
+guessing; rotating the data key retires it (a credential change keeps it). Any process of the
 same user that knows the master password or PIN could also answer a request, as
 with the SSH agent's confirmations. On Android every passkey
 operation follows a fresh unlock or biometric check, so verification is reported
@@ -357,10 +406,18 @@ KDF or filesystem commit still reaches a safe boundary before native keys are
 dropped. A remote action may already have completed when cancellation arrives;
 inspect its outcome before retrying. Navigation also discards stale screen
 callbacks without granting another screen their results. Rust
-request/response buffers are wiped where owned; copies in Android/JVM strings
-remain subject to garbage collection. A compromised phone OS or app process is
-outside this protection boundary, just as a compromised desktop process is for
-the desktop client. Use a privately signed release build for long-term use;
+request/response buffers are wiped where owned. Key material (typed master and
+backup passwords, key files, biometric material) never becomes a JVM string:
+it is read from the field into a char array, encoded to UTF-8 bytes, passed to
+Rust as a byte array, and every array is wiped afterwards, as is the field's
+buffer. Secret fields keep no undo history (which would store typed and
+replaced text as strings) and ask the keyboard not to learn from them. A key
+file chosen before a reauthentication belongs to that pending operation and is
+wiped if it is cancelled or abandoned. Copies the keyboard or the platform text
+widgets keep, and other secrets that do cross as JSON strings (item fields, the
+sync credential), remain subject to garbage collection. A compromised phone OS
+or app process is outside this protection boundary, just as a compromised
+desktop process is for the desktop client. Use a privately signed release build for long-term use;
 debuggable APKs are development artifacts.
 
 Mobile document transfers are bounded to 16 MiB and use byte/stream APIs through
@@ -372,6 +429,19 @@ file digest, duplicate policy and local revision and is invalidated by locking.
 Rekey/deletion require an original-credential unlock, and rekey saves an
 encrypted recovery copy before replacement. Sync is opt-in for every vault on
 every client, including recovery and comparison copies.
+
+Recovery copies (Android's rekey copy, and the `recovery-local-`,
+`recovery-cloud-` and `recovery-credentials-` copies sync and conflict resolution
+keep, named with the vault ID) **keep the password
+or key file they were saved under usable until they are deleted**, including an
+older password that was changed because it leaked. Delete them once they are no
+longer needed: Android **Delete recovery copies**, desktop Sync settings, or
+`pm sync recovery-copies --delete`. Every sync reply repeats a notice that lists
+the sync copies opening with credentials the vault no longer uses, until the
+person dismisses it or deletes them. The notice is computed from the copies
+themselves, so a lost reply or a crash cannot suppress it. The deletion is retryable and reports success
+only after the vault directory is fsynced (a no-op on Windows). Rotating the data
+key does not reach them either.
 
 See [the mobile acceptance checklist](docs/mobile-implementation.md) for tested
 behavior and the physical-phone checks still required before a release claim.

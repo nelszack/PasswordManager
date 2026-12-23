@@ -2,9 +2,8 @@
 "use strict";
 // Opt-in production-binary benchmark: wall time of `pm add` and `pm update`
 // (one CLI process each, through the running server) on a large synthetic
-// vault saved as a single file and after `pm storage migrate`. Every process
-// uses a synthetic profile in a temporary directory; key files avoid timing
-// Argon2id, which both formats share.
+// vault in transaction storage. Every process uses a synthetic profile in a
+// temporary directory; a key file avoids timing Argon2id.
 //
 //   node scripts/benchmark_storage_cli.cjs --items 10000 --samples 25 --output DIR
 const fs = require("node:fs");
@@ -62,14 +61,13 @@ function timed(argv, input) {
         run(binary, ["start"], "", "ignore");
         serverStarted = true;
         const results = {};
-        for (const format of ["single-file", "transaction"]) {
+        for (const format of ["transaction"]) {
             const key = path.join(sandbox, `${format}.key`);
             const created = JSON.parse(pm(["--json", "new", "--name", format, "--key", key]));
             if (!created.ok) throw Error("vault creation failed");
             pm(["import", "--path", logins]);
-            if (format === "transaction") pm(["storage", "migrate", "--key", key, "--yes"]);
             const status = JSON.parse(pm(["--json", "storage", "status"])).data;
-            if (status.format !== format) throw Error(`expected ${format}, got ${status.format}`);
+            if (!Number.isInteger(status.frames)) throw Error("storage status lacks a frame count");
             pm(["--password-stdin", "add", "--name", "warmup", "--no-copy"], "synthetic-warmup-secret\n");
             const adds = [], edits = [];
             for (let i = 0; i < samples; i++) {
@@ -81,7 +79,7 @@ function timed(argv, input) {
             results[format] = JSON.parse(pm(["--json", "storage", "status"])).data;
             pm(["lock"]);
         }
-        const summary = { schema_version: 1, workload_version: 1, profile, samples, items, machine: { platform: process.platform, release: os.release(), cpu: os.cpus()[0]?.model }, revision: binDir ? `prebuilt:${path.resolve(binDir)}` : execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(), storage: results, note: "Wall time of one CLI process per operation (process creation, authenticated request, durable save). Key-file vaults; vaults imported from the same synthetic CSV.", records };
+        const summary = { schema_version: 1, workload_version: 2, profile, samples, items, machine: { platform: process.platform, release: os.release(), cpu: os.cpus()[0]?.model }, revision: binDir ? `prebuilt:${path.resolve(binDir)}` : execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(), storage: results, note: "Wall time of one CLI process per operation (process creation, authenticated request, durable save). Key-file vaults; vaults imported from the same synthetic CSV.", records };
         fs.writeFileSync(path.join(output, "summary.json"), JSON.stringify(summary, null, 2) + "\n");
         const ms = ns => (ns / 1e6).toFixed(1);
         for (const r of records) console.log(`${r.name.padEnd(36)} median ${ms(r.median_ns).padStart(8)} ms  p95 ${ms(r.p95_ns).padStart(8)} ms`);

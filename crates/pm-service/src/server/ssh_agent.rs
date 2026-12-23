@@ -424,17 +424,9 @@ mod tests {
 
     fn worker_with(vault: Option<Vault>) -> VaultWorker {
         let session = match vault {
-            Some(vault) => VaultSession::unlock(
-                vault,
-                VaultCredentials::Session {
-                    encryption_key: [1; 32],
-                    salt: [1; 16],
-                    kdf: 1,
-                    memory_kib: 8192,
-                    iterations: 1,
-                    parallelism: 1,
-                },
-            ),
+            Some(vault) => {
+                VaultSession::unlock(vault, crate::encryption::synthetic_session(1, true))
+            }
             None => VaultSession::Locked,
         };
         VaultWorker::start(

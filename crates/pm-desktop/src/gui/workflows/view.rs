@@ -892,7 +892,6 @@ fn vault_operation(value: VaultOperation) -> Element<'static, AppMessage> {
             VaultOperation::Rekey,
             VaultOperation::Create,
             VaultOperation::Delete,
-            VaultOperation::Storage,
         ],
         Some(value),
         |value| event(Event::VaultOperation(value)),
@@ -914,9 +913,6 @@ fn security_form<'a>(
         VaultOperation::Rekey => Action::Rekey,
         VaultOperation::Create => Action::NewVault,
         VaultOperation::Delete => Action::DeleteVault,
-        VaultOperation::Storage => {
-            return storage_form(state, app, form, enabled, writes);
-        }
     };
     let readiness = state.prepare(operation, app);
     let credentials_ready = readiness.is_ok();
@@ -975,100 +971,7 @@ fn security_form<'a>(
                 server_writes && app.connection.session.is_none() && credentials_ready,
             )
             .style(button_style::danger),
-            VaultOperation::Storage => unreachable!("the storage form returns above"),
         })
-}
-
-/// How the unlocked vault is saved, with migration, compaction and removal of
-/// the pre-migration recovery copy. Irreversible changes re-verify the vault's
-/// own password or key file.
-fn storage_form<'a>(
-    state: &'a State,
-    app: &'a App,
-    form: Column<'a, AppMessage>,
-    enabled: bool,
-    writes: bool,
-) -> Column<'a, AppMessage> {
-    use pm_service::types::StorageFormat;
-    let mut form = form
-        .push(text("Vault storage format").size(19))
-        .push(vault_operation(state.credentials.vault_operation))
-        .push(
-            text(
-                "Single-file vaults rewrite the whole encrypted file on every save. Transaction \
-                 storage saves each change as a small encrypted record, which is faster for \
-                 large vaults. Older releases of this app cannot open a vault that uses \
-                 transaction storage. Backups, exports and cloud sync keep working and still \
-                 produce portable copies, which is how other devices and the Android app get it.",
-            )
-            .size(14),
-        );
-    if app.connection.session.is_none() {
-        return form.push(text("Unlock a vault to see or change its storage format.").size(14));
-    }
-    let Some(status) = &state.storage else {
-        return form.push(action(
-            "Check storage format",
-            Action::StorageStatus,
-            enabled,
-        ));
-    };
-    form = form.push(
-        text(format!(
-            "Current format: {}\nSize on disk: {}{}",
-            status.format,
-            pm_service::client::presentation::byte_size(status.footprint_bytes),
-            if status.format == StorageFormat::Transaction {
-                format!("\nSaves since the last compaction: {}", status.frames)
-            } else {
-                String::new()
-            }
-        ))
-        .size(16),
-    );
-    let verify = || {
-        column![
-            text("Re-enter this vault's master password, or choose its key file, to confirm.",)
-                .size(14),
-            credentials(state, false, enabled),
-        ]
-        .spacing(12)
-    };
-    match status.format {
-        StorageFormat::SingleFile => form.push(verify()).push(
-            action(
-                "Switch to transaction storage",
-                Action::MigrateStorage,
-                writes && state.prepare(Action::MigrateStorage, app).is_ok(),
-            )
-            .style(button_style::danger),
-        ),
-        StorageFormat::Transaction => {
-            form = form.push(action("Compact storage", Action::CompactStorage, writes));
-            if status.recovery_copy {
-                form = form
-                    .push(rule::horizontal(1))
-                    .push(
-                        text(
-                            "An encrypted copy of this vault from before migration is still kept. \
-                             It opens with the credentials the vault had then. Once the vault \
-                             works as expected, delete it.",
-                        )
-                        .size(14),
-                    )
-                    .push(verify())
-                    .push(
-                        action(
-                            "Delete recovery copy",
-                            Action::DiscardStorageRecovery,
-                            writes && state.prepare(Action::DiscardStorageRecovery, app).is_ok(),
-                        )
-                        .style(button_style::danger),
-                    );
-            }
-            form
-        }
-    }
 }
 
 /// Advanced item search.

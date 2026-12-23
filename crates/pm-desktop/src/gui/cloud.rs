@@ -6,12 +6,15 @@ pub(super) struct State {
     pub(super) vault: Option<String>,
     pub(super) review: Option<pm_service::cloud::ConflictReview>,
     pub(super) choices: Vec<pm_service::cloud::Choice>,
+    /// The sync page asks before deleting recovery copies.
+    pub(super) confirm_recovery_cleanup: bool,
 }
 
 impl App {
     pub(super) fn update_cloud(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Cloud(action) if !self.busy() => {
+                self.cloud.confirm_recovery_cleanup = false;
                 let job = if matches!(action, pm_service::cloud::Action::List) {
                     Job::CloudList
                 } else if matches!(action, pm_service::cloud::Action::Conflicts) {
@@ -75,6 +78,7 @@ impl App {
                     );
                 }
             }
+            Message::ConfirmRecoveryCleanup(ask) => self.cloud.confirm_recovery_cleanup = ask,
             Message::CloudToken(token) => self.cloud.token = token,
             Message::CloudVault(id) => self.cloud.vault = Some(id),
             Message::ConnectCloud if !self.busy() => {
@@ -161,5 +165,18 @@ mod tests {
         );
         assert!(app.cloud.choices.is_empty());
         assert_eq!(app.cloud.review.as_ref().unwrap().token, "review");
+    }
+
+    #[test]
+    fn deleting_recovery_copies_asks_first_and_any_cloud_action_ends_the_question() {
+        use pm_service::cloud::Action;
+        let mut app = super::super::tests::app();
+        let _ = app.update_cloud(Message::ConfirmRecoveryCleanup(true));
+        assert!(app.cloud.confirm_recovery_cleanup);
+        let _ = app.update_cloud(Message::ConfirmRecoveryCleanup(false));
+        assert!(!app.cloud.confirm_recovery_cleanup);
+        let _ = app.update_cloud(Message::ConfirmRecoveryCleanup(true));
+        let _ = app.update_cloud(Message::Cloud(Action::DeleteRecoveryCopies));
+        assert!(!app.cloud.confirm_recovery_cleanup);
     }
 }

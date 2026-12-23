@@ -173,7 +173,7 @@ class AutofillDirectFillTest {
         val origin = CallerIdentity.appOrigin(context, client)
         val scope = AutofillScope(client, origin, false)
         val username = "synthetic-inline-user"
-        Vault.request("create", "password" to "Synthetic-Inline-Vault-9274!")
+        SyntheticKeys.create("Synthetic-Inline-Vault-9274!")
         Vault.command(
             VaultCommands.add(
                 "Synthetic account",

@@ -9,6 +9,18 @@ import androidx.core.view.ViewCompat
 import org.json.JSONArray
 
 abstract class VaultActivity : SecureActivity() {
+    override fun onStart() {
+        super.onStart()
+        // A background sync may have changed which credentials open the vault.
+        showCredentialNotice()
+    }
+
+    override fun showFailure(error: Throwable) {
+        super.showFailure(error)
+        // A failed sync or resolution may still report a credential change that committed.
+        showCredentialNotice()
+    }
+
     protected lateinit var layout: LinearLayout
     protected open val modernUi = false
     /** Material fields and buttons; the compact autofill sheet uses them without the app scaffold. */
@@ -21,6 +33,8 @@ abstract class VaultActivity : SecureActivity() {
     protected open fun onPageChanged(title: String) {}
 
     private var picked: ((ByteArray) -> Unit)? = null
+    /** The latest unlock that owns key material (see [unlockWithKey]); wiped when it ends. */
+    private var keyedUnlock: UnlockRequest? = null
     private var pickedLimit = 1024 * 1024
     /** The unlock the form on screen belongs to; cleared on cancel, completion and page changes. */
     private var pendingUnlock: UnlockRequest? = null
@@ -76,6 +90,8 @@ abstract class VaultActivity : SecureActivity() {
     internal fun page(title: String) {
         screenRevision++
         replacePageScope()
+        // Leaving an unlock form abandons it, with any key it holds.
+        pendingUnlock?.wipeKey()
         pendingUnlock = null
         layout.removeAllViews()
         if (modernUi) {
@@ -121,13 +137,16 @@ abstract class VaultActivity : SecureActivity() {
 
     internal fun edit(hint: String, value: String = "", secret: Boolean = false): EditText {
         if (materialWidgets) return MobileUi.field(this, layout, hint, value, secret)
-        return EditText(this).apply {
+        val input =
+            if (secret) MobileUi.secretInput(this, material = false)
+            else
+                EditText(this).apply {
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                }
+        return input.apply {
             this.hint = hint
             setText(value)
             isSaveEnabled = false
-            inputType =
-                if (secret) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             this@VaultActivity.layout.addView(this)
         }
@@ -142,7 +161,31 @@ abstract class VaultActivity : SecureActivity() {
         else "Biometric unlock: Disabled on this device"
 
     /** Unlocks again with the original password or key file only (never biometrics). */
-    internal fun unlockOriginal(done: () -> Unit) = unlock(done, fresh = true, originalOnly = true)
+    internal fun unlockOriginal(done: () -> Unit) {
+        unlock(done, fresh = true, originalOnly = true)
+    }
+
+    /**
+     * [unlock] for an operation that already has its key material, such as a key file chosen
+     * before reauthenticating. The unlock request owns [key] across its own lock and form, and
+     * hands it to [done], which must wipe it; cancelling, leaving the form, a lock, or closing the
+     * screen wipes it instead.
+     */
+    internal fun unlockWithKey(
+        key: ByteArray,
+        fresh: Boolean = false,
+        originalOnly: Boolean = false,
+        done: (ByteArray) -> Unit,
+    ) {
+        lateinit var request: UnlockRequest
+        request =
+            unlock(
+                { done(checkNotNull(request.takeKey()) { "Choose the key file again" }) },
+                fresh = fresh,
+                originalOnly = originalOnly,
+                key = key,
+            )
+    }
 
     /**
      * Runs [done] once the vault is unlocked, showing the unlock form if needed. [fresh] locks
@@ -154,8 +197,9 @@ abstract class VaultActivity : SecureActivity() {
         fresh: Boolean = false,
         autoBiometric: Boolean = false,
         originalOnly: Boolean = false,
-    ) {
-        val request = UnlockRequest(done, originalOnly, autoBiometric)
+        key: ByteArray? = null,
+    ): UnlockRequest {
+        val request = UnlockRequest(done, originalOnly, autoBiometric, key)
         val relock =
             fresh ||
                 (!acceptsAutofillUnlock() &&
@@ -164,8 +208,15 @@ abstract class VaultActivity : SecureActivity() {
             if (unlocked) complete(request) else unlockForm(request)
         }
         if (relock) {
-            // This screen ends the session itself; its own lock must not tear it down.
+            // This screen ends the session itself; its own lock must not tear it down. Clearing
+            // the screen for it wipes keys held by earlier requests, never this one's.
             releaseSession()
+        }
+        if (key != null) {
+            keyedUnlock?.wipeKey()
+            keyedUnlock = request
+        }
+        if (relock) {
             sessionChangingTask(
                 {
                     Vault.request("lock")
@@ -174,6 +225,7 @@ abstract class VaultActivity : SecureActivity() {
                 after,
             )
         } else task({ Vault.json("status").getBoolean("unlocked") }, after)
+        return request
     }
 
     private fun complete(request: UnlockRequest) {
@@ -183,6 +235,8 @@ abstract class VaultActivity : SecureActivity() {
 
     private fun unlockForm(request: UnlockRequest) {
         task({ Vault.request("vaults") as JSONArray }) { vaults ->
+            // Showing this request's form again keeps its key.
+            if (pendingUnlock === request) pendingUnlock = null
             page("Unlock vault")
             pendingUnlock = request
             if (request.originalOnly)
@@ -216,14 +270,15 @@ abstract class VaultActivity : SecureActivity() {
             fun chosen() = names[spinner.selectedItemPosition].also { selectedVault = it }
             val unlockWithPassword = {
                 val name = chosen()
-                val supplied = password.text.toString()
-                password.text.clear()
-                task({ Vault.request("unlock", "vault" to name, "password" to supplied) }) {
+                keyTask(KeyMaterial.take(password), {
+                    Vault.requestWithKey("unlock", it, "vault" to name, "credential" to "password")
+                }) {
                     complete(request)
                 }
             }
             // The keyboard's Done key unlocks, like the button.
-            password.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            password.imeOptions =
+                password.imeOptions or android.view.inputmethod.EditorInfo.IME_ACTION_DONE
             password.setOnEditorActionListener { _, action, _ ->
                 if (action == android.view.inputmethod.EditorInfo.IME_ACTION_DONE &&
                         password.text.isNotEmpty()) {
@@ -235,16 +290,13 @@ abstract class VaultActivity : SecureActivity() {
             button("Unlock with key file") {
                 val name = chosen()
                 pickFile { bytes ->
-                    task({
-                        try {
-                            Vault.request(
-                                "unlock",
-                                "vault" to name,
-                                "key_file" to DeviceKeys.encode(bytes),
-                            )
-                        } finally {
-                            bytes.fill(0)
-                        }
+                    keyTask(bytes, {
+                        Vault.requestWithKey(
+                            "unlock",
+                            it,
+                            "vault" to name,
+                            "credential" to "key_file",
+                        )
                     }) {
                         complete(request)
                     }
@@ -254,16 +306,8 @@ abstract class VaultActivity : SecureActivity() {
                 button("Unlock with biometrics") {
                     val name = chosen()
                     DeviceKeys.unlock(this, name) { material ->
-                        task({
-                            try {
-                                Vault.request(
-                                    "biometric_unlock",
-                                    "vault" to name,
-                                    "material" to DeviceKeys.encode(material),
-                                )
-                            } finally {
-                                material.fill(0)
-                            }
+                        keyTask(material, {
+                            Vault.requestWithKey("biometric_unlock", it, "vault" to name)
                         }) {
                             complete(request)
                         }
@@ -290,6 +334,7 @@ abstract class VaultActivity : SecureActivity() {
             refreshBiometricStatus()
             button("Cancel") {
                 pendingUnlock = null
+                request.wipeKey()
                 onUnlockCancelled()
             }
             if (
@@ -302,6 +347,12 @@ abstract class VaultActivity : SecureActivity() {
                 layout.post { begin(Unit) }
             }
         }
+    }
+
+    private fun wipeUnlockKeys() {
+        pendingUnlock?.wipeKey()
+        keyedUnlock?.wipeKey()
+        keyedUnlock = null
     }
 
     internal fun pickFile(maxBytes: Int = 1024 * 1024, done: (ByteArray) -> Unit) {
@@ -354,9 +405,11 @@ abstract class VaultActivity : SecureActivity() {
     protected fun queueSyncAfterChange(): String {
         if (settings.getString("server", "").isNullOrBlank()) return "Saved locally"
         Vault.queueSync { outcome ->
-            val error = outcome.exceptionOrNull() ?: return@queueSync
+            val error = outcome.exceptionOrNull()
             ui.post {
-                if (!isFinishing && !isDestroyed)
+                if (isFinishing || isDestroyed) return@post
+                if (error == null) showCredentialNotice()
+                else
                     showFailure(
                         IllegalStateException("Saved locally. Sync pending: ${friendlyError(error)}")
                     )
@@ -397,11 +450,13 @@ abstract class VaultActivity : SecureActivity() {
 
     override fun onDestroy() {
         picked = null
+        wipeUnlockKeys()
         pendingUnlock = null
         super.onDestroy()
     }
 
     override fun clearSecrets() {
+        wipeUnlockKeys()
         screenRevision++
         replacePageScope()
         pendingUnlock = null

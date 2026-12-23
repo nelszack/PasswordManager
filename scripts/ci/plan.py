@@ -37,8 +37,12 @@ def cache_inputs_changed(paths):
 def select(paths):
     selected = set()
     for path in paths:
-        if (path in ("README.md", "SECURITY.md", "LICENSE")
-                or path.endswith(".md") and path.startswith(("docs/", "vendor/", "fuzz/", "sync-server/", "android/"))):
+        if (path in ("README.md", "SECURITY.md", "LICENSE", "vendor/README.md",
+                     "vendor/fontdb-compat/README.md")
+                or path.endswith(".md") and path.startswith(
+                    ("docs/", "vendor/patches/", "fuzz/", "sync-server/", "android/"))):
+            # Other Markdown under vendor/ is upstream's, so editing it fails the
+            # vendor tree check like any other file there.
             continue
         if path.startswith(".github/") or path.startswith("scripts/ci/"):
             return set(SUITES)
@@ -59,8 +63,11 @@ def select(paths):
             selected.update(("rust", "browser", "cloud", "fuzz"))
             if path.endswith("/Cargo.toml"):
                 selected.add("rust_audit")
-        elif path.startswith(("src/", "vendor/")):
+        elif path.startswith(("src/", "vendor/")) or path == "scripts/vendor_crates.py":
             selected.update(("rust", "browser", "cloud", "fuzz"))
+            if path in ("vendor/upstream.toml", "scripts/vendor_crates.py"):
+                # The upstream releases behind vendor/ are audited separately.
+                selected.add("rust_audit")
         elif path.startswith("fuzz/"):
             selected.add("fuzz")
             if path == "fuzz/Cargo.toml":

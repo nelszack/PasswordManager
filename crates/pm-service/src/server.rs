@@ -263,6 +263,7 @@ pub async fn server(
     .map_err(|error| format!("could not lock server data directory: {error}"))??
     .ok_or_else(|| instance_lock::OWNED.to_string())?;
     let instance_lock = Arc::new(instance_lock);
+    crate::password::warm_estimator();
     let listener = listener::Listener::open(&endpoint).await?;
     // Protocol 11 and older authenticated with a bearer token kept here.
     let _ = fs::remove_file(directory.join(crate::file::LEGACY_TOKEN_FILE));

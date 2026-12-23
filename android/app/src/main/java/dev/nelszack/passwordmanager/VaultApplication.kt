@@ -17,20 +17,55 @@ object NativeBridge {
         System.loadLibrary("pm_mobile")
     }
 
+    /** Signals cancellation to work in flight. Never reaches storage, so it is not gated. */
     @JvmStatic external fun invalidate()
 
-    @JvmStatic external fun call(context: Context, directory: String, request: String): String
+    /** One request; the first one in the process fixes the storage root (see [NativeGate]). */
+    fun request(context: Context, directory: String, request: String): String {
+        NativeGate.pass()
+        return call(context, directory, request)
+    }
 
     /**
-     * [call] with file content as raw bytes: [data] is the request's content, and the reply holds
-     * a 4-byte big-endian JSON length, the JSON reply, then any returned content.
+     * [request] with file content as raw bytes: [data] is the request's content, and the reply
+     * holds a 4-byte big-endian JSON length, the JSON reply, then any returned content.
+     *
+     * [key] is key material (a password's UTF-8 bytes, a key file, biometric material): the only
+     * way it reaches Rust. Key material Rust returns comes back as the reply's content. Neither
+     * ever becomes a String; callers wipe both arrays.
      */
-    @JvmStatic
-    external fun callBytes(
+    fun requestBytes(
         context: Context,
         directory: String,
         request: String,
         data: ByteArray?,
+        key: ByteArray? = null,
+    ): ByteArray {
+        NativeGate.pass()
+        return callBytes(context, directory, request, data, key)
+    }
+
+    /**
+     * The one call that may pass a closed [NativeGate]: an instrumentation runner binding its
+     * synthetic storage root before anything else can choose one. Refused once the gate is open.
+     */
+    internal fun bindStorage(context: Context, directory: String, request: String): String {
+        check(NativeGate.closed) { "Storage can be bound only while the native gate is closed" }
+        return call(context, directory, request)
+    }
+
+    // The JNI entry points (Java_dev_nelszack_passwordmanager_NativeBridge_*), reachable only
+    // through the gated functions above.
+    @JvmStatic
+    private external fun call(context: Context, directory: String, request: String): String
+
+    @JvmStatic
+    private external fun callBytes(
+        context: Context,
+        directory: String,
+        request: String,
+        data: ByteArray?,
+        key: ByteArray?,
     ): ByteArray
 }
 
@@ -51,6 +86,14 @@ class FileReply(val data: Any, private val frame: ByteArray, private val offset:
     fun writeTo(out: java.io.OutputStream) = out.write(frame, offset, size)
 
     fun wipe() = frame.fill(0)
+
+    /** The content as its own array, for the caller to wipe; the reply buffer is wiped now. */
+    fun takeBytes(): ByteArray =
+        try {
+            frame.copyOfRange(offset, frame.size)
+        } finally {
+            wipe()
+        }
 }
 
 object Vault {
@@ -148,15 +191,25 @@ object Vault {
         get() = context.filesDir.resolve("vaults").absolutePath
 
     fun request(op: String, vararg args: Pair<String, Any?>): Any =
-        handle(JSONObject(NativeBridge.call(context, directory, body(op, args))))
+        handle(JSONObject(NativeBridge.request(context, directory, body(op, args))))
 
     /**
      * Runs [op] with [content] (imports, restores, attachments) passed as raw bytes rather than
      * base64 text, and returns any file content (exports, backups, snapshots, attachments) the
      * same way, avoiding large string copies of whole files.
      */
-    fun transfer(op: String, content: ByteArray?, vararg args: Pair<String, Any?>): FileReply {
-        val frame = NativeBridge.callBytes(context, directory, body(op, args), content)
+    fun transfer(
+        op: String,
+        content: ByteArray?,
+        vararg args: Pair<String, Any?>,
+        key: ByteArray? = null,
+    ): FileReply {
+        val frame =
+            try {
+                NativeBridge.requestBytes(context, directory, body(op, args), content, key)
+            } finally {
+                key?.fill(0)
+            }
         try {
             val length = java.nio.ByteBuffer.wrap(frame, 0, 4).int
             val reply = JSONObject(String(frame, 4, length, Charsets.UTF_8))
@@ -164,6 +217,26 @@ object Vault {
         } catch (error: Throwable) {
             frame.fill(0)
             throw error
+        }
+    }
+
+    /**
+     * Runs [op] with key material: [key] is a password's UTF-8 bytes (see [KeyMaterial]), a key
+     * file, or biometric material. It travels only as raw bytes and is wiped once sent.
+     */
+    fun requestWithKey(op: String, key: ByteArray, vararg args: Pair<String, Any?>): Any {
+        val reply = transfer(op, null, *args, key = key)
+        reply.wipe()
+        return reply.data
+    }
+
+    /** Runs [op], whose reply content is key material, and returns its JSON and that material. */
+    fun keyReply(op: String, vararg args: Pair<String, Any?>): Pair<JSONObject, ByteArray> {
+        val reply = transfer(op, null, *args)
+        try {
+            return (reply.data as JSONObject) to reply.takeBytes()
+        } finally {
+            reply.wipe()
         }
     }
 
@@ -175,12 +248,16 @@ object Vault {
             reply.optString("session").takeUnless { reply.isNull("session") || it.isEmpty() },
             if (reply.has("primary")) reply.optBoolean("primary") else null,
         )
-        if (!reply.getBoolean("ok"))
+        if (!reply.getBoolean("ok")) {
+            // A failed sync reply carries the credential notice too.
+            credentialNotices.note(reply.opt("notice"))
             throw VaultException(
                 reply.optString("code", "error"),
                 reply.optString("error", "Vault operation failed"),
             )
+        }
         val data = reply.get("data")
+        if (data is JSONObject) credentialNotices.note(data.opt("notice"))
         if (data is JSONObject && data.has("unlock_seconds") && data.has("clipboard_seconds")) {
             // Rust validated these against its settings table.
             val seconds = data.getLong("unlock_seconds")
@@ -288,6 +365,25 @@ object Vault {
         selected: Collection<Long>? = null,
     ) = command(command, expectedRevision, confirmed, selected) as JSONObject
 
+    /** Every reply's credential notice, from successful and failed replies alike ([handle]). */
+    private val credentialNotices = CredentialNotices()
+
+    /** The pending credential notice, once; report its dialog's end to [credentialNoticeClosed]. */
+    fun takeCredentialNotice(): String? = credentialNotices.take()
+
+    /**
+     * The dialog showing [notice] closed. A dismissal is recorded in Rust, which stops listing the
+     * copies [notice] names; if that fails, a later reply shows it again.
+     */
+    fun credentialNoticeClosed(notice: String, dismiss: Boolean) {
+        credentialNotices.closed(notice, dismiss)
+        if (!dismiss) return
+        worker.execute {
+            runCatching { json("dismiss_credential_notice", "notice" to notice) }
+                .onFailure { credentialNotices.undismiss(notice) }
+        }
+    }
+
     /**
      * Queues one sync after a change, coalescing changes made while it waits. Rust snapshots the
      * encrypted vault as soon as the sync starts and may finish uploading it after the app locks;
@@ -373,6 +469,7 @@ class VaultApplication : Application() {
         Vault.context = applicationContext
         // Load the fixed Rust policy off the main thread, so screens read it from memory.
         Vault.worker.execute { runCatching { Vault.mobilePolicy() } }
+        Vault.worker.execute { runCatching { DeviceKeys.retireLegacy(applicationContext) } }
         val receiver =
             object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) {
@@ -451,6 +548,29 @@ abstract class SecureActivity : FragmentActivity() {
         super.onStart()
         active = true
         Vault.returnedToApp()
+    }
+
+    /**
+     * Whether this screen shows credential notices. The autofill and passkey sheets leave them
+     * pending for the app's own screens.
+     */
+    protected open val showsCredentialNotices = true
+
+    /**
+     * Shows a pending credential notice ([CredentialNotices]) as a dialog: recovery copies open
+     * with a password or key file this vault no longer uses. OK dismisses it; closed any other way
+     * (the screen went away), it comes back with a later reply. Main thread.
+     */
+    internal fun showCredentialNotice() {
+        if (!showsCredentialNotices || isFinishing || isDestroyed) return
+        val notice = Vault.takeCredentialNotice() ?: return
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle("Recovery copies")
+            .setMessage(notice)
+            .setCancelable(false)
+            .setPositiveButton("OK") { _, _ -> Vault.credentialNoticeClosed(notice, dismiss = true) }
+            .setOnDismissListener { Vault.credentialNoticeClosed(notice, dismiss = false) }
+            .show()
     }
 
     /**
@@ -534,6 +654,7 @@ abstract class SecureActivity : FragmentActivity() {
         return when ((error as? VaultException)?.code) {
             "wrong_key" -> "That password or key file doesn't open this vault. Check it and try again."
             "locked" -> "Your vault locked. Unlock it, then try again."
+            "busy" -> "Too many unlock attempts are running. Wait a moment, then try again."
             "changed" -> "This changed since you opened it. Go back, review it, then try again."
             "unreachable" ->
                 "The sync server couldn't be reached. Check your connection; your local vault still works."
@@ -613,6 +734,25 @@ abstract class SecureActivity : FragmentActivity() {
 
     internal fun <T> task(action: () -> T, done: (T) -> Unit) = taskDiscarding(action, {}, done)
 
+    /**
+     * Like [task] (or [sessionChangingTask] with [changesSession]) for work given key material:
+     * [key] is wiped once the work ends, whether it ran, failed, or was dropped unrun.
+     */
+    internal fun <T> keyTask(
+        key: ByteArray,
+        action: (ByteArray) -> T,
+        changesSession: Boolean = false,
+        done: (T) -> Unit,
+    ) =
+        runTask(
+            Vault.worker,
+            { action(key) },
+            {},
+            done,
+            changesSession = changesSession,
+            cleanup = { key.fill(0) },
+        )
+
     /** Like [task], for work that ends or replaces the session itself (see [Ticket.changesSession]). */
     internal fun <T> sessionChangingTask(action: () -> T, done: (T) -> Unit) =
         runTask(Vault.worker, action, {}, done, changesSession = true)
@@ -630,38 +770,57 @@ abstract class SecureActivity : FragmentActivity() {
         onDiscard: (T) -> Unit,
         done: (T) -> Unit,
         changesSession: Boolean = false,
+        cleanup: () -> Unit = {},
     ) {
         // Results run on the page they were started for, during the leave-lock delay too.
         val ticket = Ticket(acrossVisits = true, changesSession = changesSession)
         onWorkStarted()
-        executor.execute {
-            if (!ticket.current()) {
-                ui.post { if (ticket.countsAsWork()) onWorkFinished() }
-                return@execute
+        try {
+            executor.execute {
+                try {
+                    runTaskWork(ticket, action, onDiscard, done)
+                } finally {
+                    cleanup()
+                }
             }
-            // Commands from this task run only within the session the user acted in.
-            val result = runCatching { Vault.inSession(ticket.session, action) }
-            if (!ticket.screenHeld()) {
-                result.getOrNull()?.let(onDiscard)
-                // Work that opened a session for a screen that has gone must not leave it open.
-                val now = Vault.session
-                if (now != null && now != ticket.started) Vault.lock(clearClipboard = false)
-                ui.post { if (ticket.countsAsWork()) onWorkFinished() }
-                return@execute
-            }
-            ui.post {
-                if (ticket.countsAsWork()) onWorkFinished()
-                // The session this screen shows ended and its broadcast has not arrived yet.
-                if (renderedSession != null && renderedSession != Vault.session) sessionGone()
-                if (ticket.deliverable()) {
-                    Vault.session?.let { renderedSession = it }
-                    result.fold({ value ->
-                        runCatching { done(value) }.onFailure(::showFailure)
-                    }) { error ->
-                        showFailure(error)
-                    }
-                } else result.getOrNull()?.let(onDiscard)
-            }
+        } catch (error: Throwable) {
+            cleanup()
+            throw error
+        }
+    }
+
+    private fun <T> runTaskWork(
+        ticket: Ticket,
+        action: () -> T,
+        onDiscard: (T) -> Unit,
+        done: (T) -> Unit,
+    ) {
+        if (!ticket.current()) {
+            ui.post { if (ticket.countsAsWork()) onWorkFinished() }
+            return
+        }
+        // Commands from this task run only within the session the user acted in.
+        val result = runCatching { Vault.inSession(ticket.session, action) }
+        if (!ticket.screenHeld()) {
+            result.getOrNull()?.let(onDiscard)
+            // Work that opened a session for a screen that has gone must not leave it open.
+            val now = Vault.session
+            if (now != null && now != ticket.started) Vault.lock(clearClipboard = false)
+            ui.post { if (ticket.countsAsWork()) onWorkFinished() }
+            return
+        }
+        ui.post {
+            if (ticket.countsAsWork()) onWorkFinished()
+            // The session this screen shows ended and its broadcast has not arrived yet.
+            if (renderedSession != null && renderedSession != Vault.session) sessionGone()
+            if (ticket.deliverable()) {
+                Vault.session?.let { renderedSession = it }
+                result.fold({ value ->
+                    runCatching { done(value) }.onFailure(::showFailure)
+                }) { error ->
+                    showFailure(error)
+                }
+            } else result.getOrNull()?.let(onDiscard)
         }
     }
 }

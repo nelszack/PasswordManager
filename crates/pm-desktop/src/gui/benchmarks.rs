@@ -136,7 +136,6 @@ fn synthetic(
 #[ignore = "opt-in retained GUI performance measurements; run npm run bench"]
 fn performance_benchmarks() {
     use renderer::Renderer as _;
-    super::render_tests::load_icon_font();
     let config = crate::benchmarks::Config::read();
     let samples = samples();
     for &count in &config.sizes {
@@ -151,7 +150,7 @@ fn performance_benchmarks() {
                 };
                 // The pointer rests over the item list in both layouts.
                 let cursor = mouse::Cursor::Available(iced::Point::new(150.0, 550.0));
-                let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+                let mut renderer = super::fonts::test_renderer();
                 let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
                 let mut values: [Vec<f64>; 7] = Default::default();
                 for frame in 0..samples + WARMUP {
@@ -236,7 +235,6 @@ fn list_loading_performance_benchmarks() {
     sandboxed_test(
         "gui::benchmarks::list_loading_performance_benchmarks",
         || {
-            super::render_tests::load_icon_font();
             let config = crate::benchmarks::Config::read();
             let samples = samples();
             let mut sizes = config.sizes.clone();
@@ -248,7 +246,7 @@ fn list_loading_performance_benchmarks() {
                 import_logins(&flow, stored + 1..=count);
                 stored = count;
                 let size = Size::new(1440.0, HEIGHT as f32);
-                let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+                let mut renderer = super::fonts::test_renderer();
                 let (mut first, mut full) = (Vec::new(), Vec::new());
                 for sample in 0..samples + 2 {
                     flow.app.replace_items(Vec::new());
@@ -294,7 +292,6 @@ fn unlock_loading_performance_benchmarks() {
     sandboxed_test(
         "gui::benchmarks::unlock_loading_performance_benchmarks",
         || {
-            super::render_tests::load_icon_font();
             let config = crate::benchmarks::Config::read();
             let samples = samples();
             let mut sizes = config.sizes.clone();
@@ -315,7 +312,7 @@ fn unlock_loading_performance_benchmarks() {
             };
             let file = reference.vault_file;
             let size = Size::new(1440.0, HEIGHT as f32);
-            let mut renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+            let mut renderer = super::fonts::test_renderer();
             let mut lay_out = |app: &App| {
                 renderer.reset(Rectangle::with_size(size));
                 drop(black_box(UserInterface::build(

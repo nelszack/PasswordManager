@@ -13,6 +13,8 @@ import org.json.JSONObject
 
 @RequiresApi(34)
 class CredentialActivity : VaultActivity() {
+    override val showsCredentialNotices = false
+
     private var handlingCredential = false
     /**
      * The caller's origin for a passkey request, verified (Digital Asset Links for apps) while the

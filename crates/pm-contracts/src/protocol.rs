@@ -94,6 +94,9 @@ pub enum ResponseCode {
     NotFound = 3,
     Conflict = 4,
     Durability = 5,
+    /// A shared resource (the key-derivation budget) is saturated. Nothing
+    /// was checked or changed and the session is unaffected: retry shortly.
+    Busy = 6,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
@@ -412,6 +415,10 @@ pub struct RpcResponse {
     /// addition to its result (for example, a vault format upgrade).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// The zxcvbn score (0–4) of a login password just added, only when the
+    /// `add` asked for it (`check_strength`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_score: Option<u8>,
 }
 impl RpcResponse {
     pub fn new(code: ResponseCode, payload: ResponsePayload) -> Self {
@@ -425,6 +432,7 @@ impl RpcResponse {
             changes: None,
             vault_revision: None,
             notice: None,
+            password_score: None,
         }
     }
     pub fn success(payload: ResponsePayload) -> Self {
@@ -491,7 +499,7 @@ pub fn decode_responses(bytes: &[u8]) -> Result<RpcResponse, String> {
     {
         return Err("server returned invalid authenticator data".into());
     }
-    if !(0..=ResponseCode::Durability as i32).contains(&response.code) {
+    if !(0..=ResponseCode::Busy as i32).contains(&response.code) {
         return Err("server returned an unknown response code".into());
     }
     Ok(response)

@@ -20,7 +20,9 @@ class AutofillHostnameTest {
                 .getBoolean("ok")
         )
         assertTrue(
-            vault.reply("create", "password" to "Synthetic-Autofill-Vault-9274!").getBoolean("ok")
+            vault
+                .replyWithKey("create", "Synthetic-Autofill-Vault-9274!".toByteArray())
+                .getBoolean("ok")
         )
         for (port in listOf("", ":8443")) {
             assertTrue(

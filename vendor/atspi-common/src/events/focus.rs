@@ -3,8 +3,8 @@ use crate::error::AtspiError;
 #[cfg(feature = "zbus")]
 use crate::EventProperties;
 use crate::{
-    events::{DBusInterface, DBusMatchRule, DBusMember, RegistryEventString},
-    object_ref::ObjectRefOwned,
+	events::{DBusInterface, DBusMatchRule, DBusMember, RegistryEventString},
+	object_ref::ObjectRefOwned,
 };
 
 #[cfg(feature = "zbus")]
@@ -12,18 +12,18 @@ use zbus::message::Header;
 
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize, Eq, Hash, Default)]
 pub struct FocusEvent {
-    /// The [`crate::ObjectRef`] which the event applies to.
-    pub item: ObjectRefOwned,
+	/// The [`crate::ObjectRef`] which the event applies to.
+	pub item: ObjectRefOwned,
 }
 
 impl_event_type_properties_for_event!(FocusEvent);
 
 impl_member_interface_registry_string_and_match_rule_for_event! {
-    FocusEvent,
-    "Focus",
-    "org.a11y.atspi.Event.Focus",
-    "focus:",
-    "type='signal',interface='org.a11y.atspi.Event.Focus',member='Focus'"
+	FocusEvent,
+	"Focus",
+	"org.a11y.atspi.Event.Focus",
+	"focus:",
+	"type='signal',interface='org.a11y.atspi.Event.Focus',member='Focus'"
 }
 
 impl_msg_conversion_ext_for_target_type!(FocusEvent);

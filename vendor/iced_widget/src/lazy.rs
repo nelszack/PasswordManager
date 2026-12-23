@@ -1,6 +1,11 @@
 #![allow(clippy::await_holding_refcell_ref, clippy::type_complexity)]
 pub(crate) mod helpers;
 
+pub mod component;
+
+#[allow(deprecated)]
+pub use component::Component;
+
 mod cache;
 
 use crate::core::Element;

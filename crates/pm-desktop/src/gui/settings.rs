@@ -38,7 +38,6 @@ pub struct SettingsDraft {
     pub sync_server: String,
     pub sync_automatic: bool,
     pub ssh_agent: bool,
-    pub new_vault_storage: pm_service::types::StorageFormat,
 }
 
 impl From<&Config> for SettingsDraft {
@@ -60,7 +59,6 @@ impl From<&Config> for SettingsDraft {
             sync_server: conf.sync.server_url.clone(),
             sync_automatic: conf.sync.automatic,
             ssh_agent: conf.server.ssh_agent,
-            new_vault_storage: conf.storage.new_vaults,
         }
     }
 }
@@ -95,7 +93,6 @@ impl SettingsDraft {
             sync_server,
             sync_automatic,
             ssh_agent,
-            new_vault_storage,
         );
         self.baseline = conf.clone();
     }
@@ -184,8 +181,6 @@ impl SettingsDraft {
             sync_automatic: (self.sync_automatic != base.sync.automatic)
                 .then_some(self.sync_automatic),
             ssh_agent: (self.ssh_agent != base.server.ssh_agent).then_some(self.ssh_agent),
-            new_vault_storage: (self.new_vault_storage != base.storage.new_vaults)
-                .then_some(self.new_vault_storage),
         })
     }
 
@@ -205,7 +200,6 @@ impl SettingsDraft {
             || self.close_action != previous.close_action
             || self.sync_automatic != previous.sync_automatic
             || self.ssh_agent != previous.ssh_agent
-            || self.new_vault_storage != previous.new_vault_storage
     }
 
     /// Validate one edited field against valid defaults so the inline error
@@ -234,7 +228,6 @@ impl App {
             }
             Message::Appearance(value) => self.settings.appearance = value,
             Message::CloseBehavior(value) => self.settings.close_action = value,
-            Message::NewVaultStorage(value) => self.settings.new_vault_storage = value,
             Message::InterfaceScale(value)
                 if pm_service::config::DESKTOP_SCALES.contains(&value) =>
             {

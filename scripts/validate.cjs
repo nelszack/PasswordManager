@@ -65,10 +65,10 @@ function checkPatchesApplied() {
     const lockfile = "Cargo.lock";
     const file = path.join(root, lockfile);
     if (fs.existsSync(file) && fs.readFileSync(file, "utf8").includes("[[patch.unused]]")) {
-        throw new Error(`${lockfile} lists [[patch.unused]]: a vendored crate under vendor/ no longer `
+        throw new Error(`${lockfile} lists [[patch.unused]]: a patched crate under vendor/ no longer `
             + "matches the version the dependency graph resolves, so Cargo is building the unpatched "
-            + "registry crate. Update the vendored copy (and its README) to the new version, or hold "
-            + "back the dependency update that moved past it.");
+            + "registry crate. Move vendor/upstream.toml to the new version and rebase its patches "
+            + "(vendor/README.md), or hold back the dependency update that moved past it.");
     }
 }
 
@@ -129,7 +129,10 @@ async function main() {
         checkPatchesApplied();
         if (mode !== "rust-tests") {
             run("cargo", ["fmt", "--all", "--", "--check"]);
-            run(process.platform === "win32" ? "python" : "python3", ["scripts/check_dependency_boundaries.py"]);
+            const python = process.platform === "win32" ? "python" : "python3";
+            run(python, ["scripts/check_dependency_boundaries.py"]);
+            // The patched crates under vendor/ are upstream releases + vendor/patches.
+            run(python, ["scripts/vendor_crates.py", "check"]);
             run("cargo", ["clippy", "--locked", ...appPackages, "-p", "pm-contracts", "-p", "pm-client", "-p", "pm-platform", "-p", "pm-bridge", "--all-targets", "--all-features", "--", "-D", "warnings"]);
             // The CLI/server build without the desktop crate or its renderer.
             run("cargo", ["check", "--locked", "--no-default-features", "--all-targets", ...cliPackages]);

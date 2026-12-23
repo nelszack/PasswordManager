@@ -1913,8 +1913,6 @@ dependencies = [
 [[package]]
 name = "iced_graphics"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "234ca1c2cec4155055f68fa5fad1b5242c496ac8238d80a259bca382fb44a102"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -1925,6 +1923,7 @@ dependencies = [
  "log",
  "raw-window-handle",
  "rustc-hash 2.1.3",
+ "sys-locale",
  "thiserror 2.0.18",
  "unicode-segmentation",
 ]
@@ -1985,8 +1984,10 @@ version = "0.14.2"
 dependencies = [
  "iced_renderer",
  "log",
+ "num-traits",
  "ouroboros",
  "rustc-hash 2.1.3",
+ "thiserror 2.0.18",
  "unicode-segmentation",
 ]
 
@@ -2003,6 +2004,8 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "unicode-segmentation",
+ "wasm-bindgen-futures",
+ "web-sys",
  "window_clipboard",
  "winit",
 ]
@@ -3235,6 +3238,7 @@ dependencies = [
  "toml",
  "url",
  "windows-sys 0.61.2",
+ "yeslogic-fontconfig-sys",
  "zbus",
  "zeroize",
  "zxcvbn",

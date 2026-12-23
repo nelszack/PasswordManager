@@ -5,7 +5,8 @@ use crate::types::EntryUpdate;
 use crate::types::PasswordEntry;
 use crate::{
     encryption::{
-        decrypt_file, try_encrypt_file_in_place, try_keyfile_master_key, validate_new_password,
+        KeyChoice, decrypt_file, key_block, try_encrypt_file_in_place, try_keyfile_master_key,
+        validate_new_password,
     },
     file::{data_dir, key_file_path, new_key_file_path, set_private_perms, sync_parent},
     types::{
@@ -63,15 +64,23 @@ mod persistence;
 mod sync;
 mod sync_delta;
 pub use persistence::unlock_selected_vault;
+#[cfg(test)]
+pub(crate) use persistence::with_cleanup_crash;
 #[cfg(any(test, feature = "fixtures"))]
 pub use persistence::with_write_fault;
 #[cfg(test)]
 use persistence::write_vault;
-use persistence::write_vault_with_key;
+pub(crate) use persistence::{BLOB_OVERHEAD, BlobId};
 pub use persistence::{LogStore, VaultStore};
-pub use persistence::{create_vault, delete_vault};
+pub(crate) use persistence::{SYNC_RECOVERY_PREFIXES, sync_recovery_copies};
+pub use persistence::{create_vault, delete_recovery_copies, delete_vault, recovery_copies};
 pub use persistence::{list_vaults, validate_vault_filename};
-pub(crate) use sync_delta::{BaseState, ChainError, Outgoing, is_delta};
+#[cfg(test)]
+pub(crate) use sync_delta::MAX_DELTA;
+pub(crate) use sync_delta::{
+    BaseState, ChainError, Outgoing, OutgoingDelta, declared_blobs, is_delta, write_key,
+    write_key_id,
+};
 mod transaction;
 use transaction::TransactionScope;
 
@@ -106,6 +115,7 @@ impl AuditEntrySnapshot {
 }
 
 mod audit;
+mod strength;
 pub use audit::{PendingAudit, PendingScores};
 pub(crate) mod attachments;
 pub mod passkey_pin;
@@ -361,10 +371,11 @@ impl Item {
             .map_or(self.entry.created.as_str(), Timestamp::as_str)
     }
     fn password_score(&self) -> zxcvbn::Score {
-        *self
-            .strength
-            .0
-            .get_or_init(|| run_blocking_io(|| zxcvbn::zxcvbn(&self.entry.password, &[]).score()))
+        *self.strength.0.get_or_init(|| {
+            #[cfg(test)]
+            audit::SCORED.set(audit::SCORED.get() + 1);
+            run_blocking_io(|| zxcvbn::zxcvbn(&self.entry.password, &[]).score())
+        })
     }
     fn view(&self) -> EntryView<'_> {
         EntryView {
@@ -511,15 +522,12 @@ impl Vault {
             ..Self::default()
         }
     }
-    fn file(data: VaultData, directory: std::path::PathBuf, filename: String) -> Self {
+    fn stored(data: VaultData, store: LogStore, filename: &str) -> Self {
         Self {
             data,
-            store: VaultStore::File {
-                directory,
-                filename: filename.clone(),
-            },
+            store: VaultStore::Log(Box::new(store)),
             metadata: VaultMetadata {
-                filename,
+                filename: filename.to_owned(),
                 duo_session: None,
                 changes: None,
                 listing_key: None,
@@ -829,8 +837,15 @@ impl Zeroize for Vault {
     }
 }
 #[cfg(test)]
+#[path = "vault/attachment_blob_tests.rs"]
+mod attachment_blob_tests;
+#[cfg(test)]
 #[path = "vault_tests.rs"]
 mod test;
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_attachment_blobs(data: &[u8]) {
+    persistence::fuzz_attachment_blobs(data);
+}
 #[cfg(feature = "fuzzing")]
 pub(crate) fn fuzz_imports(text: &str) {
     for items in [
@@ -859,13 +874,21 @@ impl Vault {
             vault.data.items.insert(id, item);
         }
         if let Some(filename) = filename {
-            vault.metadata.filename = filename.clone();
-            vault.store = VaultStore::File {
-                directory: data_dir(),
-                filename,
-            };
+            vault.install_test_fixture(&filename);
         }
         vault
+    }
+    /// Save this fixture as a new vault `filename` in the data directory under
+    /// the synthetic session `crate::encryption::synthetic_session(42, true)`.
+    /// Edit an unsaved fixture (`from_entries(.., None)`) first: saved state
+    /// changes only through transactions.
+    pub fn install_test_fixture(&mut self, filename: &str) {
+        self.install_new(
+            &data_dir(),
+            filename,
+            &mut crate::encryption::synthetic_session(42, true),
+        )
+        .expect("fixture vault saves");
     }
     pub fn set_test_totp(&mut self, id: usize, value: &str) {
         self.item_mut(id).unwrap().authenticator = Some(Box::new(

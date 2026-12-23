@@ -154,6 +154,12 @@ pub enum ServerCommand {
     Add {
         entry: TypedEntry,
         copy_timeout: u8,
+        /// Return the new login password's strength score in the reply
+        /// ([`crate::protocol::RpcResponse::password_score`]), so the CLI can
+        /// warn about a weak password without scoring it itself. Only the
+        /// CLI asks; no other reply carries a score.
+        #[serde(default)]
+        check_strength: bool,
     },
     Get {
         target: Target,
@@ -440,60 +446,27 @@ impl ServerCommand {
     }
 }
 
-/// Storage format management for the unlocked vault. Migration and discarding
-/// the recovery copy are irreversible, so `key` must re-verify the person: the
-/// unlocked vault's own master password or key file, checked against the
-/// session (never stored). The service applies the unlock throttle.
+/// Local storage maintenance for the unlocked vault (docs/storage-log.md).
+/// Rotating the data key is irreversible for every older copy, so `key` must
+/// re-verify the person: the unlocked vault's own master password or key
+/// file, checked against the session (never stored). The service applies the
+/// unlock throttle.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageCommand {
     Status,
-    /// Move a single-file vault to authenticated transaction storage.
-    Migrate {
-        key: PasswordType,
-    },
     /// Rewrite transaction storage as one fresh checkpoint.
     Compact,
-    /// Delete the encrypted pre-migration copy.
-    DiscardRecovery {
+    /// Replace the vault's data key and rewrite everything under it.
+    RotateKey {
         key: PasswordType,
     },
 }
 impl Zeroize for StorageCommand {
     fn zeroize(&mut self) {
-        if let Self::Migrate { key } | Self::DiscardRecovery { key } = self {
+        if let Self::RotateKey { key } = self {
             key.zeroize();
         }
-    }
-}
-
-/// How a desktop vault is saved on disk (docs/storage-log.md).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum StorageFormat {
-    /// One encrypted file, rewritten on every save. Every client opens it.
-    #[default]
-    SingleFile,
-    /// Authenticated transaction storage: small encrypted records per save.
-    /// Older releases cannot open it; other devices receive portable copies.
-    Transaction,
-}
-impl StorageFormat {
-    pub const ALL: [Self; 2] = [Self::SingleFile, Self::Transaction];
-    /// The configuration and JSON spelling.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::SingleFile => "single-file",
-            Self::Transaction => "transaction",
-        }
-    }
-}
-impl std::fmt::Display for StorageFormat {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::SingleFile => "Single file (every release)",
-            Self::Transaction => "Transaction storage (faster saves)",
-        })
     }
 }
 

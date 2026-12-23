@@ -3,17 +3,22 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"hash"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -27,51 +32,33 @@ var version = "dev"
 var buildID = "dev"
 
 type serverVersion struct {
-	Protocol int    `json:"protocol"`
-	Version  string `json:"version"`
-	Build    string `json:"build"`
+	Protocol int `json:"protocol"`
+	// Version and Build are reported only to registered devices.
+	Version string `json:"version,omitempty"`
+	Build   string `json:"build,omitempty"`
 	// Features lists optional protocol capabilities (comma-separated).
 	Features string `json:"features"`
+	// Instance is a random ID of the running process, also recorded in the
+	// data directory's lock: --health-check matches the two. It says
+	// nothing about the build.
+	Instance string `json:"instance,omitempty"`
 }
 
-func versionInfo() serverVersion { return serverVersion{1, version, buildID, chainFeature} }
+// versionInfo describes this executable (without an instance).
+func versionInfo() serverVersion { return serverVersion{2, version, buildID, syncFeature, ""} }
 
 const maxVault = 128 << 20
 
-// Upload overhead bound: the 20-byte v2 metadata header plus its 38-byte head
-// symlink. Retained metadata is included in actual usage.
-const maxHeadBytes = 64
+// maxWait bounds a waiting download (GET with Prefer: wait). Clients ask for
+// exactly this (WAIT in crates/pm-core/src/cloud.rs, whose test parses this
+// line) and allow for it on that request only. A wait extends its own
+// connection deadlines (getVault); every other request keeps ServeHTTP's.
+const maxWait = 270 * time.Second
 
-// Requests get a short deadline; vault transfers instead fail only after a
-// period without progress (or a size-based cap), so large vaults on slow
-// links complete while stalled clients are still disconnected.
-// Variables only so tests can shorten them.
-var (
-	requestTimeout = 60 * time.Second
-	transferIdle   = 60 * time.Second
-)
-
-const minTransferRate = 32 << 10 // bytes per second assumed for absolute caps
-
-func transferDeadline(size int64) time.Time {
-	return time.Now().Add(requestTimeout + time.Duration(size/minTransferRate)*time.Second)
-}
-
-// progressReader extends the read deadline after each read that makes progress.
-type progressReader struct {
-	io.Reader
-	rc  *http.ResponseController
-	cap time.Time
-}
-
-func (r progressReader) Read(p []byte) (int, error) {
-	deadline := time.Now().Add(transferIdle)
-	if deadline.After(r.cap) {
-		deadline = r.cap
-	}
-	_ = r.rc.SetReadDeadline(deadline)
-	return r.Reader.Read(p)
-}
+// authRecheck is how often a waiting download checks that its device is
+// still registered, so a revoked device's wait ends within this time. A
+// variable so tests can shorten it.
+var authRecheck = 10 * time.Second
 
 // diskWriter records write failures so they are not reported as client errors.
 type diskWriter struct {
@@ -102,74 +89,151 @@ func uploadFailure(disk, err error) (int, string) {
 	}
 }
 
+// snapshot is one record of a chain: a full snapshot, or a delta.
 type snapshot struct {
+	// Version is the SHA-256 of the record's bytes (hex).
 	Version string `json:"version"`
 	Size    int64  `json:"size"`
-	// A delta record (delta_store.go): its predecessor, the anchor snapshot,
-	// its 1-based position after the anchor, and the chain's delta bytes.
+	// A delta record (records.go): its vault, predecessor, anchor snapshot,
+	// 1-based position after the anchor, the chain's delta bytes up to and
+	// including it, and the blobs it references.
 	delta bool
+	vault string
 	prev  string
 	base  string
 	seq   uint32
 	total uint64
-}
-type vaultInfo struct {
-	ID string `json:"id"`
-	snapshot
-}
-type server struct {
-	root       string
-	budget     int64
-	keep       int
-	mu         sync.Mutex
-	changed    chan struct{}
-	generation string
-	reserved   int64 // Upload space reserved while request bodies stream without mu.
-	used       int64
-	vaultLocks map[string]*vaultLock
-	slots      chan struct{}
-	mux        *http.ServeMux
+	blobs []string
 }
 
-// newServer serves the storage under root. Storage usage is reconstructed
-// here, once: reservations then cover all in-flight disk work.
-func newServer(root string, budget int64, keep int) (*server, error) {
-	used, err := directoryUsage(filepath.Join(root, "vaults"))
+// vaultInfo lists a vault: its head version and, as HEAD reports, the size
+// of the snapshot its chain starts from.
+type vaultInfo struct {
+	ID      string `json:"id"`
+	Version string `json:"version"`
+	Size    int64  `json:"size"`
+}
+type server struct {
+	root     string
+	limits   limits
+	mu       sync.Mutex
+	watchers map[string]chan struct{} // Closed by a vault's next commit (index.go).
+	// fences tracks, per vault and device ("vault/device") with uploads in
+	// flight, those uploads and the device's last full download (fence),
+	// under mu. An entry lives only while uploads are in flight.
+	fences map[string]*fenceState
+	// commitHook, when set (tests only), runs at points of a record commit:
+	// "locked" right after the vault lock is taken, "publishing" before the
+	// new head is written; and "streaming" when a chain download has
+	// released the vault lock and starts sending its records.
+	commitHook func(point string, r *http.Request)
+	instance   string                 // This process's ID, as /v1/health and server.lock report it.
+	pending    int64                  // Free space held for admitted uploads (storage.go).
+	vaults     map[string]*vaultState // The vault index (index.go); nil marks a claimed new vault.
+	// headless lists the vault directories that hold snapshots but no head
+	// (removeAbandoned): absent to clients, counted against the vault
+	// limit, never reclaimed, and continued by a first upload. Under mu.
+	headless   map[string]bool
+	vaultLocks map[string]*vaultLock
+	// Admission (admission.go), under mu. Fields so tests can change them.
+	slots           chan struct{}
+	devices         map[string]*deviceUse
+	deviceTransfers int
+	deviceWaits     int
+	// closing is closed when the server shuts down, ending every waiting
+	// download (shutdown).
+	closing   chan struct{}
+	closeOnce sync.Once
+	// pins counts, per vault and chain anchor, the downloads streaming that
+	// chain; leftover marks the vaults with a superseded chain on disk
+	// (pinChain). Under mu.
+	pins     map[string]map[string]int
+	leftover map[string]bool
+	// permitsMu serializes claiming creation permits (permits.go).
+	permitsMu sync.Mutex
+	// openCreation lets any device create vaults without a permit: only
+	// for tests that create many vaults.
+	openCreation bool
+	mux          *http.ServeMux
+}
+
+// newServer serves the storage under root, reading its vault index.
+func newServer(root string, l limits) (*server, error) {
+	vaults, listings, err := loadStorage(root)
 	if err != nil {
 		return nil, err
 	}
+	headless, err := removeAbandoned(root, vaults, listings)
+	if err != nil {
+		return nil, err
+	}
+	if err = recoverPermits(root, func(id string) permitFate {
+		switch state, indexed := vaults[id]; {
+		case servable(state):
+			return permitUsed
+		case indexed:
+			// Rejected (damaged or unreadable): whether its creation
+			// committed is decided at a start that verifies it.
+			return permitUndecided
+		default:
+			// No head (headless or absent): the creation never published.
+			return permitReleased
+		}
+	}); err != nil {
+		return nil, err
+	}
 	s := &server{
-		root:       root,
-		budget:     budget,
-		keep:       keep,
-		changed:    make(chan struct{}),
-		generation: randomID(),
-		used:       used,
-		vaultLocks: make(map[string]*vaultLock),
-		slots:      make(chan struct{}, 16),
+		root:            root,
+		limits:          l,
+		watchers:        make(map[string]chan struct{}),
+		fences:          make(map[string]*fenceState),
+		instance:        randomID(),
+		vaults:          vaults,
+		headless:        headless,
+		vaultLocks:      make(map[string]*vaultLock),
+		slots:           make(chan struct{}, transferSlots),
+		devices:         make(map[string]*deviceUse),
+		deviceTransfers: deviceTransfers,
+		deviceWaits:     deviceWaits,
+		closing:         make(chan struct{}),
+		pins:            make(map[string]map[string]int),
+		leftover:        make(map[string]bool),
 	}
 	s.routes()
 	return s, nil
 }
 
-type vaultLock struct {
-	mu   sync.Mutex
-	refs int
+// shutdown ends every waiting download at once (503, Retry-After), so a
+// graceful stop never waits for them.
+func (s *server) shutdown() {
+	s.closeOnce.Do(func() { close(s.closing) })
 }
 
+// vaultLock serializes one vault's disk work: commits, and opening records
+// for a download. Only admitted transfers wait for it (admission.go), and a
+// wait ends when the request is cancelled or after requestTimeout, so
+// waiters never pile up behind a slow commit.
+type vaultLock struct {
+	sem  chan struct{} // Holds a token while locked.
+	refs int           // Holders and waiters; the entry goes at zero.
+}
+
+// errVaultBusy reports a vault lock wait that timed out.
+var errVaultBusy = errors.New("vault busy")
+
 // The global mutex protects accounting/events only; disk work uses per-vault locks.
-func (s *server) lockVault(id string) func() {
+// lockVault waits for a vault's lock until ctx ends or requestTimeout
+// passes. The returned release is idempotent.
+func (s *server) lockVault(ctx context.Context, id string) (func(), error) {
 	s.mu.Lock()
 	lock := s.vaultLocks[id]
 	if lock == nil {
-		lock = &vaultLock{}
+		lock = &vaultLock{sem: make(chan struct{}, 1)}
 		s.vaultLocks[id] = lock
 	}
 	lock.refs++
 	s.mu.Unlock()
-	lock.mu.Lock()
-	return func() {
-		lock.mu.Unlock()
+	forget := func() {
 		s.mu.Lock()
 		lock.refs--
 		if lock.refs == 0 {
@@ -177,89 +241,85 @@ func (s *server) lockVault(id string) func() {
 		}
 		s.mu.Unlock()
 	}
-}
-func directoryUsage(root string) (int64, error) {
-	var used int64
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() {
-			info, err := d.Info()
-			if err != nil {
-				return err
-			}
-			used += info.Size()
-		}
-		return nil
-	})
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
+	timer := time.NewTimer(requestTimeout)
+	defer timer.Stop()
+	select {
+	case lock.sem <- struct{}{}:
+		return sync.OnceFunc(func() { <-lock.sem; forget() }), nil
+	case <-ctx.Done():
+		forget()
+		return nil, ctx.Err()
+	case <-timer.C:
+		forget()
+		return nil, errVaultBusy
 	}
-	return used, err
 }
 
-// notifyChanged wakes event long-polls: some vault's head changed.
-func (s *server) notifyChanged() {
+// lockRefused answers a request whose vault lock wait ended (if the client
+// cancelled, nobody reads it).
+// fenceState is one vault and device's uploads in flight and the start of
+// the device's last full download of the vault while they were.
+type fenceState struct {
+	uploads int
+	fence   time.Time
+}
+
+// beginUpload registers an upload of vault id by device and returns when
+// it arrived, and done, which unregisters it once it has finished.
+func (s *server) beginUpload(id, device string) (arrived time.Time, done func()) {
+	key := id + "/" + device
 	s.mu.Lock()
-	close(s.changed)
-	s.changed = make(chan struct{})
-	s.generation = randomID()
-	s.mu.Unlock()
-}
-
-// reservation is upload quota held while a body streams without s.mu. It is
-// settled exactly once: released unused, or, once a commit has started
-// (track), converted into the bytes the commit actually left in its vault
-// directory. Both run idempotently, so one deferred settle covers every
-// early return.
-type reservation struct {
-	s      *server
-	bytes  int64
-	dir    string
-	before int64
-	track  bool
-	done   bool
-}
-
-// reserve takes bytes of quota; the caller holds s.mu.
-func (s *server) reserve(bytes int64) *reservation {
-	s.reserved += bytes
-	return &reservation{s: s, bytes: bytes}
-}
-
-// tracking records dir's usage before a commit writes to it. The caller
-// holds the vault lock until settle.
-func (r *reservation) tracking(dir string) error {
-	before, err := directoryUsage(dir)
-	if err != nil {
-		return err
+	defer s.mu.Unlock()
+	f := s.fences[key]
+	if f == nil {
+		f = &fenceState{}
+		s.fences[key] = f
 	}
-	r.dir, r.before, r.track = dir, before, true
-	return nil
-}
-
-// settle releases the reservation and accounts what a tracked commit wrote,
-// including partially committed or failed writes and orphan snapshots. If
-// the directory cannot be scanned, the whole reservation stays counted.
-func (r *reservation) settle() {
-	if r.done {
-		return
-	}
-	r.done = true
-	var used int64
-	if r.track {
-		if after, err := directoryUsage(r.dir); err != nil {
-			used = r.bytes
-		} else {
-			used = after - r.before
+	f.uploads++
+	// Taken under mu, so it orders against every fence.
+	arrived = time.Now()
+	return arrived, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if f.uploads--; f.uploads == 0 {
+			delete(s.fences, key)
 		}
 	}
-	r.s.mu.Lock()
-	r.s.reserved -= r.bytes
-	r.s.used += used
-	r.s.mu.Unlock()
 }
+
+// fence makes a full download (GET without If-None-Match) of vault id a
+// fence for device's own earlier uploads to it. Called before the download
+// takes the vault lock, which waits for a commit in progress and under
+// which it reads the state it serves; no upload by that device that
+// arrived before the fence commits afterwards (putRecord checks under the
+// same lock). A client that gave up on an upload without a reply
+// downloads this way before forgetting it (docs/sync-deltas.md, Lost
+// replies), so what it sees is final for those attempts. Only uploads in
+// flight can be fenced, so without one there is nothing to record: an
+// upload that arrives later is after the fence anyway.
+func (s *server) fence(id, device string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if f := s.fences[id+"/"+device]; f != nil {
+		f.fence = time.Now()
+	}
+}
+
+// fenced reports whether an upload of vault id by device (registered by
+// beginUpload) that arrived at arrived predates that device's last full
+// download of it (fence).
+func (s *server) fenced(id, device string, arrived time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f := s.fences[id+"/"+device]
+	return f != nil && arrived.Before(f.fence)
+}
+
+func lockRefused(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "5")
+	http.Error(w, "vault busy", http.StatusServiceUnavailable)
+}
+
 func validID(s string, size int) bool {
 	if len(s) != size*2 {
 		return false
@@ -273,10 +333,10 @@ func validID(s string, size int) bool {
 }
 
 // Check both before streaming and under the commit lock: writers can race
-// while request bodies arrive.
-func uploadMatches(r *http.Request, current snapshot, exists bool) bool {
-	if exists {
-		return r.Header.Get("If-Match") == `"`+current.Version+`"`
+// while request bodies arrive. current is nil for a vault without a head.
+func uploadMatches(r *http.Request, current *vaultState) bool {
+	if current != nil {
+		return r.Header.Get("If-Match") == `"`+current.head().Version+`"`
 	}
 	return r.Header.Get("If-None-Match") == "*"
 }
@@ -334,136 +394,112 @@ func atomicWrite(path string, data []byte) error {
 	return nil
 }
 
-// history lists a vault's snapshots other than current, oldest first.
-// Commits are serialized per vault, so modification order is commit order.
-func history(dir, current string) []os.FileInfo {
-	files, _ := os.ReadDir(dir)
-	var previous []os.FileInfo
-	for _, e := range files {
-		if strings.HasSuffix(e.Name(), ".vault") && e.Name() != current+".vault" {
-			if i, err := e.Info(); err == nil {
-				previous = append(previous, i)
-			}
-		}
-	}
-	sort.Slice(previous, func(i, j int) bool { return previous[i].ModTime().Before(previous[j].ModTime()) })
-	return previous
-}
-
-// reclaimHistory removes this vault's previous snapshots, oldest first, until
-// an upload of need bytes fits the budget. Pruning normally runs only after a
-// commit, so without this a vault whose retained copies fill the budget could
-// never upload again. The current snapshot is never removed. The caller holds
-// the vault lock and not s.mu.
-func (s *server) reclaimHistory(id string, current snapshot, exists bool, need int64) {
-	dir := filepath.Join(s.root, "vaults", id)
-	keepName := ""
-	if exists {
-		keepName = current.anchor()
-	}
-	removed := false
-	for _, old := range history(dir, keepName) {
-		s.mu.Lock()
-		fits := s.budget-s.used-s.reserved-maxHeadBytes >= need
-		s.mu.Unlock()
-		if fits {
-			break
-		}
-		if removeSnapshot(filepath.Join(dir, old.Name())) != nil {
-			break
-		}
-		removed = true
-		s.mu.Lock()
-		s.used -= old.Size()
-		s.mu.Unlock()
-	}
-	if removed {
-		_ = syncDirectory(dir)
-		pruneDeltas(dir)
-	}
-}
-
-// removeAbandoned deletes what interrupted commits leave inside vault
-// directories: snapshots of a vault whose first head was never written (the
-// client was told the outcome is uncertain and sees no vault, so it uploads
-// again) and staging files from atomicWrite. Run before serving.
-func removeAbandoned(root string) error {
+// removeAbandoned deletes what interrupted commits and superseded chains
+// leave inside vault directories. It classifies each directory and removes
+// its staging files from the listing loadStorage read (so startup hashes
+// each chain once, and a listing that fails keeps the vault whole and
+// counted); pruning deltas and collecting blobs list it again, and remove
+// nothing they cannot read. It returns the headless vaults. In a vault whose chain verified, staging files from atomicWrite,
+// every chain but the current one (nothing reads one yet) and expired
+// blobs are removed. A vault that failed verification is left exactly as it
+// is, for its repair: nothing in it can be trusted to say what is
+// superseded.
+//
+// A directory without a head keeps every file too: its head may have been
+// lost after its upload was acknowledged. If it holds snapshots it is
+// headless (onlySnapshots): absent to clients, so that a first upload
+// continues it, counted against the vault limit and never reclaimed. Only a
+// directory holding nothing but staging files is removed. Run before
+// serving.
+func removeAbandoned(root string, index map[string]*vaultState, listings map[string][]os.DirEntry) (headless map[string]bool, err error) {
 	vaults := filepath.Join(root, "vaults")
-	entries, err := os.ReadDir(vaults)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if !e.IsDir() || !validID(e.Name(), 16) {
+	headless = map[string]bool{}
+	for id, files := range listings {
+		dir := filepath.Join(vaults, id)
+		state, indexed := index[id]
+		if indexed && !servable(state) {
 			continue
 		}
-		dir := filepath.Join(vaults, e.Name())
-		_, err := os.Lstat(filepath.Join(dir, "head.json"))
-		headless := errors.Is(err, os.ErrNotExist)
-		if err != nil && !headless {
-			return err
-		}
-		files, err := os.ReadDir(dir)
-		if err != nil {
-			return err
-		}
-		for _, f := range files {
-			name := f.Name()
-			if strings.HasPrefix(name, ".pending-") || (headless && (strings.HasSuffix(name, ".vault") ||
-				strings.HasSuffix(name, ".delta"))) {
-				if err := os.Remove(filepath.Join(dir, name)); err != nil {
-					return err
-				}
+		if !indexed {
+			if n := len(snapshotFiles(files)); n > 0 {
+				log.Printf("vault %s has no head: its %d snapshot(s) are kept, and it is not served until a device with a creation permit uploads it again", id, n)
+				headless[id] = true
+				continue
 			}
 		}
-		if headless {
+		if err := removeStaging(dir, files); err != nil {
+			return nil, err
+		}
+		if !indexed {
 			_ = os.Remove(dir) // Only succeeds when nothing else remains.
-		} else {
-			pruneDeltas(dir)
+			continue
+		}
+		anchor := state.anchor().Version
+		pruneDeltas(dir, state, func(chain string) bool { return chain == anchor })
+		collectBlobs(dir, time.Now(), state)
+	}
+	return headless, syncDirectory(vaults)
+}
+
+// snapshotFiles lists the snapshot files of a directory listing.
+func snapshotFiles(files []os.DirEntry) []string {
+	var names []string
+	for _, f := range files {
+		if strings.HasSuffix(f.Name(), ".vault") {
+			names = append(names, f.Name())
 		}
 	}
-	return syncDirectory(vaults)
+	return names
 }
-func (s *server) authorized(r *http.Request) bool {
+
+// removeStaging removes the staging files atomicWrite and publishHead left
+// in a vault directory, listed as files. The caller holds the vault lock
+// or runs offline.
+func removeStaging(dir string, files []os.DirEntry) error {
+	for _, f := range files {
+		if strings.HasPrefix(f.Name(), ".pending-") {
+			if err := os.Remove(filepath.Join(dir, f.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// authorized returns the request's device credential ID (the token's
+// SHA-256, also its revocation ID), or "" if it has no registered token.
+func (s *server) authorized(r *http.Request) string {
 	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-		return false
+		return ""
 	}
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !validID(token, 32) {
-		return false
+		return ""
 	}
 	digest := sha256.Sum256([]byte(token))
-	f, err := os.Open(filepath.Join(s.root, "devices", hex.EncodeToString(digest[:])+".json"))
+	device := hex.EncodeToString(digest[:])
+	f, err := os.Open(filepath.Join(s.root, "devices", device+".json"))
 	if err != nil {
-		return false
+		return ""
 	}
 	defer f.Close()
 	// Device metadata is never decoded for authorization: registration is a
 	// readable, nonempty file. Read one byte instead of allocating/statting the
 	// whole document. Reopen on every request so revocation takes effect now.
 	var expected [1]byte
-	n, err := f.Read(expected[:])
-	return err == nil && n == 1
+	if n, err := f.Read(expected[:]); err != nil || n != 1 {
+		return ""
+	}
+	return device
 }
 func writeJSON(w http.ResponseWriter, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(value)
 }
-func (s *server) head(id string) (snapshot, error) {
-	dir := filepath.Join(s.root, "vaults", id)
-	target, err := os.Readlink(filepath.Join(dir, "head.json"))
-	if err != nil {
-		return snapshot{}, err // Missing (os.ErrNotExist), or not a v2 head link.
-	}
-	if strings.HasSuffix(target, ".delta") {
-		return deltaHead(dir, target)
-	}
-	return s.recordHead(dir, target)
-}
 
 // Every request gets its own deadlines (there are no fixed body timeouts) and
-// is never cached. Routing, authentication, and the transfer-slot limit are
-// layered on per route in routes.
+// is never cached. Routing and authentication are layered on per route in
+// routes; handlers that transfer vault data take a transfer slot.
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Errors mean the writer does not support deadlines (as in tests).
 	rc := http.NewResponseController(w)
@@ -476,151 +512,237 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *server) routes() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, versionInfo())
+		// The exact build helps an attacker more than a client: only
+		// registered devices see it.
+		info := versionInfo()
+		info.Instance = s.instance
+		if s.authorized(r) == "" {
+			info.Version, info.Build = "", ""
+		}
+		writeJSON(w, info)
 	})
-	mux.Handle("GET /v1/events", s.auth(s.events))
-	mux.Handle("GET /v1/vaults", s.auth(s.limited(s.listVaults)))
+	mux.Handle("GET /v1/vaults", s.auth(s.listVaults))
 	// GET patterns also serve HEAD.
-	mux.Handle("GET /v1/vaults/{id}", s.auth(s.limited(s.vault(s.getVault))))
-	mux.Handle("PUT /v1/vaults/{id}", s.auth(s.limited(s.vault(s.putVault))))
-	mux.Handle("PUT /v1/vaults/{id}/delta", s.auth(s.limited(s.vault(s.putDelta))))
+	mux.Handle("GET /v1/vaults/{id}", s.auth(s.vault(s.getVault)))
+	mux.Handle("PUT /v1/vaults/{id}", s.auth(s.vault(s.putVault)))
+	mux.Handle("PUT /v1/vaults/{id}/delta", s.auth(s.vault(s.putDelta)))
+	mux.Handle("GET /v1/vaults/{id}/blobs/{blob}", s.auth(s.vault(s.getBlob)))
+	mux.Handle("PUT /v1/vaults/{id}/blobs/{blob}", s.auth(s.vault(s.putBlob)))
 	// Unknown paths still require a device credential before answering 404.
-	mux.Handle("/", s.auth(http.NotFound))
+	mux.Handle("/", s.auth(func(w http.ResponseWriter, r *http.Request, _ string) { http.NotFound(w, r) }))
 	s.mux = mux
 }
 
+// deviceHandler serves a request from the device credential it names.
+type deviceHandler func(w http.ResponseWriter, r *http.Request, device string)
+
 // auth refuses requests without a registered device token.
-func (s *server) auth(next http.HandlerFunc) http.Handler {
+func (s *server) auth(next deviceHandler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.authorized(r) {
+		device := s.authorized(r)
+		if device == "" {
 			http.Error(w, "unauthorized", 401)
 			return
 		}
-		next(w, r)
+		next(w, r, device)
 	})
 }
 
-// limited bounds concurrent storage work; extra requests are refused, not queued.
-func (s *server) limited(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case s.slots <- struct{}{}:
-			defer func() { <-s.slots }()
-		default:
-			http.Error(w, "busy", 503)
-			return
-		}
-		next(w, r)
-	}
-}
-
-// vaultRequest is one request for a vault, holding its per-vault lock until
-// unlock (which is idempotent and also runs when the handler returns).
+// vaultRequest is one request for a vault. state is an immutable snapshot
+// of the index taken without the vault lock: enough for metadata answers
+// and early checks; anything that touches the vault's files admits the
+// transfer, then locks the vault and looks again.
 type vaultRequest struct {
-	id      string
-	head    snapshot
-	exists  bool
-	release func()
-	locked  bool
+	id     string
+	device string
+	state  *vaultState // Committed state; nil for a vault without one.
 }
 
-func (v *vaultRequest) unlock() {
-	if v.locked {
-		v.release()
-		v.locked = false
-	}
-}
-
-// vault validates the vault ID, locks it, and reads its current head.
-func (s *server) vault(next func(http.ResponseWriter, *http.Request, *vaultRequest)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+// vault validates the vault ID and looks up its committed state.
+func (s *server) vault(next func(http.ResponseWriter, *http.Request, *vaultRequest)) deviceHandler {
+	return func(w http.ResponseWriter, r *http.Request, device string) {
 		id := r.PathValue("id")
 		if !validID(id, 16) {
 			http.NotFound(w, r)
 			return
 		}
-		v := &vaultRequest{id: id, release: s.lockVault(id), locked: true}
-		defer v.unlock()
-		h, err := s.head(id)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			http.Error(w, "storage unavailable", 500)
+		v := &vaultRequest{id: id, device: device, state: s.state(id)}
+		if v.state != nil && v.state.err != nil {
+			http.Error(w, "invalid vault metadata", 500)
 			return
 		}
-		v.head, v.exists = h, err == nil
 		next(w, r, v)
 	}
 }
 
-// events long-polls until the change generation differs from `since`.
-func (s *server) events(w http.ResponseWriter, r *http.Request) {
+func (s *server) listVaults(w http.ResponseWriter, r *http.Request, _ string) {
+	vaults := []vaultInfo{}
 	s.mu.Lock()
-	generation, changed := s.generation, s.changed
-	s.mu.Unlock()
-	if r.URL.Query().Get("since") == generation {
-		// Clients give up after 35 s (REQUEST_TIMEOUT in src/cloud.rs); keep
-		// this wait shorter so an idle long-poll ends normally.
-		timer := time.NewTimer(25 * time.Second)
-		defer timer.Stop()
-		select {
-		case <-changed:
-		case <-timer.C:
-		case <-r.Context().Done():
+	for id, state := range s.vaults {
+		if state == nil {
+			continue // A first commit in progress.
+		}
+		if state.err != nil {
+			s.mu.Unlock()
+			http.Error(w, "invalid vault metadata", 500)
 			return
 		}
+		vaults = append(vaults, vaultInfo{id, state.head().Version, state.anchor().Size})
 	}
-	s.mu.Lock()
-	generation = s.generation
 	s.mu.Unlock()
-	writeJSON(w, map[string]string{"generation": generation})
-}
-
-func (s *server) listVaults(w http.ResponseWriter, r *http.Request) {
-	entries, err := os.ReadDir(filepath.Join(s.root, "vaults"))
-	if err != nil {
-		http.Error(w, "storage unavailable", 500)
-		return
-	}
-	vaults := []vaultInfo{}
-	for _, e := range entries {
-		if e.IsDir() && validID(e.Name(), 16) {
-			release := s.lockVault(e.Name())
-			h, err := s.head(e.Name())
-			release()
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				http.Error(w, "invalid vault metadata", 500)
-				return
-			}
-			vaults = append(vaults, vaultInfo{e.Name(), h})
-		}
-	}
+	sort.Slice(vaults, func(i, j int) bool { return vaults[i].ID < vaults[j].ID })
 	writeJSON(w, vaults)
 }
 
+// requestedWait is the Prefer: wait=N (RFC 7240) of a request, at most
+// maxWait; zero without one.
+func requestedWait(r *http.Request) time.Duration {
+	for _, value := range r.Header.Values("Prefer") {
+		for _, preference := range strings.FieldsFunc(value, func(c rune) bool { return c == ',' || c == ';' }) {
+			name, seconds, ok := strings.Cut(strings.TrimSpace(preference), "=")
+			if !ok || !strings.EqualFold(name, "wait") {
+				continue
+			}
+			if n, err := strconv.Atoi(strings.TrimSpace(seconds)); err == nil && n > 0 {
+				return min(time.Duration(n)*time.Second, maxWait)
+			}
+		}
+	}
+	return 0
+}
+
+// getVault serves a vault's chain. With If-None-Match naming the current
+// head and Prefer: wait=N, it first waits (at most maxWait) for the next
+// commit: 304 if none came, otherwise the records after the named version.
 func (s *server) getVault(w http.ResponseWriter, r *http.Request, v *vaultRequest) {
-	if !v.exists {
+	var slot func()
+	if v.state == nil && r.Method == http.MethodGet && r.Header.Get("If-None-Match") == "" {
+		// A full download fences the device's earlier uploads (fence),
+		// also when it finds no vault: a first commit in progress ends
+		// first, and its vault is served if it committed. It is a transfer
+		// from the start, so admission bounds the downloads waiting.
+		var status int
+		if slot, status = s.admitDevice(v.device); slot == nil {
+			refuse(w, status)
+			return
+		}
+		defer slot()
+		s.fence(v.id, v.device)
+		unlock, err := s.lockVault(r.Context(), v.id)
+		if err != nil {
+			lockRefused(w)
+			return
+		}
+		v.state = s.state(v.id)
+		unlock()
+		if v.state != nil && v.state.err != nil {
+			http.Error(w, "invalid vault metadata", 500)
+			return
+		}
+	}
+	if v.state == nil {
 		http.NotFound(w, r)
 		return
 	}
 	if r.Method == http.MethodHead {
 		// Metadata only: the version and its anchor snapshot's size.
-		size, err := s.anchorSize(filepath.Join(s.root, "vaults", v.id), v.head)
-		if err != nil {
-			http.Error(w, "invalid snapshot", 500)
-			return
-		}
-		w.Header().Set("ETag", `"`+v.head.Version+`"`)
-		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		w.Header().Set("ETag", `"`+v.state.head().Version+`"`)
+		nameWriteKey(w, v.state)
+		w.Header().Set("Content-Length", strconv.FormatInt(v.state.anchor().Size, 10))
 		w.WriteHeader(200)
 		return
 	}
-	if !acceptsChain(r) {
-		http.Error(w, "downloads require "+chainAccept+": "+chainFeature, 400)
+	if !acceptsSync(r) {
+		http.Error(w, "downloads require "+syncAccept+": "+syncFeature, 400)
 		return
 	}
-	s.serveChain(w, r, v)
+	since := strings.TrimSuffix(strings.TrimPrefix(r.Header.Get("If-None-Match"), `"`), `"`)
+	if !validID(since, 32) {
+		since = ""
+	}
+	if since != "" && since == v.state.head().Version {
+		if wait := requestedWait(r); wait > 0 {
+			release, replaced, status := s.admitWait(v.device, v.id)
+			if release == nil {
+				refuse(w, status)
+				return
+			}
+			// The wait outlives ServeHTTP's deadlines: an expiring read
+			// deadline would cancel the request (and close the connection)
+			// mid-wait. The reply then gets an ordinary deadline again.
+			rc := http.NewResponseController(w)
+			_ = rc.SetReadDeadline(time.Now().Add(wait + requestTimeout))
+			_ = rc.SetWriteDeadline(time.Now().Add(wait + requestTimeout))
+			ended := s.awaitChange(r, v, since, wait, replaced)
+			release()
+			_ = rc.SetReadDeadline(time.Now().Add(requestTimeout))
+			_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
+			switch ended {
+			case waitCancelled:
+				return
+			case waitClosing:
+				w.Header().Set("Retry-After", "5")
+				http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+				return
+			}
+			// Also after a change: a device revoked during its wait never
+			// receives what was committed after its revocation.
+			if ended == waitRevoked || s.authorized(r) != v.device {
+				http.Error(w, "unauthorized", 401)
+				return
+			}
+			w.Header().Set("Preference-Applied", "wait="+strconv.Itoa(int(wait/time.Second)))
+			v.state = s.state(v.id)
+		}
+		if since == v.state.head().Version {
+			w.Header().Set("ETag", `"`+since+`"`)
+			nameWriteKey(w, v.state)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	s.serveChain(w, r, v, since, slot)
+}
+
+// How a waiting download ended (awaitChange).
+const (
+	waitEnded     = iota // A commit, the end of the wait, or a newer wait of the device for this vault.
+	waitCancelled        // The client went away.
+	waitRevoked          // The device credential was revoked.
+	waitClosing          // The server is shutting down.
+)
+
+// awaitChange holds a waiting download until vault v moves past since, the
+// wait passes, a newer wait of the same device for this vault replaces it
+// (replaced), the client goes away, the device is revoked (checked every
+// authRecheck) or the server shuts down.
+func (s *server) awaitChange(r *http.Request, v *vaultRequest, since string, wait time.Duration, replaced <-chan struct{}) int {
+	state, changed := s.watch(v.id)
+	if state.head().Version != since {
+		return waitEnded
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	recheck := time.NewTicker(authRecheck)
+	defer recheck.Stop()
+	for {
+		select {
+		case <-changed:
+			return waitEnded
+		case <-timer.C:
+			return waitEnded
+		case <-replaced:
+			return waitEnded
+		case <-r.Context().Done():
+			return waitCancelled
+		case <-s.closing:
+			return waitClosing
+		case <-recheck.C:
+			if s.authorized(r) != v.device {
+				return waitRevoked
+			}
+		}
+	}
 }
 
 func (s *server) putVault(w http.ResponseWriter, r *http.Request, v *vaultRequest) {
@@ -632,134 +754,310 @@ func (s *server) putDelta(w http.ResponseWriter, r *http.Request, v *vaultReques
 	s.putRecord(w, r, v, true)
 }
 
-func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultRequest, delta bool) {
-	rc := http.NewResponseController(w)
-	id, h, exists := v.id, v.head, v.exists
-	dir := filepath.Join(s.root, "vaults", id)
-	headerSize := int64(recordHeaderSize)
-	if delta {
-		headerSize = deltaHeaderSize
+// Write authorization (docs/sync-deltas.md, "Write key"). Every write
+// presents the vault's write key, which clients derive from the vault's data
+// key; the server keeps only its SHA-256 in the head file. A device token
+// alone therefore reads but cannot replace or extend a vault. A full
+// snapshot may carry PM-New-Write-Key (a data-key rotation): its hash
+// replaces the old one in the same head rename that publishes the snapshot.
+//
+// Replies name the installed key by PM-Write-Key-Id (writeKeyID): after a
+// rotation whose reply was lost, or several rotations on one device, the
+// client picks the matching key from its history instead of guessing.
+const (
+	writeKeyHeader    = "PM-Write-Key"
+	newWriteKeyHeader = "PM-New-Write-Key"
+	writeKeyIDHeader  = "PM-Write-Key-Id"
+)
+
+// writeKeyID names a stored write-key hash: the first 8 bytes of its
+// SHA-256, in hex. It identifies the key among a client's own keys and
+// reveals nothing usable about a 256-bit key.
+func writeKeyID(hash [32]byte) string {
+	id := sha256.Sum256(hash[:])
+	return hex.EncodeToString(id[:8])
+}
+
+// nameWriteKey adds the installed key's ID to a reply about state.
+func nameWriteKey(w http.ResponseWriter, state *vaultState) {
+	if state != nil && state.err == nil {
+		w.Header().Set(writeKeyIDHeader, writeKeyID(state.writeKey))
 	}
+}
+
+// writeKeyHash parses a write-key header (64 lowercase hex) into its SHA-256.
+func writeKeyHash(r *http.Request, name string) ([32]byte, bool) {
+	value := r.Header.Get(name)
+	if !validID(value, 32) {
+		return [32]byte{}, false
+	}
+	raw, _ := hex.DecodeString(value)
+	return sha256.Sum256(raw), true
+}
+
+// keyAllows reports whether hash is the write key of state (nil: no vault
+// yet; creating one also needs a creation permit, permits.go).
+func keyAllows(state *vaultState, hash [32]byte) bool {
+	return state == nil || subtle.ConstantTimeCompare(state.writeKey[:], hash[:]) == 1
+}
+
+// keyRefused refuses a write key, naming the one state holds.
+func keyRefused(w http.ResponseWriter, state *vaultState) {
+	nameWriteKey(w, state)
+	http.Error(w, "vault write key refused", http.StatusForbidden)
+}
+
+// hashingWriter hashes what it writes.
+type hashingWriter struct {
+	w io.Writer
+	h hash.Hash
+}
+
+func (h *hashingWriter) Write(p []byte) (int, error) {
+	n, err := h.w.Write(p)
+	h.h.Write(p[:n])
+	return n, err
+}
+
+// stage streams a request body of the declared size into a private file in
+// the data directory (so an interrupted first upload is never listed),
+// enforcing the transfer budget, and returns it with its SHA-256. On failure
+// it has answered the request and the file is gone. On success the
+// connection has no deadline left: the caller replies through replyAfter.
+func stage(w http.ResponseWriter, r *http.Request, root string, size int64) (*os.File, string, bool) {
+	rc := http.NewResponseController(w)
+	f, err := os.CreateTemp(root, ".upload-")
+	if err != nil {
+		http.Error(w, "storage unavailable", 500)
+		return nil, "", false
+	}
+	fail := func() (*os.File, string, bool) {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, "", false
+	}
+	_ = rc.SetWriteDeadline(transferDeadline(size))
+	disk := &diskWriter{f: f}
+	digest := &hashingWriter{disk, sha256.New()}
+	n, err := copyCiphertext(digest, io.LimitReader(&rateReader{body: r.Body, rc: rc, start: time.Now()}, size+1))
+	if err != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
+		// Never wait for the rest of a failed body: drop the connection.
+		w.Header().Set("Connection", "close")
+		code, message := uploadFailure(disk.err, err)
+		http.Error(w, message, code)
+		return fail()
+	}
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
+	if n != size {
+		_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
+		http.Error(w, "upload does not match its Content-Length", 400)
+		return fail()
+	}
+	return f, hex.EncodeToString(digest.h.Sum(nil)), true
+}
+
+// replyAfter is w for a request whose body is staged: the reply gets an
+// ordinary write deadline when it starts, so the time a commit spends
+// waiting for the vault lock and flushing to disk never cuts off the reply
+// that acknowledges it (a client that loses it must reconcile).
+func replyAfter(w http.ResponseWriter) http.ResponseWriter { return &replyWriter{ResponseWriter: w} }
+
+type replyWriter struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (w *replyWriter) start() {
+	if !w.started {
+		w.started = true
+		_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(requestTimeout))
+	}
+}
+
+func (w *replyWriter) WriteHeader(code int) {
+	w.start()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *replyWriter) Write(p []byte) (int, error) {
+	w.start()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *replyWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// declaredSize checks an upload's Content-Length against limit.
+func declaredSize(w http.ResponseWriter, r *http.Request, limit int64) (int64, bool) {
+	size := r.ContentLength
+	switch {
+	case size < 0:
+		http.Error(w, "uploads must declare Content-Length", 411)
+	case size == 0:
+		http.Error(w, "empty upload", 400)
+	case size > limit:
+		http.Error(w, "upload exceeds the vault size limit", 413)
+	default:
+		return size, true
+	}
+	return 0, false
+}
+
+func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultRequest, delta bool) {
+	arrived, done := s.beginUpload(v.id, v.device)
+	defer done()
+	id, state := v.id, v.state
+	dir := filepath.Join(s.root, "vaults", id)
 	// A delta always names an existing head; If-None-Match never applies.
-	if !uploadMatches(r, h, exists) || (delta && !exists) {
+	if !uploadMatches(r, state) || (delta && state == nil) {
 		http.Error(w, "vault changed; reconcile both copies", 412)
 		return
 	}
-	if delta {
-		reason, err := s.deltaRefusal(dir, h, max(r.ContentLength, 0))
-		if err != nil {
-			http.Error(w, "storage unavailable", 500)
-			return
-		}
-		if reason != "" {
-			http.Error(w, reason, 409)
-			return
-		}
+	key, ok := writeKeyHash(r, writeKeyHeader)
+	if !ok || !keyAllows(state, key) {
+		keyRefused(w, state)
+		return
 	}
-	// Reserve quota without holding any lock during the network transfer.
-	s.mu.Lock()
+	if state == nil && !s.mayCreate(v.device, id) {
+		createRefused(w)
+		return
+	}
+	committedKey := key
+	if r.Header.Get(newWriteKeyHeader) != "" {
+		next, ok := writeKeyHash(r, newWriteKeyHeader)
+		if !ok || delta || state == nil {
+			http.Error(w, "a new write key needs a full snapshot of an existing vault", 400)
+			return
+		}
+		committedKey = next
+	}
 	sizeLimit := int64(maxVault)
 	if delta {
 		sizeLimit = maxDelta
 	}
-	if r.ContentLength > sizeLimit {
-		s.mu.Unlock()
-		http.Error(w, "upload exceeds the vault size limit", 413)
-		return
-	}
-	if r.ContentLength > 0 && s.budget-s.used-s.reserved-maxHeadBytes < r.ContentLength {
-		// Retained history must not lock a growing vault out of the quota.
-		s.mu.Unlock()
-		s.reclaimHistory(id, h, exists, r.ContentLength)
-		s.mu.Lock()
-	}
-	limit := min(sizeLimit, s.budget-s.used-s.reserved-maxHeadBytes)
-	if limit <= 0 || r.ContentLength > limit {
-		s.mu.Unlock()
-		http.Error(w, "storage quota reached", 507)
-		return
-	}
-	available := limit
-	if r.ContentLength > 0 {
-		available = r.ContentLength
-	}
-	quota := s.reserve(available + maxHeadBytes)
-	s.mu.Unlock()
-	// Runs before the vault wrapper's unlock, so a tracked commit is
-	// measured while this vault is still locked.
-	defer quota.settle()
-	v.unlock()
-	// Stage outside vault directories so an interrupted first upload is never listed.
-	f, err := os.CreateTemp(s.root, ".upload-")
-	if err != nil {
-		http.Error(w, "storage unavailable", 500)
-		return
-	}
-	defer os.Remove(f.Name())
-	// Reserve space for the authenticated header; publish it only after CAS.
-	if _, err = f.Write(make([]byte, headerSize)); err != nil {
-		f.Close()
-		http.Error(w, "could not save upload", 500)
-		return
-	}
-	finish := transferDeadline(maxVault)
-	_ = rc.SetWriteDeadline(finish)
-	disk := &diskWriter{f: f}
-	n, err := copyCiphertext(disk, io.LimitReader(progressReader{r.Body, rc, finish}, available+1))
-	// The reply itself gets an ordinary deadline from here on.
-	_ = rc.SetReadDeadline(time.Time{})
-	_ = rc.SetWriteDeadline(time.Now().Add(requestTimeout))
-	if err != nil {
-		f.Close()
-		code, message := uploadFailure(disk.err, err)
-		http.Error(w, message, code)
-		return
-	}
-	if n == 0 {
-		f.Close()
-		http.Error(w, "empty upload", 400)
-		return
-	}
-	if n > available {
-		f.Close()
-		if limit >= sizeLimit {
-			http.Error(w, "upload exceeds the vault size limit", 413)
-		} else {
-			http.Error(w, "storage quota reached", 507)
-		}
-		return
-	}
-	// Keep the staged descriptor until the commit-time CAS check, so losing
-	// writers never force their unused bodies to stable storage.
-	defer f.Close()
-	// Serialize the durable commit, not the network transfer. A competing
-	// writer may have advanced this vault while this body was arriving.
-	v.release, v.locked = s.lockVault(id), true
-	current, err := s.head(id)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		http.Error(w, "storage unavailable", 500)
-		return
-	}
-	present := err == nil
-	if !uploadMatches(r, current, present) || (delta && !present) {
-		http.Error(w, "vault changed; reconcile both copies", 412)
+	// Space is admitted, and later the transfer timed, by the declared size.
+	size, ok := declaredSize(w, r, sizeLimit)
+	if !ok {
 		return
 	}
 	if delta {
-		reason, err := s.deltaRefusal(dir, current, n)
-		if err != nil {
-			http.Error(w, "storage unavailable", 500)
-			return
-		}
-		if reason != "" {
+		if reason := deltaRefusal(state, size); reason != "" {
 			http.Error(w, reason, 409)
 			return
 		}
 	}
-	// Only this vault is scanned; unrelated commits continue concurrently.
-	if err = quota.tracking(dir); err != nil {
+	if state == nil && !s.roomForVault(id) {
+		http.Error(w, "vault limit reached", 507)
+		return
+	}
+	slot, status := s.admitDevice(v.device)
+	if slot == nil {
+		refuse(w, status)
+		return
+	}
+	defer slot()
+	// Neither admission, which may prune other vaults' history, nor the
+	// network transfer holds this vault.
+	release, err := s.admit(r.Context(), size+maxHeadBytes)
+	if errors.Is(err, errVaultBusy) || r.Context().Err() != nil {
+		lockRefused(w)
+		return
+	}
+	if err != nil {
 		http.Error(w, "storage unavailable", 500)
 		return
+	}
+	if release == nil {
+		http.Error(w, "server storage is full", 507)
+		return
+	}
+	defer release()
+	f, version, ok := stage(w, r, s.root, size)
+	if !ok {
+		return
+	}
+	w = replyAfter(w)
+	defer os.Remove(f.Name())
+	// Keep the staged descriptor until the commit-time CAS check, so losing
+	// writers never force their unused bodies to stable storage.
+	defer f.Close()
+	next := snapshot{Version: version, Size: size, delta: delta}
+	if delta {
+		h, err := parseDelta(f, size)
+		if err != nil || h.vault != id {
+			http.Error(w, "invalid delta record", 400)
+			return
+		}
+		next.prev, next.base, next.seq, next.blobs, next.vault = h.prev, h.anchor, h.seq, h.blobs, h.vault
+	}
+	// Serialize the durable commit, not the network transfer. A competing
+	// writer may have advanced this vault while this body was arriving.
+	unlock, err := s.lockVault(r.Context(), id)
+	if err != nil {
+		lockRefused(w)
+		return
+	}
+	defer unlock()
+	if s.commitHook != nil {
+		s.commitHook("locked", r)
+	}
+	// An attempt its client gave up on, or one that a later full download
+	// by the same device fenced, never commits (fenceUploads).
+	if r.Context().Err() != nil || s.fenced(id, v.device, arrived) {
+		http.Error(w, "upload abandoned by its client; retry", http.StatusServiceUnavailable)
+		return
+	}
+	current := s.state(id)
+	if !uploadMatches(r, current) || (delta && (current == nil || next.prev != current.head().Version)) {
+		http.Error(w, "vault changed; reconcile both copies", 412)
+		return
+	}
+	if !keyAllows(current, key) {
+		keyRefused(w, current)
+		return
+	}
+	if delta {
+		if next.seq != current.head().seq+1 || next.base != current.anchor().Version {
+			http.Error(w, "delta does not continue the current chain", 400)
+			return
+		}
+		if reason := deltaRefusal(current, size); reason != "" {
+			http.Error(w, reason, 409)
+			return
+		}
+		// Every blob the delta references must already be stored, so a
+		// committed record never names a blob the server lacks.
+		if missing := s.missingBlobs(dir, next.blobs); len(missing) > 0 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusFailedDependency)
+			_ = json.NewEncoder(w).Encode(map[string][]string{"missing": missing})
+			return
+		}
+	}
+	if current == nil {
+		// Counted against the vault limit until the commit fails or publishes.
+		if !s.claimVault(id) {
+			http.Error(w, "vault limit reached", 507)
+			return
+		}
+		defer s.unclaimVault(id)
+		// The permit is claimed durably before anything of the vault is
+		// published, and released unless the commit publishes the vault (a
+		// head visible but not confirmed durable keeps it claimed, for the
+		// startup recovery to settle).
+		if err = s.claimPermit(v.device, id); errors.Is(err, errPermitClaimed) {
+			createRefused(w)
+			return
+		} else if err != nil {
+			http.Error(w, "could not claim the creation permit", 500)
+			return
+		}
+		defer func() {
+			if s.state(id) == nil {
+				s.releasePermit(v.device, id)
+			}
+		}()
 	}
 	// A visible head proves an earlier commit flushed this directory's entry
 	// in its parent before publishing; only a headless directory (new, or
@@ -768,24 +1066,14 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		http.Error(w, "storage unavailable", 500)
 		return
 	}
-	if !present {
+	if current == nil {
 		if err = syncDirectory(filepath.Dir(dir)); err != nil {
 			http.Error(w, "could not save vault directory", 500)
 			return
 		}
 	}
-	version := randomID()
-	header, name := recordHeader(version, n), version+".vault"
-	next := snapshot{Version: version, Size: n}
-	if delta {
-		next = snapshot{Version: version, Size: n, delta: true, prev: current.Version, base: current.anchor(),
-			seq: current.seq + 1, total: current.total + uint64(n)}
-		header, name = deltaHeader(version, next.prev, next.base, next.seq, next.total, n), version+".delta"
-	}
-	if _, err = f.WriteAt(header, 0); err == nil {
-		err = syncFile(f)
-	}
-	if err != nil {
+	name := recordName(version, delta)
+	if err = syncFile(f); err != nil {
 		http.Error(w, "could not save upload", 500)
 		return
 	}
@@ -797,9 +1085,15 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 		http.Error(w, "could not save snapshot", 500)
 		return
 	}
-	if err = publishHead(dir, name); err != nil {
+	committed := current.advance(next, committedKey)
+	if s.commitHook != nil {
+		s.commitHook("publishing", r)
+	}
+	if err = publishHead(dir, name, committedKey); err != nil {
 		if errors.Is(err, errNotDurable) {
-			s.notifyChanged()
+			// Visible on disk: readers must see what a restart would serve.
+			s.publish(id, committed)
+			logCommit(id, committed.head(), v.device, " (not confirmed durable)")
 		}
 		http.Error(w, "commit outcome uncertain; check current version", 500)
 		return
@@ -807,55 +1101,137 @@ func (s *server) putRecord(w http.ResponseWriter, r *http.Request, v *vaultReque
 	// Keep current plus a small number of previous versions. Never delete current.
 	if !delta {
 		previous := history(dir, version)
-		for i := 0; i < len(previous)-max(s.keep-1, 0); i++ {
+		for i := 0; i < len(previous)-max(s.limits.keep-1, 0); i++ {
 			_ = removeSnapshot(filepath.Join(dir, previous[i].Name()))
 		}
-		pruneDeltas(dir)
+		s.pruneChains(dir, id, committed)
+	} else if s.superseded(id, committed.anchor().Version) {
+		s.pruneChains(dir, id, committed)
 	}
-	s.notifyChanged()
+	if current == nil {
+		// A headless directory's staging files go once its first head
+		// is durable; its snapshots are history like any (retention above).
+		if files, err := readDir(dir); err == nil {
+			_ = removeStaging(dir, files)
+		}
+		s.usePermit(v.device, id)
+	}
+	s.publish(id, committed)
+	logCommit(id, committed.head(), v.device, "")
 	w.Header().Set("ETag", `"`+version+`"`)
-	// Release accounting and this vault before a slow client reads its reply.
-	quota.settle()
-	v.unlock()
-	writeJSON(w, next)
+	nameWriteKey(w, committed)
+	// Release free space, the transfer slot and this vault before a slow
+	// client reads its reply.
+	release()
+	slot()
+	unlock()
+	writeJSON(w, committed.head())
+}
+
+// logCommit records which device credential committed each version. The
+// credential ID is the token's hash, also its revocation ID.
+func logCommit(id string, record snapshot, device, note string) {
+	kind := "snapshot"
+	if record.delta {
+		kind = "delta"
+	}
+	log.Printf("commit vault=%s version=%s %s bytes=%d device=%s%s", id, record.Version, kind, record.Size, device, note)
+}
+
+// claimDataDir takes the data directory's lock, held for the process's
+// lifetime, and records this build and the server's instance ID in it for
+// --health-check.
+func claimDataDir(root, instance string) (*os.File, error) {
+	lock, err := os.OpenFile(filepath.Join(root, "server.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		return nil, errors.New("another sync server owns this data directory")
+	}
+	running := versionInfo()
+	running.Instance = instance
+	info, _ := json.Marshal(running)
+	if err = lock.Truncate(0); err == nil {
+		_, err = lock.WriteAt(info, 0)
+	}
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
+// healthCheck verifies that a running server owns root, is this build, and
+// is the server answering at url. The build is read from the data
+// directory's lock file, since /v1/health reveals it only to registered
+// devices; the instance ID in both proves they are the same process.
+func healthCheck(root, url string) error {
+	if !strings.HasPrefix(url, "http://127.0.0.1:") {
+		return errors.New("health check must use a loopback HTTP endpoint")
+	}
+	lock, err := os.Open(filepath.Join(root, "server.lock"))
+	if err != nil {
+		return fmt.Errorf("no sync server data in %s: %w", root, err)
+	}
+	defer lock.Close()
+	if syscall.Flock(int(lock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) == nil {
+		return fmt.Errorf("no running sync server owns %s", root)
+	}
+	var running serverVersion
+	if json.NewDecoder(io.LimitReader(lock, 4096)).Decode(&running) != nil || !validID(running.Instance, 16) {
+		return errors.New("the running sync server did not record its build")
+	}
+	instance := running.Instance
+	running.Instance = ""
+	if running != versionInfo() {
+		return errors.New("running sync server does not match the installed binary")
+	}
+	client := &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
+	res, err := client.Get(url + "/v1/health")
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	var remote serverVersion
+	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&remote) != nil ||
+		remote.Instance != instance || remote.Protocol != running.Protocol || remote.Features != running.Features {
+		return errors.New("the server at this address is not the one running on this data directory")
+	}
+	return nil
 }
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print sync server version and protocol as JSON")
-	healthCheck := flag.String("health-check", "", "Verify a running local server matches this executable")
+	health := flag.String("health-check", "", "Verify that the server running on --data is this executable and answers at this loopback URL")
 	root := flag.String("data", "./sync-data", "Private storage directory")
 	listen := flag.String("listen", "127.0.0.1:8788", "Listen address; use an HTTPS reverse proxy such as Tailscale Serve")
-	budget := flag.Int64("max-storage", 256<<20, "Maximum vault storage bytes, including upload headroom")
+	minFree := flag.Int64("min-free", 200<<20, "Bytes to keep free on the storage filesystem; older snapshots are pruned, then uploads refused")
+	maxVaults := flag.Int("max-vaults", 64, "Maximum number of vaults")
 	keep := flag.Int("keep", 3, "Snapshots retained per vault, including current")
 	add := flag.String("add-device", "", "Create a device credential with this label, then exit")
 	credential := flag.String("credential-file", "", "New private file receiving the device token")
 	revoke := flag.String("revoke-device", "", "Revoke device by its credential ID, then exit")
+	allowCreate := flag.String("allow-create", "", "Let the device with this credential ID create one new vault, then exit")
+	permitVault := flag.String("vault", "", "With --allow-create: the only vault ID the permit may create")
+	permitTTL := flag.Duration("permit-ttl", time.Hour, "With --allow-create: how long the permit stays valid")
 	flag.Parse()
 	if *showVersion {
 		b, _ := json.Marshal(versionInfo())
 		fmt.Println(string(b))
 		return
 	}
-	if *healthCheck != "" {
-		if !strings.HasPrefix(*healthCheck, "http://127.0.0.1:") {
-			log.Fatal("health check must use a loopback HTTP endpoint")
-		}
-		client := &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
-		res, err := client.Get(*healthCheck + "/v1/health")
-		if err != nil {
+	if *health != "" {
+		if err := healthCheck(*root, *health); err != nil {
 			log.Fatal(err)
-		}
-		defer res.Body.Close()
-		var remote serverVersion
-		if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&remote) != nil || remote != versionInfo() {
-			log.Fatal("running sync server does not match the installed binary")
 		}
 		return
 	}
-	if *budget < maxVault || *keep < 1 {
-		log.Fatal("max-storage must be at least 128 MiB and keep at least 1")
+	if *minFree < 0 || *maxVaults < 1 || *keep < 1 {
+		log.Fatal("min-free must not be negative, and max-vaults and keep must be at least 1")
 	}
-	for _, dir := range []string{*root, filepath.Join(*root, "devices"), filepath.Join(*root, "vaults")} {
+	for _, dir := range []string{*root, filepath.Join(*root, "devices"), filepath.Join(*root, "vaults"), filepath.Join(*root, "permits")} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			log.Fatal(err)
 		}
@@ -895,30 +1271,71 @@ func main() {
 		if err := os.Remove(filepath.Join(*root, "devices", *revoke+".json")); err != nil {
 			log.Fatal(err)
 		}
+		_ = os.Remove(permitPath(*root, *revoke))
 		return
 	}
-	lock, err := os.OpenFile(filepath.Join(*root, "server.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if *allowCreate != "" {
+		if err := grantPermit(*root, *allowCreate, *permitVault, *permitTTL, time.Now()); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("Device %s may create one new vault until %s.\n", *allowCreate, time.Now().Add(*permitTTL).UTC().Format(time.RFC3339))
+		return
+	}
+	instance := randomID()
+	lock, err := claimDataDir(*root, instance)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer lock.Close()
-	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		log.Fatal("another sync server owns this data directory")
-	}
 	// Remove only incomplete uploads left by a terminated process.
 	pending, _ := filepath.Glob(filepath.Join(*root, ".upload-*"))
 	for _, p := range pending {
 		_ = os.Remove(p)
 	}
-	if err := removeAbandoned(*root); err != nil {
+	s, err := newServer(*root, limits{keep: *keep, minFree: *minFree, maxVaults: *maxVaults})
+	if err != nil {
 		log.Fatal(err)
 	}
-	s, err := newServer(*root, *budget, *keep)
+	s.instance = instance
+	stop, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	ln, err := listener(context.Background(), *listen)
 	if err != nil {
 		log.Fatal(err)
 	}
 	// Body deadlines are per request (see ServeHTTP); headers stay short.
-	srv := &http.Server{Addr: *listen, Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
+	srv := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		<-stop.Done()
+		// Waiting downloads end at once; transfers and commits in progress
+		// get a moment to finish.
+		s.shutdown()
+		ctx, done := context.WithTimeout(context.Background(), shutdownGrace)
+		defer done()
+		_ = srv.Shutdown(ctx)
+	}()
 	log.Printf("Encrypted vault sync listening on %s", *listen)
-	log.Fatal(srv.ListenAndServe())
+	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+	<-stopped
+	log.Printf("Encrypted vault sync stopped")
+}
+
+// shutdownGrace bounds how long a stopping server lets requests in progress
+// finish.
+const shutdownGrace = 15 * time.Second
+
+// listener listens on addr with TCP keepalive tuned so that a client that
+// vanished without closing its connection (sleep, a network change) is
+// noticed within about a minute, freeing its waiting download. Behind a
+// reverse proxy the proxy is the peer; waits then rely on admitWait's
+// replacement.
+func listener(ctx context.Context, addr string) (net.Listener, error) {
+	config := net.ListenConfig{KeepAliveConfig: net.KeepAliveConfig{
+		Enable: true, Idle: 30 * time.Second, Interval: 10 * time.Second, Count: 3,
+	}}
+	return config.Listen(ctx, "tcp", addr)
 }

@@ -41,14 +41,10 @@ pub struct LoginSaveReview {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StorageStatus {
     pub vault_file: String,
-    pub format: crate::types::StorageFormat,
-    /// Saves committed since the last compaction (transaction storage only).
+    /// Saves committed since the last compaction.
     pub frames: u64,
-    /// Bytes on disk: the vault file, plus its storage directory and sync
-    /// snapshot for transaction storage.
+    /// Bytes on disk: the manifest, its storage directory and sync snapshot.
     pub footprint_bytes: u64,
-    /// An encrypted copy of the vault from before migration still exists.
-    pub recovery_copy: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemPage {

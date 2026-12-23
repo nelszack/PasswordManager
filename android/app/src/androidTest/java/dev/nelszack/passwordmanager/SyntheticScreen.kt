@@ -41,47 +41,58 @@ class SyntheticScreen<A : Activity>(
         return requireNotNull(result)
     }
 
-    fun waitFor(text: String) {
+    /**
+     * Waits until [find] picks a view, then runs [action] on it in the same main-thread pass, so
+     * what was found is what is acted on. Fails with [expected] and the texts shown.
+     */
+    private fun act(expected: String, find: (List<View>) -> View?, action: (View) -> Unit) {
         val end = SystemClock.elapsedRealtime() + 15000
-        var found = false
+        var done = false
         var shown = emptyList<String>()
-        while (!found && SystemClock.elapsedRealtime() < end) {
+        while (!done && SystemClock.elapsedRealtime() < end) {
             vault.drain()
             scenario.onActivity {
                 val all = views(it.window.decorView)
-                found = all.any { view -> matches(view, text) }
-                if (!found)
-                    shown = all.filterIsInstance<TextView>().map { view -> view.text.toString() }
+                val target = find(all)
+                if (target != null) {
+                    action(target)
+                    done = true
+                } else shown = all.filterIsInstance<TextView>().map { view -> view.text.toString() }
             }
-            if (!found) Thread.sleep(50)
+            if (!done) Thread.sleep(50)
         }
-        assertTrue("Expected synthetic control: $text (shown ${shown.filter { it.isNotBlank() }})", found)
+        assertTrue("$expected (shown ${shown.filter { it.isNotBlank() }})", done)
     }
 
-    fun click(text: String) {
-        waitFor(text)
-        scenario.onActivity { activity ->
-            val all = views(activity.window.decorView)
-            val target =
+    private fun clickable(view: View) =
+        generateSequence(view) { it.parent as? View }.firstOrNull { it.isClickable }
+
+    fun waitFor(text: String) =
+        act("Expected synthetic control: $text", { all -> all.firstOrNull { matches(it, text) } }) {}
+
+    fun click(text: String) =
+        act(
+            "Expected synthetic control: $text",
+            { all ->
                 all.filterIsInstance<Button>().firstOrNull { matches(it, text) }
                     // Navigation items are labelled views inside a clickable item.
-                    ?: generateSequence(all.first { matches(it, text) } as View) { it.parent as? View }
-                        .first { it.isClickable }
-            target.performClick()
+                    ?: all.firstOrNull { matches(it, text) }?.let(::clickable)
+            },
+        ) {
+            it.performClick()
         }
-    }
 
     /**
-     * Taps the list row showing [text]. After a search the search field shows the same text, and
-     * [click] would tap whichever comes first in the view tree.
+     * Taps the list row showing [text]. After a search the search field shows the same text, so
+     * this waits for the row itself: the field alone must not satisfy the wait.
      */
-    fun clickRow(text: String) {
-        waitFor(text)
-        scenario.onActivity { activity ->
-            val row = views(activity.window.decorView).first { it !is EditText && matches(it, text) }
-            generateSequence(row) { it.parent as? View }.first { it.isClickable }.performClick()
+    fun clickRow(text: String) =
+        act(
+            "Expected list row: $text",
+            { all -> all.firstOrNull { it !is EditText && matches(it, text) }?.let(::clickable) },
+        ) {
+            it.performClick()
         }
-    }
 
     /** A field's label: Material fields keep it on the wrapping TextInputLayout. */
     fun label(input: EditText): String? {

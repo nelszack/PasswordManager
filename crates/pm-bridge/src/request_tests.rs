@@ -228,6 +228,24 @@ fn native_bridge_rejects_oversized_and_truncated_frames() {
     assert!(!error.contains(secret));
 }
 
+/// A browser save never asks for the password's strength score, so no
+/// reply to the extension carries one.
+#[test]
+fn browser_saves_never_ask_for_a_strength_score() {
+    let mut save = NativeRequest {
+        action: NativeAction::SaveCredentials,
+        domain: Some("https://example.com".into()),
+        username: Some("alice".into()),
+        password: Some("password".into()),
+        name: Some("example".into()),
+        ..NativeRequest::default()
+    };
+    let ServerCommand::Add { check_strength, .. } = command_for_request(&mut save).unwrap() else {
+        panic!("a save is an add");
+    };
+    assert!(!check_strength);
+}
+
 #[test]
 fn native_bridge_rejects_control_characters_and_oversized_fields() {
     let mut newline = NativeRequest {

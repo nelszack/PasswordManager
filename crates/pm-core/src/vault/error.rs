@@ -13,6 +13,10 @@ pub enum VaultError {
     /// The replacement is visible, but directory sync failed. Do not roll back.
     Durability(String),
     Validation(String),
+    /// Key derivation was refused because the process-wide budget is
+    /// saturated: no credential was checked, so it is not a failed attempt.
+    /// Retryable, reported as a conflict.
+    Busy,
 }
 
 impl fmt::Display for VaultError {
@@ -20,6 +24,7 @@ impl fmt::Display for VaultError {
         match self {
             Self::Locked => f.write_str("vault is locked"),
             Self::WrongKey => f.write_str("incorrect password/key or modified encrypted contents"),
+            Self::Busy => f.write_str(crate::kdf::BUSY),
             Self::NotFound(message)
             | Self::InvalidInput(message)
             | Self::Conflict(message)
@@ -50,6 +55,7 @@ impl VaultError {
         let message = format!("{context}: {self}");
         match self {
             Self::Locked => Self::Locked,
+            Self::Busy => Self::Busy,
             Self::NotFound(_) => Self::NotFound(message),
             Self::InvalidInput(_) => Self::InvalidInput(message),
             Self::Conflict(_) => Self::Conflict(message),

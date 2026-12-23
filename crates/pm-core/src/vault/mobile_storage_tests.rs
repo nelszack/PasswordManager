@@ -1,5 +1,5 @@
 //! Transaction storage (docs/storage-log.md) through the Android host: open,
-//! save and every unlock route on app-private migrated vaults, tampering,
+//! save and every unlock route on app-private vaults, tampering,
 //! truncation, stale writers and injected storage faults, plus opt-in
 //! benchmarks (`mobile_storage_benchmarks`). Synthetic data only.
 use super::test_support::*;
@@ -11,7 +11,7 @@ const PASSWORD: &str = "Cedar-Lantern-Quartz-9274!";
 const TAIL_BYTES: usize = 16 * 1024;
 
 fn request(api: &MobileVault, value: Value) -> Result<Value, String> {
-    api.call(&value.to_string())
+    keyed(api, value)
 }
 
 fn unlock(api: &MobileVault, name: &str) -> Result<Value, String> {
@@ -19,13 +19,6 @@ fn unlock(api: &MobileVault, name: &str) -> Result<Value, String> {
         api,
         json!({"op": "unlock", "vault": name, "password": PASSWORD}),
     )
-}
-
-fn migrate(api: &MobileVault) {
-    api.state()
-        .with_unlocked(|vault, credentials| vault.migrate_storage(credentials))
-        .unwrap();
-    assert!(uses_log(api));
 }
 
 fn uses_log(api: &MobileVault) -> bool {
@@ -40,8 +33,8 @@ fn data(api: &MobileVault) -> Option<VaultData> {
     api.state().session.vault().map(|vault| vault.data.clone())
 }
 
-/// A created vault with `count` logins, migrated in app-private storage.
-fn migrated_app(count: usize) -> (tempfile::TempDir, MobileVault, String) {
+/// A created vault with `count` logins in app-private storage.
+fn app(count: usize) -> (tempfile::TempDir, MobileVault, String) {
     let temp = tempfile::tempdir().unwrap();
     let mut api = MobileVault::new(temp.path().into()).unwrap();
     let name = request(&api, json!({"op": "create", "password": PASSWORD})).unwrap()["vault"]
@@ -58,7 +51,7 @@ fn migrated_app(count: usize) -> (tempfile::TempDir, MobileVault, String) {
         )
         .unwrap();
     }
-    migrate(&api);
+    assert!(uses_log(&api));
     (temp, api, name)
 }
 
@@ -66,7 +59,7 @@ fn migrated_app(count: usize) -> (tempfile::TempDir, MobileVault, String) {
 fn reopened(directory: &Path, name: &str) -> Result<VaultData, String> {
     let fresh = MobileVault::new(directory.into()).unwrap();
     unlock(&fresh, name)?;
-    assert!(uses_log(&fresh), "the layout stays migrated");
+    assert!(uses_log(&fresh), "the vault stays in transaction storage");
     Ok(data(&fresh).unwrap())
 }
 
@@ -81,24 +74,12 @@ fn storage_files(directory: &Path, name: &str, suffix: &str) -> Vec<PathBuf> {
 }
 
 #[test]
-fn app_private_migrated_vaults_open_save_and_unlock_every_way() {
-    let (temp, mut api, name) = migrated_app(3);
+fn app_private_vaults_open_save_and_unlock_every_way() {
+    let (temp, mut api, name) = app(3);
     let manifest = temp.path().join(&name);
     assert!(crate::encryption::is_storage_manifest(
         &fs::read(&manifest).unwrap()
     ));
-    // A single-file host still refuses the layout.
-    let refused = persistence::lookup_vault_in(
-        temp.path(),
-        &mut PasswordType::Password(PASSWORD.into()).into(),
-        Some(&name),
-    )
-    .unwrap_err();
-    assert!(
-        refused.to_string().contains("transaction storage"),
-        "{refused}"
-    );
-
     // Saves commit through the log; the manifest changes, the file count does not.
     update(&mut api, 1, "Edited", "edited-secret").unwrap();
     save(
@@ -121,9 +102,9 @@ fn app_private_migrated_vaults_open_save_and_unlock_every_way() {
         json!([name])
     );
 
-    // Biometric material binds the manifest's header and survives commits
-    // and compaction; a biometric session saves through the log too.
-    let material = request(&api, json!({"op": "biometric_material"})).unwrap()["material"].clone();
+    // Biometric material binds the data key and survives commits and
+    // compaction; a biometric session saves through the log too.
+    let material = request(&api, json!({"op": "biometric_material"})).unwrap()["data"].clone();
     let biometric = json!({"op": "biometric_unlock", "vault": name, "material": material});
     api.lock();
     request(&api, biometric.clone()).unwrap();
@@ -137,33 +118,36 @@ fn app_private_migrated_vaults_open_save_and_unlock_every_way() {
     assert_eq!(data(&api).unwrap(), expected);
     assert_eq!(reopened(temp.path(), &name).unwrap(), expected);
 
-    // The portable snapshot is a single file another device can import; the
+    // The portable snapshot is a single file another device can import, and
+    // the import converts to transaction storage on its first unlock; the
     // manifest itself is refused as a picked document.
     unlock(&api, &name).unwrap();
-    let (_, snapshot) = api.call_binary(r#"{"op":"snapshot"}"#, None).unwrap();
+    let (_, snapshot) = api
+        .call_binary(r#"{"op":"snapshot"}"#, Binary::content(None))
+        .unwrap();
     let snapshot = snapshot.unwrap();
     crate::encryption::validate_vault_header(&snapshot).unwrap();
     let other = tempfile::tempdir().unwrap();
     let importer = MobileVault::new(other.path().into()).unwrap();
     let imported = importer
-        .call_binary(r#"{"op":"import_vault"}"#, Some(snapshot))
+        .call_binary(r#"{"op":"import_vault"}"#, Binary::content(Some(snapshot)))
         .unwrap()
         .0["vault"]
         .as_str()
         .unwrap()
         .to_owned();
     unlock(&importer, &imported).unwrap();
-    assert!(!uses_log(&importer));
+    assert!(uses_log(&importer));
     assert_eq!(data(&importer).unwrap().items, expected.items);
     let picked = Zeroizing::new(fs::read(&manifest).unwrap());
     let error = importer
-        .call_binary(r#"{"op":"import_vault"}"#, Some(picked))
+        .call_binary(r#"{"op":"import_vault"}"#, Binary::content(Some(picked)))
         .unwrap_err();
     assert_eq!(error, MANIFEST_IMPORT);
 }
 
 #[test]
-fn biometric_material_from_before_migration_is_stale_and_key_files_unlock() {
+fn biometric_material_binds_the_data_key_across_rewraps_until_a_rotation() {
     let temp = tempfile::tempdir().unwrap();
     let mut api = MobileVault::new(temp.path().into()).unwrap();
     let key = request(&api, json!({"op": "new_key_file"})).unwrap()["data"].clone();
@@ -171,6 +155,7 @@ fn biometric_material_from_before_migration_is_stale_and_key_files_unlock() {
         .as_str()
         .unwrap()
         .to_owned();
+    assert!(uses_log(&api));
     save(
         &mut api,
         "One",
@@ -179,31 +164,75 @@ fn biometric_material_from_before_migration_is_stale_and_key_files_unlock() {
         "https://example.invalid",
     )
     .unwrap();
-    let before = request(&api, json!({"op": "biometric_material"})).unwrap()["material"].clone();
-    migrate(&api);
-    update(&mut api, 1, "Migrated", "migrated-secret").unwrap();
-    let expected = data(&api).unwrap();
+    let material = request(&api, json!({"op": "biometric_material"})).unwrap()["data"].clone();
+    let biometric = json!({"op": "biometric_unlock", "vault": name, "material": material});
     api.lock();
-    // The manifest's header (format 2) differs from the single file's.
-    let stale = request(
+    request(&api, biometric.clone()).unwrap();
+    // Material for one vault never opens another, even beside it.
+    let other = request(&api, json!({"op": "create", "password": PASSWORD})).unwrap()["vault"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    api.lock();
+    let foreign = request(
         &api,
-        json!({"op": "biometric_unlock", "vault": name, "material": before}),
+        json!({"op": "biometric_unlock", "vault": other, "material": material}),
     )
     .unwrap_err();
-    assert!(stale.contains("stale"), "{stale}");
+    assert!(foreign.contains("stale"), "{foreign}");
+    assert!(data(&api).is_none());
+
+    // A credential change rewraps the data key: the key file stops working,
+    // the enrolled material keeps opening the vault.
     request(
         &api,
         json!({"op": "unlock", "vault": name, "key_file": key}),
     )
     .unwrap();
-    assert!(uses_log(&api));
+    request(&api, json!({"op": "rekey", "password": PASSWORD})).unwrap();
+    assert!(
+        request(
+            &api,
+            json!({"op": "unlock", "vault": name, "key_file": key}),
+        )
+        .is_err()
+    );
+    unlock(&api, &name).unwrap();
+    update(&mut api, 1, "Rewrapped", "rewrapped-secret").unwrap();
+    let expected = data(&api).unwrap();
+    api.lock();
+    request(&api, biometric.clone()).unwrap();
+    assert_eq!(data(&api).unwrap(), expected);
+
+    // Rotating the data key makes the material stale.
+    api.lock();
+    unlock(&api, &name).unwrap();
+    api.state()
+        .with_unlocked(|vault, credentials| {
+            vault.rotate_data_key(credentials, &PasswordType::Password(PASSWORD.into()))
+        })
+        .unwrap();
+    let expected = data(&api).unwrap();
+    api.lock();
+    let stale = request(&api, biometric).unwrap_err();
+    assert!(stale.contains("stale"), "{stale}");
+    assert!(data(&api).is_none());
+    unlock(&api, &name).unwrap();
+    assert_eq!(data(&api).unwrap(), expected);
+    let fresh = request(&api, json!({"op": "biometric_material"})).unwrap()["data"].clone();
+    api.lock();
+    request(
+        &api,
+        json!({"op": "biometric_unlock", "vault": name, "material": fresh}),
+    )
+    .unwrap();
     assert_eq!(data(&api).unwrap(), expected);
 }
 
 #[test]
 fn tampered_truncated_and_missing_storage_files_fail_closed_on_unlock() {
     persistence::spill_frames(0);
-    let (temp, mut api, name) = migrated_app(4);
+    let (temp, mut api, name) = app(4);
     for id in 1..=3 {
         update(&mut api, id, &format!("Edited {id}"), "edited-secret").unwrap();
     }
@@ -244,7 +273,7 @@ fn tampered_truncated_and_missing_storage_files_fail_closed_on_unlock() {
 
 #[test]
 fn a_stale_app_session_cannot_overwrite_a_newer_commit() {
-    let (temp, mut first, name) = migrated_app(3);
+    let (temp, mut first, name) = app(3);
     let mut second = MobileVault::new(temp.path().into()).unwrap();
     unlock(&second, &name).unwrap();
     update(&mut first, 1, "First writer", "first-secret").unwrap();
@@ -281,7 +310,7 @@ fn every_storage_fault_during_an_app_save_leaves_one_complete_state() {
         let mut boundaries = None;
         let mut at = 0;
         while boundaries.is_none_or(|count| at <= count) {
-            let (temp, mut api, name) = migrated_app(3);
+            let (temp, mut api, name) = app(3);
             let old = data(&api).unwrap();
             let fault = boundaries.map(|_| at);
             let (result, reached) = persistence::with_storage_fault(fault, || {
@@ -329,9 +358,9 @@ fn every_storage_fault_during_an_app_save_leaves_one_complete_state() {
 
 #[test]
 fn deleting_rekeying_and_restoring_respect_the_whole_layout() {
-    let (temp, api, name) = migrated_app(2);
-    // A backup restores as a new portable single-file vault (fresh identity)
-    // beside the layout, which it leaves untouched.
+    let (temp, api, name) = app(2);
+    // A backup restores as a new vault in transaction storage (fresh
+    // identity) beside the layout, which it leaves untouched.
     let manifest = fs::read(temp.path().join(&name)).unwrap();
     let backup =
         request(&api, json!({"op": "backup_create", "password": PASSWORD})).unwrap()["data"]
@@ -342,13 +371,14 @@ fn deleting_rekeying_and_restoring_respect_the_whole_layout() {
         .unwrap()
         .to_owned();
     assert_ne!(restored, name);
-    crate::encryption::validate_vault_header(&fs::read(temp.path().join(&restored)).unwrap())
-        .unwrap();
+    assert!(crate::encryption::is_storage_manifest(
+        &fs::read(temp.path().join(&restored)).unwrap()
+    ));
     assert_eq!(fs::read(temp.path().join(&name)).unwrap(), manifest);
     unlock(&api, &name).unwrap();
 
-    // Rekey keeps the layout; the recovery copy is a portable single file
-    // under the old credentials.
+    // Rekey keeps the layout; the recovery copy is a portable snapshot under
+    // the old credentials, converted when it is unlocked.
     let replacement = "Replacement-Lantern-Quartz-9274!";
     request(&api, json!({"op": "rekey", "password": replacement})).unwrap();
     let fresh = MobileVault::new(temp.path().into()).unwrap();
@@ -372,7 +402,7 @@ fn deleting_rekeying_and_restoring_respect_the_whole_layout() {
         .unwrap();
     let old = MobileVault::new(temp.path().into()).unwrap();
     unlock(&old, &copy).unwrap();
-    assert!(!uses_log(&old));
+    assert!(uses_log(&old));
     old.lock();
 
     // Deleting removes the manifest, its storage directory and snapshot.
@@ -391,7 +421,7 @@ fn deleting_rekeying_and_restoring_respect_the_whole_layout() {
 
 /// Run with `PM_BENCH_SIZES=1000,10000`: biometric unlock (cached key, no
 /// KDF) with one read against the reference route's two, and a one-item save
-/// in the same vault before and after migration to transaction storage.
+/// in transaction storage.
 #[test]
 #[ignore = "opt-in Android storage workload; see docs/development.md#performance-benchmarks"]
 fn mobile_storage_benchmarks() {
@@ -416,31 +446,24 @@ fn mobile_storage_benchmarks() {
             .collect();
         let mut vault = Vault::from_entries(entries, None);
         let name = format!("{}.enc", hex::encode(vault.vault_id()));
-        vault.store = VaultStore::File {
-            directory: temp.path().into(),
-            filename: name.clone(),
-        };
-        vault.metadata.filename = name.clone();
-        persistence::write_vault_with_key(&vault, &mut key).unwrap();
+        vault.install_new(temp.path(), &name, &mut key).unwrap();
         drop(vault);
         unlock(&api, &name).unwrap();
-        let material =
-            request(&api, json!({"op": "biometric_material"})).unwrap()["material"].clone();
-        let biometric =
-            json!({"op": "biometric_unlock", "vault": name, "material": material}).to_string();
+        let material = request(&api, json!({"op": "biometric_material"})).unwrap()["data"].clone();
+        let biometric = json!({"op": "biometric_unlock", "vault": name, "material": material});
         config.measure(
             "mobile",
             "biometric_unlock_before",
             size,
             || (),
-            |_| super::latency_tests::reference(|| api.call(&biometric).unwrap()),
+            |_| super::latency_tests::reference(|| keyed(&api, biometric.clone()).unwrap()),
         );
         config.measure(
             "mobile",
             "biometric_unlock_after",
             size,
             || (),
-            |_| api.call(&biometric).unwrap(),
+            |_| keyed(&api, biometric.clone()).unwrap(),
         );
         let mut counter = 0u64;
         let mut save_one = |api: &MobileVault| {
@@ -451,30 +474,20 @@ fn mobile_storage_benchmarks() {
         unlock(&api, &name).unwrap();
         config.measure(
             "mobile",
-            "save_one_single_file",
-            size,
-            || (),
-            |_| save_one(&api),
-        );
-        migrate(&api);
-        config.measure(
-            "mobile",
             "save_one_transaction_log",
             size,
             || (),
             |_| save_one(&api),
         );
-        // Biometric unlock of the migrated vault (manifest, checkpoint, log).
-        let material =
-            request(&api, json!({"op": "biometric_material"})).unwrap()["material"].clone();
-        let biometric =
-            json!({"op": "biometric_unlock", "vault": name, "material": material}).to_string();
+        // Biometric unlock after a commit (manifest, checkpoint, log).
+        let material = request(&api, json!({"op": "biometric_material"})).unwrap()["data"].clone();
+        let biometric = json!({"op": "biometric_unlock", "vault": name, "material": material});
         config.measure(
             "mobile",
             "biometric_unlock_transaction_log",
             size,
             || (),
-            |_| api.call(&biometric).unwrap(),
+            |_| keyed(&api, biometric.clone()).unwrap(),
         );
     }
 }

@@ -33,13 +33,13 @@
 - `crates/pm-service/src/cli.rs` - CLI argument parsing
 - `crates/pm-core/src/config.rs` - Configuration management
 - `crates/pm-core/src/cloud.rs` - Encrypted cloud transport, device credentials, and local sync checkpoints
-- `crates/pm-service/src/server/cloud.rs` - Automatic sync and change notifications outside the vault owner queue
+- `crates/pm-service/src/server/cloud.rs` - Automatic sync and the waiting cloud download outside the vault owner queue
 - `crates/pm-core/src/vault/sync.rs` - Authenticated application of downloaded snapshots on the vault owner
 - `crates/pm-core/src/vault/sync_delta.rs` - Encrypted, hash-chained delta records and the sealed local sync base ([docs/sync-deltas.md](sync-deltas.md))
 - `crates/pm-core/src/cloud/engine.rs` - The one sync engine every client runs (desktop service and Android): opt-in binding, conditional upload/download, and conflict review
 - `crates/pm-core/src/vault/conflicts.rs` - Field-level comparison and merging of a local and cloud vault for conflict resolution
 - `crates/pm-core/src/vault/item_rules.rs` - Item rules shared by create, edit, import and restore: shape limits, the reserved passkey field, and duplicate identity (name, username, primary website)
-- `sync-server/` - Independent Go snapshot server, device enrollment, quotas, and Linux service unit; `delta_store.go` stores opaque delta chains
+- `sync-server/` - Independent Go snapshot server, device enrollment, free-disk floor and vault limits, and Linux service unit; `index.go` keeps the in-memory vault index, `storage.go` admits uploads against free space, and `delta_store.go` stores opaque delta chains
 - `crates/pm-core/src/http.rs` - The one outbound HTTP policy (no redirects, bounded connects, product user agent) and size-bounded body reader used by cloud sync, Duo, and breach checks
 - `crates/pm-contracts/src/generator.rs` and `autofill.rs` - Password generator limits/defaults and login, one-time-code, card/identity field rules shared by the CLI, desktop, Android, and (through the generated `extension/shared_rules.js`) the browser extension
 - `crates/pm-core/src/clipboard.rs` - Clipboard operations
@@ -73,7 +73,7 @@ server. This test uses temporary profiles and loopback ports. See
 [cloud sync](cloud-sync.md) for setup, protocol behavior, and current limitations.
 
 The default `desktop` feature includes Iced 0.14 with its software renderer and
-X11/Wayland support. A [local renderer patch](../vendor/iced_tiny_skia/README.pm.md)
+X11/Wayland support. A [local renderer patch](../vendor/patches/iced_tiny_skia/README.md)
 fixes stale pixels along fractional scrollable edges. `cargo run --locked` opens
 the GUI; append a command after `--` to use the CLI. `--no-default-features` builds
 the CLI/server without GUI dependencies, including for the fuzz package. CLI
@@ -82,7 +82,7 @@ initializing Iced.
 
 The [font database bridge](../vendor/fontdb-compat/README.md) uses maintained
 fontdb 0.24 behind Cosmic Text's compatible 0.23 API. The
-[window integration patch](../vendor/iced_winit/README.pm.md) selects Crossfont
+[window integration patch](../vendor/patches/iced_winit/README.md) selects Crossfont
 for decorated Wayland titlebars, removing the unmaintained ttf-parser dependency.
 Linux desktop builds require pkg-config and Fontconfig/FreeType development
 packages (`sudo apt-get install pkg-config libfontconfig1-dev libfreetype6-dev`
@@ -134,8 +134,16 @@ The Rust workspace separates reusable contracts and client infrastructure:
   service, CLI, and desktop crates never reach Android. Android owns a separate in-process `MobileVault`; it does
   not use `AuthenticatedClient` or run the desktop daemon on the phone.
   Requests are JSON. File content (imports, restores, attachments, exports,
-  backups, snapshots) crosses as raw bytes through `NativeBridge.callBytes`;
+  backups, snapshots) crosses as raw bytes through `NativeBridge.requestBytes`;
   the plain `call` entry point still accepts and returns it as base64url `data`.
+  Key material never appears in JSON: master and backup passwords (as UTF-8,
+  read from the field with `KeyMaterial`, never as a `String`), key files and
+  biometric material travel only as `requestBytes`' separate `key` byte array, with
+  a `credential` field (`password` or `key_file`) where the kind matters. Key
+  material Rust returns (`biometric_material`, `new_key_file`) comes back as the
+  reply content, and the text `call` path refuses every request that takes or
+  returns it. Kotlin wipes each key array once sent (`Vault.requestWithKey`,
+  `keyTask`), whether the work ran or was dropped.
 
 Exercise the extracted components with:
 
@@ -362,23 +370,19 @@ Extended flows share fixtures only within independent serial domain groups;
 use `npm run test:e2e -- --workers=1` to diagnose an ordering/resource issue.
 
 The desktop build also enables the local AccessKit bridge in
-[`iced_winit`](../vendor/iced_winit/README.pm.md), with semantic widget metadata
+[`iced_winit`](../vendor/patches/iced_winit/README.md), with semantic widget metadata
 from the local core/widget patches. Protected inputs omit their contents from
 the accessibility tree. The Unix adapter uses the AT-SPI `IsEnabled` property
 for compatibility with AT-SPI 2.62.1. This integration needs native validation;
 compilation and a semantic tree do not demonstrate complete Orca usability.
 
 The Linux protocol helpers are local zbus 6 ports so the desktop does not bring
-back the abandoned standalone zvariant/zbus_names implementations. Their
-READMEs describe the changes and upstream versions. The protocol and XML helper
-crates are workspace members for their upstream tests; the application remains
-the default workspace member. `npm run validate` runs those tests on Linux along
-with the Unix adapter's wire-signature and serialization checks. Registry audits
-do not cover path sources, so local ports still need source review and native
-validation when updated. If a dependency update moves past a vendored version,
-Cargo silently builds the unpatched registry crate and records `[[patch.unused]]`
-in `Cargo.lock`; `npm run validate` fails in that case. The actual DBus codec/transport and XML parser remain
-maintained registry dependencies checked by the dependency audit.
+back the abandoned standalone zvariant/zbus_names implementations. The protocol
+and XML helper crates are workspace members for their upstream tests; the
+application remains the default workspace member. `npm run validate` runs those
+tests on Linux along with the Unix adapter's wire-signature and serialization
+checks. The actual DBus codec/transport and XML parser remain maintained
+registry dependencies checked by the dependency audit.
 
 On Linux with Orca, GTK3, PyGObject, AT-SPI, and DBus installed, run
 `python scripts/test_gui_accessibility.py` after building. The smoke check uses
@@ -413,8 +417,9 @@ python3 scripts/gui_screenshots.py                    # target/gui-screenshots/i
 python3 scripts/gui_screenshots.py --baseline main    # what changed visually since main
 ```
 
-Baselines are rendered on the same machine rather than committed, because text is
-drawn with system fonts: pixels differ between machines but not between runs. For
+Baselines are rendered on the same machine rather than committed. Text uses the
+bundled fonts, so renders match across machines except for characters drawn
+from a system fallback font (the fixtures' emoji, list check marks and stars). For
 raw PPM files, set `PM_GUI_REVIEW_DIR=/absolute/path` when running
 `cargo test --locked -p pm-desktop --lib gui::render_tests`.
 
@@ -444,6 +449,29 @@ The internal protocol and vault document formats changed during development;
 older binaries and vault files need a verified portable export/import using the
 original binary. Upgrade the CLI, bridge and extension together. Future
 runtime compatibility uses protocol versions rather than matching package versions.
+
+### Patched dependencies
+
+Every crate under `vendor/` except the `fontdb-compat` re-export is a pinned
+crates.io release plus a series of functional patches in `vendor/patches/<crate>/`
+([vendor/README.md](../vendor/README.md)). The generated trees are checked in, so
+builds need no extra step; `node scripts/validate.cjs rust-checks` (and so CI on
+every platform) runs `python3 scripts/vendor_crates.py check`, which rebuilds
+each tree from upstream and its patches and fails on any difference. To change a
+patched crate, edit `vendor/<crate>/`, then run
+`python3 scripts/vendor_crates.py record <crate> <name>` to save the edit as the
+next patch and describe it in that crate's `vendor/patches/<crate>/README.md`. To
+upgrade, change the version and checksum in `vendor/upstream.toml` and run
+`python3 scripts/vendor_crates.py sync`, then fix or drop patches that no longer
+apply. `rustfmt` is disabled below `vendor/` so upstream formatting survives
+`cargo fmt`.
+
+`Cargo.lock` lists patched crates as path packages, which RustSec advisories
+never match. The Security workflow therefore also runs
+`python3 scripts/vendor_crates.py audit --deny warnings`, which audits the
+upstream releases named in `vendor/upstream.toml`. If a dependency update moves
+past a pinned version, Cargo silently builds the unpatched registry crate and
+records `[[patch.unused]]` in `Cargo.lock`; `npm run validate` fails in that case.
 
 ## Testing
 
@@ -562,7 +590,8 @@ Repository secret-scanning and push-protection settings are managed separately
 from the checked-in workflows.
 
 Coverage-guided fuzz targets and scheduled CI sessions exercise encrypted headers,
-native messages, and import parsers. See [fuzz/README.md](../fuzz/README.md) for local
+native messages, import parsers, and attachment blobs with the storage records
+that reference them. See [fuzz/README.md](../fuzz/README.md) for local
 setup, synthetic seeds, and reproducing findings. The CLI and fuzzers share the
 production implementation through `pm-service` (re-exported by `src/lib.rs`).
 
@@ -607,11 +636,17 @@ The helper runs Android JVM tests and lint. Shared Rust changes still need the
 normal root validation and `pm-mobile` checks; Kotlin/resource changes need the
 Android build and the relevant isolated instrumentation tests. A host build of
 `pm-mobile` does not compile its Android-only JNI module, so the helper also runs
-Clippy on it for the first Android target. The Android CI workflow
-builds both supported ABIs, runs JVM tests/lint, and uploads a debug APK. A second
+Clippy on it for the first Android target (`--lint-abi` lints further targets
+without building them). Release builds are arm64-v8a only; x86_64 is for
+emulators and debug builds. The Android CI workflow builds the x86_64 library the
+emulator needs, type-checks and lints arm64-v8a with Clippy, runs JVM
+tests/lint, and uploads an x86_64 debug APK. A second
 job installs the app and test APKs on an API 34 emulator and runs
 `scripts/android_instrumentation.sh`: every unattended instrumentation class in
-its own process, including the emulator-only `MobileIntegrationTest`, plus
+its own process (`StorageIsolationTest` first, proving no class can reach the
+real vault directory), including the emulator-only `MobileIntegrationTest`,
+`SyncCredentialKeyTest` (sets and clears a test screen-lock PIN) and
+`CredentialEntryTest`, plus
 `MobileRedesignTest` in light and dark with screenshots. The screenshots and
 per-class logs are uploaded as the `android-instrumentation` artifact. The
 script keeps the emulator awake and unlocked, and runs a failed class once more
@@ -689,8 +724,9 @@ macOS Apple Silicon, and macOS Intel. Review the draft and publish it manually
 from GitHub's Releases page.
 
 Each archive contains `pm`, the browser extension, README, security policy, command
-reference, fuzzing guide, and shell completions generated by that archive's own
-release binary. Release binaries keep integer overflow checks and are stripped
+reference, fuzzing guide, shell completions generated by that archive's own
+release binary, and the licenses of the fonts `pm` embeds (`assets/LICENSE-*.txt`;
+`package_archive.py --require` refuses to write an archive without them). Release binaries keep integer overflow checks and are stripped
 of symbols, and build-machine paths are remapped out of them. Archives are
 written by `scripts/ci/package_archive.py` with sorted entries, fixed owners and
 permissions, and timestamps from the tagged commit, so they do not depend on the
@@ -788,27 +824,31 @@ The encrypted `VaultDocument` has its own schema version and vault identity;
 paths, keys and runtime review tokens are excluded from it.
 
 Mutations stage affected complete items and serialize a combined document view.
-Live state changes only when atomic file replacement commits. A failure before
+Live state changes only when the atomic manifest replacement commits. A failure before
 replacement discards the staged data; a directory-sync failure afterward adopts
 committed state and keys and reports uncertain durability. Imports stage a bulk
 change. Secret fields wipe on drop, including validation and early-return paths.
 Memory-only mutation tests use an explicit memory store; missing credentials
 cannot silently turn a persistent write into a memory-only success.
 
-A vault migrated with `Vault::migrate_storage` (`VaultStore::Log`) instead
-commits each transaction as one authenticated, chained log frame and an atomic
-manifest replacement, compacting into a fresh checkpoint every 256 frames, on
-rekey, or on full replacement; see [storage-log.md](storage-log.md) for the
-format, crash/commit rules, threat model and which hosts support it (the
-desktop and the Android host's app-private vaults). Unmigrated
-vaults keep the single-file writer, which refuses to overwrite a migrated
-manifest. Cloud sync sees a materialized portable snapshot (`sync_path`), so the
-engine and wire format are unchanged.
+Every saved vault is transaction storage (`VaultStore::Log`): each
+transaction is one authenticated, chained log frame and an atomic manifest
+replacement, compacting into a fresh checkpoint every 1024 frames, on data-key
+rotation, or on full replacement. New, restored and imported vaults are created
+as layouts (`Vault::install_new`); a portable snapshot found at a vault name (a
+download or recovery copy) converts on its first unlock. Every object is
+encrypted under subkeys of a random data key that the password or key file only
+wraps, password KDFs come from a profile allowlist and run through the
+process-wide budget in `crates/pm-core/src/kdf.rs`. See
+[storage-log.md](storage-log.md) for the key layout, format, crash/commit rules
+and threat model. Cloud sync sees a materialized portable snapshot
+(`sync_path`), so the engine and wire format are unchanged.
 
 The daemon's bounded worker owns `VaultSession::Locked` or a complete unlocked
 vault with cached encryption material. Wire `PasswordType` carries only a password
 or key path; local `VaultCredentials` explicitly represents locked, supplied, or
-cached-key state and wipes its material on drop. It prioritizes lock/shutdown control work,
+session state (the data key and its key block, never the password) and wipes
+its material on drop. It prioritizes lock/shutdown control work,
 uses one inactivity deadline, and publishes nonsecret status independently of
 long operations. A filesystem commit already in progress must finish at its safe
 boundary before locking. Duo and breach network waits run outside the owner;
@@ -1219,7 +1259,9 @@ an unknown operation plus explicit inspection; it never replays the original wri
 retired editor operations remain reviewable after an extension upgrade.
 
 CLI `list` and `search` and desktop search translate into one `List(SearchFilter)`
-RPC. The current local protocol version is **12**, defined by
+RPC. The current local protocol version is **12** (12 replaced loopback TCP,
+its token and channel encryption with private local IPC, and the storage
+migration commands with data-key rotation), defined by
 `crates/pm-contracts/src/protocol.rs`; older contracts are rejected. Stop the
 daemon with the previous build before replacing it, then register the bridge again (`pm native-host install`),
 reload the extension, and start the new daemon. An older daemon cannot accept a
@@ -1371,14 +1413,26 @@ with Clap's errors, so the fast path cannot change behavior. Shell-completion
 setup runs only when the `COMPLETE` variable is set. The browser bridge is its
 own executable with no async runtime or command parser.
 
-The desktop scans system fonts on a worker thread while the window, renderer
-and service connection start (`prepare_fonts`). On Linux and other Unix
-desktops, a few threads also read ahead the font tables that the scan parses
-(`crates/pm-desktop/src/gui/font_prefetch.rs`), which helps when the font files
-are not yet in the page cache; it only warms the cache and never changes which
-fonts are found. The vendored renderer's per-frame changes, and the tests that
+The desktop draws its interface in the bundled Fira Sans
+(`assets/FiraSans-Regular.ttf`, SIL Open Font License) plus the Material Icons
+subset, and starts with only those fonts instead of scanning every system font
+before the first frame (`crates/pm-desktop/src/gui/fonts.rs`). It does not
+follow the system's UI font. A character neither font has (a list row's check
+mark or star, emoji, other scripts) loads a system font the first time it is
+shaped, through the hook in the vendored `iced_graphics`
+(`vendor/patches/iced_graphics/README.md`): on Linux the one font Fontconfig
+matches from its own cache, on Windows and macOS a few symbol and emoji fonts,
+then every system font once if those lack it. That scan runs synchronously while
+the text is shaped, on the UI thread, so on Windows and macOS the first character
+outside the candidate fonts (another script, an uncommon symbol in an entry's
+name) stalls that frame for as long as the old startup scan took; the UI's own
+strings never reach it. Removing the stall needs the platform's own fallback
+lookup (DirectWrite font fallback, Core Text cascade lists), as Fontconfig gives
+Linux.
+
+The vendored renderer's per-frame changes, and the tests that
 keep its pixels identical to upstream, are described in
-`vendor/iced_tiny_skia/README.pm.md`.
+`vendor/patches/iced_tiny_skia/README.md`.
 
 Inside one synchronous read phase, the content scripts also cache each field's
 descriptors, autocomplete tokens and login-role classification, so discovery
@@ -1557,14 +1611,16 @@ cargo test --locked --release -p pm-core --lib \
 ```
 
 `storage_benchmarks` (`crates/pm-core/src/vault/persistence/log_benchmarks.rs`, suite
-`storage`) runs the single-file writer (`legacy_*`) and transaction storage
-(`log_*`) on the core fixture in one run: durable single and two-item
-mutations, the same mutation in an attachment-heavy vault (20 × 1 MiB), and
-post-KDF unlock (cached session key, so no Argon2) for both. Transaction-only
-cases measure unlock with a maximal 255-frame log, explicit compaction, a full
-257-commit cycle including its compaction (divide by 257 for the amortized
-cost), and snapshot materialization for sync. Fixture files and migration are
-created outside timings. Run it like the command above with
+`storage`) runs transaction storage (`log_*`) on the core fixture: durable
+single and two-item mutations, the same mutation in an attachment-heavy vault
+(20 × 1 MiB), a durable import of 1,000 logins, a password edit, post-KDF unlock
+(cached session key, so no Argon2), the first audit after an unlock with the
+scores an earlier session kept (docs/storage-log.md, *Strength scores*), unlock with a
+maximal 1024-frame log (the most an unlock replays; the byte bound is lifted
+so that every fixture size reaches it), explicit compaction, a
+full 1025-commit cycle including its compaction (divide by 1025 for the
+amortized cost), and snapshot
+materialization for sync. Fixture layouts are created outside timings. Run it like the command above with
 `storage_benchmarks` as the filter.
 
 Compare results only from the same machine and toolchain.
@@ -1587,10 +1643,9 @@ choice list cut to a prefix (before) against the lazy match iterator that
 builds no summaries (after).
 
 `mobile_storage_benchmarks` (in `crates/pm-core/src/vault/mobile_storage_tests.rs`) runs on a
-file-backed vault of `size` logins: biometric unlock (cached key, no Argon2)
+stored vault of `size` logins: biometric unlock (cached key, no Argon2)
 reading the vault once against the reference route's second read, a one-item
-save before and after migrating that vault to transaction storage, and
-biometric unlock of the migrated layout. Run it like the command above with
+save, and biometric unlock after that save. Run it like the command above with
 `PM_BENCH_SIZES=1000,10000` and `mobile_storage_benchmarks` as the filter.
 
 Android JVM tests print `MOBILE_BENCH` lines for the fake-timed unlock-to-list,
@@ -1619,16 +1674,15 @@ throttling machine, compare only interleaved runs. Starting the server runs with
 ignored output: on Windows the detached server inherits `pm start`'s
 inheritable handles, so a captured output pipe would stay open.
 
-Whole-process save latency on a large vault, single-file versus transaction
-storage, has its own opt-in runner:
+Whole-process save latency on a large vault has its own opt-in runner:
 
 ```bash
 node scripts/benchmark_storage_cli.cjs --items 10000 --samples 25 --output test-results/benchmarks/storage-cli
 ```
 
-It imports the same synthetic CSV into two key-file vaults, migrates one with
-`pm storage migrate`, and times `pm add` and `pm update` processes against each
-(process creation, authenticated request and durable save). `--bin-dir DIR`
+It imports a synthetic CSV into a key-file vault and times `pm add` and
+`pm update` processes against it (process creation, authenticated request and
+durable save). `--bin-dir DIR`
 measures a prebuilt `pm`.
 
 Concurrent sync commits have a separate opt-in Go benchmark:
@@ -1638,18 +1692,18 @@ cd sync-server
 go test -run '^$' -bench BenchmarkConcurrentSync -benchmem -benchtime=1s -count=3
 ```
 
-It exercises the real handler, quota reservations, encryption-opaque snapshot
+It exercises the real handler, free-space admission, encryption-opaque snapshot
 writes, retention, and fsync with concurrent writers editing distinct vaults.
 Stored-vault counts vary independently from upload concurrency. No external
-service is contacted. Runtime quota accounting assumes this process exclusively
-owns its storage directory (enforced by the server lock); startup reconstructs
-usage, and each commit reconciles its own vault even after a partial failure.
+service is contacted. The in-memory vault index assumes this process
+exclusively owns its storage directory (enforced by the server lock): startup
+reads and verifies every vault once, and each commit updates its own entry.
 
 `BenchmarkUploadV2` (upload workload version 2) adds 64 KiB, 1 MiB and 8 MiB
-bodies in four modes: `single` (sequential commits to one vault), `distinct-16`
+bodies in three modes: `single` (sequential commits to one vault), `distinct-16`
 (16 concurrent writers, one vault each), `same-vault-16` (16 simultaneous
-uploads of one base, exactly one wins the compare-and-swap; the rest get 412)
-and `quota` (the budget only fits by reclaiming history each commit). Besides
+uploads of one base, exactly one wins the compare-and-swap; the rest get 412).
+Besides
 ns/op it reports `commits/s` and per-request `p50-ns/request`/`p95-ns/request`.
 Compare it only between branches on the same machine and filesystem:
 

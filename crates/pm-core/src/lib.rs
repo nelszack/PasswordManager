@@ -12,11 +12,12 @@ pub mod config;
 mod duo;
 pub mod encryption;
 mod http;
+mod kdf;
 pub use pm_contracts::item_profile;
 pub use pm_platform::file;
 /// In-process mobile API used by the Android JNI adapter.
 pub mod mobile {
-    pub use crate::vault::mobile::{Cancellation, MobileVault, envelope, wipe_response};
+    pub use crate::vault::mobile::{Binary, Cancellation, MobileVault, envelope, wipe_response};
 }
 pub mod operations;
 pub mod passkey;
@@ -31,6 +32,11 @@ pub mod fuzz_support {
     pub fn imports(text: &str) {
         crate::vault::fuzz_imports(text);
     }
+    /// Seal and open arbitrary content as an attachment blob, open arbitrary
+    /// bytes as one, and decode them as a storage record with blob references.
+    pub fn attachment_blobs(data: &[u8]) {
+        crate::vault::fuzz_attachment_blobs(data);
+    }
 }
 
 /// Fixtures for the service crate's tests; never enabled in shipped builds.
@@ -39,6 +45,8 @@ pub mod fixtures {
     pub mod duo {
         pub use crate::duo::{PreparedRequest, crypto};
     }
+    #[cfg(debug_assertions)]
+    pub use crate::kdf::{Saturated, saturate_for_tests};
 }
 
 #[cfg(test)]

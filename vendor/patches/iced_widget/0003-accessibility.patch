@@ -1,0 +1,928 @@
+diff --git a/src/button.rs b/src/button.rs
+index 3dffb49..e384a60 100644
+--- a/src/button.rs
++++ b/src/button.rs
+@@ -24,6 +24,7 @@ use crate::core::renderer;
+ use crate::core::theme::palette;
+ use crate::core::touch;
+ use crate::core::widget::Operation;
++use crate::core::widget::operation::accessible::{Accessible, Role};
+ use crate::core::widget::tree::{self, Tree};
+ use crate::core::window;
+ use crate::core::{
+@@ -81,6 +82,8 @@ where
+     clip: bool,
+     class: Theme::Class<'a>,
+     status: Option<Status>,
++    accessibility_selected: Option<bool>,
++    accessibility_label: Option<String>,
+ }
+ 
+ enum OnPress<'a, Message> {
+@@ -118,9 +121,24 @@ where
+             clip: false,
+             class: Theme::default(),
+             status: None,
++            accessibility_selected: None,
++            accessibility_label: None,
+         }
+     }
+ 
++    /// Names the button for assistive technology when its visible content is
++    /// abbreviated (for example, a list row whose text is shortened to fit).
++    pub fn accessibility_label(mut self, label: impl Into<String>) -> Self {
++        self.accessibility_label = Some(label.into());
++        self
++    }
++
++    /// Exposes the selection state of this navigation or item button.
++    pub fn accessibility_selected(mut self, selected: bool) -> Self {
++        self.accessibility_selected = Some(selected);
++        self
++    }
++
+     /// Sets the width of the [`Button`].
+     pub fn width(mut self, width: impl Into<Length>) -> Self {
+         self.width = width.into();
+@@ -261,6 +279,17 @@ where
+         renderer: &Renderer,
+         operation: &mut dyn Operation,
+     ) {
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::Button,
++                label: self.accessibility_label.as_deref(),
++                selected: self.accessibility_selected,
++                disabled: self.on_press.is_none(),
++                ..Accessible::default()
++            },
++        );
+         operation.container(None, layout.bounds());
+         operation.traverse(&mut |operation| {
+             self.content.as_widget_mut().operate(
+@@ -539,11 +568,11 @@ impl Default for Style {
+ ///
+ /// impl Catalog for MyTheme {
+ ///     type Class<'a> = ButtonClass;
+-///     
++///
+ ///     fn default<'a>() -> Self::Class<'a> {
+ ///         ButtonClass::default()
+ ///     }
+-///     
++///
+ ///
+ ///     fn style(&self, class: &Self::Class<'_>, status: Status) -> Style {
+ ///         let mut style = Style::default();
+diff --git a/src/canvas.rs b/src/canvas.rs
+index b1b6ac1..81e1ac0 100644
+--- a/src/canvas.rs
++++ b/src/canvas.rs
+@@ -64,6 +64,8 @@ use crate::core::event;
+ use crate::core::layout::{self, Layout};
+ use crate::core::mouse;
+ use crate::core::renderer;
++use crate::core::widget;
++use crate::core::widget::operation::accessible::{Accessible, Role};
+ use crate::core::widget::tree::{self, Tree};
+ use crate::core::window;
+ use crate::core::{
+@@ -309,6 +311,23 @@ where
+             },
+         );
+     }
++
++    fn operate(
++        &mut self,
++        _tree: &mut Tree,
++        layout: Layout<'_>,
++        _renderer: &Renderer,
++        operation: &mut dyn widget::Operation,
++    ) {
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::Image,
++                ..Accessible::default()
++            },
++        );
++    }
+ }
+ 
+ impl<'a, P, Message, Theme, Renderer> From<Canvas<P, Message, Theme, Renderer>>
+diff --git a/src/checkbox.rs b/src/checkbox.rs
+index 6edab83..6c870d1 100644
+--- a/src/checkbox.rs
++++ b/src/checkbox.rs
+@@ -39,6 +39,7 @@ use crate::core::text;
+ use crate::core::theme::palette;
+ use crate::core::touch;
+ use crate::core::widget;
++use crate::core::widget::operation::accessible::{Accessible, Role};
+ use crate::core::widget::tree::{self, Tree};
+ use crate::core::window;
+ use crate::core::{
+@@ -468,6 +469,17 @@ where
+         _renderer: &Renderer,
+         operation: &mut dyn widget::Operation,
+     ) {
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::CheckBox,
++                label: self.label.as_deref(),
++                toggled: Some(self.is_checked),
++                disabled: self.on_toggle.is_none(),
++                ..Accessible::default()
++            },
++        );
+         if let Some(label) = self.label.as_deref() {
+             operation.text(None, layout.bounds(), label);
+         }
+diff --git a/src/combo_box.rs b/src/combo_box.rs
+index 775702c..c40db8f 100644
+--- a/src/combo_box.rs
++++ b/src/combo_box.rs
+@@ -62,6 +62,8 @@ use crate::core::overlay;
+ use crate::core::renderer;
+ use crate::core::text;
+ use crate::core::time::Instant;
++use crate::core::widget::operation::Operation;
++use crate::core::widget::operation::accessible::{Accessible, Role, Value};
+ use crate::core::widget::{self, Widget};
+ use crate::core::{
+     Clipboard, Element, Event, Length, Padding, Pixels, Rectangle, Shell, Size,
+@@ -550,6 +552,49 @@ where
+         // do nothing so the children don't get cleared
+     }
+ 
++    fn operate(
++        &mut self,
++        tree: &mut widget::Tree,
++        layout: Layout<'_>,
++        renderer: &Renderer,
++        operation: &mut dyn Operation,
++    ) {
++        let inner = self.state.inner.borrow();
++        let value_text = inner.value.clone();
++        drop(inner);
++
++        let is_expanded = tree.children[0]
++            .state
++            .downcast_ref::<text_input::State<Renderer::Paragraph>>()
++            .is_focused();
++
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::ComboBox,
++                label: Some(&self.text_input.placeholder),
++                value: if value_text.is_empty() {
++                    None
++                } else {
++                    Some(Value::Text(&value_text))
++                },
++                expanded: Some(is_expanded),
++                disabled: self.on_input.is_none(),
++                ..Accessible::default()
++            },
++        );
++
++        operation.traverse(&mut |operation| {
++            self.text_input.operate(
++                &mut tree.children[0],
++                layout,
++                renderer,
++                operation,
++            );
++        });
++    }
++
+     fn update(
+         &mut self,
+         tree: &mut widget::Tree,
+diff --git a/src/image.rs b/src/image.rs
+index b1dafb6..4d9aacd 100644
+--- a/src/image.rs
++++ b/src/image.rs
+@@ -24,7 +24,9 @@ use crate::core::image;
+ use crate::core::layout;
+ use crate::core::mouse;
+ use crate::core::renderer;
++use crate::core::widget;
+ use crate::core::widget::Tree;
++use crate::core::widget::operation::accessible::{Accessible, Role};
+ use crate::core::{
+     ContentFit, Element, Layout, Length, Point, Rectangle, Rotation, Size,
+     Vector, Widget,
+@@ -404,6 +406,23 @@ where
+             self.scale,
+         );
+     }
++
++    fn operate(
++        &mut self,
++        _tree: &mut Tree,
++        layout: Layout<'_>,
++        _renderer: &Renderer,
++        operation: &mut dyn widget::Operation,
++    ) {
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::Image,
++                ..Accessible::default()
++            },
++        );
++    }
+ }
+ 
+ impl<'a, Message, Theme, Renderer, Handle> From<Image<Handle>>
+diff --git a/src/overlay/menu.rs b/src/overlay/menu.rs
+index 7eb67c0..70c540a 100644
+--- a/src/overlay/menu.rs
++++ b/src/overlay/menu.rs
+@@ -8,6 +8,8 @@ use crate::core::renderer;
+ use crate::core::text::{self, Text};
+ use crate::core::touch;
+ use crate::core::widget::tree::{self, Tree};
++use crate::core::widget::Operation;
++use crate::core::widget::operation::accessible::{Accessible, Role};
+ use crate::core::window;
+ use crate::core::{
+     Background, Clipboard, Color, Event, Length, Padding, Pixels, Point,
+@@ -286,6 +288,10 @@ where
+         );
+     }
+ 
++    fn operate(&mut self, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
++        self.list.operate(self.tree, layout, renderer, operation);
++    }
++
+     fn mouse_interaction(
+         &self,
+         layout: Layout<'_>,
+@@ -398,6 +404,36 @@ where
+         layout::Node::new(size)
+     }
+ 
++    fn operate(
++        &mut self,
++        _tree: &mut Tree,
++        layout: Layout<'_>,
++        renderer: &Renderer,
++        operation: &mut dyn Operation,
++    ) {
++        let bounds = layout.bounds();
++        operation.accessible(None, bounds, &Accessible {
++            role: Role::Menu,
++            label: Some("Options"),
++            ..Accessible::default()
++        });
++        operation.container(None, bounds);
++        let size = self.text_size.unwrap_or_else(|| renderer.default_size());
++        let height = f32::from(self.text_line_height.to_absolute(size)) + self.padding.y();
++        operation.traverse(&mut |operation| {
++            for (index, option) in self.options.iter().enumerate() {
++                operation.accessible(None, Rectangle {
++                    x: bounds.x, y: bounds.y + index as f32 * height,
++                    width: bounds.width, height,
++                }, &Accessible {
++                    role: Role::MenuItem,
++                    label: Some(&option.to_string()),
++                    ..Accessible::default()
++                });
++            }
++        });
++    }
++
+     fn update(
+         &mut self,
+         tree: &mut Tree,
+diff --git a/src/pane_grid.rs b/src/pane_grid.rs
+index 8004055..c5fe06e 100644
+--- a/src/pane_grid.rs
++++ b/src/pane_grid.rs
+@@ -85,6 +85,7 @@ use crate::core::overlay::{self, Group};
+ use crate::core::renderer;
+ use crate::core::touch;
+ use crate::core::widget;
++use crate::core::widget::operation::accessible::{Accessible, Role};
+ use crate::core::widget::tree::{self, Tree};
+ use crate::core::window;
+ use crate::core::{
+@@ -466,6 +467,14 @@ where
+         renderer: &Renderer,
+         operation: &mut dyn widget::Operation,
+     ) {
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::Group,
++                ..Accessible::default()
++            },
++        );
+         operation.container(None, layout.bounds());
+         operation.traverse(&mut |operation| {
+             self.panes
+diff --git a/src/pick_list.rs b/src/pick_list.rs
+index ba39143..132c564 100644
+--- a/src/pick_list.rs
++++ b/src/pick_list.rs
+@@ -69,6 +69,8 @@ use crate::core::renderer;
+ use crate::core::text::paragraph;
+ use crate::core::text::{self, Text};
+ use crate::core::touch;
++use crate::core::widget::operation::Operation;
++use crate::core::widget::operation::accessible::{Accessible, Role, Value};
+ use crate::core::widget::tree::{self, Tree};
+ use crate::core::window;
+ use crate::core::{
+@@ -78,7 +80,6 @@ use crate::core::{
+ use crate::overlay::menu::{self, Menu};
+ 
+ use std::borrow::Borrow;
+-use std::f32;
+ 
+ /// A widget for selecting a single value from a list of options.
+ ///
+@@ -434,6 +435,31 @@ where
+         layout::Node::new(size)
+     }
+ 
++    fn operate(
++        &mut self,
++        tree: &mut Tree,
++        layout: Layout<'_>,
++        _renderer: &Renderer,
++        operation: &mut dyn Operation,
++    ) {
++        let state = tree.state.downcast_ref::<State<Renderer::Paragraph>>();
++        let selected_label =
++            self.selected.as_ref().map(|v| v.borrow().to_string());
++
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::ComboBox,
++                label: self.placeholder.as_deref(),
++                description: selected_label.as_deref(),
++                value: selected_label.as_deref().map(Value::Text),
++                expanded: Some(state.is_open),
++                ..Accessible::default()
++            },
++        );
++    }
++
+     fn update(
+         &mut self,
+         tree: &mut Tree,
+diff --git a/src/progress_bar.rs b/src/progress_bar.rs
+index f470c68..c9eb577 100644
+--- a/src/progress_bar.rs
++++ b/src/progress_bar.rs
+@@ -24,6 +24,10 @@ use crate::core::layout;
+ use crate::core::mouse;
+ use crate::core::renderer;
+ use crate::core::widget::Tree;
++use crate::core::widget::operation::Operation;
++use crate::core::widget::operation::accessible::{
++    Accessible, Live, Role, Value,
++};
+ use crate::core::{
+     self, Background, Color, Element, Layout, Length, Rectangle, Size, Theme,
+     Widget,
+@@ -164,6 +168,30 @@ where
+         layout::atomic(limits, self.width(), self.height())
+     }
+ 
++    fn operate(
++        &mut self,
++        _tree: &mut Tree,
++        layout: Layout<'_>,
++        _renderer: &Renderer,
++        operation: &mut dyn Operation,
++    ) {
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::ProgressIndicator,
++                value: Some(Value::Numeric {
++                    current: self.value as f64,
++                    min: *self.range.start() as f64,
++                    max: *self.range.end() as f64,
++                    step: None,
++                }),
++                live: Some(Live::Polite),
++                ..Accessible::default()
++            },
++        );
++    }
++
+     fn draw(
+         &self,
+         _tree: &Tree,
+diff --git a/src/qr_code.rs b/src/qr_code.rs
+index 6995cc9..15e3605 100644
+--- a/src/qr_code.rs
++++ b/src/qr_code.rs
+@@ -25,6 +25,8 @@ use crate::canvas;
+ use crate::core::layout;
+ use crate::core::mouse;
+ use crate::core::renderer::{self, Renderer as _};
++use crate::core::widget;
++use crate::core::widget::operation::accessible::{Accessible, Role};
+ use crate::core::widget::tree::{self, Tree};
+ use crate::core::{
+     Color, Element, Layout, Length, Pixels, Point, Rectangle, Size, Theme,
+@@ -212,6 +214,23 @@ where
+             },
+         );
+     }
++
++    fn operate(
++        &mut self,
++        _tree: &mut Tree,
++        layout: Layout<'_>,
++        _renderer: &Renderer,
++        operation: &mut dyn widget::Operation,
++    ) {
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::Image,
++                ..Accessible::default()
++            },
++        );
++    }
+ }
+ 
+ impl<'a, Message, Theme> From<QRCode<'a, Theme>>
+diff --git a/src/radio.rs b/src/radio.rs
+index 5d0e4a6..a44dd2a 100644
+--- a/src/radio.rs
++++ b/src/radio.rs
+@@ -64,6 +64,7 @@ use crate::core::renderer;
+ use crate::core::text;
+ use crate::core::touch;
+ use crate::core::widget;
++use crate::core::widget::operation::accessible::{Accessible, Role};
+ use crate::core::widget::tree::{self, Tree};
+ use crate::core::window;
+ use crate::core::{
+@@ -324,6 +325,25 @@ where
+         )
+     }
+ 
++    fn operate(
++        &mut self,
++        _tree: &mut Tree,
++        layout: Layout<'_>,
++        _renderer: &Renderer,
++        operation: &mut dyn widget::Operation,
++    ) {
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::RadioButton,
++                label: Some(&self.label),
++                selected: Some(self.is_selected),
++                ..Accessible::default()
++            },
++        );
++    }
++
+     fn update(
+         &mut self,
+         _tree: &mut Tree,
+diff --git a/src/rule.rs b/src/rule.rs
+index badd4b7..e41ed1f 100644
+--- a/src/rule.rs
++++ b/src/rule.rs
+@@ -21,7 +21,9 @@ use crate::core::border;
+ use crate::core::layout;
+ use crate::core::mouse;
+ use crate::core::renderer;
++use crate::core::widget;
+ use crate::core::widget::Tree;
++use crate::core::widget::operation::accessible::{Accessible, Role};
+ use crate::core::{
+     Color, Element, Layout, Length, Pixels, Rectangle, Size, Theme, Widget,
+ };
+@@ -180,6 +182,23 @@ where
+             style.color,
+         );
+     }
++
++    fn operate(
++        &mut self,
++        _tree: &mut Tree,
++        layout: Layout<'_>,
++        _renderer: &Renderer,
++        operation: &mut dyn widget::Operation,
++    ) {
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::Separator,
++                ..Accessible::default()
++            },
++        );
++    }
+ }
+ 
+ impl<'a, Message, Theme, Renderer> From<Rule<'a, Theme>>
+diff --git a/src/scrollable.rs b/src/scrollable.rs
+index 91d6c02..c16387e 100644
+--- a/src/scrollable.rs
++++ b/src/scrollable.rs
+@@ -31,6 +31,7 @@ use crate::core::text;
+ use crate::core::time::{Duration, Instant};
+ use crate::core::touch;
+ use crate::core::widget;
++use crate::core::widget::operation::accessible::{Accessible, Role};
+ use crate::core::widget::operation::{self, Operation};
+ use crate::core::widget::tree::{self, Tree};
+ use crate::core::window;
+@@ -551,6 +552,15 @@ where
+         let translation =
+             state.translation(self.direction, bounds, content_bounds);
+ 
++        operation.accessible(
++            self.id.as_ref(),
++            bounds,
++            &Accessible {
++                role: Role::ScrollView,
++                ..Accessible::default()
++            },
++        );
++
+         operation.scrollable(
+             self.id.as_ref(),
+             bounds,
+diff --git a/src/slider.rs b/src/slider.rs
+index 8adff56..e81ad44 100644
+--- a/src/slider.rs
++++ b/src/slider.rs
+@@ -35,6 +35,8 @@ use crate::core::layout;
+ use crate::core::mouse;
+ use crate::core::renderer;
+ use crate::core::touch;
++use crate::core::widget::Operation;
++use crate::core::widget::operation::accessible::{Accessible, Role, Value};
+ use crate::core::widget::tree::{self, Tree};
+ use crate::core::window;
+ use crate::core::{
+@@ -241,6 +243,29 @@ where
+         layout::atomic(limits, self.width, self.height)
+     }
+ 
++    fn operate(
++        &mut self,
++        _tree: &mut Tree,
++        layout: Layout<'_>,
++        _renderer: &Renderer,
++        operation: &mut dyn Operation,
++    ) {
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::Slider,
++                value: Some(Value::Numeric {
++                    current: self.value.into(),
++                    min: (*self.range.start()).into(),
++                    max: (*self.range.end()).into(),
++                    step: Some(self.step.into()),
++                }),
++                ..Accessible::default()
++            },
++        );
++    }
++
+     fn update(
+         &mut self,
+         tree: &mut Tree,
+diff --git a/src/svg.rs b/src/svg.rs
+index c602e2e..1620937 100644
+--- a/src/svg.rs
++++ b/src/svg.rs
+@@ -19,7 +19,9 @@ use crate::core::layout;
+ use crate::core::mouse;
+ use crate::core::renderer;
+ use crate::core::svg;
++use crate::core::widget;
+ use crate::core::widget::Tree;
++use crate::core::widget::operation::accessible::{Accessible, Role};
+ use crate::core::window;
+ use crate::core::{
+     Clipboard, Color, ContentFit, Element, Event, Layout, Length, Point,
+@@ -271,6 +273,23 @@ where
+             bounds,
+         );
+     }
++
++    fn operate(
++        &mut self,
++        _tree: &mut Tree,
++        layout: Layout<'_>,
++        _renderer: &Renderer,
++        operation: &mut dyn widget::Operation,
++    ) {
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::Image,
++                ..Accessible::default()
++            },
++        );
++    }
+ }
+ 
+ impl<'a, Message, Theme, Renderer> From<Svg<'a, Theme>>
+diff --git a/src/text_editor.rs b/src/text_editor.rs
+index ceddb89..1f549bf 100644
+--- a/src/text_editor.rs
++++ b/src/text_editor.rs
+@@ -45,6 +45,7 @@ use crate::core::text::{self, LineHeight, Text, Wrapping};
+ use crate::core::theme;
+ use crate::core::time::{Duration, Instant};
+ use crate::core::widget::operation;
++use crate::core::widget::operation::accessible::{Accessible, Role, Value};
+ use crate::core::widget::{self, Widget};
+ use crate::core::window;
+ use crate::core::{
+@@ -522,6 +523,7 @@ where
+ /// The state of a [`TextEditor`].
+ #[derive(Debug)]
+ pub struct State<Highlighter: text::Highlighter> {
++    accessibility_id: Option<widget::Id>,
+     focus: Option<Focus>,
+     preedit: Option<input_method::Preedit>,
+     last_click: Option<mouse::Click>,
+@@ -597,6 +599,7 @@ where
+ 
+     fn state(&self) -> widget::tree::State {
+         widget::tree::State::new(State {
++            accessibility_id: None,
+             focus: None,
+             preedit: None,
+             last_click: None,
+@@ -1094,7 +1097,68 @@ where
+     ) {
+         let state = tree.state.downcast_mut::<State<Highlighter>>();
+ 
+-        operation.focusable(self.id.as_ref(), layout.bounds(), state);
++        let label = self.placeholder.as_deref();
++        let text = self.content.text();
++        let id = self.id.clone().unwrap_or_else(|| state.accessibility_id.get_or_insert_with(widget::Id::unique).clone());
++        let cursor = self.content.cursor();
++        let focus = editor_text_offset(&text, cursor.position);
++        let anchor = cursor.selection.map_or(focus, |position| editor_text_offset(&text, position));
++
++        operation.accessible(
++            Some(&id),
++            layout.bounds(),
++            &Accessible {
++                role: Role::MultilineTextInput,
++                label,
++                value: Some(Value::Text(&text)),
++                text_selection: Some((anchor, focus)),
++                disabled: self.on_edit.is_none(),
++                ..Accessible::default()
++            },
++        );
++
++        operation.focusable(Some(&id), layout.bounds(), state);
++        let mut internal = self.content.0.borrow_mut();
++        let mut editable = EditorTextInput { editor: &mut internal.editor, text: &text };
++        operation.text_input(Some(&id), layout.bounds(), &mut editable);
++    }
++}
++
++fn editor_text_position(text: &str, offset: usize) -> text::editor::Position {
++    use unicode_segmentation::UnicodeSegmentation;
++    let byte = text.grapheme_indices(true).nth(offset).map_or(text.len(), |(byte, _)| byte);
++    let prefix = &text[..byte];
++    text::editor::Position {
++        line: prefix.bytes().filter(|byte| *byte == b'\n').count(),
++        column: prefix.rfind('\n').map_or(byte, |newline| byte - newline - 1),
++    }
++}
++
++fn editor_text_offset(text: &str, position: text::editor::Position) -> usize {
++    use unicode_segmentation::UnicodeSegmentation;
++    let start = text.split_inclusive('\n').take(position.line).map(str::len).sum::<usize>();
++    let line = text.get(start..).unwrap_or("").split('\n').next().unwrap_or("");
++    let mut column = position.column.min(line.trim_end_matches('\r').len());
++    while !line.is_char_boundary(column) { column -= 1; }
++    text[..(start + column).min(text.len())].graphemes(true).count()
++}
++
++struct EditorTextInput<'a, E: text::editor::Editor> {
++    editor: &'a mut E,
++    text: &'a str,
++}
++
++impl<E: text::editor::Editor> operation::TextInput for EditorTextInput<'_, E> {
++    fn text(&self) -> &str { self.text }
++    fn move_cursor_to_front(&mut self) { self.select_range(0, 0); }
++    fn move_cursor_to_end(&mut self) { self.select_range(usize::MAX, usize::MAX); }
++    fn move_cursor_to(&mut self, position: usize) { self.select_range(position, position); }
++    fn select_all(&mut self) { self.select_range(0, usize::MAX); }
++    fn select_range(&mut self, start: usize, end: usize) {
++        self.editor.move_to(text::editor::Cursor {
++            position: editor_text_position(self.text, end),
++            selection: Some(editor_text_position(self.text, start)),
++        });
+     }
+ }
+ 
+diff --git a/src/text_input.rs b/src/text_input.rs
+index 9c80dfd..ebabd1c 100644
+--- a/src/text_input.rs
++++ b/src/text_input.rs
+@@ -53,6 +53,9 @@ use crate::core::text::{self, Text};
+ use crate::core::time::{Duration, Instant};
+ use crate::core::touch;
+ use crate::core::widget;
++use crate::core::widget::operation::accessible::{
++    Accessible, Role, Value as AccessibleValue,
++};
+ use crate::core::widget::operation::{self, Operation};
+ use crate::core::widget::tree::{self, Tree};
+ use crate::core::window;
+@@ -104,7 +107,8 @@ pub struct TextInput<
+     Renderer: text::Renderer,
+ {
+     id: Option<widget::Id>,
+-    placeholder: String,
++    pub(crate) placeholder: String,
++    accessibility_label: Option<String>,
+     value: Value,
+     is_secure: bool,
+     font: Option<Renderer::Font>,
+@@ -136,6 +140,7 @@ where
+         TextInput {
+             id: None,
+             placeholder: String::from(placeholder),
++            accessibility_label: None,
+             value: Value::new(value),
+             is_secure: false,
+             font: None,
+@@ -159,6 +164,12 @@ where
+         self
+     }
+ 
++    /// Sets the accessible name independently of the visual placeholder.
++    pub fn accessibility_label(mut self, label: impl Into<String>) -> Self {
++        self.accessibility_label = Some(label.into());
++        self
++    }
++
+     /// Converts the [`TextInput`] into a secure password input.
+     pub fn secure(mut self, is_secure: bool) -> Self {
+         self.is_secure = is_secure;
+@@ -687,8 +698,34 @@ where
+     ) {
+         let state = tree.state.downcast_mut::<State<Renderer::Paragraph>>();
+ 
+-        operation.text_input(self.id.as_ref(), layout.bounds(), state);
+-        operation.focusable(self.id.as_ref(), layout.bounds(), state);
++        let value = if !self.is_secure {
++            let text = self.value.to_string();
++            Some(text)
++        } else {
++            None
++        };
++        let accessibility_id = self.id.clone().unwrap_or_else(|| state.accessibility_id.get_or_insert_with(widget::Id::unique).clone());
++        let selection = if self.is_secure { None } else { Some(match state.cursor.state(&self.value) {
++            cursor::State::Index(index) => (index, index),
++            cursor::State::Selection { start, end } => (start, end),
++        }) };
++
++        operation.accessible(
++            Some(&accessibility_id),
++            layout.bounds(),
++            &Accessible {
++                role: if self.is_secure { Role::PasswordInput } else { Role::TextInput },
++                label: self.accessibility_label.as_deref().or(Some(&self.placeholder)),
++                placeholder: Some(&self.placeholder),
++                text_selection: selection,
++                value: value.as_deref().map(AccessibleValue::Text),
++                disabled: self.on_input.is_none(),
++                ..Accessible::default()
++            },
++        );
++
++        operation.text_input(Some(&accessibility_id), layout.bounds(), state);
++        operation.focusable(Some(&accessibility_id), layout.bounds(), state);
+     }
+ 
+     fn update(
+@@ -1459,6 +1496,7 @@ pub enum Side {
+ /// The state of a [`TextInput`].
+ #[derive(Debug, Default, Clone)]
+ pub struct State<P: text::Paragraph> {
++    accessibility_id: Option<widget::Id>,
+     value: paragraph::Plain<P>,
+     placeholder: paragraph::Plain<P>,
+     icon: paragraph::Plain<P>,
+diff --git a/src/toggler.rs b/src/toggler.rs
+index 29ce918..fe4fb5d 100644
+--- a/src/toggler.rs
++++ b/src/toggler.rs
+@@ -38,6 +38,7 @@ use crate::core::renderer;
+ use crate::core::text;
+ use crate::core::touch;
+ use crate::core::widget;
++use crate::core::widget::operation::accessible::{Accessible, Role};
+ use crate::core::widget::tree::{self, Tree};
+ use crate::core::window;
+ use crate::core::{
+@@ -315,6 +316,26 @@ where
+         )
+     }
+ 
++    fn operate(
++        &mut self,
++        _tree: &mut Tree,
++        layout: Layout<'_>,
++        _renderer: &Renderer,
++        operation: &mut dyn widget::Operation,
++    ) {
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::Switch,
++                label: self.label.as_deref(),
++                toggled: Some(self.is_toggled),
++                disabled: self.on_toggle.is_none(),
++                ..Accessible::default()
++            },
++        );
++    }
++
+     fn update(
+         &mut self,
+         _tree: &mut Tree,
+diff --git a/src/vertical_slider.rs b/src/vertical_slider.rs
+index e8544b0..10ef8db 100644
+--- a/src/vertical_slider.rs
++++ b/src/vertical_slider.rs
+@@ -41,6 +41,10 @@ use crate::core::layout::{self, Layout};
+ use crate::core::mouse;
+ use crate::core::renderer;
+ use crate::core::touch;
++use crate::core::widget::Operation;
++use crate::core::widget::operation::accessible::{
++    Accessible, Orientation, Role, Value,
++};
+ use crate::core::widget::tree::{self, Tree};
+ use crate::core::window;
+ use crate::core::{
+@@ -245,6 +249,30 @@ where
+         layout::atomic(limits, self.width, self.height)
+     }
+ 
++    fn operate(
++        &mut self,
++        _tree: &mut Tree,
++        layout: Layout<'_>,
++        _renderer: &Renderer,
++        operation: &mut dyn Operation,
++    ) {
++        operation.accessible(
++            None,
++            layout.bounds(),
++            &Accessible {
++                role: Role::Slider,
++                orientation: Some(Orientation::Vertical),
++                value: Some(Value::Numeric {
++                    current: self.value.into(),
++                    min: (*self.range.start()).into(),
++                    max: (*self.range.end()).into(),
++                    step: Some(self.step.into()),
++                }),
++                ..Accessible::default()
++            },
++        );
++    }
++
+     fn update(
+         &mut self,
+         tree: &mut Tree,

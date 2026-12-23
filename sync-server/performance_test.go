@@ -2,21 +2,24 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// Version 2 adds realistic ciphertext sizes, production admission (16), CAS
-// collisions, quota reclamation and individual request latency. Keep the legacy
-// BenchmarkConcurrentSync unchanged so its older results remain comparable.
+// Version 2 adds realistic ciphertext sizes, production admission (16 slots;
+// one credential stands in for 16 devices), CAS collisions and individual
+// request latency.
 func BenchmarkUploadV2(b *testing.B) {
 	for _, size := range []int{64 << 10, 1 << 20, 8 << 20} {
 		b.Run(fmt.Sprintf("bytes-%d", size), func(b *testing.B) {
-			for _, mode := range []string{"single", "distinct-16", "same-vault-16", "quota"} {
+			for _, mode := range []string{"single", "distinct-16", "same-vault-16"} {
 				b.Run(mode, func(b *testing.B) { benchmarkUploadV2(b, size, mode) })
 			}
 		})
@@ -25,10 +28,21 @@ func BenchmarkUploadV2(b *testing.B) {
 
 func benchmarkUploadV2(b *testing.B, size int, mode string) {
 	s, _, token := fixture(b)
-	s.budget = 1 << 40
+	s.deviceTransfers = transferSlots // One credential stands in for 16 devices.
 	payload := bytes.Repeat([]byte("x"), size)
+	// Versions are content addresses, so every upload needs distinct bytes:
+	// repeating one body would re-commit the head's own version, and in
+	// same-vault-16 every writer of a round would match it. A counter in the
+	// first 8 bytes makes each upload a new version without copying payload.
+	var uploads atomic.Uint64
+	body := func() io.Reader {
+		var prefix [8]byte
+		binary.BigEndian.PutUint64(prefix[:], uploads.Add(1))
+		return io.MultiReader(bytes.NewReader(prefix[:]), bytes.NewReader(payload[8:]))
+	}
 	put := func(path, base string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("PUT", path, bytes.NewReader(payload))
+		r := httptest.NewRequest("PUT", path, body())
+		r.ContentLength = int64(size)
 		requestHeaders(r, token, base)
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, r)
@@ -36,16 +50,6 @@ func benchmarkUploadV2(b *testing.B, size int, mode string) {
 	}
 	path := "/v1/vaults/" + randomID()
 	base := "*"
-	if mode == "quota" {
-		for i := 0; i < 3; i++ {
-			w := put(path, base)
-			if w.Code != 200 {
-				b.Fatal(w.Code)
-			}
-			base = w.Header().Get("ETag")
-		}
-		s.budget = s.used + int64(size)/2 + maxHeadBytes
-	}
 	latencies := make([]int64, 0, b.N)
 	var latencyMu sync.Mutex
 	record := func(start time.Time) {
@@ -58,7 +62,7 @@ func benchmarkUploadV2(b *testing.B, size int, mode string) {
 	b.SetBytes(int64(size))
 	b.ResetTimer()
 	switch mode {
-	case "single", "quota":
+	case "single":
 		for i := 0; i < b.N; i++ {
 			start := time.Now()
 			w := put(path, base)
@@ -98,7 +102,7 @@ func benchmarkUploadV2(b *testing.B, size int, mode string) {
 			results := make(chan *httptest.ResponseRecorder, 16)
 			for worker := 0; worker < 16; worker++ {
 				go func() {
-					reader := &benchmarkGate{Reader: bytes.NewReader(payload), entered: entered, release: release}
+					reader := &benchmarkGate{Reader: body(), entered: entered, release: release}
 					r := httptest.NewRequest("PUT", path, reader)
 					r.ContentLength = int64(size)
 					requestHeaders(r, token, base)
@@ -142,7 +146,7 @@ func benchmarkUploadV2(b *testing.B, size int, mode string) {
 }
 
 type benchmarkGate struct {
-	*bytes.Reader
+	io.Reader
 	entered chan<- struct{}
 	release <-chan struct{}
 	once    sync.Once
@@ -177,7 +181,6 @@ func BenchmarkSyncDelta(b *testing.B) {
 // compaction would.
 func benchmarkUpload(b *testing.B, size, delta int) {
 	s, _, token := fixture(b)
-	s.budget = 1 << 40
 	id := randomID()
 	snapshot := bytes.Repeat([]byte("s"), size)
 	head := etag(localPut(s, token, id, "*", string(snapshot)))
@@ -217,7 +220,6 @@ func benchmarkUpload(b *testing.B, size, delta int) {
 // the reader's version (delta > 0), or nothing new (delta < 0, a 304).
 func benchmarkDownload(b *testing.B, size, delta int) {
 	s, _, token := fixture(b)
-	s.budget = 1 << 40
 	id := randomID()
 	head := etag(localPut(s, token, id, "*", string(bytes.Repeat([]byte("s"), size))))
 	since := head

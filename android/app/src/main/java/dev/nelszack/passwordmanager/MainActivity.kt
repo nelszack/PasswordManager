@@ -436,12 +436,11 @@ open class MainActivity : ManagementActivity() {
             primary("Unlock with password or key file") { unlockOriginal { biometricSettings() } }
         else
             primary("Enable biometric unlock") {
-                task({ Vault.json("biometric_material") }) { data ->
-                    DeviceKeys.enable(
-                        this,
-                        data.getString("vault"),
-                        DeviceKeys.decode(data.getString("material")),
-                    ) {
+                taskDiscarding(
+                    { Vault.keyReply("biometric_material") },
+                    { (_, material) -> material.fill(0) },
+                ) { (data, material) ->
+                    DeviceKeys.enable(this, data.getString("vault"), material) {
                         biometricSettings()
                     }
                 }
@@ -460,6 +459,7 @@ open class MainActivity : ManagementActivity() {
                 current = { ticket.deliverable() && listScreen === screen },
                 sync = { done -> Vault.queueSync { outcome -> ui.post { done(outcome) } } },
                 completed = { outcome ->
+                    showCredentialNotice()
                     val result = outcome.getOrNull() as? JSONObject
                     val message =
                         outcome.exceptionOrNull()?.let {
@@ -549,7 +549,7 @@ open class MainActivity : ManagementActivity() {
 
                 override fun afterTextChanged(s: android.text.Editable?) {
                     // Editing the password retires the suggestion, so only the value in use shows.
-                    if (suggested.isNotEmpty() && s?.toString() != suggested) {
+                    if (suggested.isNotEmpty() && !s.contentEquals(suggested)) {
                         suggested = ""
                         suggestion.text = ""
                         suggestion.visibility = android.view.View.GONE
@@ -559,10 +559,14 @@ open class MainActivity : ManagementActivity() {
         )
         var problem: String? = "Enter a master password."
         var check: Runnable? = null
-        val checkLater = sessionCallback<String> { typed ->
-            if (typed != password.text.toString()) return@sessionCallback
-            task({ Vault.json("passcheck", "password" to typed) }) { result ->
-                if (typed != password.text.toString()) return@task
+        // Counts edits, so a strength result for an earlier value is dropped without keeping it.
+        var edits = 0
+        val checkLater = sessionCallback<Int> { edit ->
+            if (edit != edits) return@sessionCallback
+            keyTask(KeyMaterial.utf8(password.text), {
+                Vault.requestWithKey("passcheck", it) as org.json.JSONObject
+            }) { result ->
+                if (edit != edits) return@keyTask
                 problem = result.optString("master_problem").takeIf { it.isNotBlank() && it != "null" }
                 strength.text =
                     "Strength: ${result.optString("rating")}" +
@@ -576,13 +580,14 @@ open class MainActivity : ManagementActivity() {
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
 
                 override fun afterTextChanged(s: android.text.Editable?) {
-                    val typed = s?.toString().orEmpty()
+                    val length = s?.length ?: 0
+                    val edit = ++edits
                     check?.let(pageScope::cancel)
-                    problem = if (typed.length < 14) "use at least 14 characters" else problem
-                    strength.text = if (typed.isEmpty()) "" else if (typed.length < 14)
-                        "${14 - typed.length} more characters needed" else "Checking strength…"
-                    if (typed.length >= 14) {
-                        check = Runnable { checkLater(typed) }
+                    problem = if (length < 14) "use at least 14 characters" else problem
+                    strength.text = if (length == 0) "" else if (length < 14)
+                        "${14 - length} more characters needed" else "Checking strength…"
+                    if (length >= 14) {
+                        check = Runnable { checkLater(edit) }
                         pageScope.schedule(300, check!!)
                     }
                 }
@@ -603,17 +608,21 @@ open class MainActivity : ManagementActivity() {
                 password.requestFocus()
                 return@primary
             }
-            if (password.text.toString() != confirmation.text.toString()) {
+            if (!password.text.contentEquals(confirmation.text)) {
                 confirmation.error = "The passwords don't match yet."
                 confirmation.requestFocus()
                 return@primary
             }
-            val supplied = password.text.toString()
             val label = vaultName.text.toString()
-            // Creating opens the new vault, replacing any open session.
-            sessionChangingTask({ Vault.json("create", "password" to supplied) }) {
-                password.text.clear()
-                confirmation.text.clear()
+            // Creating opens the new vault, replacing any open session. The fields keep the
+            // password until it worked, so a failure loses nothing typed.
+            keyTask(
+                KeyMaterial.utf8(password.text),
+                { Vault.requestWithKey("create", it) as org.json.JSONObject },
+                changesSession = true,
+            ) {
+                KeyMaterial.wipe(password.text)
+                KeyMaterial.wipe(confirmation.text)
                 selectedVault = it.getString("vault")
                 VaultNames.save(this, selectedVault, label)
                 items(message = "Vault “${label.trim()}” is ready. Add your first item below.")
@@ -1426,6 +1435,7 @@ open class MainActivity : ManagementActivity() {
                 }) { resolved ->
                     // The resolution and recovery copies are saved even if the follow-up sync is
                     // pending.
+                    showCredentialNotice()
                     items(message = resolved.getString("message"))
                 }
             }
@@ -1750,6 +1760,10 @@ open class MainActivity : ManagementActivity() {
         label(
             "The credential field clears when you connect. If the connection fails, paste the credential again to retry. A blank field keeps a previously saved credential."
         )
+        if (DeviceKeys.tokenMigrationPending(this))
+            notice(
+                "The saved credential is not yet protected by your screen lock. The app retries with each sync; saving the connection again also moves it."
+            )
         primary("Save connection") {
             val endpoint = server.text.toString().trim()
             val supplied = token.text.toString().trim()

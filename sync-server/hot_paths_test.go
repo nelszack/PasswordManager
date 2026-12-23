@@ -24,6 +24,9 @@ func TestInterleavedDeviceTransfersNeverExposePooledCiphertext(t *testing.T) {
 	secondBody := []byte("B") // A short read must never expose the other buffer's tail.
 	put := func(token, id, base string, body io.Reader) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("PUT", "/v1/vaults/"+id, body)
+		if gate, ok := body.(*gatedReader); ok {
+			r.ContentLength = int64(gate.Reader.(*bytes.Reader).Len())
+		}
 		requestHeaders(r, token, base)
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, r)
@@ -49,8 +52,8 @@ func TestInterleavedDeviceTransfersNeverExposePooledCiphertext(t *testing.T) {
 			body      []byte
 		}{{firstToken, firstID, firstBody}, {secondToken, secondID, secondBody}} {
 			response := chainGet(s, request.token, request.id, "")
-			// PMC1 plus kind, version and exact ciphertext length.
-			const prefix = 4 + 1 + 16 + 8
+			// PMC2 plus kind, version and exact ciphertext length.
+			const prefix = 4 + 1 + 32 + 8
 			body := response.Body.Bytes()
 			if response.Code != 200 || len(body) < prefix || !bytes.Equal(body[prefix:], request.body) {
 				t.Fatalf("device ciphertext mixed or length changed: %d, %d bytes", response.Code, len(body))
@@ -87,20 +90,20 @@ func TestAuthorizationRequiresReadableNonemptyRegistrationOnEveryRequest(t *test
 		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if got := s.authorized(r); got != (content != "") {
+		if got := s.authorized(r) != ""; got != (content != "") {
 			t.Fatalf("authorization for %d-byte registration = %v", len(content), got)
 		}
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if s.authorized(r) {
+	if s.authorized(r) != "" {
 		t.Fatal("revoked device authorized")
 	}
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if s.authorized(r) {
+	if s.authorized(r) != "" {
 		t.Fatal("directory authorized as a device")
 	}
 }

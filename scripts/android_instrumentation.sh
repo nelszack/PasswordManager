@@ -13,7 +13,7 @@ set -uo pipefail
 apks="${1:?usage: $0 APK_DIR [OUT_DIR]}"
 out="${2:-android-instrumentation}"
 app=dev.nelszack.passwordmanager
-runner="$app.test/androidx.test.runner.AndroidJUnitRunner"
+runner="$app.test/$app.SyntheticTestRunner"
 adb=(adb)
 [[ -n "${ANDROID_SERIAL:-}" ]] && adb+=(-s "$ANDROID_SERIAL")
 
@@ -62,7 +62,10 @@ run() {
     tail -n 3 "$out/$name.txt"
 }
 
+# First: every class relies on the runner keeping native storage out of the real vaults.
+run StorageIsolationTest -e class "$app.StorageIsolationTest"
 run MobileIntegrationTest -e class "$app.MobileIntegrationTest"
+run SyncCredentialKeyTest -e class "$app.SyncCredentialKeyTest"
 run MobileParityNativeTest -e class "$app.MobileParityNativeTest"
 run ListPerformanceTest -e class "$app.ListPerformanceTest"
 run MobileParityTest -e class "$app.MobileParityTest"
@@ -70,6 +73,7 @@ run AutofillHostnameTest -e class "$app.AutofillHostnameTest"
 run AutofillSessionLifecycleTest -e class "$app.AutofillSessionLifecycleTest"
 run AutofillPresentationTest -e class "$app.AutofillPresentationTest"
 run AutofillDirectFillTest -e class "$app.AutofillDirectFillTest"
+run CredentialEntryTest -e class "$app.CredentialEntryTest"
 # The interactive fingerprint test skips itself without its opt-in argument.
 run BiometricUnlockTest -e class "$app.BiometricUnlockTest"
 for theme in light dark; do

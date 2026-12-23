@@ -6,9 +6,11 @@ Only temporary test profiles, generated test credentials, and loopback ports are
 """
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -113,8 +115,8 @@ def main():
                 devices.append(Device(binary, profile))
             laptop, desktop = devices
             version = json.loads(subprocess.run([str(server_binary), "--version"], check=True, capture_output=True, text=True).stdout)
-            assert version["protocol"] == 1
-            subprocess.run([str(server_binary), "--health-check", url], check=True, capture_output=True)
+            assert version["protocol"] == 2 and version["features"] == "sync-v2", version
+            subprocess.run([str(server_binary), "--data", str(storage), "--health-check", url], check=True, capture_output=True)
             laptop.run("sync", "connect", url, "--token-file", str(token))
             desktop.run("sync", "connect", url, "--token-file", str(token))
             local_token = desktop.root / "config" / "sync-token"
@@ -131,24 +133,27 @@ def main():
             laptop.run("new", "--key", str(key), "--locked")
             laptop.run("unlock", "--key", str(key))
             laptop.run("add", "--name", "Initial", "--generate-password", "--no-copy")
-            # Both devices sync vaults moved to transaction storage; the cloud
-            # still carries portable snapshots.
-            laptop.run("storage", "migrate", "--key", str(key), "--yes")
-            assert laptop.data("storage", "status")["format"] == "transaction"
+            # Every local vault is transaction storage; the cloud carries
+            # portable snapshots.
+            assert laptop.data("storage", "status")["frames"] >= 1
+            # Creating a vault on the server needs an administrator's permit.
+            refused = laptop.run("sync", "enable", ok=False)
+            assert "permit" in refused.stderr, refused.stderr
+            device_id = hashlib.sha256(token.read_text().strip().encode()).hexdigest()
+            subprocess.run([str(server_binary), "--data", str(storage), "--allow-create", device_id],
+                           check=True, capture_output=True)
             laptop.run("sync", "enable")
             remote_id = laptop.data("sync", "vaults")[0]["id"]
             desktop.run("sync", "pull")
             desktop.run("unlock", "--key", str(key))
             assert "Initial" in str(desktop.names())
-            # Downloads are single files; migrate this copy too.
-            assert desktop.data("storage", "status")["format"] == "single-file"
-            desktop.run("storage", "migrate", "--key", str(key), "--yes")
-            assert desktop.data("storage", "status")["format"] == "transaction"
-            print("PASS: new-device download, authenticated unlock and migration")
+            # The downloaded snapshot became transaction storage on its first unlock.
+            assert desktop.data("storage", "status")["frames"] == 0
+            print("PASS: new-device download, authenticated unlock and conversion")
 
             laptop.run("update", "--id", "1", "--name", "Automatic remote edit")
             wait_for(lambda: "Automatic remote edit" in str(desktop.names()), "automatic upload and notification download")
-            print("PASS: automatic synchronization between independent migrated vaults")
+            print("PASS: automatic synchronization between independent vaults")
 
             # Stop automatic transfers so both devices edit the same remote base.
             for device in devices:
@@ -232,6 +237,42 @@ def main():
             desktop.run("sync", "enable")
             assert "Changed while disabled" in str(desktop.names())
             print("PASS: re-enabling sync downloads changes made while it was disabled")
+
+            # A restored backup of a synchronized layout never replaces the
+            # cloud copy unseen: unchanged, it takes the cloud copy; edited,
+            # it is compared and reported as a conflict.
+            def restart_desktop(restore_from=None):
+                desktop.run("lock")
+                desktop.close()
+                if restore_from is not None:
+                    shutil.rmtree(desktop.root / "data")
+                    shutil.copytree(restore_from, desktop.root / "data")
+                devices[1] = Device(binary, desktop.root)
+                devices[1].run("unlock", "--vault-file", active_filename, "--key", str(key))
+                return devices[1]
+
+            backup = root / "desktop-backup"
+            desktop.run("lock")
+            desktop.close()
+            shutil.copytree(desktop.root / "data", backup)
+            devices[1] = desktop = Device(binary, desktop.root)
+            desktop.run("unlock", "--vault-file", active_filename, "--key", str(key))
+            desktop.run("update", "--id", "1", "--name", "Edited after the backup")
+            desktop.run("sync", "now")
+            laptop.run("sync", "now")
+            assert "Edited after the backup" in str(laptop.names())
+            desktop = restart_desktop(backup)
+            assert "Edited after the backup" not in str(desktop.names())
+            desktop.run("sync", "now")
+            assert "Edited after the backup" in str(desktop.names())
+            desktop = restart_desktop(backup)
+            desktop.run("update", "--id", "1", "--name", "Edited in the restored backup")
+            restored = desktop.run("sync", "now", ok=False)
+            assert "conflict" in restored.stderr.lower(), restored.stderr
+            laptop.run("sync", "now")
+            names = str(laptop.names())
+            assert "Edited after the backup" in names and "Edited in the restored backup" not in names
+            print("PASS: a restored backup never replaces the cloud copy unseen")
 
             # Server persistence must survive a restart without changing the version.
             before = laptop.data("sync", "vaults")

@@ -71,9 +71,11 @@ class MobileIntegrationTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
         drainWorker()
+        // Never against real vaults: the runner bound synthetic storage (see SyntheticStorage).
+        SyntheticStorage.verify(context)
         Vault.context = context
         Vault.request("lock")
-        val created = Vault.json("create", "password" to "Cedar-Lantern-Quartz-9274!")
+        val created = SyntheticKeys.create("Cedar-Lantern-Quartz-9274!")
         try {
             Vault.command(
                 VaultCommands.add(
@@ -122,11 +124,7 @@ class MobileIntegrationTest {
             assertThrows(IllegalStateException::class.java) {
                 Vault.command(VaultCommands.search())
             }
-            Vault.request(
-                "unlock",
-                "vault" to created.getString("vault"),
-                "password" to "Cedar-Lantern-Quartz-9274!",
-            )
+            SyntheticKeys.unlock(created.getString("vault"), "Cedar-Lantern-Quartz-9274!")
             val keys = Vault.request("passkeys") as JSONArray
             assertEquals(1, keys.length())
             val id = keys.getJSONObject(0).getLong("id")
@@ -187,17 +185,79 @@ class MobileIntegrationTest {
                     "origin" to "https://evil.com",
                 )
             }
-            val wrapped = Vault.json("biometric_material")
+            val (_, material) = Vault.keyReply("biometric_material")
             Vault.request("lock")
-            Vault.request(
-                "biometric_unlock",
-                "vault" to created.getString("vault"),
-                "material" to wrapped.getString("material"),
-            )
-            assertThrows(IllegalStateException::class.java) { Vault.request("biometric_material") }
+            Vault.requestWithKey("biometric_unlock", material, "vault" to created.getString("vault"))
+            assertTrue(material.all { it == 0.toByte() })
+            assertThrows(IllegalStateException::class.java) { Vault.keyReply("biometric_material") }
         } finally {
             Vault.request("lock")
-            context.filesDir.resolve("vaults").resolve(created.getString("vault")).delete()
+            SyntheticStorage.directory.resolve(created.getString("vault")).delete()
+        }
+    }
+
+    /**
+     * Attachments added, viewed and removed through the bridge are encrypted blobs in the app's
+     * private storage, read back after a lock, and collected once removed.
+     */
+    @Test
+    fun attachmentsAreAppPrivateBlobsAcrossLockAndRemoval() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        drainWorker()
+        Vault.context = context
+        Vault.request("lock")
+        val password = "Cedar-Lantern-Quartz-9274!"
+        val created = SyntheticKeys.create(password)
+        val name = created.getString("vault")
+        // Native storage is the runner's synthetic root (see SyntheticTestRunner).
+        val vaults = SyntheticStorage.directory
+        val blobs = vaults.resolve("$name.storage").resolve("blobs")
+        try {
+            Vault.command(VaultCommands.add("Synthetic holder", "alice", "synthetic-secret"))
+            val content = ByteArray(300_000) { (it % 251).toByte() }
+            val revision = Vault.commandJson(VaultCommands.item(1L)).getLong("revision")
+            Vault.transfer(
+                    "attachment_add",
+                    content.copyOf(),
+                    "id" to 1L,
+                    "name" to "scan.png",
+                    "expected_revision" to revision,
+                )
+                .wipe()
+            val listed = Vault.commandJson(VaultCommands.item(1L)).getJSONArray("attachments")
+            assertEquals(1, listed.length())
+            assertEquals(content.size.toLong(), listed.getJSONObject(0).getLong("size"))
+            val files = blobs.listFiles().orEmpty()
+            assertEquals(1, files.size)
+            assertEquals(content.size + 48L, files[0].length())
+            assertFalse(
+                "Blob files hold no plaintext",
+                String(files[0].readBytes(), Charsets.ISO_8859_1)
+                    .contains(String(content.copyOfRange(1000, 1100), Charsets.ISO_8859_1)),
+            )
+            // An edit next to the attachment leaves its blob untouched.
+            val modified = files[0].lastModified()
+            Vault.command(VaultCommands.update(1L, "Renamed holder", "alice", "edited-secret"))
+            assertEquals(modified, blobs.listFiles().orEmpty().single().lastModified())
+            Vault.request("lock")
+            SyntheticKeys.unlock(name, password)
+            val read =
+                Vault.transfer("attachment_data", null, "id" to 1L, "name" to "SCAN.png")
+                    .takeBytes()
+            assertArrayEquals(content, read)
+            read.fill(0)
+            Vault.command(VaultCommands.removeAttachment(1L, "scan.png"))
+            assertEquals(0, blobs.listFiles().orEmpty().size)
+            assertEquals(
+                0,
+                Vault.commandJson(VaultCommands.item(1L)).getJSONArray("attachments").length(),
+            )
+        } finally {
+            Vault.request("lock")
+            vaults.resolve(name).delete()
+            vaults.resolve("$name.storage").deleteRecursively()
+            vaults.resolve(name.removeSuffix(".enc") + ".snapshot").delete()
         }
     }
 

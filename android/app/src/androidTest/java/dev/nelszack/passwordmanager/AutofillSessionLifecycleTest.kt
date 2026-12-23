@@ -35,10 +35,10 @@ class AutofillSessionLifecycleTest {
     fun completedHandoffRetainsUnlockButCancellationManagementAndLockRevokeIt() {
         vault.requireUnlocked()
         val password = "Synthetic-Session-Vault-9274!"
-        val created = Vault.json("create", "password" to password)
+        val created = SyntheticKeys.create(password)
         val scope = AutofillScope("com.android.chrome", "https://accounts.example.com", true)
         fun reopen() {
-            Vault.request("unlock", "vault" to created.getString("vault"), "password" to password)
+            SyntheticKeys.unlock(created.getString("vault"), password)
             Vault.grantAutofill(Vault.session, scope)
         }
         val completed = vault.launch(AutofillSessionFixtureActivity::class.java)

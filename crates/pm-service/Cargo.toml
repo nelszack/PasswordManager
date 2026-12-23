@@ -37,6 +37,8 @@ pm-core = { path = "../pm-core", features = ["fixtures"] }
 pm-platform = { path = "../pm-platform", features = ["fixtures"] }
 # Property tests run in-process and do not use bit-set strategies.
 proptest = { version = "1", default-features = false, features = ["std"] }
+# Paused clocks for the sync loop's pacing tests (no extra crates).
+tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "6.1", default-features = false, features = ["tokio", "proxy", "service"] }
