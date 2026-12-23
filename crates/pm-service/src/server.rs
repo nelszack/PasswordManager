@@ -39,7 +39,7 @@ mod instance_lock;
 mod listener;
 use admission::{Admission, is_control};
 mod system_lock;
-use instance_lock::acquire_server_lock;
+use instance_lock::{STOPPING_SERVER_WAIT, acquire_server_lock_after_stop};
 mod ssh_agent;
 pub use ssh_agent::socket_path as ssh_agent_socket;
 mod approvals;
@@ -151,23 +151,31 @@ pub(crate) use crate::operations::HOST_SESSION_CHANGED as SESSION_CHANGED;
 
 /// Whether the service for the default data directory answers a status request.
 pub fn is_running() -> bool {
-    crate::client::AuthenticatedClient::probe()
-        .request_response(ServerCommand::Status)
-        .is_ok_and(|response| {
-            response.code == ResponseCode::Success as i32
-                && matches!(response.payload, ResponsePayload::Status(_))
-        })
+    answers_at(crate::endpoint::service_endpoint())
+}
+
+/// Whether a service answers a status request at `endpoint`.
+fn answers_at(endpoint: PathBuf) -> bool {
+    crate::client::AuthenticatedClient {
+        endpoint,
+        ..crate::client::AuthenticatedClient::probe()
+    }
+    .request_response(ServerCommand::Status)
+    .is_ok_and(|response| {
+        response.code == ResponseCode::Success as i32
+            && matches!(response.payload, ResponsePayload::Status(_))
+    })
 }
 
 pub fn start() -> Result<String, String> {
     // A running server holds the directory lock, so a free lock proves none
     // is running without probing the endpoint. The child acquires and holds
     // the authoritative lock itself, closing the race between this check and
-    // spawn.
-    let lock = match acquire_server_lock(&data_dir()) {
-        Ok(lock) => lock,
-        Err(_) if is_running() => return Ok("Server is already running.".to_string()),
-        Err(error) => return Err(error),
+    // spawn. A server that was just told to stop may still own it for a
+    // moment after it stopped answering.
+    let Some(lock) = acquire_server_lock_after_stop(&data_dir(), STOPPING_SERVER_WAIT, is_running)?
+    else {
+        return Ok("Server is already running.".to_string());
     };
     drop(lock);
     let executable = std::env::current_exe()
@@ -245,8 +253,17 @@ pub async fn server(
     ssh_agent: bool,
 ) -> Result<(), String> {
     let directory = data_dir();
-    let instance_lock = Arc::new(acquire_server_lock(&directory)?);
-    let mut listener = listener::Listener::open(&endpoint).await?;
+    let (lock_directory, probe) = (directory.clone(), endpoint.clone());
+    let instance_lock = tokio::task::spawn_blocking(move || {
+        acquire_server_lock_after_stop(&lock_directory, STOPPING_SERVER_WAIT, || {
+            answers_at(probe.clone())
+        })
+    })
+    .await
+    .map_err(|error| format!("could not lock server data directory: {error}"))??
+    .ok_or_else(|| instance_lock::OWNED.to_string())?;
+    let instance_lock = Arc::new(instance_lock);
+    let listener = listener::Listener::open(&endpoint).await?;
     // Protocol 11 and older authenticated with a bearer token kept here.
     let _ = fs::remove_file(directory.join(crate::file::LEGACY_TOKEN_FILE));
 
@@ -280,7 +297,7 @@ pub async fn server(
         let _ = ssh_agent::UNAVAILABLE
             .set("The SSH agent is not available on this platform yet.".into());
     }
-    let (kill_tx, mut kill_rx) = mpsc::channel::<()>(1);
+    let (kill_tx, kill_rx) = mpsc::channel::<StopRequest>(1);
     let connections =
         admission::Connections::new(MAX_CLIENT_CONNECTIONS, admission::RESERVED_CONNECTIONS);
     let memory = Arc::new(admission::Memory::default());
@@ -295,55 +312,39 @@ pub async fn server(
         pid: std::process::id(),
     });
 
-    loop {
-        tokio::select! {
-            _ = kill_rx.recv() => break,
-            accepted = listener.accept() => {
-                let stream = match accepted {
-                    // The listener already checked that the peer is this
-                    // user; anyone else was closed unread.
-                    Ok(Some(stream)) => stream,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        eprintln!("Could not accept server connection: {error}");
-                        // A persistent error (no free handles) must not spin.
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                };
-                // Waiting here would also stop this loop from seeing a stop
-                // request, so refuse a connection beyond the limit.
-                let Some(slot) = connections.try_slot() else {
-                    continue;
-                };
-                let state = ConnectionState {
-                    instance_lock: Some(Arc::clone(&instance_lock)),
-                    kill_tx: kill_tx.clone(),
-                    inactivity_timeout: Arc::clone(&inactivity_timeout),
-                    stopping: Arc::clone(&stopping),
-                    background_error: Arc::clone(&background_error),
-                    system_lock: Some(Arc::clone(&system_lock)),
-                    password_history_limit,
-                    trash_retention_days,
-                    status_subscribers: Arc::clone(&status_subscribers),
-                    budgets: Arc::clone(&budgets),
-                    memory: Arc::clone(&memory),
-                    channels: Arc::clone(&channels),
-                    shutdown: Arc::clone(&shutdown),
-                    channel_idle: Duration::from_secs(crate::protocol::channel::CHANNEL_IDLE_SECONDS),
-                    unlock_throttle: Arc::clone(&unlock_throttle),
-                    ssh_approvals: Arc::clone(&ssh_approvals),
-                    passkey_approvals: Arc::clone(&passkey_approvals),
-                };
-                let connection_worker = worker.clone();
-                tokio::spawn(async move {
-                    let reserved = slot.reserved;
-                    let _slot = slot;
-                    handle_connection(stream, state, connection_worker, reserved).await;
-                });
-            }
-        }
-    }
+    accept_until_stopped(listener, kill_rx, |stream| {
+        // Waiting here would also stop the accept loop from seeing a stop
+        // request, so refuse a connection beyond the limit.
+        let Some(slot) = connections.try_slot() else {
+            return;
+        };
+        let state = ConnectionState {
+            instance_lock: Some(Arc::clone(&instance_lock)),
+            kill_tx: kill_tx.clone(),
+            inactivity_timeout: Arc::clone(&inactivity_timeout),
+            stopping: Arc::clone(&stopping),
+            background_error: Arc::clone(&background_error),
+            system_lock: Some(Arc::clone(&system_lock)),
+            password_history_limit,
+            trash_retention_days,
+            status_subscribers: Arc::clone(&status_subscribers),
+            budgets: Arc::clone(&budgets),
+            memory: Arc::clone(&memory),
+            channels: Arc::clone(&channels),
+            shutdown: Arc::clone(&shutdown),
+            channel_idle: Duration::from_secs(crate::protocol::channel::CHANNEL_IDLE_SECONDS),
+            unlock_throttle: Arc::clone(&unlock_throttle),
+            ssh_approvals: Arc::clone(&ssh_approvals),
+            passkey_approvals: Arc::clone(&passkey_approvals),
+        };
+        let connection_worker = worker.clone();
+        tokio::spawn(async move {
+            let reserved = slot.reserved;
+            let _slot = slot;
+            handle_connection(stream, state, connection_worker, reserved).await;
+        });
+    })
+    .await;
     stopping.store(true, Ordering::Release);
     shutdown.send_replace(true);
     cloud_task.abort();
@@ -360,8 +361,51 @@ pub async fn server(
     {
         let _ = crate::clipboard::clear_owned();
     }
-    drop(listener);
     Ok(())
+}
+
+/// Sent by the connection whose request stops the server; answered once the
+/// endpoint is closed, and only then is the reply sent.
+type StopRequest = tokio::sync::oneshot::Sender<()>;
+
+/// Closing the endpoint takes no I/O wait; this only bounds how long a stop
+/// reply can be held back if the accept loop is somehow slow to see it.
+const ENDPOINT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Accept connections and pass each to `serve` until a stop request. Then
+/// close the endpoint, passing on the connections that had already arrived,
+/// and only then let the stop request reply: once its client hears that the
+/// server stopped, no new connection can reach this server, so the next
+/// command finds no server (or a new one) rather than one that no longer
+/// accepts. The shutdown work comes after this.
+async fn accept_until_stopped(
+    mut listener: listener::Listener,
+    mut stop: mpsc::Receiver<StopRequest>,
+    mut serve: impl FnMut(listener::Stream),
+) {
+    let request = loop {
+        tokio::select! {
+            request = stop.recv() => break request,
+            accepted = listener.accept() => match accepted {
+                // The listener already checked that the peer is this user;
+                // anyone else was closed unread.
+                Ok(Some(stream)) => serve(stream),
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("Could not accept server connection: {error}");
+                    // A persistent error (no free handles) must not spin.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
+        }
+    };
+    // These connections ask a stopping server, which refuses their work.
+    for stream in listener.close().await {
+        serve(stream);
+    }
+    if let Some(closed) = request {
+        let _ = closed.send(());
+    }
 }
 
 /// Concurrent requests per class. The accept loop only bounds connections; a
@@ -406,7 +450,7 @@ struct ConnectionState {
     // Accepted commands retain directory ownership through blocking work and
     // response delivery, even if the listener has already stopped.
     instance_lock: Option<Arc<fs::File>>,
-    kill_tx: mpsc::Sender<()>,
+    kill_tx: mpsc::Sender<StopRequest>,
     inactivity_timeout: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
     background_error: Arc<Mutex<Option<String>>>,
@@ -521,6 +565,15 @@ async fn handle_connection(
     let kill_tx = state.kill_tx.clone();
     let replies = Arc::clone(&state.memory);
     let (reply, stop_server) = run_request(request, state, worker).await;
+    if stop_server {
+        let (closed, endpoint_closed) = tokio::sync::oneshot::channel();
+        let _ = tokio::time::timeout(ENDPOINT_CLOSE_TIMEOUT, async {
+            if kill_tx.send(closed).await.is_ok() {
+                let _ = endpoint_closed.await;
+            }
+        })
+        .await;
+    }
     if let Err(error) = deliver_responses(reply, &mut stream, &replies.replies, control).await {
         eprintln!("Could not deliver response: {error}");
     }
@@ -528,9 +581,6 @@ async fn handle_connection(
     drop(memory);
     let _ = stream.flush().await;
     let _ = stream.shutdown().await;
-    if stop_server {
-        let _ = kill_tx.send(()).await;
-    }
 }
 
 /// Run one request under its class budget, returning its reply

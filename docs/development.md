@@ -843,6 +843,14 @@ The service listens on a private OS-local endpoint, never on a network port
   The server binds only after taking the data directory's lock; a stale socket
   left by a crash is replaced, and a server removes the socket on exit only if
   it is still the one it created.
+- **Stopping closes the endpoint first.** A stop request is answered only
+  after the server has stopped listening (on Unix the socket file is removed
+  first), and connections that had already arrived are answered as a stopping
+  server. The shutdown work (cancelling cloud sync, locking the vault and
+  clearing the clipboard) follows while the server still holds the data
+  directory's lock, so a command right after `pm kill` finds no server, never
+  one that has stopped accepting. A server starting meanwhile waits up to 10
+  seconds for that lock while its owner no longer answers.
 
 The wire protocol (`PROTOCOL_VERSION` 12) is plain framing: the client opens
 with the 4-byte preface `PMS3`, the server answers `PMS3` plus its protocol

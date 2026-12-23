@@ -40,8 +40,10 @@ windows or require a graphical session. Builds made with
 `cargo build --release --locked --no-default-features` provide only CLI/server
 functionality and report that the desktop interface is unavailable.
 
-On Windows, `pm kill` waits for the server process to exit before reporting
-success. If shutdown takes more than ten seconds after acknowledgement, it
+`pm kill` returns once the server has stopped accepting connections; it then
+finishes shutting down on its own, and a `pm start` or `pm unlock` right after
+`pm kill` waits up to ten seconds for that. On Windows, `pm kill` waits for the
+server process to exit before reporting success. If shutdown takes more than ten seconds after acknowledgement, it
 reports that the server is still stopping. Pending cloud network requests are
 cancelled during shutdown; vault writes already in progress finish safely.
 Close any open PM windows before replacing `pm.exe`, and allow clipboard

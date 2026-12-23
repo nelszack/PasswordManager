@@ -55,17 +55,56 @@ impl Listener {
         let user = crate::endpoint::current_uid();
         Ok((crate::endpoint::peer_uid(&stream).ok() == Some(user)).then_some(stream))
     }
-}
 
-#[cfg(unix)]
-impl Drop for Listener {
-    fn drop(&mut self) {
+    /// Stop listening. The socket file goes first, so no new client can
+    /// reach this listener; the connections already waiting in its queue are
+    /// returned to be answered instead of being reset.
+    pub(crate) async fn close(self) -> Vec<Stream> {
+        use std::os::fd::AsFd;
+        self.unlink();
+        let mut waiting = Vec::new();
+        // A second handle to the same nonblocking socket: `accept` takes
+        // what is queued and then fails with `WouldBlock`, never waiting.
+        let Ok(queue) = self.listener.as_fd().try_clone_to_owned() else {
+            return waiting;
+        };
+        let queue = std::os::unix::net::UnixListener::from(queue);
+        let user = crate::endpoint::current_uid();
+        loop {
+            match queue.accept() {
+                Ok((stream, _)) => {
+                    if crate::endpoint::peer_uid(&stream).ok() == Some(user)
+                        && stream.set_nonblocking(true).is_ok()
+                        && let Ok(stream) = Stream::from_std(stream)
+                    {
+                        waiting.push(stream);
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+                Err(_) => return waiting,
+            }
+        }
+    }
+
+    /// Remove the socket file if it is still the one this listener created.
+    fn unlink(&self) {
         use std::os::unix::fs::MetadataExt;
         if std::fs::symlink_metadata(&self.path)
             .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.identity)
         {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.unlink();
     }
 }
 
@@ -148,6 +187,33 @@ impl Listener {
         Ok(crate::endpoint::pipe_client_is_current_user(handle)
             .unwrap_or(false)
             .then_some(client))
+    }
+
+    /// Stop listening: no instance waits for new clients any more. A client
+    /// already connected to the waiting instance is returned to be answered
+    /// instead of being cut off.
+    pub(crate) async fn close(self) -> Vec<Stream> {
+        let Self { next, .. } = self;
+        // Connecting an instance a client already opened completes at once;
+        // otherwise nobody is waiting, and dropping the instance ends it.
+        let connected = {
+            let mut connect = std::pin::pin!(next.connect());
+            std::future::poll_fn(|context| {
+                std::task::Poll::Ready(std::future::Future::poll(connect.as_mut(), context))
+            })
+            .await
+        };
+        if !matches!(connected, std::task::Poll::Ready(Ok(()))) {
+            return Vec::new();
+        }
+        use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+        // SAFETY: `next` owns the handle and outlives the borrow.
+        let handle = unsafe { BorrowedHandle::borrow_raw(next.as_raw_handle()) };
+        if crate::endpoint::pipe_client_is_current_user(handle).unwrap_or(false) {
+            vec![next]
+        } else {
+            Vec::new()
+        }
     }
 }
 

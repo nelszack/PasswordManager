@@ -2624,6 +2624,184 @@ async fn persistent_clients_reconnect_to_a_restarted_server() {
     );
 }
 
+/// One request on a new connection to `endpoint`, as a one-shot client
+/// sends it but without its Windows shutdown wait, which would wait for this
+/// test process to exit.
+fn request_at(endpoint: &std::path::Path, command: ServerCommand) -> RpcResponse {
+    use std::io::{Read, Write};
+    let mut stream = crate::endpoint::connect(endpoint, Duration::from_secs(5)).unwrap();
+    stream.write_all(PREFACE).unwrap();
+    let mut greeting = [0; HELLO_LEN];
+    stream.read_exact(&mut greeting).unwrap();
+    stream
+        .write_all(&request_frame(&RequestEnvelope::new(command)).unwrap())
+        .unwrap();
+    let mut header = [0; FRAME_HEADER_LEN];
+    stream.read_exact(&mut header).unwrap();
+    let mut body = vec![0; frame_length(header)];
+    stream.read_exact(&mut body).unwrap();
+    decode_responses(&body).unwrap()
+}
+
+/// A stop request is answered while the server still has shutdown work to
+/// do, and on Unix `pm kill` returns at once. The next command must find no
+/// server or a new one, never the stopping one, and a server started then
+/// waits for the stopping one instead of failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commands_after_a_stop_reply_never_reach_the_stopping_server() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let endpoint = test_endpoint(root.path());
+    let mut state = test_connection_state();
+    let (kill_tx, kill_rx) = mpsc::channel(1);
+    state.kill_tx = kill_tx;
+    state.instance_lock = Some(Arc::new(instance_lock::acquire_server_lock(&data).unwrap()));
+    let worker = test_worker(VaultSession::Locked, &state);
+    // The shutdown's lock step waits until the test lets it finish.
+    let (finish_lock, lock_step) = std::sync::mpsc::channel::<()>();
+    let listener = listener::Listener::open(&endpoint).await.unwrap();
+    let (accept_state, accept_worker) = (state.clone(), worker.clone());
+    let stopping = tokio::spawn(async move {
+        accept_until_stopped(listener, kill_rx, move |stream| {
+            tokio::spawn(handle_connection(
+                stream,
+                accept_state.clone(),
+                accept_worker.clone(),
+                false,
+            ));
+        })
+        .await;
+        worker
+            .with_session(move |_| lock_step.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        worker.lock().await;
+        // The data directory is released last, as when the process exits.
+        drop(state);
+    });
+
+    let kill_at = endpoint.clone();
+    let stopped = tokio::task::spawn_blocking(move || request_at(&kill_at, ServerCommand::Kill))
+        .await
+        .unwrap();
+    assert_eq!(stopped.code, ResponseCode::Success as i32);
+    assert!(response_text(&stopped).contains("Server stopped."));
+
+    // `pm status`: the shutdown is still running, and the client sees a
+    // stopped server, so it shows the usual hint.
+    let client = crate::client::AuthenticatedClient::at(endpoint.clone());
+    let status = client.clone();
+    let after =
+        tokio::task::spawn_blocking(move || status.request_response_tracked(ServerCommand::Status))
+            .await
+            .unwrap();
+    match after {
+        Err(failure) => assert!(failure.not_connected(), "{}", failure.message),
+        Ok(reply) => panic!("the stopping server answered with code {}", reply.code),
+    }
+
+    // `pm start`: the stopping server still owns the data directory.
+    let (busy_tx, busy) = std::sync::mpsc::channel();
+    let lock_at = data.clone();
+    let starting = tokio::task::spawn_blocking(move || {
+        instance_lock::acquire_server_lock_after_stop(&lock_at, Duration::from_secs(60), || {
+            let _ = busy_tx.send(());
+            false
+        })
+    });
+    tokio::task::spawn_blocking(move || busy.recv())
+        .await
+        .unwrap()
+        .expect("the start found the directory owned and did not fail");
+    finish_lock.send(()).unwrap();
+    stopping.await.unwrap();
+    let lock = starting.await.unwrap().unwrap().expect("no server answers");
+
+    // The new server's endpoint outlives the old server, which is gone.
+    let mut state = test_connection_state();
+    state.instance_lock = Some(Arc::new(lock));
+    let (_stop, stop) = mpsc::channel(1);
+    let worker = test_worker(VaultSession::Locked, &state);
+    let listener = listener::Listener::open(&endpoint).await.unwrap();
+    tokio::spawn(accept_until_stopped(listener, stop, move |stream| {
+        tokio::spawn(handle_connection(
+            stream,
+            state.clone(),
+            worker.clone(),
+            false,
+        ));
+    }));
+    let reply = tokio::task::spawn_blocking(move || client.request_response(ServerCommand::Status))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.code, ResponseCode::Success as i32);
+}
+
+/// Connections that reached the endpoint before it closes are answered,
+/// not reset, and nothing can connect afterwards.
+#[tokio::test]
+async fn closing_the_endpoint_returns_connections_already_waiting() {
+    let root = tempfile::tempdir().unwrap();
+    let endpoint = test_endpoint(root.path());
+    let listener = listener::Listener::open(&endpoint).await.unwrap();
+    let at = endpoint.clone();
+    // Connected, but never accepted.
+    let waiting = tokio::task::spawn_blocking(move || {
+        crate::endpoint::connect(&at, Duration::from_secs(5)).unwrap()
+    })
+    .await
+    .unwrap();
+    let arrived = listener.close().await;
+    assert_eq!(arrived.len(), 1);
+    let at = endpoint.clone();
+    let after = tokio::task::spawn_blocking(move || {
+        crate::endpoint::connect(&at, Duration::from_millis(200)).map(drop)
+    })
+    .await
+    .unwrap();
+    assert!(after.is_err(), "a client connected to a closed endpoint");
+    #[cfg(unix)]
+    assert!(!endpoint.exists());
+
+    // The waiting client is served like any other.
+    let state = test_connection_state();
+    state.stopping.store(true, Ordering::Release);
+    let worker = test_worker(VaultSession::Locked, &state);
+    let serving = tokio::spawn(handle_connection(
+        arrived.into_iter().next().unwrap(),
+        state,
+        worker,
+        false,
+    ));
+    let reply = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        let mut stream = waiting;
+        stream.write_all(PREFACE).unwrap();
+        let mut greeting = [0; HELLO_LEN];
+        stream.read_exact(&mut greeting).unwrap();
+        stream
+            .write_all(
+                &request_frame(&RequestEnvelope::new(ServerCommand::List(
+                    SearchFilter::default(),
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+        let mut header = [0; FRAME_HEADER_LEN];
+        stream.read_exact(&mut header).unwrap();
+        let mut body = vec![0; frame_length(header)];
+        stream.read_exact(&mut body).unwrap();
+        decode_responses(&body).unwrap()
+    })
+    .await
+    .unwrap();
+    serving.await.unwrap();
+    assert!(response_text(&reply).contains("Server is stopping."));
+}
+
 /// The browser's first page of logins saved for `origin`.
 fn site_logins(origin: &str) -> ServerCommand {
     ServerCommand::BrowserItems(crate::types::BrowserItemQuery {
