@@ -71,31 +71,37 @@ impl Probe {
     }
 }
 
-/// The open session's vault file, asked of the worker once per session.
+/// The open session's sync path and the file each of its commits replaces,
+/// asked of the worker once per session.
 #[derive(Default)]
-struct SessionPath(Option<(String, PathBuf)>);
+struct SessionPath(Option<(String, PathBuf, PathBuf)>);
 
 impl SessionPath {
-    async fn get(&mut self, worker: &VaultWorker, session: &str) -> Result<PathBuf, String> {
-        if let Some((known, path)) = &self.0
+    async fn get(
+        &mut self,
+        worker: &VaultWorker,
+        session: &str,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        if let Some((known, path, committed)) = &self.0
             && known == session
         {
-            return Ok(path.clone());
+            return Ok((path.clone(), committed.clone()));
         }
-        let (current, path) = worker
+        let (current, path, committed) = worker
             .with_session(|session| {
                 let vault = session.vault().ok_or(crate::protocol::VAULT_LOCKED)?;
                 Ok::<_, String>((
                     session.session_id().ok_or(crate::protocol::VAULT_LOCKED)?,
                     vault.sync_path()?,
+                    vault.committed_file()?,
                 ))
             })
             .await??;
-        self.0 = Some((current.clone(), path.clone()));
+        self.0 = Some((current.clone(), path.clone(), committed.clone()));
         if current != session {
             return Err("Unlock session changed".into());
         }
-        Ok(path)
+        Ok((path, committed))
     }
 }
 
@@ -107,7 +113,7 @@ async fn probe(
     // Built from the worker's published session and revision, so a periodic
     // probe never queues work in front of a user or extension request.
     let session = worker.session_id().ok_or(crate::protocol::VAULT_LOCKED)?;
-    let path = paths.get(worker, &session).await?;
+    let (path, committed) = paths.get(worker, &session).await?;
     let revision = worker
         .vault_revision()
         .ok_or(crate::protocol::VAULT_LOCKED)?;
@@ -117,7 +123,7 @@ async fn probe(
             revision,
             binding: binding(&path)?,
             configured_server,
-            file: FileStamp::of(&path).map_err(|e| e.to_string())?,
+            file: FileStamp::of(&committed).map_err(|e| e.to_string())?,
             path,
         })
     })
@@ -178,9 +184,11 @@ pub(super) async fn command(
         }
         Action::Resolve(resolution) => {
             let expected = expected.ok_or("Unlock session changed before conflict review")?;
-            let resolved = engine::resolve(&host, Some(expected), resolution).await?;
+            let resolved = engine::resolve(&host, Some(expected), resolution)
+                .await
+                .map_err(engine::SyncError::into_message)?;
             if resolved.synced {
-                worker.set_cloud_warning(None).await;
+                worker.set_cloud_warning(resolved.notice).await;
             }
             resolved.message
         }
@@ -190,7 +198,8 @@ pub(super) async fn command(
         }
         Action::Status => {
             let status = engine::status(&host, false).await?;
-            match status.binding {
+            let notice = status.notice;
+            let message = match status.binding {
                 Some(s) => format!(
                     "Vault: {}\nServer: {}\nEnabled: {}\nRemote version: {}\nLocal changes: {}",
                     s.vault_id,
@@ -201,9 +210,52 @@ pub(super) async fn command(
                 ),
                 None if !crate::cloud::device_connected() => crate::cloud::NOT_CONNECTED.into(),
                 None => NOT_BOUND_HINT.into(),
+            };
+            match notice {
+                Some(notice) => format!("{message}\n{notice}"),
+                None => message,
             }
         }
         Action::Check => check(&host).await?,
+        Action::RecoveryCopies => {
+            let (copies, notice) = worker
+                .with_session(|session| {
+                    let vault = session.vault().ok_or("Unlock a vault first")?;
+                    let copies = pm_core::vault::recovery_copies(&data_dir(), vault)?;
+                    Ok::<_, String>((
+                        copies,
+                        pm_core::cloud::recovery_notice(&data_dir(), session),
+                    ))
+                })
+                .await??;
+            match notice {
+                Some(notice) => format!("{}\n{notice}", recovery_summary(&copies)),
+                None => recovery_summary(&copies),
+            }
+        }
+        Action::DismissNotice => {
+            let dismissed = worker
+                .with_session(|session| {
+                    pm_core::cloud::dismiss_recovery_notice(&data_dir(), session, None)
+                })
+                .await??;
+            clear_notice(worker).await;
+            format!(
+                "Dismissed the notice for {dismissed} recovery copies; they stay until you delete \
+                 them."
+            )
+        }
+        Action::DeleteRecoveryCopies => {
+            // Under the sync lock, so no sync installs a copy meanwhile.
+            let deleted = worker
+                .with_session(|session| {
+                    let vault = session.vault().ok_or("Unlock a vault first")?;
+                    pm_core::vault::delete_recovery_copies(&data_dir(), vault)
+                })
+                .await??;
+            clear_notice(worker).await;
+            format!("Deleted {deleted} recovery copies of this vault.")
+        }
         Action::Enable => engine::sync(&host, expected, Bind::Enable).await?,
         Action::Now => engine::sync(&host, expected, Bind::Existing)
             .await
@@ -213,6 +265,29 @@ pub(super) async fn command(
             })?,
     };
     Ok(ResponsePayload::Message(message))
+}
+
+/// Drops the credential notice from the cloud warning, keeping any error.
+async fn clear_notice(worker: &VaultWorker) {
+    let warning = worker.cloud_warning().await.and_then(|warning| {
+        warning
+            .find(SYNC_WARNING)
+            .map(|at| warning[at..].to_owned())
+    });
+    worker.set_cloud_warning(warning).await;
+}
+
+/// The open vault's recovery copies, and what keeping them means.
+fn recovery_summary(copies: &[String]) -> String {
+    if copies.is_empty() {
+        return "This vault has no recovery copies on this device.".into();
+    }
+    format!(
+        "{} recovery copies of this vault: {}. Each opens with the password or key file it was \
+         saved under, which may be an earlier one; delete them once you no longer need them.",
+        copies.len(),
+        copies.join(", ")
+    )
 }
 
 /// The engine's refusal for an unconnected vault, with the desktop's way to connect it.
@@ -499,14 +574,7 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
                 }
             }
             let result = engine::sync_checked(&host, None, Bind::Existing).await;
-            worker
-                .set_cloud_warning(
-                    result
-                        .as_ref()
-                        .err()
-                        .map(|e| format!("Cloud sync: {}", e.message)),
-                )
-                .await;
+            worker.set_cloud_warning(background_warning(&result)).await;
             retry.record(&result, std::time::Instant::now());
             // What the sync itself wrote is not a new local change; anything
             // edited while it ran still differs from this baseline.
@@ -520,29 +588,80 @@ pub(super) fn start(worker: VaultWorker, stopping: Arc<AtomicBool>) -> tokio::ta
     })
 }
 
+/// Prefix of a background sync's error in the cloud warning.
+const SYNC_WARNING: &str = "Cloud sync: ";
+
+/// The cloud warning after a background sync: the credential notice it
+/// reported (recomputed by every sync until the person dismisses it or
+/// deletes the copies), then its error, if any.
+fn background_warning(result: &Result<engine::Synced, engine::SyncError>) -> Option<String> {
+    let (notice, error) = match result {
+        Ok(synced) => (synced.notice.clone(), None),
+        Err(error) => (
+            error.notice.clone(),
+            Some(format!("{SYNC_WARNING}{}", error.message)),
+        ),
+    };
+    match (notice, error) {
+        (Some(notice), Some(error)) => Some(format!("{notice}\n{error}")),
+        (notice, error) => notice.or(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cloud::save_binding;
+
+    #[test]
+    fn the_cloud_warning_shows_each_syncs_notice_before_its_error() {
+        let binding = Binding {
+            server_url: "https://one.example".into(),
+            vault_id: "b".repeat(32),
+            version: None,
+            digest: None,
+            history: None,
+            enabled: true,
+        };
+        let synced = |notice: Option<&str>| {
+            Ok(engine::Synced {
+                message: String::new(),
+                notice: notice.map(str::to_owned),
+                binding: binding.clone(),
+                local: engine::Local::Unchanged,
+            })
+        };
+        let failed = |notice: Option<&str>| {
+            Err(engine::SyncError {
+                message: "offline".into(),
+                stuck: None,
+                notice: notice.map(str::to_owned),
+            })
+        };
+        assert_eq!(background_warning(&synced(None)), None);
+        assert_eq!(
+            background_warning(&failed(None)).as_deref(),
+            Some("Cloud sync: offline")
+        );
+        assert_eq!(
+            background_warning(&synced(Some("Copies"))).as_deref(),
+            Some("Copies")
+        );
+        assert_eq!(
+            background_warning(&failed(Some("Copies"))).as_deref(),
+            Some("Copies\nCloud sync: offline")
+        );
+    }
 
     #[tokio::test]
     async fn idle_probe_tracks_file_binding_session_and_configuration_without_decryption() {
         crate::file::init_test_data_dir();
         let vault = Vault::from_entries(vec![], Some("probe.enc".into()));
         let path = vault.sync_path().unwrap();
-        // Probing must work without opening or decoding the snapshot contents.
-        std::fs::write(&path, b"synthetic ciphertext").unwrap();
-        let session = VaultSession::unlock(
-            vault,
-            VaultCredentials::Session {
-                encryption_key: [42; 32],
-                salt: [7; 16],
-                kdf: 1,
-                memory_kib: 8192,
-                iterations: 1,
-                parallelism: 1,
-            },
-        );
+        let committed = vault.committed_file().unwrap();
+        // Probing must work without opening or decoding the vault.
+        std::fs::write(&committed, b"synthetic ciphertext").unwrap();
+        let session = VaultSession::unlock(vault, crate::encryption::synthetic_session(42, true));
         let worker = VaultWorker::start(
             session,
             Arc::new(AtomicU64::new(0)),
@@ -564,7 +683,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        std::fs::write(&path, b"a changed encrypted snapshot").unwrap();
+        std::fs::write(&committed, b"a changed encrypted vault").unwrap();
         assert_ne!(
             first,
             probe(&worker, &mut paths, "https://one.example".into())
@@ -581,6 +700,7 @@ mod tests {
                 vault_id: "b".repeat(32),
                 version: None,
                 digest: None,
+                history: None,
                 enabled: false,
             },
         )
@@ -602,8 +722,11 @@ mod tests {
         );
         // A known session's path is not asked of the worker again: the
         // worker here is locked and would refuse.
-        let cached = PathBuf::from("/cached/vault.enc");
-        paths.0 = Some(("known".into(), cached.clone()));
+        let cached = (
+            PathBuf::from("/cached/vault.snapshot"),
+            PathBuf::from("/cached/vault.enc"),
+        );
+        paths.0 = Some(("known".into(), cached.0.clone(), cached.1.clone()));
         assert_eq!(paths.get(&worker, "known").await.unwrap(), cached);
         assert!(paths.get(&worker, "other").await.is_err());
     }
@@ -623,10 +746,12 @@ mod tests {
             vault_id: "b".repeat(32),
             version: Some("c".repeat(32)),
             digest: Some("d".repeat(64)),
+            history: None,
             enabled: true,
         };
         let synced = |local| engine::Synced {
             message: String::new(),
+            notice: None,
             binding: binding.clone(),
             local,
         };
@@ -686,6 +811,7 @@ mod event_tests {
             &Err::<(), _>(engine::SyncError {
                 message: "conflict".into(),
                 stuck: Some(stuck.clone()),
+                notice: None,
             }),
             start,
         );

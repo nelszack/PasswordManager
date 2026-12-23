@@ -1,10 +1,12 @@
 //! Encrypted snapshot transport and durable synchronization checkpoints.
 //! No password or decrypted entry is sent to the server.
 pub mod engine;
+pub(crate) mod recovery;
 use crate::{
     config::SyncConfig,
     file::{config_dir, read_bounded_file, write_private},
 };
+pub use recovery::{dismiss_recovery_notice, recovery_notice};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -140,6 +142,15 @@ pub struct Binding {
     pub vault_id: String,
     pub version: Option<String>,
     pub digest: Option<String>,
+    /// Hex storage history of the synchronized state, set once storage
+    /// recorded that state as synced (`Vault::mark_synced`), or of the state
+    /// a conflict resolution merged onto `version`. A changed vault may
+    /// replace the cloud copy only while storage still names this history as
+    /// synced, or while it is exactly that state. Without a well-formed
+    /// history it compares with the cloud copy instead (docs/sync-deltas.md).
+    /// The checkpoint is not authenticated: damage to it can only cause a
+    /// comparison, never a replacement.
+    pub history: Option<String>,
     pub enabled: bool,
 }
 pub fn valid_id(id: &str) -> bool {
@@ -167,7 +178,7 @@ pub fn validate_server_url(value: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn binding_path(vault: &Path) -> PathBuf {
+pub(crate) fn binding_path(vault: &Path) -> PathBuf {
     vault.with_extension("sync.json")
 }
 /// The sealed sync base beside a vault's checkpoint (docs/sync-deltas.md).
@@ -181,14 +192,23 @@ pub(crate) fn read_base(vault: &Path) -> Option<Vec<u8>> {
         .ok()
         .map(|mut bytes| std::mem::take(&mut *bytes))
 }
+/// The recovery copies whose notice the person dismissed
+/// (`recovery::dismiss_notice`), beside the vault's checkpoint.
+fn dismissed_path(vault: &Path) -> PathBuf {
+    vault.with_extension("sync-dismissed")
+}
 /// Deletes a vault's sync checkpoint, if any, once the vault itself is gone,
 /// so a later vault with the same file name never inherits its binding.
 /// Every client's vault deletion calls this.
 pub(crate) fn remove_binding(vault: &Path) -> Result<(), String> {
-    match fs::remove_file(base_path(vault)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err("Vault removed, but its sync settings could not be removed".into()),
+    for path in [base_path(vault), dismissed_path(vault)] {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err("Vault removed, but its sync settings could not be removed".into());
+            }
+        }
     }
     match fs::remove_file(binding_path(vault)) {
         Ok(()) => Ok(()),
@@ -212,6 +232,10 @@ pub fn binding(vault: &Path) -> Result<Option<Binding>, String> {
     Ok(Some(state))
 }
 pub fn save_binding(vault: &Path, state: &Binding) -> Result<(), String> {
+    #[cfg(test)]
+    if test_faults::binding_save_fails(vault) {
+        return Err("injected checkpoint write failure".into());
+    }
     write_private(
         &binding_path(vault),
         &serde_json::to_vec(state).map_err(|e| e.to_string())?,
@@ -225,6 +249,28 @@ pub(crate) fn verify_identity(vault: &Path, id: [u8; 16]) -> Result<(), String> 
         return Err("Downloaded vault identity does not match its sync binding".into());
     }
     Ok(())
+}
+/// Whether `vault`'s checkpoint names exactly `bytes` at a cloud version, as
+/// [`install_download`] writes it: the portable snapshot at that name is
+/// then a cloud state, unchanged since it was downloaded.
+pub(crate) fn names_download(vault: &Path, bytes: &[u8]) -> bool {
+    binding(vault).ok().flatten().is_some_and(|state| {
+        state.version.is_some() && state.digest.as_deref() == Some(digest(bytes).as_str())
+    })
+}
+/// Records `history`, the storage history of the layout a download (`bytes`)
+/// converted to, which storage already marks as synced, in the checkpoint
+/// that still names that download ([`Binding::history`]). Best effort: a
+/// checkpoint without a history only makes the next changed sync compare
+/// before it uploads.
+pub(crate) fn record_download_history(vault: &Path, bytes: &[u8], history: [u8; 32]) {
+    if let Ok(Some(mut state)) = binding(vault)
+        && state.version.is_some()
+        && state.digest.as_deref() == Some(digest(bytes).as_str())
+    {
+        state.history = Some(hex::encode(history));
+        let _ = save_binding(vault, &state);
+    }
 }
 fn valid_device_token(token: &str) -> bool {
     token.len() == 64
@@ -624,22 +670,71 @@ pub(crate) fn install_download(
         }
     }
     let filename = format!("{prefix}{}.enc", hex::encode(rand::random::<[u8; 16]>()));
-    let path = directory.join(&filename);
+    install_copy(
+        &directory.join(&filename),
+        server_url,
+        id,
+        version,
+        &bytes,
+        independent_copy,
+    )?;
+    Ok(filename)
+}
+
+/// Installs `bytes` at `path`, which must not exist yet, with its sync
+/// checkpoint ([`install_download`]).
+pub(crate) fn install_copy(
+    path: &Path,
+    server_url: &str,
+    id: &str,
+    version: Option<String>,
+    bytes: &[u8],
+    independent_copy: bool,
+) -> Result<(), String> {
     // Install identity binding first: a crash must never leave an unbound download.
     save_binding(
-        &path,
+        path,
         &Binding {
             server_url: server_url.to_owned(),
             vault_id: id.into(),
             // A local recovery snapshot has no shared remote baseline. It
             // must compare on re-enabling sync rather than claim to be current.
-            digest: version.as_ref().map(|_| digest(&bytes)),
+            digest: version.as_ref().map(|_| digest(bytes)),
             version,
+            history: None,
             enabled: !independent_copy,
         },
     )?;
-    write_private(&path, &bytes, false)?;
-    Ok(filename)
+    write_private(path, bytes, false)
+}
+/// Test-only failures of a named vault's checkpoint writes. Keyed by path, so
+/// tests running in parallel never see each other's faults.
+#[cfg(test)]
+pub(crate) mod test_faults {
+    use std::{
+        collections::HashMap,
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+    static BINDING_SAVES: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+    /// Fails the next `count` checkpoint writes of `vault`.
+    pub(crate) fn fail_binding_saves(vault: &Path, count: usize) {
+        BINDING_SAVES
+            .lock()
+            .unwrap()
+            .get_or_insert_default()
+            .insert(vault.to_owned(), count);
+    }
+    pub(super) fn binding_save_fails(vault: &Path) -> bool {
+        let mut faults = BINDING_SAVES.lock().unwrap();
+        match faults.as_mut().and_then(|faults| faults.get_mut(vault)) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -739,6 +834,7 @@ mod tests {
             vault_id: hex::encode([1; 16]),
             version: None,
             digest: None,
+            history: None,
             enabled: true,
         };
         save_binding(&path, &state).unwrap();

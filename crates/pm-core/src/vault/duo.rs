@@ -308,14 +308,7 @@ mod tests {
             None,
         );
         vault.set_test_duo(1, credentials());
-        let key = VaultCredentials::Session {
-            encryption_key: [42; 32],
-            salt: [7; 16],
-            kdf: 1,
-            memory_kib: 8192,
-            iterations: 1,
-            parallelism: 1,
-        };
+        let key = crate::encryption::synthetic_session(42, true);
         (vault, key)
     }
     fn body() -> Vec<u8> {
@@ -496,10 +489,10 @@ mod tests {
                 .is_err()
         );
         let directory = tempfile::tempdir().unwrap();
-        vault.store = VaultStore::File {
-            directory: directory.path().join("missing"),
-            filename: "vault.enc".into(),
-        };
+        let missing = directory.path().join("missing");
+        fs::create_dir(&missing).unwrap();
+        vault.install_new(&missing, "vault.enc", &mut key).unwrap();
+        fs::remove_dir_all(&missing).unwrap();
         assert!(
             vault
                 .prepare_duo_enrollment(enroll(), true, &mut key)
@@ -511,18 +504,29 @@ mod tests {
     fn enrollment_preflight_does_not_rewrite_the_vault_file() {
         let (mut vault, mut key) = fixture();
         let directory = tempfile::tempdir().unwrap();
-        vault.store = VaultStore::File {
-            directory: directory.path().to_path_buf(),
-            filename: "vault.enc".into(),
-        };
-        write_vault(&vault, &mut key).unwrap();
+        vault
+            .install_new(directory.path(), "vault.enc", &mut key)
+            .unwrap();
         let path = directory.path().join("vault.enc");
         let before = fs::read(&path).unwrap();
+        let listing = || {
+            let mut names: Vec<_> = fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let files = listing();
         vault
             .prepare_duo_enrollment(enroll(), false, &mut key)
             .unwrap();
         assert_eq!(fs::read(&path).unwrap(), before);
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(
+            listing(),
+            files,
+            "the writability probe leaves nothing behind"
+        );
     }
     #[test]
     fn enrollment_stores_complete_item_and_review_keys_never_enter_document_or_export() {

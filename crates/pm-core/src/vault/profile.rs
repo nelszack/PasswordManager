@@ -160,12 +160,10 @@ fn profile_loop() {
     let portable = Zeroizing::new(serde_json::to_string(&document).unwrap());
     let dir = tempfile::tempdir().unwrap();
     let mut durable = vault.clone();
-    durable.store = VaultStore::File {
-        directory: dir.path().into(),
-        filename: "profile.enc".into(),
-    };
     let mut durable_key = key();
-    write_vault(&durable, &mut durable_key).unwrap();
+    durable
+        .install_new(dir.path(), "profile.enc", &mut durable_key)
+        .unwrap();
     println!(
         "PROFILE size_hint={} encoded={}",
         persistence::encoded_size_hint(&vault.data),

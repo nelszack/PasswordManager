@@ -83,7 +83,9 @@ Linux shortcuts are platform-specific and do not need mobile equivalents.
 - [x] Carry the vault key, typed passwords and key files across JNI only as wiped byte arrays, never as Java strings.
 - [x] BiometricPrompt authorizes the actual unwrap operation using a CryptoObject.
 - [x] Require strong biometrics; device PIN fallback is not enabled implicitly.
-- [x] Bind the protected key to its vault and encryption header; reject stale keys after rekey.
+- [x] The protected material is the vault's data key and vault ID: it opens only that vault,
+  survives saves and compaction, and is stale after a data-key rotation. The app also retires
+  the enrollment after an in-app credential change (UI policy; the data key is unchanged).
 - [x] Disable/invalidate the protected copy after enrollment changes or user disable.
 - [x] Original password/key remains the fallback; biometric data never leaves Android.
 - [ ] Verify enrollment, cancellation, biometric failure, process restart, and invalidation on a device.
@@ -162,10 +164,16 @@ Linux shortcuts are platform-specific and do not need mobile equivalents.
 - [x] Import approvals bind file digest, local revision and policy, and expire when locked or consumed.
 - [x] Document destinations are selected before generating export contents; picker return reauthenticates before unlocked exports.
 - [x] Original-credential-gated credential changes/deletion; rekey preserves a local encrypted recovery copy and disables biometric enrollment through the UI.
-- [x] The rekey recovery copy is a complete vault still encrypted with the **old** password or
-  key file. After the first original-credential unlock with the new credentials, the app offers
+- [x] The rekey recovery copy is a complete vault still wrapped for the **old** password or
+  key file (with the same data key, so anyone who opens it can also read later snapshots until
+  the data key is rotated with `pm storage rotate-key`). After the first original-credential unlock with the new credentials, the app offers
   once to delete it, warning that anyone with the old credentials can open it; Vault
-  credentials → "Delete old-password recovery copies" remains available. Copies made by earlier
+  credentials → "Delete recovery copies" remains available. It also deletes the
+  `recovery-local-`/`recovery-cloud-`/`recovery-credentials-` copies sync and conflict
+  resolution keep for this vault (attributed by the vault ID in their file name), which keep their
+  side's password or key file usable the same way. Every sync and sync-status reply carries the
+  notice listing the copies that open with credentials the vault no longer uses. The app shows it
+  as a dialog until **OK** dismisses it (`dismiss_credential_notice`). Copies made by earlier
   builds are not attributed to a vault and are left alone. With sync, the server also keeps (by
   default) two earlier snapshots per vault; ones uploaded before the change stay encrypted with
   the old credentials until newer uploads replace them, or an administrator removes them.

@@ -351,19 +351,21 @@ fn merge(local: &VaultData, remote: &VaultData, choices: &[Choice]) -> Result<Va
     Ok(data)
 }
 impl Vault {
+    /// The cloud copy's state, and the session credentials with the cloud
+    /// copy's key block adopted.
     fn conflict_data(
         &self,
         credentials: &VaultCredentials,
         bytes: &[u8],
-    ) -> Result<VaultData, String> {
+    ) -> Result<(VaultData, VaultCredentials), String> {
         let mut key = credentials.clone();
-        let plaintext = decrypt_file(&mut key, bytes).ok_or(
-            "Cannot decrypt cloud copy with this session key. Download a comparison copy and unlock with its current credentials; both copies preserved.")?;
+        let plaintext = decrypt_file(&mut key, bytes).map_err(|_|
+            "Cannot decrypt cloud copy with this session's data key. Download a comparison copy and unlock with its current credentials; both copies preserved.")?;
         let data = persistence::decode_document(&plaintext).map_err(|e| e.to_string())?;
         if data.vault_id != self.vault_id() {
             return Err("Cloud copy has the wrong vault identity".into());
         }
-        Ok(data)
+        Ok((data, key))
     }
     pub(crate) fn cloud_conflicts(
         &self,
@@ -372,20 +374,25 @@ impl Vault {
     ) -> Result<Vec<ConflictItem>, String> {
         Ok(compare(
             &self.data,
-            &self.conflict_data(credentials, bytes)?,
+            &self.conflict_data(credentials, bytes)?.0,
         ))
     }
+    /// Merges the cloud copy into this vault by `choices`. Items merge field
+    /// by field, but the credential cannot: the key block with the higher
+    /// credential generation is kept, and concurrent changes at the same
+    /// generation are settled the same way on every device
+    /// ([`KeyChoice::between`]). The caller keeps both copies as recovery
+    /// copies, so the losing credentials still open one of them.
     pub(crate) fn merge_cloud(
         &self,
         credentials: &VaultCredentials,
         bytes: &[u8],
         choices: &[Choice],
     ) -> Result<sync::PreparedCloud, String> {
-        let data = merge(
-            &self.data,
-            &self.conflict_data(credentials, bytes)?,
-            choices,
-        )?;
+        let (cloud, cloud_key) = self.conflict_data(credentials, bytes)?;
+        let take_cloud_key = sync::key_choice(credentials, &cloud_key)?.takes_cloud();
+        let data = merge(&self.data, &cloud, choices)?;
+        drop(cloud);
         let mut plaintext = persistence::encode_document(&data, None).map_err(|e| e.to_string())?;
         // The same encrypted-size limit as every local save.
         persistence::validate_encrypted_size(
@@ -395,7 +402,11 @@ impl Vault {
             "merged vault",
         )
         .map_err(|e| e.to_string())?;
-        let mut key = credentials.clone();
+        let mut key = if take_cloud_key {
+            cloud_key
+        } else {
+            credentials.clone()
+        };
         let encrypted = try_encrypt_file_in_place(&mut key, std::mem::take(&mut *plaintext))
             .map_err(|e| e.to_string())?;
         Ok(sync::PreparedCloud {
@@ -440,6 +451,89 @@ mod tests {
                 })
             })
             .collect()
+    }
+    #[test]
+    fn a_merge_never_keeps_a_score_for_another_password() {
+        let (mut local, mut remote) = pair();
+        // An item both sides hold unchanged, scored here.
+        let mut unchanged = local.data.items[&ItemId(1)].clone();
+        unchanged.entry.id = 2;
+        unchanged.entry.name = "Unchanged".into();
+        unchanged.entry.password = "Unchanged-Lantern-Quartz-9274!".into();
+        unchanged.strength = CachedStrength::default();
+        for vault in [&mut local, &mut remote] {
+            vault.data.items.insert(ItemId(2), unchanged.clone());
+            vault.data.next_item_id = 3;
+        }
+        let kept = local.data.items[&ItemId(2)].password_score();
+        let score = |vault: &Vault| vault.data.items[&ItemId(1)].password_score();
+        let (local_score, remote_score) = (score(&local), score(&remote));
+        for side in [Side::Local, Side::Remote] {
+            let merged = merge(
+                &local.data,
+                &remote.data,
+                &choices(&local.data, &remote.data, side),
+            )
+            .unwrap();
+            let item = &merged.items[&ItemId(1)];
+            assert!(
+                item.strength.0.get().is_none(),
+                "merged items are scored afresh"
+            );
+            let expected = if side == Side::Local {
+                local_score
+            } else {
+                remote_score
+            };
+            assert_eq!(item.password_score(), expected);
+            // The unchanged item keeps its score: recalled, not rescored.
+            crate::vault::audit::SCORED.set(0);
+            assert_eq!(merged.items[&ItemId(2)].password_score(), kept);
+            assert_eq!(crate::vault::audit::SCORED.take(), 0);
+        }
+        // After an unlock, scores come from the score file, which knows
+        // passwords, not items: the merged-in password is scored, the
+        // unchanged ones are recalled.
+        let mut local = local;
+        for item in local.data.items.values_mut() {
+            item.strength = CachedStrength::default();
+        }
+        let (directory, stored, _) = crate::vault::test::persist_fixture(local, "vault.enc");
+        crate::vault::audit::SCORED.set(0);
+        stored.audit_snapshot(&AuditOptions::default());
+        assert_eq!(crate::vault::audit::SCORED.take(), 2, "and kept");
+        drop(stored);
+        let reopen = || {
+            persistence::lookup_vault_in(
+                directory.path(),
+                &mut crate::vault::test::key(42),
+                Some("vault.enc"),
+            )
+            .unwrap()
+            .unwrap()
+            .1
+        };
+        let mut vault = reopen();
+        let mut choices = choices(&vault.data, &remote.data, Side::Local);
+        choices
+            .iter_mut()
+            .find(|c| c.field == "password")
+            .unwrap()
+            .side = Side::Remote;
+        vault.data = merge(&vault.data, &remote.data, &choices).unwrap();
+        crate::vault::audit::SCORED.set(0);
+        vault.audit_snapshot(&AuditOptions::default());
+        assert_eq!(crate::vault::audit::SCORED.take(), 1, "only cloud-secret");
+        assert_eq!(vault.data.items[&ItemId(1)].password_score(), remote_score);
+        assert_eq!(vault.data.items[&ItemId(2)].password_score(), kept);
+        let unmerged = reopen();
+        crate::vault::audit::SCORED.set(0);
+        unmerged.audit_snapshot(&AuditOptions::default());
+        assert_eq!(crate::vault::audit::SCORED.take(), 0, "both recalled");
+        assert_eq!(
+            unmerged.data.items[&ItemId(1)].password_score(),
+            local_score
+        );
     }
     #[test]
     fn mixed_choices_preserve_selected_fields_and_redact_secrets() {
@@ -670,7 +764,7 @@ mod tests {
         let bytes = encrypt(&remote.data);
         let selected = choices(&local.data, &remote.data, Side::Remote);
         let merged = local.merge_cloud(&credentials, &bytes, &selected).unwrap();
-        let data = local.conflict_data(&credentials, &merged.bytes).unwrap();
+        let data = local.conflict_data(&credentials, &merged.bytes).unwrap().0;
         assert_eq!(
             data.items[&ItemId(1)].entry.password.expose(),
             "cloud-secret"

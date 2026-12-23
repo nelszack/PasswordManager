@@ -3025,25 +3025,6 @@ fn security_settings<'a>(app: &'a App, form: Column<'a, Message>) -> Column<'a, 
         .size(14),
     )
     .push(passkey_pin_settings(app))
-    .push(label("Storage format for new vaults"))
-    .push(
-        pick_list(
-            pm_service::types::StorageFormat::ALL,
-            Some(app.settings.new_vault_storage),
-            Message::NewVaultStorage,
-        )
-        .placeholder("Storage format for new vaults")
-        .width(Fill)
-        .padding(12),
-    )
-    .push(
-        text(
-            "Transaction storage saves large vaults faster, but older releases of this app \
-             cannot open it. Existing vaults keep their format; switch one under Vault \
-             credentials & security tools.",
-        )
-        .size(14),
-    )
     .push(action(
         "Vault credentials & security tools",
         Message::OpenTools(workflows::Section::Security),
@@ -3241,6 +3222,56 @@ fn cloud_settings(app: &App) -> Element<'_, Message> {
             .spacing(8)
             .wrap(),
         )
+        .push(text("Recovery copies").size(14))
+        .push(
+            text(
+                "Sync and conflict resolution keep the replaced copy of a vault as an encrypted \
+                 recovery copy. It still opens with the password or key file it was saved \
+                 under, which may be an earlier one, until you delete it. A notice lists the \
+                 copies that open with other credentials than the vault until you dismiss it.",
+            )
+            .size(13),
+        );
+    form = if app.cloud.confirm_recovery_cleanup {
+        form.push(text("Permanently delete this vault's recovery copies on this device?").size(14))
+            .push(
+                row![
+                    action(
+                        "Delete recovery copies",
+                        Message::Cloud(Action::DeleteRecoveryCopies),
+                        open
+                    )
+                    .style(quiet_danger),
+                    action("Cancel", Message::ConfirmRecoveryCleanup(false), true),
+                ]
+                .spacing(8)
+                .wrap(),
+            )
+    } else {
+        form.push(
+            row![
+                action(
+                    "List recovery copies",
+                    Message::Cloud(Action::RecoveryCopies),
+                    open
+                ),
+                action(
+                    "Dismiss notice",
+                    Message::Cloud(Action::DismissNotice),
+                    open
+                ),
+                action(
+                    "Delete recovery copies…",
+                    Message::ConfirmRecoveryCleanup(true),
+                    open
+                )
+                .style(quiet_danger),
+            ]
+            .spacing(8)
+            .wrap(),
+        )
+    };
+    form = form
         .push(text("3. Download a vault from the server").size(18))
         .push(action(
             "Refresh cloud vaults",

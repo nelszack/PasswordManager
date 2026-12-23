@@ -133,6 +133,7 @@ fn domain_code(error: &crate::vault::VaultError) -> ResponseCode {
             ResponseCode::InvalidInput
         }
         VaultError::Conflict(_) => ResponseCode::Conflict,
+        VaultError::Busy => ResponseCode::Busy,
         VaultError::Locked | VaultError::Persistence(_) => ResponseCode::Failure,
         VaultError::Durability(_) => ResponseCode::Durability,
     }
@@ -386,9 +387,18 @@ fn item_command(
         ServerCommand::Add {
             entry: info,
             copy_timeout,
+            check_strength,
         } => {
             let pass = Zeroizing::new(info.entry.copy.then(|| info.entry.password.clone()));
             let name = info.entry.name.clone();
+            // The new item takes the next ID. Only when asked, its password
+            // is scored here, after the commit: one zxcvbn run on the vault
+            // queue. Deferred work off the queue answers a conflict once
+            // the session changes, which would misreport a committed add.
+            let scored =
+                (check_strength && info.kind == ItemKind::Login && !info.entry.password.is_empty())
+                    .then(|| vault.next_entry_id().ok())
+                    .flatten();
             match vault.add_typed_entry(info, server_info) {
                 Ok(true) => {
                     // Say what happened to the copy, including a failure.
@@ -412,6 +422,9 @@ fn item_command(
                         ),
                     };
                     respond(&message, reply);
+                    if let Some(reply) = reply.as_mut() {
+                        reply.password_score = scored.and_then(|id| vault.password_score(id));
+                    }
                 }
                 Ok(false) => respond_conflict("Item already exists.", reply),
                 Err(error) => respond_failed("Add failed", &error, reply),
@@ -921,7 +934,10 @@ fn recovery_command(
             reply,
         ),
         ServerCommand::Rekey(new_key) => match vault.rekey(server_info, new_key) {
-            Ok(()) => respond("Vault re-encrypted with the new key.", reply),
+            Ok(()) => respond(
+                "Vault credentials changed; the data key was rewrapped and no stored data was rewritten.",
+                reply,
+            ),
             Err(error) => respond_failed(
                 if error.committed() {
                     "Rekey committed with uncertain durability"
@@ -1163,6 +1179,59 @@ pub async fn finish_deferred(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an `add` that asks gets the new login password's score, which
+    /// the CLI turns into its weak-password warning; other replies carry
+    /// none, and the field is absent from them on the wire.
+    #[test]
+    fn an_add_reports_the_password_score_only_when_asked() {
+        let add = |name: &str, password: &str, kind, check_strength| {
+            let mut vault = Vault::memory();
+            let mut reply = None;
+            let command = ServerCommand::Add {
+                entry: TypedEntry {
+                    entry: PasswordEntry {
+                        name: name.into(),
+                        username: None,
+                        password: password.into(),
+                        url: None,
+                        notes: None,
+                        copy: false,
+                    },
+                    kind,
+                    additional_urls: vec![],
+                    custom_fields: vec![],
+                    tags: vec![],
+                    favorite: false,
+                },
+                copy_timeout: 0,
+                check_strength,
+            };
+            let mut credentials = VaultCredentials::default();
+            execute_unlocked(&mut reply, command, &mut vault, &mut credentials, 10);
+            reply.unwrap()
+        };
+        let weak = add("Weak", "password", ItemKind::Login, true);
+        assert_eq!(weak.code, ResponseCode::Success as i32);
+        assert_eq!(weak.password_score, Some(0));
+        let strong = add(
+            "Strong",
+            "Cedar-Lantern-Quartz-9274!",
+            ItemKind::Login,
+            true,
+        );
+        assert_eq!(strong.password_score, Some(4));
+        for reply in [
+            add("Unasked", "password", ItemKind::Login, false),
+            add("Note", "password", ItemKind::SecureNote, true),
+            add("Empty", "", ItemKind::Login, true),
+        ] {
+            assert_eq!(reply.code, ResponseCode::Success as i32);
+            assert_eq!(reply.password_score, None);
+            let wire = serde_json::to_string(&reply).unwrap();
+            assert!(!wire.contains("password_score"), "{wire}");
+        }
+    }
 
     #[test]
     fn a_lock_after_a_committed_change_keeps_the_commit() {

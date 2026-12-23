@@ -27,14 +27,12 @@ internal class CredentialScreens(private val host: ManagementActivity) {
                     button("Cancel") { showHome() }
                 }
             }
-            button("Delete old-password recovery copies") {
+            button("Delete recovery copies") {
                 unlockOriginal {
                     show()
                     task({ Vault.json("rekey_recovery").getInt("copies") }) { copies ->
                         if (copies == 0)
-                            notice(
-                                "No recovery copies from earlier credential changes of this vault remain on this phone."
-                            )
+                            notice("This vault has no recovery copies on this phone.")
                         else confirmCleanup(copies)
                     }
                 }
@@ -90,8 +88,9 @@ internal class CredentialScreens(private val host: ManagementActivity) {
             val vault = selectedVault
             val context = applicationContext
             // Rekeying locks the vault; the result still lands after the screen clears for it.
-            // The biometric enrollment wraps the old credentials, so it goes once the rekey
-            // succeeds, before anything else can fail; a failed rekey keeps it.
+            // A credential change retires the biometric enrollment (which holds the data key a
+            // rewrap keeps) once the rekey succeeds, before anything else can fail; a failed
+            // rekey keeps it.
             keyTask(key, {
                 Vault.requestWithKey("rekey", it, "credential" to credential)
                 DeviceKeys.disable(context, vault)
@@ -122,12 +121,13 @@ internal class CredentialScreens(private val host: ManagementActivity) {
     private fun confirmCleanup(copies: Int) {
         with(host) {
             confirm(
-                (if (copies == 1) "Delete the recovery copy"
-                else "Delete the $copies recovery copies") +
-                    " saved when this vault's password or key file was changed?\n\n" +
-                    "Each copy is a complete vault still encrypted with the OLD password or key " +
-                    "file. Anyone who has, or later learns, the old credentials can open it. " +
-                    "Delete it once you are sure the new credentials work.\n\n" +
+                (if (copies == 1) "Delete this vault's recovery copy?"
+                else "Delete this vault's $copies recovery copies?") +
+                    "\n\nEach copy is a complete vault: the one saved before a password or key " +
+                    "file change, or the version kept when sync replaced this vault or settled a " +
+                    "conflict. It still opens with the password or key file it was saved under, " +
+                    "which may be an OLD one: anyone who has, or later learns, it can open the " +
+                    "copy. Delete them once you are sure the current credentials work.\n\n" +
                     "If this vault syncs, the server also keeps up to two earlier versions; " +
                     "versions uploaded before the change stay encrypted with the old " +
                     "credentials until newer uploads replace them."
@@ -135,8 +135,8 @@ internal class CredentialScreens(private val host: ManagementActivity) {
                 task({ Vault.json("delete_rekey_recovery", "confirmed" to true).getInt("deleted") }) {
                     deleted ->
                     notice(
-                        if (deleted == 1) "Deleted the old-credential recovery copy."
-                        else "Deleted $deleted old-credential recovery copies."
+                        if (deleted == 1) "Deleted the recovery copy."
+                        else "Deleted $deleted recovery copies."
                     )
                 }
             }

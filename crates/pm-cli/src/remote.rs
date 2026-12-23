@@ -178,18 +178,33 @@ pub(super) async fn run(
                     ..
                 }
             );
+            // A typed login password is scored by the server as it saves it.
+            let weak_check = match &command {
+                CliCommands::Add {
+                    name,
+                    kind: types::ItemKind::Login,
+                    generate_password: false,
+                    ..
+                } => Some(name.clone()),
+                _ => None,
+            };
             let console = &console.revealing_notes(reveal_notes);
             let command = prepare_command(command, conf, console);
-            if let Err(code) =
-                console.send_command_with_hint(client, command, empty_hint.as_deref())
-            {
-                // A misspelled name: suggest close matches before exiting.
-                if code == 3
-                    && let Some(name) = suggest_for
-                {
-                    suggest_names(client, &name, console);
+            match console.send_command_with_hint(client, command, empty_hint.as_deref()) {
+                Ok(score) => {
+                    if let (Some(name), Some(score)) = (weak_check, score) {
+                        warn_if_weak(&name, score, console);
+                    }
                 }
-                std::process::exit(code);
+                Err(code) => {
+                    // A misspelled name: suggest close matches before exiting.
+                    if code == 3
+                        && let Some(name) = suggest_for
+                    {
+                        suggest_names(client, &name, console);
+                    }
+                    std::process::exit(code);
+                }
             }
             // The server reports the copy's outcome as a notice (see Output).
             let _ = copies;
@@ -404,7 +419,6 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
                 String::new()
             } else if !generate_password {
                 let typed = confirmed_password(console, &secret_label(kind), false);
-                warn_if_weak(kind, &name, &typed, console);
                 warn_if_duplicate(&name, console);
                 typed
             } else {
@@ -431,6 +445,7 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
                     favorite,
                 },
                 copy_timeout: conf.clipboard.timeout,
+                check_strength: kind == types::ItemKind::Login && !generate_password,
             }
         }
 
@@ -765,12 +780,12 @@ fn warn_if_duplicate(name: &str, console: &Output) {
     }
 }
 
-/// Warn about a weak new login password before it is saved.
-fn warn_if_weak(kind: types::ItemKind, name: &str, password: &str, console: &Output) {
-    if kind != types::ItemKind::Login || password.is_empty() {
+/// Warn about a weak new login password, from the score the server computed
+/// as it saved it (so the CLI never builds the zxcvbn dictionaries).
+fn warn_if_weak(name: &str, score: u8, console: &Output) {
+    let Some((score, rating)) = pm_service::password::score_rating(score) else {
         return;
-    }
-    let (score, rating) = pm_service::password::strength_rating(password);
+    };
     if score <= 1 {
         console.print_warning(&format!(
             "this password is weak ({rating}, {score}/4). Replace it with `pm update {:?} --generate`.",
@@ -859,29 +874,17 @@ fn storage_command(command: pm_service::cli::StorageCommands, console: &Output) 
     ServerCommand::Storage(match command {
         StorageCommands::Status => StorageCommand::Status,
         StorageCommands::Compact => StorageCommand::Compact,
-        StorageCommands::Migrate { key: path, yes } => {
+        StorageCommands::RotateKey { key: path, yes } => {
             confirm_irreversible(
                 yes,
-                "Switch the unlocked vault to transaction storage? Saves become small encrypted \
-                 records instead of rewriting the whole vault. Older releases of this app cannot \
-                 open it afterwards (other devices get it through backups, exports or cloud sync), \
-                 and it cannot be switched back (restore an \
-                 encrypted backup for a single-file copy). An encrypted copy of the current vault \
-                 is kept until `pm storage discard-recovery`.",
-                "Migration canceled; nothing was changed.",
+                "Rotate this vault's data key? Everything stored on this device is rewritten \
+                 under a new random key and the next sync uploads a full copy. Other devices \
+                 must download the vault again with its password; backups and older server \
+                 copies keep the old key.",
+                "Rotation canceled; nothing was changed.",
                 console,
             );
-            StorageCommand::Migrate { key: key(path) }
-        }
-        StorageCommands::DiscardRecovery { key: path, yes } => {
-            confirm_irreversible(
-                yes,
-                "Delete the encrypted copy of this vault kept from before migration? It still \
-                 opens with the credentials the vault had then.",
-                "Canceled; the recovery copy was kept.",
-                console,
-            );
-            StorageCommand::DiscardRecovery { key: key(path) }
+            StorageCommand::RotateKey { key: key(path) }
         }
     })
 }
@@ -905,7 +908,7 @@ fn confirm_irreversible(yes: bool, prompt: &str, canceled: &str, console: &Outpu
     }
 }
 
-fn confirm_permanent(yes: bool, prompt: &str, console: &Output) {
+pub(super) fn confirm_permanent(yes: bool, prompt: &str, console: &Output) {
     use std::io::{self, Write};
     if yes {
         return;

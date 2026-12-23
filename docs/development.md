@@ -821,27 +821,31 @@ The encrypted `VaultDocument` has its own schema version and vault identity;
 paths, keys and runtime review tokens are excluded from it.
 
 Mutations stage affected complete items and serialize a combined document view.
-Live state changes only when atomic file replacement commits. A failure before
+Live state changes only when the atomic manifest replacement commits. A failure before
 replacement discards the staged data; a directory-sync failure afterward adopts
 committed state and keys and reports uncertain durability. Imports stage a bulk
 change. Secret fields wipe on drop, including validation and early-return paths.
 Memory-only mutation tests use an explicit memory store; missing credentials
 cannot silently turn a persistent write into a memory-only success.
 
-A vault migrated with `Vault::migrate_storage` (`VaultStore::Log`) instead
-commits each transaction as one authenticated, chained log frame and an atomic
-manifest replacement, compacting into a fresh checkpoint every 256 frames, on
-rekey, or on full replacement; see [storage-log.md](storage-log.md) for the
-format, crash/commit rules, threat model and which hosts support it (the
-desktop and the Android host's app-private vaults). Unmigrated
-vaults keep the single-file writer, which refuses to overwrite a migrated
-manifest. Cloud sync sees a materialized portable snapshot (`sync_path`), so the
-engine and wire format are unchanged.
+Every saved vault is transaction storage (`VaultStore::Log`): each
+transaction is one authenticated, chained log frame and an atomic manifest
+replacement, compacting into a fresh checkpoint every 1024 frames, on data-key
+rotation, or on full replacement. New, restored and imported vaults are created
+as layouts (`Vault::install_new`); a portable snapshot found at a vault name (a
+download or recovery copy) converts on its first unlock. Every object is
+encrypted under subkeys of a random data key that the password or key file only
+wraps, password KDFs come from a profile allowlist and run through the
+process-wide budget in `crates/pm-core/src/kdf.rs`. See
+[storage-log.md](storage-log.md) for the key layout, format, crash/commit rules
+and threat model. Cloud sync sees a materialized portable snapshot
+(`sync_path`), so the engine and wire format are unchanged.
 
 The daemon's bounded worker owns `VaultSession::Locked` or a complete unlocked
 vault with cached encryption material. Wire `PasswordType` carries only a password
 or key path; local `VaultCredentials` explicitly represents locked, supplied, or
-cached-key state and wipes its material on drop. It prioritizes lock/shutdown control work,
+session state (the data key and its key block, never the password) and wipes
+its material on drop. It prioritizes lock/shutdown control work,
 uses one inactivity deadline, and publishes nonsecret status independently of
 long operations. A filesystem commit already in progress must finish at its safe
 boundary before locking. Duo and breach network waits run outside the owner;
@@ -997,7 +1001,8 @@ an unknown operation plus explicit inspection; it never replays the original wri
 retired editor operations remain reviewable after an extension upgrade.
 
 CLI `list` and `search` and desktop search translate into one `List(SearchFilter)`
-RPC. The current local protocol version is **11**, defined by
+RPC. The current local protocol version is **12** (12 replaced the storage
+migration commands with data-key rotation), defined by
 `crates/pm-contracts/src/protocol.rs`; older contracts are rejected. Stop the
 daemon with the previous build before replacing it, then update the native host (`pm native-host update`),
 reload the extension, and start the new daemon. An older daemon cannot accept a
@@ -1350,14 +1355,16 @@ cargo test --locked --release -p pm-core --lib \
 ```
 
 `storage_benchmarks` (`crates/pm-core/src/vault/persistence/log_benchmarks.rs`, suite
-`storage`) runs the single-file writer (`legacy_*`) and transaction storage
-(`log_*`) on the core fixture in one run: durable single and two-item
-mutations, the same mutation in an attachment-heavy vault (20 × 1 MiB), and
-post-KDF unlock (cached session key, so no Argon2) for both. Transaction-only
-cases measure unlock with a maximal 255-frame log, explicit compaction, a full
-257-commit cycle including its compaction (divide by 257 for the amortized
-cost), and snapshot materialization for sync. Fixture files and migration are
-created outside timings. Run it like the command above with
+`storage`) runs transaction storage (`log_*`) on the core fixture: durable
+single and two-item mutations, the same mutation in an attachment-heavy vault
+(20 × 1 MiB), a durable import of 1,000 logins, a password edit, post-KDF unlock
+(cached session key, so no Argon2), the first audit after an unlock with the
+scores an earlier session kept (docs/storage-log.md, *Strength scores*), unlock with a
+maximal 1024-frame log (the most an unlock replays; the byte bound is lifted
+so that every fixture size reaches it), explicit compaction, a
+full 1025-commit cycle including its compaction (divide by 1025 for the
+amortized cost), and snapshot
+materialization for sync. Fixture layouts are created outside timings. Run it like the command above with
 `storage_benchmarks` as the filter.
 
 Compare results only from the same machine and toolchain.
@@ -1380,10 +1387,9 @@ choice list cut to a prefix (before) against the lazy match iterator that
 builds no summaries (after).
 
 `mobile_storage_benchmarks` (in `crates/pm-core/src/vault/mobile_storage_tests.rs`) runs on a
-file-backed vault of `size` logins: biometric unlock (cached key, no Argon2)
+stored vault of `size` logins: biometric unlock (cached key, no Argon2)
 reading the vault once against the reference route's second read, a one-item
-save before and after migrating that vault to transaction storage, and
-biometric unlock of the migrated layout. Run it like the command above with
+save, and biometric unlock after that save. Run it like the command above with
 `PM_BENCH_SIZES=1000,10000` and `mobile_storage_benchmarks` as the filter.
 
 Android JVM tests print `MOBILE_BENCH` lines for the fake-timed unlock-to-list,
@@ -1411,16 +1417,15 @@ throttling machine, compare only interleaved runs. Starting the server runs with
 ignored output: on Windows the detached server inherits `pm start`'s
 inheritable handles, so a captured output pipe would stay open.
 
-Whole-process save latency on a large vault, single-file versus transaction
-storage, has its own opt-in runner:
+Whole-process save latency on a large vault has its own opt-in runner:
 
 ```bash
 node scripts/benchmark_storage_cli.cjs --items 10000 --samples 25 --output test-results/benchmarks/storage-cli
 ```
 
-It imports the same synthetic CSV into two key-file vaults, migrates one with
-`pm storage migrate`, and times `pm add` and `pm update` processes against each
-(process creation, authenticated request and durable save). `--bin-dir DIR`
+It imports a synthetic CSV into a key-file vault and times `pm add` and
+`pm update` processes against it (process creation, authenticated request and
+durable save). `--bin-dir DIR`
 measures a prebuilt `pm`.
 
 Concurrent sync commits have a separate opt-in Go benchmark:

@@ -8,7 +8,7 @@ const MAX_TRANSFER_BYTES: usize = MAX_MOBILE_TRANSFER_BYTES;
 const BACKUP_HEADER_BYTES: usize = 9;
 /// Recovery copies saved by a credential change; the sync engine treats this
 /// prefix as a copy that never syncs implicitly.
-pub(super) const REKEY_RECOVERY_PREFIX: &str = "rekey-recovery-";
+pub(super) use persistence::REKEY_RECOVERY_PREFIX;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -211,7 +211,7 @@ pub(super) fn new_credentials(
     key: Payload,
 ) -> Result<VaultCredentials, String> {
     match credential {
-        Credential::KeyFile => crate::encryption::new_keyfile_credentials(&key),
+        Credential::KeyFile => crate::encryption::keyfile_bytes_credentials(&key),
         Credential::Password => {
             let password = password(key)?;
             validate_new_password(&password)?;
@@ -224,10 +224,9 @@ pub(super) fn new_credentials(
 pub(super) fn existing_credentials(
     credential: Credential,
     key: Payload,
-    encrypted: &[u8],
 ) -> Result<VaultCredentials, String> {
     match credential {
-        Credential::KeyFile => crate::encryption::credentials_from_keyfile_bytes(encrypted, &key),
+        Credential::KeyFile => crate::encryption::keyfile_bytes_credentials(&key),
         Credential::Password => Ok(password_credentials(password(key)?)),
     }
 }
@@ -249,11 +248,9 @@ impl MobileState {
         if bytes.len() < BACKUP_HEADER_BYTES {
             return Err("Invalid backup".into());
         }
-        let mut key = existing_credentials(credential, key, &bytes[BACKUP_HEADER_BYTES..])?;
-        let vault = backup::decode_backup(bytes, &mut key, self.directory.clone())
-            .map_err(|e| e.to_string())?;
-        let name = vault.metadata.filename.clone();
-        write_vault_with_key(&vault, &mut key).map_err(|e| e.to_string())?;
+        let mut key = existing_credentials(credential, key)?;
+        let name =
+            backup::decode_backup(bytes, &mut key, &self.directory).map_err(|e| e.to_string())?;
         self.lock();
         Ok(json!({ "vault": name }))
     }
@@ -324,66 +321,53 @@ impl MobileState {
         transfer(Zeroizing::new(bytes), "File")
     }
 
-    /// Re-encrypts with new credentials after saving a recovery copy, then locks.
-    /// The copy is still encrypted with the old credentials; the app offers to
-    /// delete it once the new ones have unlocked the vault.
+    /// Rewraps the data key under new credentials after saving a recovery
+    /// copy, then locks. The copy still opens with the old credentials; the app
+    /// offers to delete it once the new ones have unlocked the vault.
     pub(super) fn rekey(&mut self, candidate: VaultCredentials) -> Result<Value, String> {
         if !self.primary_unlock() {
             return Err(
                 "Unlock with your original password or key file before changing credentials".into(),
             );
         }
+        // The new key block first: until it exists nothing has changed, so a
+        // refusal (such as a saturated derivation budget) keeps the session
+        // and leaves no recovery copy behind.
+        let replacement = self
+            .with_unlocked(|_, credentials| crate::encryption::rewrap(credentials, &candidate))?;
         let vault = self.vault()?;
-        let path = vault.sync_path()?;
         let recovery = self.directory.join(format!(
             "{}{}-{}.enc",
             REKEY_RECOVERY_PREFIX,
             hex::encode(vault.vault_id()),
             hex::encode(rand::random::<[u8; 8]>())
         ));
-        let original = fs::read(&path).map_err(|_| "Could not read recovery snapshot")?;
+        let original = vault
+            .sync_snapshot()
+            .map_err(|_| "Could not read recovery snapshot")?;
         crate::file::write_private(&recovery, &original, false)?;
         let result = self
-            .with_unlocked(|vault, credentials| vault.rekey_credentials(credentials, candidate));
+            .with_unlocked(|vault, credentials| vault.rekey_credentials(credentials, replacement));
         self.lock();
         result?;
         Ok(json!({ "locked": true }))
     }
 
-    /// This vault's recovery copies from earlier credential changes. Copies
-    /// from builds that did not record the vault identity are not attributed.
-    /// The open vault is never listed, even when it is itself a recovery copy
-    /// unlocked with the old credentials.
-    fn rekey_recovery_paths(&self) -> Result<Vec<PathBuf>, String> {
-        let vault = self.vault()?;
-        let prefix = format!("{REKEY_RECOVERY_PREFIX}{}-", hex::encode(vault.vault_id()));
-        // The open vault's own file (not its cloud snapshot, which differs
-        // for transaction storage).
-        let open = vault.metadata.filename.as_str();
-        Ok(self
-            .vault_names()?
-            .into_iter()
-            .filter(|name| name.starts_with(&prefix) && name != open)
-            .map(|name| self.directory.join(name))
-            .collect())
-    }
-
+    /// Counts this vault's recovery copies ([`persistence::recovery_copies`]):
+    /// rekey copies and the copies sync and conflict resolution keep.
     pub(super) fn rekey_recovery(&self) -> Result<Value, String> {
-        Ok(json!({ "copies": self.rekey_recovery_paths()?.len() }))
+        let copies = persistence::recovery_copies(&self.directory, self.vault()?)?;
+        Ok(json!({ "copies": copies.len() }))
     }
 
-    /// Deletes recovery copies still encrypted with old credentials. Requires
+    /// Deletes this vault's recovery copies, which keep earlier passwords and
+    /// key files usable ([`persistence::delete_recovery_copies`]). Requires
     /// the current credentials, so a biometric session cannot remove them.
     pub(super) fn delete_rekey_recovery(&mut self, confirmed: bool) -> Result<Value, String> {
         if !self.primary_unlock() || !confirmed {
             return Err("Original credential and confirmation required".into());
         }
-        let mut deleted = 0;
-        for path in self.rekey_recovery_paths()? {
-            fs::remove_file(&path).map_err(|_| "Could not remove recovery copy")?;
-            crate::cloud::remove_binding(&path)?;
-            deleted += 1;
-        }
+        let deleted = persistence::delete_recovery_copies(&self.directory, self.vault()?)?;
         Ok(json!({ "deleted": deleted }))
     }
 
@@ -393,21 +377,14 @@ impl MobileState {
             return Err("Original credential and confirmation required".into());
         }
         let vault = self.vault()?;
-        let (name, migrated) = (
-            vault.metadata.filename.clone(),
-            vault.uses_transaction_storage(),
-        );
-        // Removing the vault's file (a manifest for transaction storage)
-        // deletes the vault; its storage directory and snapshot go next.
+        let name = vault.metadata.filename.clone();
+        // Removing the vault's manifest deletes the vault; its storage
+        // directory and snapshot go next.
         let path = self.path(&name)?;
         fs::remove_file(&path).map_err(|_| "Could not remove vault")?;
         self.lock();
-        let storage = if migrated {
-            persistence::remove_transaction_storage(&self.directory, &name)
-                .map_err(|_| "Vault deleted, but its storage files could not all be removed")
-        } else {
-            Ok(())
-        };
+        let storage = persistence::remove_transaction_storage(&self.directory, &name)
+            .map_err(|_| "Vault deleted, but its storage files could not all be removed");
         crate::cloud::remove_binding(&path)?;
         storage?;
         Ok(json!({ "deleted": true }))
@@ -465,6 +442,7 @@ mod tests {
             ServerCommand::Add {
                 entry,
                 copy_timeout: 0,
+                check_strength: false,
             },
         );
         list(api).unwrap()["items"]
@@ -551,13 +529,17 @@ mod tests {
             .unwrap();
         // The copy still opens with the old password until it is deleted.
         let mut old = VaultCredentials::from(PasswordType::Password(PASSWORD.into()));
-        assert!(decrypt_file(&mut old, &fs::read(&copy).unwrap()).is_some());
+        assert!(decrypt_file(&mut old, &fs::read(&copy).unwrap()).is_ok());
         // While the copy itself is the open vault, it is never listed or deleted.
-        let copy_name = copy.file_name().unwrap().to_str().unwrap();
+        let copy_name = copy.file_name().unwrap().to_str().unwrap().to_owned();
         request(
             &mut api,
             json!({"op":"unlock","vault":copy_name,"password":PASSWORD}),
         );
+        // Unlocking converted the portable copy to transaction storage.
+        let storage = directory.path().join(format!("{copy_name}.storage"));
+        let snapshot = copy.with_extension("snapshot");
+        assert!(storage.is_dir() && snapshot.is_file());
         assert_eq!(
             request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
             0
@@ -574,14 +556,69 @@ mod tests {
             &mut api,
             json!({"op":"unlock","vault":name,"password":"Replacement-Mobile-Tools-9274!"}),
         );
+        // A cleanup step that fails (the snapshot cache cannot be removed)
+        // still lets the others run, and keeps the copy listed for a retry.
+        fs::remove_file(&snapshot).unwrap();
+        fs::create_dir(&snapshot).unwrap();
+        fs::write(snapshot.join("blocker"), b"x").unwrap();
+        let (error, events) = persistence::with_trace(|| {
+            api.call(&json!({"op":"delete_rekey_recovery","confirmed":true}).to_string())
+                .unwrap_err()
+        });
+        assert!(error.contains("Try again"), "{error}");
         assert_eq!(
-            request(
-                &mut api,
-                json!({"op":"delete_rekey_recovery","confirmed":true})
-            )["deleted"],
+            events,
+            ["remove storage", "sync directory"],
+            "the manifest is not touched"
+        );
+        assert!(
+            copy.exists(),
+            "the manifest stays, so a retry finds the copy"
+        );
+        assert!(!storage.exists(), "the other cleanup steps still ran");
+        assert_eq!(
+            request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
             1
         );
+        // The retry finds the storage gone and the old-key snapshot back in
+        // place. Its removal is synced before the manifest goes, so a crash
+        // can never persist the manifest's removal alone. Here the final
+        // sync after the manifest's removal fails (the second directory
+        // sync), so the call reports an error.
+        fs::remove_dir_all(&snapshot).unwrap();
+        fs::write(&snapshot, b"old-key snapshot").unwrap();
+        let ((error, _), events) = persistence::with_trace(|| {
+            persistence::with_storage_fault(Some(1), || {
+                api.call(&json!({"op":"delete_rekey_recovery","confirmed":true}).to_string())
+                    .unwrap_err()
+            })
+        });
+        assert!(error.contains("Try again"), "{error}");
+        assert_eq!(
+            events,
+            ["remove snapshot", "sync directory", "remove manifest"],
+            "the final directory sync failed"
+        );
+        assert_eq!(
+            request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
+            0,
+            "nothing is listed any more"
+        );
+        // The retry has no copy left to delete, yet syncs the directory
+        // before it reports success.
+        let (reply, events) = persistence::with_trace(|| {
+            request(
+                &mut api,
+                json!({"op":"delete_rekey_recovery","confirmed":true}),
+            )
+        });
+        assert_eq!(reply["deleted"], 0);
+        assert_eq!(events, ["sync directory"]);
         assert!(!copy.exists() && legacy.exists());
+        assert!(
+            !storage.exists() && !snapshot.exists(),
+            "the converted copy's storage and snapshot are removed with it"
+        );
         assert_eq!(
             request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
             0
@@ -617,6 +654,108 @@ mod tests {
         let (_directory, mut api, _) = fixture();
         request(&mut api, json!({"op":"delete_vault","confirmed":true}));
     }
+    /// Installs a recovery copy of the fixture's vault named `prefix`, the
+    /// vault identity `id` and a dash, with a sync checkpoint.
+    fn install_copy(directory: &Path, name: &str, prefix: &str, id: &str) -> PathBuf {
+        let copy = crate::cloud::install_download(
+            directory,
+            &format!("{prefix}{id}-"),
+            "https://sync.example.com",
+            id,
+            None,
+            fs::read(directory.join(name)).unwrap(),
+            true,
+        )
+        .unwrap();
+        directory.join(copy)
+    }
+
+    /// The copies sync and conflict resolution keep (each opens with the
+    /// credentials of its side) are recovery copies too: counted and deleted
+    /// with the rekey copies, with their checkpoints. They are attributed by
+    /// name, so another vault's copy and an unnamed one are left alone.
+    #[test]
+    fn sync_recovery_copies_are_deleted_with_the_rekey_copies() {
+        let (directory, mut api, name) = fixture();
+        let id = name.trim_end_matches(".enc").to_owned();
+        let install = |prefix: &str, id: &str| install_copy(directory.path(), &name, prefix, id);
+        let local = install("recovery-local-", &id);
+        let cloud = install("recovery-cloud-", &id);
+        let applied = install("recovery-credentials-", &id);
+        let other = install("recovery-local-", &"0".repeat(32));
+        let unattributed = install("recovery-cloud-", "");
+        // Attribution parses the whole name: prefix, identity, 32 hex digits.
+        let malformed = directory
+            .path()
+            .join(format!("recovery-local-{id}-not-a-copy.enc"));
+        fs::copy(&local, &malformed).unwrap();
+        let short = directory
+            .path()
+            .join(format!("recovery-local-{id}-abc123.enc"));
+        fs::copy(&local, &short).unwrap();
+        assert_eq!(
+            request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
+            3
+        );
+        let (reply, events) = persistence::with_trace(|| {
+            request(
+                &mut api,
+                json!({"op":"delete_rekey_recovery","confirmed":true}),
+            )
+        });
+        assert_eq!(reply["deleted"], 3);
+        assert_eq!(events.last(), Some(&"sync directory"), "{events:?}");
+        for copy in [&local, &cloud, &applied] {
+            assert!(!copy.exists());
+            assert!(crate::cloud::binding(copy).unwrap().is_none());
+        }
+        assert!(other.exists() && crate::cloud::binding(&other).unwrap().is_some());
+        assert!(unattributed.exists() && malformed.exists() && short.exists());
+        assert_eq!(
+            request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
+            0
+        );
+    }
+
+    /// A deletion that crashes at any step leaves the copy listed until its
+    /// manifest is gone, so the next deletion finds and finishes it: its
+    /// name, not its checkpoint, says whose copy it is.
+    #[test]
+    fn a_cleanup_interrupted_at_any_step_leaves_the_copy_listed_for_a_retry() {
+        let (directory, mut api, name) = fixture();
+        let id = name.trim_end_matches(".enc").to_owned();
+        let delete = json!({"op":"delete_rekey_recovery","confirmed":true}).to_string();
+        for step in 0..4 {
+            let copy = install_copy(directory.path(), &name, "recovery-credentials-", &id);
+            let filename = copy.file_name().unwrap().to_str().unwrap().to_owned();
+            // An unlocked copy also has transaction storage.
+            let storage = directory.path().join(format!("{filename}.storage"));
+            fs::create_dir(&storage).unwrap();
+            fs::write(storage.join("log"), b"synthetic").unwrap();
+            let crashed = crate::vault::with_cleanup_crash(step, || api.call(&delete));
+            assert!(crashed.is_err(), "step {step}");
+            let bound = crate::cloud::binding(&copy).unwrap().is_some();
+            assert_eq!(bound, step == 0, "step {step}");
+            assert_eq!(storage.exists(), step <= 1, "step {step}");
+            assert_eq!(copy.exists(), step <= 2, "step {step}");
+            let listed = usize::from(step <= 2);
+            assert_eq!(
+                request(&mut api, json!({"op":"rekey_recovery"}))["copies"],
+                listed,
+                "step {step}"
+            );
+            assert_eq!(
+                request(&mut api, serde_json::from_str(&delete).unwrap())["deleted"],
+                listed
+            );
+            assert!(!copy.exists() && !storage.exists(), "step {step}");
+            assert!(
+                crate::cloud::binding(&copy).unwrap().is_none(),
+                "step {step}"
+            );
+        }
+    }
+
     #[test]
     fn commands_from_an_earlier_session_are_refused_with_a_stable_code() {
         let (_directory, mut api, name) = fixture();
@@ -771,6 +910,7 @@ mod tests {
                 ServerCommand::Add {
                     entry: copying,
                     copy_timeout: 0,
+                    check_strength: false,
                 }
             )
             .is_err()
@@ -796,6 +936,7 @@ mod tests {
                 ServerCommand::Add {
                     entry: copying,
                     copy_timeout: 10,
+                    check_strength: false,
                 }
             )
             .is_err()

@@ -344,6 +344,8 @@ enum Message {
     CloudVault(String),
     CloudChoice(u64, String, pm_service::cloud::Side),
     CloudChooseAll(pm_service::cloud::Side),
+    /// Ask (true) or stop asking whether to delete the open vault's recovery copies.
+    ConfirmRecoveryCleanup(bool),
     ResolveCloud,
     /// Verify the server address and credential, then save both.
     ConnectCloud,
@@ -472,7 +474,6 @@ enum Message {
     /// Lock (`true`) or keep the vault unlocked, then close the asking window.
     CloseWindow(bool),
     CloseBehavior(pm_service::config::CloseAction),
-    NewVaultStorage(pm_service::types::StorageFormat),
     SettingChanged(SettingsField, String),
     SettingToggled(SettingsToggle, bool),
     SaveSettings,
@@ -698,6 +699,7 @@ impl App {
                 vault: None,
                 review: None,
                 choices: vec![],
+                confirm_recovery_cleanup: false,
             },
             ui: presentation::State::default(),
             names: vault_names::Names::default(),
@@ -1156,6 +1158,7 @@ impl App {
             message @ (Message::Cloud(..)
             | Message::CloudChoice(..)
             | Message::CloudChooseAll(..)
+            | Message::ConfirmRecoveryCleanup(..)
             | Message::ResolveCloud
             | Message::CloudToken(..)
             | Message::CloudVault(..)
@@ -1321,7 +1324,6 @@ impl App {
             message @ (Message::SettingsSection(..)
             | Message::Appearance(..)
             | Message::CloseBehavior(..)
-            | Message::NewVaultStorage(..)
             | Message::InterfaceScale(..)
             | Message::SettingChanged(..)
             | Message::SettingToggled(..)
@@ -2065,6 +2067,9 @@ impl App {
             }
             self.report_error(response.error_message());
             self.hide_secrets();
+            // `Busy` (too many key derivations at once) is not a conflict:
+            // nothing was checked, so the session, drafts and any pending
+            // passkey confirmation stay as they are for a retry.
             if response.code == ResponseCode::Conflict as i32 {
                 self.stop_tool_watches();
                 self.workspace.prepared = None;
