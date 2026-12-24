@@ -6,14 +6,14 @@ internal class CredentialScreens(private val host: ManagementActivity) {
         with(host) {
             page("Vault credentials")
             label(
-                "Credential changes and vault deletion require an original password/key-file unlock. Create a backup first. Rekeying also preserves a local recovery copy that the old credentials still open; you are offered its deletion after the new credentials work. Biometric unlock must be set up again afterward."
+                "Change what opens this vault, or delete it. You unlock with your current password or key file first. Create a backup before you start.\n\nOther devices keep syncing after a change. A key file is never synced: copy the new one to them yourself, and keep the old one until they have all synced. This phone also keeps a recovery copy that the old password or key file still opens, and offers to delete it once the new one works. Set up biometric unlock again afterward."
             )
             button("Change master password") { unlockOriginal { rekeyForm() } }
             button("Change to an external key file") {
                 unlockOriginal {
                     page("Choose replacement key")
                     label(
-                        "Use a saved key file. Generate one from the home screen's External-key vault tools if needed."
+                        "Choose a key file you have already saved. To make a new one, lock the app, then open Add or restore a vault → Use a key file instead of a password → Generate and save a new key file."
                     )
                     button("Choose replacement key file") {
                         pickFile { bytes ->
@@ -27,6 +27,7 @@ internal class CredentialScreens(private val host: ManagementActivity) {
                     button("Cancel") { showHome() }
                 }
             }
+            button("Replace encryption key") { unlock({ rotateForm() }) }
             button("Delete recovery copies") {
                 unlockOriginal {
                     show()
@@ -56,6 +57,65 @@ internal class CredentialScreens(private val host: ManagementActivity) {
                 }
             }
             button("Back to tools") { tools() }
+        }
+    }
+
+    /**
+     * Replaces the vault's data key and rewrites the vault under it. The password or key file
+     * stays the same and is entered again here, so a biometric session is enough to start.
+     */
+    private fun rotateForm() {
+        with(host) {
+            page("Replace encryption key")
+            pageBack = { show() }
+            label(
+                "Your password or key file stays the same: this replaces the hidden key that encrypts your items. Use it if someone may have copied this vault while it was unlocked, because changing the password or key file alone does not lock out a copied hidden key."
+            )
+            notice(
+                "Sync your other devices first: they must download the vault again, and changes only they have cannot be merged afterwards. They open it with the same password or key file. Backups and older server copies keep the old hidden key. Biometric unlock must be set up again afterward."
+            )
+            val question =
+                "Replace this vault's hidden encryption key? Your password or key file stays the same. Other devices must download the vault again, so sync them first. This cannot be undone."
+            val password = edit("Current master password", secret = true)
+            button("Replace key using password") {
+                check(password.text.isNotEmpty()) { "Enter the current master password" }
+                confirm(question, "Replace key") { rotate("password", KeyMaterial.take(password)) }
+            }
+            button("Replace key using key file") {
+                confirm(question, "Choose key file") {
+                    pickFile { bytes ->
+                        // The picker may outlast the leave-lock delay; unlock again if it did.
+                        unlockWithKey(bytes) { key -> rotate("key_file", key) }
+                    }
+                }
+            }
+            button("Cancel") { show() }
+        }
+    }
+
+    /** Rotates with [key], the vault's current password bytes or key file; wipes it. */
+    private fun rotate(credential: String, key: ByteArray) {
+        with(host) {
+            val vault = selectedVault
+            val context = applicationContext
+            keyTask(key, {
+                Vault.requestWithKey(
+                    "rotate_data_key",
+                    it,
+                    "credential" to credential,
+                    "confirmed" to true,
+                )
+                // The biometric enrollment holds the key that was just replaced.
+                val enrolled = DeviceKeys.enabled(context, vault)
+                DeviceKeys.disable(context, vault)
+                afterToolChange() to enrolled
+            }) { (saved, enrolled) ->
+                show()
+                notice(
+                    "Encryption key replaced. $saved" +
+                        if (enrolled) "\nSet up biometric unlock again in Settings." else ""
+                )
+            }
         }
     }
 

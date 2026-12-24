@@ -48,23 +48,73 @@ impl<'a> SessionClient<'a> {
     }
 }
 
+/// A local service for tests that see each request the CLI sends.
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
+pub(super) mod fake {
     use pm_service::{
+        client::AuthenticatedClient,
         protocol::{
-            FRAME_HEADER_LEN, PREFACE, ResponseCode, RpcResponse, decode_request, frame_length,
+            FRAME_HEADER_LEN, PREFACE, RequestEnvelope, RpcResponse, decode_request, frame_length,
             hello, response_frame,
         },
-        types::{DuoCommand, Target, TotpCommand},
     };
     use std::{
         io::{Read, Write},
         os::unix::net::UnixListener,
-        thread,
         time::Duration,
     };
     use zeroize::Zeroizing;
+
+    pub fn service() -> (tempfile::TempDir, UnixListener, AuthenticatedClient) {
+        // Clients refuse an endpoint whose directory others can open.
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("run");
+        pm_service::endpoint::prepare_private_dir(&directory).unwrap();
+        let endpoint = directory.join("pm.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        let client = AuthenticatedClient {
+            endpoint,
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
+            max_response: 1024 * 1024,
+            breach_timeout: Duration::from_secs(2),
+            persistent: Default::default(),
+        };
+        (root, listener, client)
+    }
+
+    /// Answer one request with what `reply` makes of it.
+    pub fn answer(listener: &UnixListener, reply: impl FnOnce(&RequestEnvelope) -> RpcResponse) {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut preface = [0; PREFACE.len()];
+        stream.read_exact(&mut preface).unwrap();
+        assert_eq!(&preface, PREFACE);
+        stream.write_all(&hello()).unwrap();
+        let mut header = [0; FRAME_HEADER_LEN];
+        stream.read_exact(&mut header).unwrap();
+        let mut body = Zeroizing::new(vec![0; frame_length(header)]);
+        stream.read_exact(&mut body).unwrap();
+        let envelope = decode_request(&body).unwrap();
+        envelope.validate().unwrap();
+        let mut response = reply(&envelope);
+        response.request_id = Some(envelope.request_id.clone());
+        stream
+            .write_all(&response_frame(&response).unwrap())
+            .unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use pm_service::{
+        protocol::{ResponseCode, RpcResponse},
+        types::{DuoCommand, Target, TotpCommand},
+    };
+    use std::thread;
 
     #[test]
     fn polls_copies_and_decisions_stay_bound_to_the_original_unlock() {
@@ -78,55 +128,27 @@ mod tests {
                 (Some("invalid".into()), ResponseCode::Success, false),
                 (Some(original.clone()), ResponseCode::Conflict, false),
             ] {
-                // Clients refuse an endpoint whose directory others can open.
-                let root = tempfile::tempdir().unwrap();
-                let directory = root.path().join("run");
-                pm_service::endpoint::prepare_private_dir(&directory).unwrap();
-                let endpoint = directory.join("pm.sock");
-                let listener = UnixListener::bind(&endpoint).unwrap();
-                let client = AuthenticatedClient {
-                    endpoint,
-                    connect_timeout: Duration::from_secs(2),
-                    io_timeout: Duration::from_secs(2),
-                    max_response: 1024 * 1024,
-                    breach_timeout: Duration::from_secs(2),
-                    persistent: Default::default(),
-                };
+                let (_root, listener, client) = fake::service();
                 let expected = original.clone();
                 let server = thread::spawn(move || {
                     for second in [false, true] {
-                        let (mut stream, _) = listener.accept().unwrap();
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(2)))
-                            .unwrap();
-                        let mut preface = [0; PREFACE.len()];
-                        stream.read_exact(&mut preface).unwrap();
-                        assert_eq!(&preface, PREFACE);
-                        stream.write_all(&hello()).unwrap();
-                        let mut header = [0; FRAME_HEADER_LEN];
-                        stream.read_exact(&mut header).unwrap();
-                        let mut body = Zeroizing::new(vec![0; frame_length(header)]);
-                        stream.read_exact(&mut body).unwrap();
-                        let envelope = decode_request(&body).unwrap();
-                        envelope.validate().unwrap();
-                        assert_eq!(
-                            envelope.expected_session.as_ref(),
-                            second.then_some(&expected)
-                        );
-                        assert_eq!(envelope.command.is_mutation(), second);
-                        let mut response = RpcResponse::message(
-                            if second { code } else { ResponseCode::Success },
-                            "reply",
-                        );
-                        response.request_id = Some(envelope.request_id);
-                        response.session_id = if second {
-                            returned_session.clone()
-                        } else {
-                            Some(expected.clone())
-                        };
-                        stream
-                            .write_all(&response_frame(&response).unwrap())
-                            .unwrap();
+                        fake::answer(&listener, |envelope| {
+                            assert_eq!(
+                                envelope.expected_session.as_ref(),
+                                second.then_some(&expected)
+                            );
+                            assert_eq!(envelope.command.is_mutation(), second);
+                            let mut response = RpcResponse::message(
+                                if second { code } else { ResponseCode::Success },
+                                "reply",
+                            );
+                            response.session_id = if second {
+                                returned_session.clone()
+                            } else {
+                                Some(expected.clone())
+                            };
+                            response
+                        });
                     }
                 });
                 let mut bound = SessionClient::new(&client);

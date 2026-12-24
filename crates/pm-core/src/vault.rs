@@ -74,7 +74,7 @@ pub(crate) use persistence::{BLOB_OVERHEAD, BlobId, Received};
 pub use persistence::{LogStore, VaultStore};
 pub(crate) use persistence::{SYNC_RECOVERY_PREFIXES, sync_recovery_copies};
 pub use persistence::{create_vault, delete_recovery_copies, delete_vault, recovery_copies};
-pub use persistence::{list_vaults, validate_vault_filename};
+pub use persistence::{import_vault_file, list_vaults, validate_vault_filename};
 pub(crate) use sync::SyncState;
 #[cfg(test)]
 pub(crate) use sync_delta::MAX_DELTA;

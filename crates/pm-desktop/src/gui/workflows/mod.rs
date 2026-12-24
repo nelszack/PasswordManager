@@ -46,11 +46,13 @@ choices! {
     pub enum FileOperation {
         Backup => "Create encrypted backup",
         Restore => "Restore encrypted backup",
+        OpenVault => "Add a vault file",
         Import => "Import items",
         Export => "Export plaintext items",
     }
     pub enum VaultOperation {
         Rekey => "Change vault credentials",
+        RotateKey => "Replace encryption key",
         Create => "Create vault",
         Delete => "Delete selected vault",
     }
@@ -189,6 +191,8 @@ pub enum Action {
     PreviewImport,
     Import,
     Export,
+    /// Copy a portable `.enc` vault file into this device's vaults.
+    AddVaultFile,
     SetOtp,
     ShowOtp(bool),
     WatchOtp,
@@ -200,6 +204,7 @@ pub enum Action {
     Respond(usize, bool),
     RemoveDuo,
     Rekey,
+    RotateKey,
     NewVault,
     DeleteVault,
     Search,
@@ -218,6 +223,7 @@ impl Action {
             Self::Export => "Export plaintext secrets",
             Self::NewVault => "Create vault",
             Self::Rekey => "Change vault credentials",
+            Self::RotateKey => "Replace encryption key",
             Self::DeleteVault => "Permanently delete vault",
             Self::Purge(_) => "Permanently erase",
             Self::RestorePassword(_) => "Restore this password",
@@ -235,6 +241,7 @@ impl Action {
                 | Self::Purge(_)
                 | Self::Export
                 | Self::Rekey
+                | Self::RotateKey
                 | Self::RemoveOtp
                 | Self::RemoveDuo
                 | Self::RestorePassword(_)
@@ -253,13 +260,22 @@ impl Action {
     pub fn changes_vault(self) -> bool {
         matches!(
             self,
-            Self::RestoreBackup | Self::Import | Self::NewVault | Self::DeleteVault | Self::Rekey
+            Self::RestoreBackup
+                | Self::Import
+                | Self::NewVault
+                | Self::DeleteVault
+                | Self::Rekey
+                | Self::RotateKey
         )
     }
     pub fn local(self) -> bool {
         matches!(
             self,
-            Self::InstallHost | Self::UpdateHost | Self::Shortcut | Self::Completions
+            Self::InstallHost
+                | Self::UpdateHost
+                | Self::Shortcut
+                | Self::Completions
+                | Self::AddVaultFile
         )
     }
 }
@@ -811,11 +827,15 @@ impl State {
             | Action::RemoveDuo => {
                 self.authenticator_command(action, app, item, &mut confirmation)?
             }
-            Action::Rekey | Action::NewVault | Action::DeleteVault => {
+            Action::Rekey | Action::RotateKey | Action::NewVault | Action::DeleteVault => {
                 self.vault_command(action, app, &mut confirmation)?
             }
             Action::Search => self.search_command()?,
-            Action::InstallHost | Action::UpdateHost | Action::Shortcut | Action::Completions => {
+            Action::InstallHost
+            | Action::UpdateHost
+            | Action::Shortcut
+            | Action::Completions
+            | Action::AddVaultFile => {
                 return Err("This is a local desktop action.".into());
             }
         };
@@ -1198,6 +1218,19 @@ impl State {
                     ServerCommand::New(credentials)
                 }
             }
+            Action::RotateKey => {
+                *confirmation = Some(
+                    "Replace this vault's hidden encryption key? Your password or key file stays \
+                     the same. Everything stored on this device is rewritten under a new hidden \
+                     key and the next sync uploads a full copy. Sync your other devices first: \
+                     they must download the vault again, and changes only they have cannot be \
+                     merged afterwards. Backups and older server copies keep the old hidden key."
+                        .into(),
+                );
+                ServerCommand::Storage(pm_service::types::StorageCommand::RotateKey {
+                    key: self.credentials.value(false)?,
+                })
+            }
             Action::DeleteVault => {
                 if app.connection.session.is_some() {
                     return Err(
@@ -1366,6 +1399,32 @@ pub fn absolute(value: &str) -> Result<String, String> {
     pm_service::file::absolute_unicode_path(value).map_err(|error| error.to_string())
 }
 impl App {
+    /// A vault file was copied in. A locked app goes on to unlocking it; an
+    /// open vault stays open.
+    pub(super) fn vault_file_added(
+        &mut self,
+        id: String,
+        vaults: Vec<String>,
+        names: super::vault_names::Names,
+    ) -> Task<super::Message> {
+        let label = names.label(&id, &vaults);
+        self.names = names;
+        self.workspace.files.path.clear();
+        self.workspace.credentials.vault_name.clear();
+        self.apply_vaults(vaults);
+        if self.connection.session.is_some() {
+            self.notice =
+                format!("Added \u{201c}{label}\u{201d}. Lock this vault to open it.").into();
+            return Task::none();
+        }
+        self.connection.vault = Some(id);
+        let task = self.switch_tab(Tab::Vault);
+        self.notice = format!(
+            "Added \u{201c}{label}\u{201d}. Unlock it with its own master password or key file."
+        )
+        .into();
+        task
+    }
     pub(super) fn stop_tool_watches(&mut self) {
         self.cancel_passive_read();
         self.workspace.hide_secrets();
@@ -1766,6 +1825,19 @@ impl App {
                     return self.execute_workflow(prepared);
                 }
             }
+            Event::Run(Action::AddVaultFile) => {
+                let path = match absolute(&self.workspace.files.path) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        self.report_error(error);
+                        return Task::none();
+                    }
+                };
+                let name = self.workspace.credentials.vault_name.trim().to_owned();
+                return self.launch(Job::Local, move || {
+                    backend::add_vault_file(std::path::Path::new(&path), &name)
+                });
+            }
             Event::Run(action) if action.local() => {
                 if action == Action::Completions {
                     let path = match absolute(&self.workspace.files.path) {
@@ -1870,6 +1942,7 @@ impl App {
                 | Action::RestoreBackup
                 | Action::Import
                 | Action::Rekey
+                | Action::RotateKey
                 | Action::NewVault
                 | Action::DeleteVault
         ) {

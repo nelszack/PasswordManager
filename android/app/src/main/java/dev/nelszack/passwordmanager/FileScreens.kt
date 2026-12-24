@@ -160,7 +160,7 @@ internal class FileScreens(private val host: ManagementActivity) {
         }
     }
 
-    private fun importForm(uri: Uri) {
+    fun importForm(uri: Uri) {
         with(host) {
             page("Import items")
             pageBack = { show() }

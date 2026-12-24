@@ -766,8 +766,14 @@ fn files_form<'a>(
         FileOperation::Restore => Action::RestoreBackup,
         FileOperation::Import => Action::Import,
         FileOperation::Export => Action::Export,
+        FileOperation::OpenVault => Action::AddVaultFile,
     };
-    let readiness = state.prepare(operation, app);
+    // Adding a vault file is local work: it only needs the file.
+    let readiness = if operation.local() {
+        super::absolute(&state.files.path).map(drop)
+    } else {
+        state.prepare(operation, app).map(drop)
+    };
     let file_ready = readiness.is_ok();
     let preview_ready = state.prepare(Action::PreviewImport, app).is_ok();
     let mut form = form.push(path(
@@ -813,6 +819,28 @@ fn files_form<'a>(
                 "Restore backup",
                 Action::RestoreBackup,
                 server_writes && app.connection.session.is_none() && file_ready,
+            )),
+        FileOperation::OpenVault => form
+            .push(
+                text(
+                    "Copies a vault's encrypted .enc file to this device as its own vault, for \
+                     example a snapshot exported from the Android app. The original is not \
+                     changed. It opens with its own master password or key file. For an \
+                     encrypted backup, use Restore instead.",
+                )
+                .size(14),
+            )
+            .push(field(
+                "Vault name on this device (optional)",
+                &state.credentials.vault_name,
+                Field::VaultName,
+                false,
+                enabled,
+            ))
+            .push(action(
+                "Add vault",
+                Action::AddVaultFile,
+                enabled && file_ready,
             )),
         FileOperation::Import => {
             form = form
@@ -890,6 +918,7 @@ fn vault_operation(value: VaultOperation) -> Element<'static, AppMessage> {
     pick_list(
         [
             VaultOperation::Rekey,
+            VaultOperation::RotateKey,
             VaultOperation::Create,
             VaultOperation::Delete,
         ],
@@ -899,6 +928,33 @@ fn vault_operation(value: VaultOperation) -> Element<'static, AppMessage> {
     .placeholder("Vault operation")
     .padding(10)
     .into()
+}
+
+/// What the chosen vault operation does, and what it leaves alone.
+fn vault_operation_help(operation: VaultOperation) -> &'static str {
+    match operation {
+        VaultOperation::Rekey => {
+            "Changes the master password or key file that opens this vault. Other devices keep \
+             syncing. With a key file, a new one is created at the path you choose; it is never \
+             synced, so copy it to your other devices yourself and keep the old one until they \
+             have all synced."
+        }
+        VaultOperation::RotateKey => {
+            "Your password or key file stays the same: this replaces the hidden key that encrypts \
+             your items. Use it if someone may have copied an unlocked vault, because changing the \
+             password or key file alone does not lock out a copied hidden key. Sync your other \
+             devices first: they must download the vault again, and changes only they have cannot \
+             be merged afterwards. Enter the current password or key file."
+        }
+        VaultOperation::Create => {
+            "Creates and opens a separate vault with its own password, or a new key file at the \
+             path you choose."
+        }
+        VaultOperation::Delete => {
+            "Lock first, then select the vault on the Vault tab. Enter its current password or \
+             key file."
+        }
+    }
 }
 
 fn security_form<'a>(
@@ -911,6 +967,7 @@ fn security_form<'a>(
 ) -> Column<'a, AppMessage> {
     let operation = match state.credentials.vault_operation {
         VaultOperation::Rekey => Action::Rekey,
+        VaultOperation::RotateKey => Action::RotateKey,
         VaultOperation::Create => Action::NewVault,
         VaultOperation::Delete => Action::DeleteVault,
     };
@@ -921,15 +978,8 @@ fn security_form<'a>(
         form = form.push(text(message).size(14));
     }
     form.push(text("Vault credentials").size(19))
-        .push(
-            text(
-                "New vaults and rekeying create a new external key when key mode is \
-                 selected. Deleting a vault authenticates using its existing credentials. \
-                 Select the vault on the Vault tab.",
-            )
-            .size(14),
-        )
         .push(vault_operation(state.credentials.vault_operation))
+        .push(text(vault_operation_help(state.credentials.vault_operation)).size(14))
         .push(
             if state.credentials.vault_operation == VaultOperation::Create {
                 field(
@@ -945,19 +995,33 @@ fn security_form<'a>(
         )
         .push(credentials(
             state,
-            state.credentials.vault_operation != VaultOperation::Delete,
+            matches!(
+                state.credentials.vault_operation,
+                VaultOperation::Rekey | VaultOperation::Create
+            ),
             enabled,
         ))
-        .push(toggle(
-            "Keep the external key when deleting a vault",
-            state.credentials.keep_key,
-            Toggle::KeepKey,
-            enabled,
-        ))
+        .push(
+            if state.credentials.vault_operation == VaultOperation::Delete {
+                toggle(
+                    "Keep the external key when deleting a vault",
+                    state.credentials.keep_key,
+                    Toggle::KeepKey,
+                    enabled,
+                )
+            } else {
+                column![].into()
+            },
+        )
         .push(match state.credentials.vault_operation {
             VaultOperation::Rekey => action(
                 "Change vault credentials",
                 Action::Rekey,
+                writes && credentials_ready,
+            ),
+            VaultOperation::RotateKey => action(
+                "Replace encryption key",
+                Action::RotateKey,
                 writes && credentials_ready,
             ),
             VaultOperation::Create => action(
@@ -1514,6 +1578,12 @@ fn overview(app: &App) -> Element<'_, AppMessage> {
         ),
         card(
             crate::gui::icon_chars::FILE_UPLOAD,
+            "Add a vault file",
+            "Copy an encrypted vault from another device.",
+            Event::FileOperation(FileOperation::OpenVault)
+        ),
+        card(
+            crate::gui::icon_chars::FILE_UPLOAD,
             "Import items",
             "Bring passwords from another manager.",
             Event::FileOperation(FileOperation::Import)
@@ -1543,7 +1613,7 @@ fn overview(app: &App) -> Element<'_, AppMessage> {
         card(
             crate::gui::icon_chars::KEY,
             "Vault security",
-            "Change credentials or manage a vault.",
+            "Change your password or key file, or add a vault.",
             Event::Section(Section::Security)
         ),
         card(

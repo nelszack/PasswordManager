@@ -46,31 +46,4 @@ class OverlappedTest {
         assertTrue(signalled)
         assertThrows(CancellationException::class.java) { check.await() }
     }
-
-    /** Unlock and a network verification with fake durations, sequential versus overlapped. */
-    @Test fun overlappingRemovesVerificationFromTheUnlockPath() {
-        val unlockMs = 60L
-        val verifyMs = 50L
-        fun sequential(): Long {
-            val start = System.nanoTime()
-            Thread.sleep(unlockMs)
-            Thread.sleep(verifyMs)
-            return (System.nanoTime() - start) / 1_000_000
-        }
-        fun overlapped(): Long {
-            val start = System.nanoTime()
-            val check = Overlapped(executor, { Thread.sleep(verifyMs); "origin" })
-            Thread.sleep(unlockMs)
-            check.await()
-            return (System.nanoTime() - start) / 1_000_000
-        }
-        val before = (1..15).map { sequential() }.sorted()
-        val after = (1..15).map { overlapped() }.sorted()
-        println(
-            "MOBILE_BENCH passkey_preconsent_fake unlock_ms=$unlockMs verify_ms=$verifyMs " +
-                "median_before_ms=${before[7]} p95_before_ms=${before[14]} " +
-                "median_after_ms=${after[7]} p95_after_ms=${after[14]}"
-        )
-        assertTrue(after[7] < before[7])
-    }
 }

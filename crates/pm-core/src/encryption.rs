@@ -773,20 +773,18 @@ pub(crate) fn rewrap(
 /// rewritten by the caller.
 pub(crate) fn rotate(
     current: &VaultCredentials,
-    credential: &PasswordType,
+    credential: &VaultCredentials,
 ) -> Result<VaultCredentials, VaultError> {
-    if !credentials_match(current, credential)? {
-        return Err("the password or key file does not open this vault".into());
+    if !unwraps_session(current, credential)? {
+        return Err(
+            "that password or key file does not open this vault; nothing was changed".into(),
+        );
     }
     let VaultCredentials::Session { key_block, .. } = current else {
         return Err("an unlocked session is required".into());
     };
     let data_key = Zeroizing::new(<[u8; KEY_LEN]>::generate());
-    let key_block = new_key_block(
-        &VaultCredentials::from(credential.clone()),
-        &data_key,
-        next_generation(key_block)?,
-    )?;
+    let key_block = new_key_block(credential, &data_key, next_generation(key_block)?)?;
     Ok(VaultCredentials::Session {
         data_key: *data_key,
         key_block,
@@ -833,6 +831,15 @@ pub(crate) fn credentials_match(
     credentials: &VaultCredentials,
     key: &PasswordType,
 ) -> Result<bool, DecryptError> {
+    unwraps_session(credentials, &VaultCredentials::Unlock(key.clone()))
+}
+
+/// [`credentials_match`] for credentials a host supplied, such as the
+/// contents of a picked key file.
+fn unwraps_session(
+    credentials: &VaultCredentials,
+    supplied: &VaultCredentials,
+) -> Result<bool, DecryptError> {
     let VaultCredentials::Session {
         data_key,
         key_block,
@@ -840,8 +847,7 @@ pub(crate) fn credentials_match(
     else {
         return Ok(false);
     };
-    let supplied = VaultCredentials::Unlock(key.clone());
-    let kek = match kek_for(&supplied, key_block.profile(), key_block.salt()) {
+    let kek = match kek_for(supplied, key_block.profile(), key_block.salt()) {
         Ok(kek) => kek,
         Err(DecryptError::WrongKey) => return Ok(false),
         Err(error) => return Err(error),

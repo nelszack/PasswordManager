@@ -15,10 +15,14 @@ Android sources. It does not mean device acceptance; see the [mobile acceptance 
 | Capability | CLI | Desktop | Android |
 | --- | --- | --- | --- |
 | Create, unlock, choose vault | `new` (named, then opened), `unlock`, `vaults` | Vault picker and unlock form; Tools → Vault security → Create vault (named, then opened) | Vault home → Set up / Unlock / Add or restore a vault |
+| Name a vault on this device | `new --name`, `vaults --rename` | Create vault → Vault name; Settings → This vault | Create vault → Vault name; Settings → Vault name |
+| Add a `.enc` vault file from elsewhere | `vaults import` | Vault tab or Tools → Add a vault file | Add or restore a vault → Import a vault file |
 | Add and edit all eight item types | `add`, `update` | Item editor with type-specific labels and suggested fields | Add item / Edit item with the same type labels and suggested fields |
 | Websites, notes, custom fields, secret fields | `add`/`update` `--url`, `--field`, `--secret-field`, `--remove-field` | Item editor | Item editor (one website per line; secret/remove per field) |
+| Multi-line secrets such as SSH keys | `--secret-file`, or paste the key at the prompt | Item editor → multi-line secret | Item editor → multi-line secret |
 | Tags and favorites | `--tag`, `--add-tag`, `--remove-tag`, `--favorite` | Editor; star in item details | Editor (comma-separated tags, Favorite) |
-| Browse and filter | `list` (alias `view`) with `--type`, `--tag`, `--favorites`, health filters and sort | Vault list: text, type, tag, favorites | Vault list: text, type chips, ★ Favorites, tag picker |
+| Change several items at once | `bulk`: add tags, favorite, unfavorite, trash | Vault list → Select: tag, favorite, unfavorite, trash | Vault list → Select items: tag, favorite, unfavorite, trash |
+| Browse and filter | `list` (alias `view`) with `--type`, `--tag`, `--favorites`, health filters and sort | Vault list: text, type, tag, favorites, sort | Vault list: text, type chips, ★ Favorites, tag picker, sort |
 | Advanced search | `search`: text, name, username, URL, notes, type, authenticator, weak, stale, tags, favorites, sort | Tools → Advanced search (all of these) | Tools → Advanced search (all of these) |
 | Show and copy secrets | `get`, `--password-only`, `--field`, `--reveal-secrets` | Item details: reveal/copy primary secret and fields | Item details: show/copy password, username, each field |
 | Attachments | `attachment` add/save/remove | Item details → Attachments | Item details → Attachments (system file picker) |
@@ -29,9 +33,10 @@ Android sources. It does not mean device acceptance; see the [mobile acceptance 
 | Duo Push | `duo` enroll/requests/approve/deny/remove | Item authenticator controls | Authenticator → Duo enrollment & push; Duo shortcut on the vault list |
 | Generator and strength check | `genpass`, `passcheck` | Generator | Tools → Password generator (also while locked) |
 | Encrypted backups | `backup` create/restore | Tools → Import, export & backups | Tools → Files & backups |
-| Import and export | `import` (preview, conflict policy, `--new`), `export` (JSON/CSV) | Tools → Import, export & backups | Tools → Files & backups (preview, conflict policy, JSON/CSV) |
-| Change credentials, delete vault | `rekey`, `vaults delete` | Tools → Vault security | Tools → Vault credentials |
-| Vault storage | `storage` status/compact/rotate-key | Not exposed (always transaction storage; rotation is CLI-only) | Not exposed (always transaction storage; rotation is CLI-only) |
+| Import and export | `import` (preview, conflict policy, `--new`), `export` (JSON/CSV) | Tools → Import, export & backups (including into a new vault) | Tools → Files & backups (preview, conflict policy, JSON/CSV); Add or restore a vault → Import passwords into a new vault |
+| Change the master password or key file, delete a vault | `rekey`, `vaults delete` | Tools → Vault security | Tools → Vault credentials |
+| Replace the vault's hidden encryption key (the password or key file stays the same) | `storage rotate-key` | Tools → Vault security → Replace encryption key | Tools → Vault credentials → Replace encryption key |
+| Vault storage status and compaction | `storage` status/compact | Not exposed (saves compact by themselves) | Not exposed (saves compact by themselves) |
 | Cloud sync | `sync` connect/vaults/pull [--copy]/enable/disable/status/check/conflicts/resolve/now/recovery-copies [--delete\|--dismiss] | Settings → Sync (including Recovery copies and Dismiss notice) | Settings → Cloud sync settings / download vault and Review sync conflicts; Tools → Sync controls; Vault credentials → Delete recovery copies |
 | Automatic background sync | `config --sync-automatic` | Settings → Sync checkbox | Sync-enabled vaults sync on open and after each change (no background service) |
 | Preferences | `config` | Settings | Settings → Mobile settings (separate device-local values) |

@@ -1,0 +1,64 @@
+# One change to several items, chosen by name or ID.
+$ pm new --key {root}/vault.key
+? 0
+Vault "Personal vault" ([..].enc) created and unlocked.
+Next: add an item with `pm add --name NAME`, or import with `pm import --path FILE`.
+Once it has items, keep a copy with `pm backup create --path FILE`.
+$ pm add --no-copy --generate --name Mail
+? 0
+Added "Mail".
+$ pm add --no-copy --generate --name Bank
+? 0
+Added "Bank".
+$ pm add --no-copy --generate --name Forum
+? 0
+Added "Forum".
+$ pm bulk mail --id 2 --add-tag home --add-tag shared
+? 0
+Selected items updated.
+$ pm bulk Mail Bank Forum --favorite
+? 0
+Selected items updated.
+$ pm bulk Bank --unfavorite
+? 0
+Selected items updated.
+$ pm list
+? 0
+#2  Bank     Login - #home - #shared
+#3  * Forum  Login
+#1  * Mail   Login - #home - #shared
+
+3 items. Show one with `pm get NAME` or `pm get --id ID`.
+$ pm bulk Bank --unfavorite
+? 0
+Selected items are unchanged.
+$ pm bulk Mail Missing --trash
+? 3
+! Error: No item is named "Missing". See `pm list`.
+$ pm bulk --id 1 --id 9 --trash
+? 3
+! Error: No item has the ID 9. See `pm list`.
+$ pm bulk Mail Forum --trash
+? 0
+Selected items updated.
+! `pm trash` lists the moved items; `pm restore` brings one back.
+$ pm list
+? 0
+#2  Bank  Login - #home - #shared
+
+1 item. Show one with `pm get NAME` or `pm get --id ID`.
+$ pm restore Mail
+? 0
+Item restored.
+$ pm list
+? 0
+#2  Bank    Login - #home - #shared
+#1  * Mail  Login - #home - #shared
+
+2 items. Show one with `pm get NAME` or `pm get --id ID`.
+$ pm lock
+? 0
+Vault locked.
+$ pm bulk Mail --trash
+? 1
+! Error: The vault is locked. Run `pm unlock`, then try again.

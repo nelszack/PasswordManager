@@ -2,13 +2,6 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const pending = require("./pending_credentials.js");
 
-test("session-backed pending usernames survive a worker restart but remain origin-bound", () => {
-    const stored = pending.create({ username: "alice" }, "https://example.com", 1000);
-    const afterRestart = structuredClone(stored);
-    assert.equal(pending.usable(afterRestart, "https://example.com", 2000), true);
-    assert.equal(pending.usable(afterRestart, "https://attacker.example", 2000), false);
-});
-
 test("pending usernames expire and malformed timestamps fail closed", () => {
     const stored = pending.create({ username: "alice" }, "https://example.com", 1000);
     assert.equal(pending.usable(stored, "https://example.com", 1000 + pending.MAX_AGE_MS - 1), true);

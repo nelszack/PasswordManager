@@ -32,7 +32,8 @@ fn parse_operation_id(value: &str) -> Result<String, String> {
                   copy its password (clears after the timeout)\n  pm lock\nAlready have a vault: pm \
                   unlock, then pm list.\n\nExit codes: 0 success · 1 failed (vault locked, server not running, operation \
                   error) · 2 invalid input or wrong password/key · 3 not found · 4 conflict (already \
-                  exists or changed elsewhere) · 5 saved, but storage durability is uncertain.\nWith \
+                  exists or changed elsewhere) · 5 saved, but storage durability is uncertain · 6 \
+                  too many unlock attempts at once (nothing was changed; try again).\nWith \
                   --json, failures print {\"ok\":false,\"error\":…,\"code\":N}."
 )]
 pub struct Cli {
@@ -69,6 +70,7 @@ pub const COMMAND_GROUPS: &[(&str, &[&str])] = &[
             "add",
             "update",
             "delete",
+            "bulk",
             "attachment",
             "genpass",
             "passcheck",
@@ -420,13 +422,14 @@ pub enum CliCommands {
         #[command(subcommand)]
         command: StorageCommands,
     },
-    /// List vaults by name and file without decrypting them or requiring a server.
+    /// List this device's vaults, or rename, add or delete one.
     ///
-    /// Names are kept on this device (shared with the desktop app); the
-    /// encrypted .enc files never change. Use a name with `pm unlock --vault`.
+    /// Listing decrypts nothing and needs no server. Names are kept on this
+    /// device (shared with the desktop app); renaming does not change the
+    /// encrypted .enc file. Use a name with `pm unlock --vault`.
     #[command(
         after_help = "Examples:\n  pm vaults\n  pm vaults --rename f707a898….enc --name Work\n  pm \
-                      vaults delete Work",
+                      vaults import --path copy.enc --name Work\n  pm vaults delete Work",
         args_conflicts_with_subcommands = true
     )]
     Vaults {
@@ -599,19 +602,25 @@ pub enum CliCommands {
     },
     /// Protect the unlocked vault with a new master password or key file.
     ///
-    /// Rewraps the vault's data key under the new credentials: only the small
-    /// key header is rewritten, so sync and passkey PINs keep working and other
-    /// devices receive the change with the next full upload. Someone who
-    /// already copied the data key keeps it; see `pm storage rotate-key`.
-    /// Existing external key files are never overwritten or removed.
+    /// Other devices keep syncing and receive the change with their next sync,
+    /// without downloading the vault again. A key file itself is never synced:
+    /// copy the new one to each device yourself, and keep the old one until
+    /// they have all synced. Existing key files are never overwritten or
+    /// removed.
+    ///
+    /// This changes what opens the vault, not the hidden data key that encrypts
+    /// its items. If someone may have copied an unlocked vault, also use
+    /// `pm storage rotate-key`.
+    #[command(after_help = "Examples:\n  pm rekey\n  pm rekey --key ./keys/new.key")]
     Rekey {
-        /// Create a key outside application data; relative paths use the current directory.
+        /// Create this new key file and use it instead of a password. It must be
+        /// outside application data; relative paths use the current directory.
         #[arg(long = "key", value_hint = ValueHint::FilePath)]
         key_path: Option<String>,
     },
     /// Add a login or another typed secret to the unlocked vault.
     #[command(
-        after_help = "Examples:\n  pm add --name github --username alice --url https://github.com --tag work --favorite\n  pm add --name router --type wifi --field 'ssid=Home' --secret-field passphrase\n  pm add --name api --type api-secret --generate"
+        after_help = "Examples:\n  pm add --name github --username alice --url https://github.com --tag work --favorite\n  pm add --name router --type wifi --field 'ssid=Home' --secret-field passphrase\n  pm add --name api --type api-secret --generate\n  pm add --name server --type ssh-key --secret-file ~/.ssh/id_ed25519"
     )]
     Add {
         /// Display name used to identify and search for the item.
@@ -644,6 +653,11 @@ pub enum CliCommands {
         /// Generate the password (or other secret) instead of prompting for it.
         #[arg(long = "generate-password", visible_alias = "generate")]
         generate_password: bool,
+        /// Read the password (or other secret, such as an SSH private key) from
+        /// this file instead of prompting for it. A whole key can also be pasted
+        /// at the prompt.
+        #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "generate_password")]
+        secret_file: Option<String>,
         #[arg(long("no-copy"), default_value_t = false, conflicts_with = "copy")]
         /// Do not copy a newly added login password, overriding configuration.
         no_copy: bool,
@@ -653,7 +667,7 @@ pub enum CliCommands {
     },
     /// List vault items; passwords and other secrets stay hidden.
     #[command(
-        after_help = "Examples:\n  pm list\n  pm list --type login --sort modified\n  pm list --weak \
+        after_help = "Examples:\n  pm list\n  pm list --type login --sort modified --descending\n  pm list --weak \
                       --descending\n  pm list --tag work --favorites"
     )]
     #[command(name = "list", visible_aliases = ["view", "ls"])]
@@ -666,7 +680,7 @@ pub enum CliCommands {
     Search(SearchArgs),
     /// Modify an existing item selected by stable ID or exact name.
     #[command(
-        after_help = "Examples:\n  pm update --id 4 --username alice@example.com\n  pm update github --password --generate\n  pm update --id 7 --field environment=production --add-url https://example.com\n  pm update --id 7 --add-tag work --remove-tag old --favorite"
+        after_help = "Examples:\n  pm update --id 4 --username alice@example.com\n  pm update github --password --generate\n  pm update --id 7 --field environment=production --add-url https://example.com\n  pm update --id 7 --add-tag work --remove-tag old --favorite\n  pm update server --secret-file ~/.ssh/id_ed25519"
     )]
     Update {
         #[command(flatten)]
@@ -676,6 +690,13 @@ pub enum CliCommands {
         #[command(flatten)]
         metadata: MetadataArgs,
     },
+    /// Tag, star, unstar or trash several items in one change.
+    ///
+    /// Either every chosen item changes or none does.
+    #[command(
+        after_help = "Examples:\n  pm bulk github gitlab --add-tag work\n  pm bulk --id 4 --id 7 --favorite\n  pm bulk old-mail --id 12 --trash"
+    )]
+    Bulk(BulkArgs),
     /// Display item details, or print its password with `--password-only`.
     ///
     /// Details hide the password (or card number, key, …) and secret custom
@@ -1103,6 +1124,20 @@ pub use crate::types::ExportFormat;
 
 #[derive(Subcommand, Debug)]
 pub enum VaultsCommand {
+    /// Add a copy of an encrypted vault file from elsewhere to this device.
+    ///
+    /// The file stays encrypted: open the new vault with `pm unlock` and the
+    /// file's own master password or key file. The original is not changed. For
+    /// a backup made with `pm backup create`, use `pm backup restore` instead.
+    #[command(after_help = "Example:\n  pm vaults import --path ~/Downloads/copy.enc --name Work")]
+    Import {
+        /// Portable `.enc` vault file to copy.
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        path: String,
+        /// Display name for the vault on this device.
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Permanently delete a whole vault and every item in it.
     ///
     /// Asks you to type `yes` and for the vault's master password (or uses --key).
@@ -1284,6 +1319,37 @@ pub struct EntryArgs {
     pub id: Option<usize>,
 }
 
+#[derive(Args, Debug)]
+#[command(
+    group(ArgGroup::new("bulk_items").required(true).multiple(true).args(["items", "ids"])),
+    group(
+        ArgGroup::new("bulk_action")
+            .required(true)
+            .multiple(false)
+            .args(["add_tags", "favorite", "unfavorite", "trash"])
+    )
+)]
+pub struct BulkArgs {
+    /// Item names. Each matches exactly, or ignoring case when only one item matches.
+    #[arg(value_name = "NAME")]
+    pub items: Vec<String>,
+    /// Select an item by its numeric ID (shown by `pm list`); repeat for several.
+    #[arg(long = "id", value_name = "ID")]
+    pub ids: Vec<usize>,
+    /// Add a tag to every item; repeat for several.
+    #[arg(long = "add-tag", visible_alias = "tag", value_name = "TAG")]
+    pub add_tags: Vec<String>,
+    /// Mark every item as a favorite.
+    #[arg(long)]
+    pub favorite: bool,
+    /// Remove every item from favorites.
+    #[arg(long)]
+    pub unfavorite: bool,
+    /// Move every item to the trash; `pm restore` brings an item back.
+    #[arg(long)]
+    pub trash: bool,
+}
+
 #[derive(Debug, Args)]
 pub struct UpdateArgs {
     /// Replace the item's display name.
@@ -1302,6 +1368,10 @@ pub struct UpdateArgs {
         default_value_t = false
     )]
     pub generate_password: bool,
+    /// Replace the password (or other secret, such as an SSH private key) with
+    /// this file's contents (implies --password).
+    #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "generate_password")]
+    pub secret_file: Option<String>,
     /// Replace the primary URL.
     #[arg(long)]
     pub url: Option<String>,
@@ -1402,16 +1472,22 @@ pub enum StorageCommands {
     /// Rewrite transaction storage as one fresh checkpoint and remove the
     /// superseded log. Saves compact automatically; this is rarely needed.
     Compact,
-    /// Replace the vault's random data key and rewrite everything under it.
+    /// Replace the vault's hidden data key and rewrite everything under it.
     ///
-    /// Changing the master password (`pm rekey`) only rewraps the data key, so
-    /// someone who already copied the data key (for example from a stolen
-    /// unlocked device) keeps access to later versions. Rotation creates a new
-    /// data key, rewrites this device's storage under it and makes the next
-    /// sync upload a full snapshot. Other devices then need the vault's
-    /// password to download it again; backups and old server snapshots keep
-    /// the old key. Asks you to type `yes` and to re-enter the vault's master
-    /// password (or uses --key).
+    /// The data key is made by the app and encrypts the items; your master
+    /// password or key file only opens it, and stays the same here. To change
+    /// those, use `pm rekey`.
+    ///
+    /// Rotate when someone may have copied the data key, for example from a
+    /// stolen unlocked device: `pm rekey` alone does not lock them out of later
+    /// versions. Sync every device first: a change that exists only on another
+    /// device cannot be merged afterwards.
+    ///
+    /// The next sync uploads the whole vault. Other devices then stop
+    /// syncing until you download the vault again there (`pm sync pull --copy`)
+    /// and open it with the same password or key file. Backups and old server
+    /// snapshots keep the old data key. Asks you to type `yes` and to re-enter
+    /// the master password (or uses --key).
     #[command(
         after_help = "Examples:\n  pm storage rotate-key\n  pm storage rotate-key --key \
                       ./keys/work.key --yes"

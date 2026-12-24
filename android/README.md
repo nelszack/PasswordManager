@@ -253,7 +253,10 @@ normal private storage path. Never clear the main app's data for these checks.
 It covers typed metadata, history/trash, authenticators, backup/import/export,
 key-file creation/rekey, privilege checks and passkey-data preservation on the
 installed ABI. `MobileParityTest` separately drives native management screens and
-uses a non-exported debug document provider plus an intercepted document picker.
+uses a non-exported debug document provider plus an intercepted document picker;
+it also saves a multi-line private key and replaces a vault's encryption key.
+`ListPerformanceTest` covers the vault list, including its sort orders and changes
+to several selected items.
 It never browses user files, accesses personal vaults, changes stored connection
 credentials or uploads fixture records. These tests do not replace actual system
 picker, interactive biometric, Google MFA or live Duo provider acceptance.

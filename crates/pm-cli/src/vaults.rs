@@ -6,7 +6,7 @@ use pm_service::{
     file::resolve_new_key_path,
     protocol::{ResponseCode, ResponsePayload},
     types::{PasswordType, ServerCommand},
-    vault::list_vaults,
+    vault::{import_vault_file, list_vaults},
     vault_names::{self, Names},
 };
 
@@ -77,6 +77,35 @@ pub(super) fn list_or_rename(
     );
 }
 
+/// Copy a portable vault file into this device's vaults (`pm vaults import`).
+/// It stays encrypted, so neither the server nor a password is needed.
+pub(super) fn import(path: &str, name: Option<&str>, console: &Output) {
+    if let Some(name) = name
+        && let Err(error) = vault_names::validate_name(name)
+    {
+        console.exit_error(error, 2);
+    }
+    let id = import_vault_file(std::path::Path::new(path))
+        .unwrap_or_else(|error| console.exit_error(&format!("Not imported: {error}"), 2));
+    let files = vaults(console);
+    let label = match name.map(|name| Names::save(&vault_names::path(), &id, name)) {
+        Some(Err(error)) => {
+            console.print_warning(&format!("The vault was imported but not named: {error}"));
+            Names::load().label(&id, &files)
+        }
+        Some(Ok(names)) => names.label(&id, &files),
+        None => Names::load().label(&id, &files),
+    };
+    let label = terminal_metadata(&label).to_string();
+    console.print_data(
+        serde_json::json!({"file": id, "name": label}),
+        &format!(
+            "Imported as vault \"{label}\" ({id}).\nOpen it with `pm unlock --vault \"{label}\"` \
+             and the file's own master password or key file."
+        ),
+    );
+}
+
 /// Create a vault, name it on this device, and open it unless `--locked`.
 pub(super) fn create(
     client: &AuthenticatedClient,
@@ -107,7 +136,6 @@ pub(super) fn create(
                 PasswordType::Password(super::remote::confirmed_password(
                     console,
                     "master password",
-                    true,
                 ))
             }
         };

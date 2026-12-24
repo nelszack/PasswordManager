@@ -308,7 +308,7 @@ abstract class ManagementActivity : VaultActivity() {
         actionRow("Vault health", "Review weak, reused or outdated passwords", "health") {
             auditForm()
         }
-        actionRow("Vault credentials", "Change your master password or key", "key") {
+        actionRow("Vault credentials", "Change your master password or key file", "key") {
             credentialScreens.show()
         }
         section("Recovery & data")
@@ -347,6 +347,9 @@ abstract class ManagementActivity : VaultActivity() {
         val username = edit("Username / owner", values?.opt("username") as? String ?: "")
         val password =
             edit("Password / primary secret", values?.opt("password") as? String ?: "", true)
+        // Keys and other multi-line secrets need their line breaks, which a hidden field cannot
+        // show; like the desktop app, the text is visible while it is edited this way.
+        val multiline = toggle("Edit as a multi-line secret (visible while editing)")
         // Generation sits beside the password it fills, and asks before replacing one.
         val generate =
             button("Generate password") {
@@ -445,13 +448,7 @@ abstract class ManagementActivity : VaultActivity() {
                     else android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             MobileUi.relabel(password, profile.optString("secret", "Password / primary secret"))
             // Card numbers get the number pad; other secrets stay hidden text.
-            password.inputType =
-                if (kindValue == "payment-card")
-                    android.text.InputType.TYPE_CLASS_NUMBER or
-                        android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
-                else
-                    android.text.InputType.TYPE_CLASS_TEXT or
-                        android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            MobileUi.multiline(password, multiline.isChecked, numeric = kindValue == "payment-card")
             for (input in listOf(name, username, password))
                 input.imeOptions =
                     input.imeOptions or android.view.inputmethod.EditorInfo.IME_ACTION_NEXT
@@ -468,7 +465,13 @@ abstract class ManagementActivity : VaultActivity() {
                 suggestions[row] = template.getString("name")
             }
         }
-        applyProfile(kinds[kind.selectedItemPosition.coerceIn(0, kinds.lastIndex)])
+        fun currentKind() = kinds[kind.selectedItemPosition.coerceIn(0, kinds.lastIndex)]
+        multiline.isChecked = currentKind() == "ssh-key" || password.text.contains('\n')
+        multiline.setOnCheckedChangeListener { _, checked ->
+            MobileUi.multiline(password, checked, numeric = currentKind() == "payment-card")
+        }
+        applyProfile(currentKind())
+        var shownKind = currentKind()
         kind.onItemSelectedListener =
             object : android.widget.AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(
@@ -476,7 +479,15 @@ abstract class ManagementActivity : VaultActivity() {
                     view: android.view.View?,
                     position: Int,
                     id: Long,
-                ) = applyProfile(kinds[position.coerceIn(0, kinds.lastIndex)])
+                ) {
+                    val chosen = kinds[position.coerceIn(0, kinds.lastIndex)]
+                    // Choosing SSH key turns the multi-line editor on, and leaving it turns it off.
+                    if (chosen != shownKind)
+                        multiline.isChecked =
+                            chosen == "ssh-key" || password.text.contains('\n')
+                    shownKind = chosen
+                    applyProfile(chosen)
+                }
 
                 override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
             }
@@ -1052,6 +1063,9 @@ abstract class ManagementActivity : VaultActivity() {
     }
 
     protected fun files() = fileScreens.show()
+
+    /** Previews and applies an import of [uri] into the open vault. */
+    protected fun importItems(uri: Uri) = fileScreens.importForm(uri)
 
     protected fun restoreBackup() = fileScreens.restore()
 

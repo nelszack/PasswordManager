@@ -108,23 +108,24 @@ object VaultCommands {
                 ),
         )
 
-    fun bulkTags(ids: List<Long>, revision: Long, tags: List<String>) =
+    /** One change to every item in [ids], refused if the vault is no longer at [revision]. */
+    private fun bulk(ids: List<Long>, revision: Long, action: JSONObject) =
         command(
             "bulk",
             JSONObject()
                 .put("ids", JSONArray(ids))
                 .put("base_revision", revision)
-                .put("action", JSONObject().put("kind", "add_tags").put("tags", JSONArray(tags))),
+                .put("action", action),
         )
 
+    fun bulkTags(ids: List<Long>, revision: Long, tags: List<String>) =
+        bulk(ids, revision, JSONObject().put("kind", "add_tags").put("tags", JSONArray(tags)))
+
+    fun bulkFavorite(ids: List<Long>, revision: Long, favorite: Boolean) =
+        bulk(ids, revision, JSONObject().put("kind", "favorite").put("favorite", favorite))
+
     fun bulkTrash(ids: List<Long>, revision: Long) =
-        command(
-            "bulk",
-            JSONObject()
-                .put("ids", JSONArray(ids))
-                .put("base_revision", revision)
-                .put("action", JSONObject().put("kind", "trash")),
-        )
+        bulk(ids, revision, JSONObject().put("kind", "trash"))
 
     fun refreshList(cursor: String, loaded: Int) =
         command("refresh_list", JSONObject().put("cursor", cursor).put("loaded", loaded))
@@ -274,8 +275,12 @@ object VaultCommands {
         return (0 until tags.length()).map(tags::getString)
     }
 
-    /** Enrolls Duo passcodes, and push approvals when [push] is set. */
-    fun duoEnroll(id: Long, activation: String, mode: String, push: Boolean, replace: Boolean) =
+    /**
+     * Enrolls Duo passcodes, and push approvals when [push] is set. A null [mode] uses the passcode
+     * type Duo's reply names. A passcodes-only enrollment has no such reply and uses HOTP, like the
+     * desktop app.
+     */
+    fun duoEnroll(id: Long, activation: String, mode: String?, push: Boolean, replace: Boolean) =
         if (push) {
             command(
                 "duo",
@@ -285,7 +290,7 @@ object VaultCommands {
                         JSONObject()
                             .put("target", target(id))
                             .put("activation", activation)
-                            .put("mode", otpMode(mode))
+                            .put("mode", nullable(mode?.let(::otpMode)))
                             .put("replace", replace),
                     ),
             )
@@ -298,7 +303,7 @@ object VaultCommands {
                         JSONObject()
                             .put("target", target(id))
                             .put("activation", activation)
-                            .put("mode", otpMode(mode)),
+                            .put("mode", otpMode(mode ?: "hotp")),
                     ),
             )
         }

@@ -73,12 +73,6 @@ fn delete_usage_names_one_target_and_update_generate_implies_password() {
 }
 
 #[test]
-fn the_removed_port_options_are_rejected() {
-    assert!(Cli::try_parse_from(["pm", "--port", "8787", "status"]).is_err());
-    assert!(Cli::try_parse_from(["pm", "config", "--server-port", "8787"]).is_err());
-}
-
-#[test]
 fn test_get_selectors_parse_and_reject_vault_targets() {
     for (args, expected_id, expected_name) in [
         (vec!["pm", "get", "foo"], None, Some("foo")),
@@ -92,19 +86,6 @@ fn test_get_selectors_parse_and_reject_vault_targets() {
         assert_eq!(target.item.as_deref(), expected_name);
     }
     assert!(Cli::try_parse_from(["pm", "get", "--vault", "--key", "k.bin"]).is_err());
-}
-
-#[test]
-fn test_delete_by_name_parses_and_requires_a_target() {
-    let cli = Cli::try_parse_from(["pm", "delete", "foo"]).unwrap();
-    match cli.command {
-        Some(CliCommands::Delete(target)) => {
-            assert_eq!(target.id, None);
-            assert_eq!(target.item.as_deref(), Some("foo"));
-        }
-        _ => panic!("expected Delete command"),
-    }
-    assert!(Cli::try_parse_from(["pm", "delete"]).is_err());
 }
 
 #[test]
@@ -166,17 +147,6 @@ fn storage_commands_parse_and_rotation_keys_are_optional() {
         vec!["pm", "config", "--new-vault-storage", "transaction"],
     ] {
         assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
-    }
-}
-
-#[test]
-fn obsolete_cli_selectors_are_rejected() {
-    for args in [
-        vec!["pm", "delete", "--vault"],
-        vec!["pm", "delete", "--entry-name", "foo"],
-        vec!["pm", "get", "--entry-name", "foo"],
-    ] {
-        assert!(Cli::try_parse_from(args).is_err());
     }
 }
 
@@ -676,4 +646,42 @@ fn config_arguments_map_to_the_same_config_changes() {
     assert_eq!(changes.sync_automatic, Some(false));
     assert_eq!(changes.default_vault.as_deref(), Some("work.enc"));
     assert!(changes.desktop_appearance.is_none() && changes.sync_server_url.is_none());
+}
+
+#[test]
+fn bulk_needs_items_and_exactly_one_kind_of_change() {
+    for args in [
+        &["a", "b", "--add-tag", "work", "--add-tag", "aws"][..],
+        &["--id", "1", "--id", "2", "--favorite"],
+        &["a", "--id", "2", "--trash"],
+        &["a", "--unfavorite"],
+    ] {
+        let args = ["pm", "bulk"].iter().chain(args);
+        assert!(Cli::try_parse_from(args).is_ok());
+    }
+    for args in [
+        &["a"][..],
+        &["--trash"],
+        &["a", "--trash", "--favorite"],
+        &["a", "--favorite", "--unfavorite"],
+        &["a", "--add-tag", "work", "--trash"],
+    ] {
+        let parsed = Cli::try_parse_from(["pm", "bulk"].iter().chain(args));
+        assert!(parsed.is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn a_secret_file_replaces_the_prompt_and_excludes_generation() {
+    let add = ["pm", "add", "--name", "key", "--secret-file", "id_ed25519"];
+    let update = ["pm", "update", "key", "--secret-file", "id_ed25519"];
+    for args in [&add[..], &update[..]] {
+        assert!(Cli::try_parse_from(args).is_ok());
+        assert!(Cli::try_parse_from(args.iter().chain(&["--generate"])).is_err());
+    }
+    assert_command!(
+        ["pm", "vaults", "import", "--path", "copy.enc", "--name", "Work"],
+        CliCommands::Vaults { command: Some(VaultsCommand::Import { ref name, .. }), .. }
+            if name.as_deref() == Some("Work")
+    );
 }

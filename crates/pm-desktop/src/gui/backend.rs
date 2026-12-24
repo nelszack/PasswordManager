@@ -21,6 +21,12 @@ pub enum Reply {
         names: super::vault_names::Names,
     },
     Names(super::vault_names::Names),
+    /// A vault file copied into this device's vaults, with the new listing.
+    VaultFileAdded {
+        id: String,
+        vaults: Vec<String>,
+        names: super::vault_names::Names,
+    },
     /// An unlock, with the status and first list fetched right after it.
     Bootstrap {
         unlock: Box<Reply>,
@@ -132,6 +138,30 @@ pub fn save_vault_name(id: &str, label: &str) -> Result<Reply, Failure> {
     super::vault_names::Names::save(&super::vault_names::path(), id, label)
         .map(Reply::Names)
         .map_err(Failure::from)
+}
+
+/// Copy the portable vault file at `path` into this device's vaults, named
+/// `label` unless that is empty. It stays encrypted and is not opened.
+pub fn add_vault_file(path: &std::path::Path, label: &str) -> Result<Reply, Failure> {
+    if !label.is_empty() {
+        super::vault_names::validate_name(label)
+            .map_err(|error| Failure::from(error.to_owned()))?;
+    }
+    let id = pm_service::vault::import_vault_file(path)
+        .map_err(|error| Failure::from(format!("Not added: {error}")))?;
+    let names_path = super::vault_names::path();
+    let names = if label.is_empty() {
+        super::vault_names::Names::load()
+    } else {
+        super::vault_names::Names::save(&names_path, &id, label).map_err(|message| {
+            Failure::from(format!("The vault was added but not named. {message}"))
+        })?
+    };
+    Ok(Reply::VaultFileAdded {
+        id,
+        vaults: cached_vaults_at(&data_dir(), true)?,
+        names,
+    })
 }
 
 pub fn open_created(

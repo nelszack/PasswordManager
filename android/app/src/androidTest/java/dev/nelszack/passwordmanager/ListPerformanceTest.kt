@@ -1,7 +1,6 @@
 package dev.nelszack.passwordmanager
 
 import android.os.SystemClock
-import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.json.JSONArray
 import org.json.JSONObject
@@ -9,7 +8,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Synthetic JNI/UI checks and opt-in timings. Use the isolated emulator, one class per process. */
+/** Synthetic JNI/UI checks. Use the isolated emulator, one class per process. */
 @RunWith(AndroidJUnit4::class)
 class ListPerformanceTest {
     companion object {
@@ -245,6 +244,86 @@ class ListPerformanceTest {
                 )
                 .contains("Reviewed"),
         )
+    }
+
+    @Test
+    fun theListSortsAndStarsTheSelectedItems() {
+        vault.requireUnlocked()
+        fixture(5)
+        Vault.command(VaultCommands.update(3, "Account 00003", "synthetic-3", "changed-secret"))
+        val scenario = vault.launch(MobileRedesignFixtureActivity::class.java)
+        val screen = SyntheticScreen(scenario, vault)
+        screen.waitFor("5 items in your vault")
+        fun sort(order: ListSort) =
+            scenario.onActivity { a ->
+                screen
+                    .views(a.window.decorView)
+                    .filterIsInstance<android.widget.Spinner>()
+                    .single { it.contentDescription == "Sort items" }
+                    .setSelection(order.ordinal)
+            }
+        fun awaitFirst(name: String) {
+            val end = SystemClock.elapsedRealtime() + 15000
+            var shown = emptyList<String>()
+            while (shown.firstOrNull() != name && SystemClock.elapsedRealtime() < end) {
+                Thread.sleep(50)
+                vault.drain()
+                scenario.onActivity { a ->
+                    shown =
+                        screen
+                            .views(a.window.decorView)
+                            .filterIsInstance<androidx.recyclerview.widget.RecyclerView>()
+                            .flatMap(screen::views)
+                            .filterIsInstance<android.widget.TextView>()
+                            .filter { it.text.startsWith("Account ") }
+                            .sortedBy { v -> IntArray(2).also(v::getLocationOnScreen)[1] }
+                            .map { it.text.lineSequence().first() }
+                }
+            }
+            assertEquals("Shown: $shown", name, shown.firstOrNull())
+        }
+        try {
+            awaitFirst("Account 00001")
+            sort(ListSort.NameReversed)
+            awaitFirst("Account 00005")
+            sort(ListSort.Changed)
+            awaitFirst("Account 00003")
+            // The item whose password changed now has the newest one.
+            sort(ListSort.OldestPassword)
+            awaitFirst("Account 00001")
+        } finally {
+            sort(ListSort.Name)
+        }
+        for ((choice, starred) in listOf(0 to 2, 1 to 0)) {
+            screen.click("Select items")
+            // Starred rows say so.
+            val star = if (choice == 0) "" else "★ "
+            screen.click("${star}Account 00001")
+            screen.click("${star}Account 00002")
+            scenario.onActivity { a ->
+                screen
+                    .views(a.window.decorView)
+                    .single { it.contentDescription == "Favorite selected items" }
+                    .performClick()
+            }
+            val dialog = screen.latestDialog()
+            scenario.onActivity {
+                dialog.listView.performItemClick(null, choice, choice.toLong())
+            }
+            screen.waitFor(
+                if (choice == 0) "Added 2 items to favorites." else "Removed 2 items from favorites.",
+            )
+            val items = Vault.commandJson(VaultCommands.search()).getJSONArray("items").objects()
+            assertEquals(starred, items.count { it.optBoolean("favorite") })
+        }
+        // Starring one item from its page saves it and hands the change to sync.
+        val synced = MobileRedesignFixtureActivity.syncedChanges.get()
+        // A row that small screens show without scrolling.
+        screen.clickRow("Account 00002")
+        screen.clickDescribed("Add to favorites")
+        screen.waitForDescribed("Remove from favorites")
+        assertTrue(Vault.commandJson(VaultCommands.item(2)).getBoolean("favorite"))
+        assertEquals(synced + 1, MobileRedesignFixtureActivity.syncedChanges.get())
     }
 
     @Test
@@ -492,104 +571,6 @@ class ListPerformanceTest {
                 ),
             )
             assertEquals(listOf(1L, 1L, 2L, 2L), copied)
-        }
-    }
-
-    @Test
-    fun cursorTimings() {
-        org.junit.Assume.assumeTrue(
-            androidx.test.platform.app.InstrumentationRegistry.getArguments()
-                .getString("benchmarkCursors") == "true",
-        )
-        for (size in listOf(10, 100, 1000, 10000)) {
-            fixture(size)
-            val first =
-                Vault.commandJson(
-                    VaultCommands.search(sort = "name", limit = 50, cacheResults = true),
-                )
-            val offset = if (size > 50) 50 else 0
-            val commands =
-                mapOf(
-                    false to VaultCommands.search(sort = "name", offset = offset, limit = 50),
-                    true to
-                        VaultCommands.search(
-                            cursor = first.getString("cursor"),
-                            offset = offset,
-                            limit = 50,
-                        ),
-                )
-            val times = mapOf(false to mutableListOf<Long>(), true to mutableListOf<Long>())
-            // Preheat JSON/JNI/JIT paths before measuring even the smallest fixture.
-            repeat(150) { Vault.commandJson(commands.getValue(it % 2 == 0)) }
-            for (cached in listOf(false, true, true, false)) {
-                repeat(5) { Vault.commandJson(commands.getValue(cached)) }
-                repeat(9) {
-                    val started = SystemClock.elapsedRealtimeNanos()
-                    val result = Vault.commandJson(commands.getValue(cached))
-                    times.getValue(cached).add(SystemClock.elapsedRealtimeNanos() - started)
-                    assertEquals(minOf(50, size - offset), result.getJSONArray("items").length())
-                    assertEquals(
-                        offset + 1L,
-                        result.getJSONArray("items").getJSONObject(0).getLong("id"),
-                    )
-                }
-            }
-            Log.i(
-                "PM_CURSOR_BENCH",
-                JSONObject()
-                    .put("size", size)
-                    .put("scan_ns", JSONArray(times.getValue(false)))
-                    .put("cursor_ns", JSONArray(times.getValue(true)))
-                    .toString(),
-            )
-        }
-    }
-
-    @Test
-    fun nativePagingTimings() {
-        org.junit.Assume.assumeTrue(
-            androidx.test.platform.app.InstrumentationRegistry.getArguments()
-                .getString("benchmarkLists") == "true",
-        )
-        for (size in listOf(10, 100, 1000, 10000)) {
-            fixture(size)
-            val times = mapOf(false to mutableListOf<Long>(), true to mutableListOf())
-            val sizes = mutableMapOf<Boolean, Int>()
-            for (paged in listOf(false, true, true, false)) {
-                val command =
-                    VaultCommands.search(
-                        sort = "name",
-                        limit = if (paged) 50 else null,
-                        includeFacets = paged,
-                    )
-                repeat(5) { Vault.commandJson(command) } // warm both paths outside the timer
-                sizes[paged] =
-                    Vault.commandJson(command).toString().toByteArray(Charsets.UTF_8).size
-                repeat(9) {
-                    val start = SystemClock.elapsedRealtimeNanos()
-                    val result = Vault.commandJson(command)
-                    times.getValue(paged).add(SystemClock.elapsedRealtimeNanos() - start)
-                    assertEquals(size, result.getInt("total"))
-                    assertEquals(
-                        if (paged) minOf(size, 50) else size,
-                        result.getJSONArray("items").length(),
-                    )
-                }
-            }
-            fun median(values: List<Long>): Double =
-                values.sorted().let { (it[8].toDouble() + it[9]) / 2 }
-            Log.i(
-                "PM_LIST_BENCH",
-                JSONObject()
-                    .put("size", size)
-                    .put("unpaged_ns", median(times.getValue(false)))
-                    .put("paged_ns", median(times.getValue(true)))
-                    .put("unpaged_samples_ns", JSONArray(times.getValue(false)))
-                    .put("paged_samples_ns", JSONArray(times.getValue(true)))
-                    .put("unpaged_bytes", sizes.getValue(false))
-                    .put("paged_bytes", sizes.getValue(true))
-                    .toString(),
-            )
         }
     }
 

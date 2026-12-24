@@ -216,7 +216,7 @@ fn accessible_names_feedback_and_selection_follow_the_visible_form() {
         tree.update
             .nodes
             .iter()
-            .any(|(_, node)| node.label() == Some("Default password length (1–255)"))
+            .any(|(_, node)| node.label() == Some("Default password length (8–255)"))
     );
 }
 
@@ -352,6 +352,12 @@ fn rendered_screens_fit_supported_windows() {
         }
         app.tab = Tab::Tools;
         render(&app, "tools", width, 800, scale);
+        app.workspace.section = workflows::Section::Files;
+        app.workspace.files.file_operation = workflows::FileOperation::OpenVault;
+        render(&app, "add-vault-file", width, 800, scale);
+        app.workspace.section = workflows::Section::Security;
+        app.workspace.credentials.vault_operation = workflows::VaultOperation::RotateKey;
+        render(&app, "replace-encryption-key", width, 800, scale);
         app.workspace.section = workflows::Section::Utilities;
         render(&app, "cli-utilities", width, 800, scale);
         app.connection.session = None;

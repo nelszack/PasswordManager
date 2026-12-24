@@ -19,6 +19,59 @@ class MobileParityTest {
     }
 
     @Test
+    fun privateKeysKeepTheirLinesAndTheEncryptionKeyIsReplaced() {
+        vault.requireUnlocked()
+        val password = "Synthetic-Rotation-Vault-5183!"
+        val name = SyntheticKeys.create(password).getString("vault")
+        val scenario = vault.launch(MobileManagementFixtureActivity::class.java)
+        val screen = SyntheticScreen(scenario, vault)
+        screen.click("Add item")
+        screen.waitFor("Item type")
+        // Turned on by hand, the multi-line editor shows the text; turned off, it is hidden again.
+        fun hidden(): Boolean {
+            var result = false
+            scenario.onActivity {
+                result =
+                    screen.field(it, "Password")!!.transformationMethod is
+                        android.text.method.PasswordTransformationMethod
+            }
+            return result
+        }
+        screen.input("Password", "synthetic")
+        assertTrue(hidden())
+        screen.click("Edit as a multi-line secret (visible while editing)")
+        assertFalse(hidden())
+        screen.click("Edit as a multi-line secret (visible while editing)")
+        assertTrue(hidden())
+        scenario.onActivity { activity ->
+            val types =
+                screen.views(activity.window.decorView).filterIsInstance<Spinner>().first()
+            types.setSelection((0 until types.count).first { types.getItemAtPosition(it) == "SSH key" })
+        }
+        val key = "-----BEGIN OPENSSH PRIVATE KEY-----\nc3ludGhldGlj\n-----END OPENSSH PRIVATE KEY-----"
+        screen.input("Private key", key)
+        screen.input("Name", "Synthetic key")
+        screen.click("Save item")
+        screen.waitFor("Synthetic items")
+        assertEquals(key, Vault.commandJson(VaultCommands.item(1)).getString("password"))
+
+        scenario.onActivity { it.openTools() }
+        screen.click("Vault credentials")
+        screen.click("Replace encryption key")
+        screen.input("Current master password", password)
+        screen.click("Replace key using password")
+        val question = screen.latestDialog()
+        scenario.onActivity {
+            question.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+        }
+        screen.waitFor("Encryption key replaced. Synthetic saved")
+        // The same password still opens the vault, with its items.
+        Vault.request("lock")
+        SyntheticKeys.unlock(name, password)
+        assertEquals(key, Vault.commandJson(VaultCommands.item(1)).getString("password"))
+    }
+
+    @Test
     fun typedEditingRecoveryGenerationAndBackupWorkThroughNativeScreens() {
         vault.requireUnlocked()
         val instrumentation = vault.instrumentation

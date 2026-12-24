@@ -174,24 +174,30 @@ impl Vault {
         for &id in &ids {
             self.require_target(&Target::Id(id))?;
         }
+        let changes = |edit: &dyn Fn(&mut TypedUpdate)| {
+            ids.iter()
+                .map(|&id| {
+                    let mut change = TypedUpdate::from(crate::types::EntryUpdate {
+                        target: Target::Id(id),
+                        update: EntryChanges::default(),
+                        password: None,
+                    });
+                    edit(&mut change);
+                    change
+                })
+                .collect()
+        };
         match action {
             BulkAction::AddTags { mut tags } => {
                 item_rules::normalize_tags(&mut tags)?;
                 if tags.is_empty() {
                     return Err(VaultError::Validation("Enter at least one tag".into()));
                 }
-                let changes = ids
-                    .into_iter()
-                    .map(|id| {
-                        let mut change = TypedUpdate::from(crate::types::EntryUpdate {
-                            target: Target::Id(id),
-                            update: EntryChanges::default(),
-                            password: None,
-                        });
-                        change.add_tags = tags.clone();
-                        change
-                    })
-                    .collect();
+                let changes = changes(&|change| change.add_tags = tags.clone());
+                self.update_many(changes, key, 0)
+            }
+            BulkAction::Favorite { favorite } => {
+                let changes = changes(&|change| change.favorite = Some(favorite));
                 self.update_many(changes, key, 0)
             }
             BulkAction::Trash => self.transaction(

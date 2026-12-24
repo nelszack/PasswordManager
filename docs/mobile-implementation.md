@@ -161,12 +161,14 @@ Linux shortcuts are platform-specific and do not need mobile equivalents.
 - [x] Configurable password/passphrase generation and local strength assessment, including standalone use while locked.
 - [x] TOTP/HOTP setup/removal and explicit counter-consuming HOTP generation; Duo enrollment and reviewed push decisions reuse shared validation.
 - [x] Byte-based complete encrypted backups and independent-identity restore; CSV/JSON transfers with preview and conflict choices.
+- [x] Original-credential-gated data-key replacement; it disables biometric enrollment and queues a sync.
+- [x] Vault renaming, list sorting, bulk favorite/unfavorite, multi-line secret editing, Duo passcode type choice, and importing passwords into a new vault.
 - [x] Import approvals bind file digest, local revision and policy, and expire when locked or consumed.
 - [x] Document destinations are selected before generating export contents; picker return reauthenticates before unlocked exports.
 - [x] Original-credential-gated credential changes/deletion; rekey preserves a local encrypted recovery copy and disables biometric enrollment through the UI.
 - [x] The rekey recovery copy is a complete vault still wrapped for the **old** password or
   key file (with the same data key, so anyone who opens it can also read later snapshots until
-  the data key is rotated with `pm storage rotate-key`). After the first original-credential unlock with the new credentials, the app offers
+  the data key is replaced with Vault credentials → "Replace encryption key" or `pm storage rotate-key`). After the first original-credential unlock with the new credentials, the app offers
   once to delete it, warning that anyone with the old credentials can open it; Vault
   credentials → "Delete recovery copies" remains available. It also deletes the
   `recovery-local-`/`recovery-cloud-`/`recovery-credentials-` copies sync and conflict

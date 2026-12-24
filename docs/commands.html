@@ -141,9 +141,13 @@ Every vault uses transaction storage: each save writes a small encrypted record,
     </section>
     <section class="command" id="pm-storage-rotate-key">
       <h2><code>pm storage rotate-key</code></h2>
-      <p>Replace the vault&#39;s random data key and rewrite everything under it.
+      <p>Replace the vault&#39;s hidden data key and rewrite everything under it.
 
-Changing the master password (`pm rekey`) only rewraps the data key, so someone who already copied the data key (for example from a stolen unlocked device) keeps access to later versions. Rotation creates a new data key, rewrites this device&#39;s storage under it and makes the next sync upload a full snapshot. Other devices then need the vault&#39;s password to download it again; backups and old server snapshots keep the old key. Asks you to type `yes` and to re-enter the vault&#39;s master password (or uses --key).</p>
+The data key is made by the app and encrypts the items; your master password or key file only opens it, and stays the same here. To change those, use `pm rekey`.
+
+Rotate when someone may have copied the data key, for example from a stolen unlocked device: `pm rekey` alone does not lock them out of later versions. Sync every device first: a change that exists only on another device cannot be merged afterwards.
+
+The next sync uploads the whole vault. Other devices then stop syncing until you download the vault again there (`pm sync pull --copy`) and open it with the same password or key file. Backups and old server snapshots keep the old data key. Asks you to type `yes` and to re-enter the master password (or uses --key).</p>
       <pre><code>Usage: pm storage rotate-key [OPTIONS]</code></pre>
       <dl class="flags">
         <dt><code>--key &lt;KEY&gt;</code></dt><dd>The unlocked vault&#39;s key file; otherwise prompts for its master password</dd>
@@ -152,14 +156,25 @@ Changing the master password (`pm rekey`) only rewraps the data key, so someone 
     </section>
     <section class="command" id="pm-vaults">
       <h2><code>pm vaults</code></h2>
-      <p>List vaults by name and file without decrypting them or requiring a server.
+      <p>List this device&#39;s vaults, or rename, add or delete one.
 
-Names are kept on this device (shared with the desktop app); the encrypted .enc files never change. Use a name with `pm unlock --vault`.</p>
+Listing decrypts nothing and needs no server. Names are kept on this device (shared with the desktop app); renaming does not change the encrypted .enc file. Use a name with `pm unlock --vault`.</p>
       <pre><code>Usage: pm vaults [OPTIONS]
        vaults &lt;COMMAND&gt;</code></pre>
       <dl class="flags">
         <dt><code>--rename &lt;VAULT&gt;</code></dt><dd>Give the vault with this .enc file (or current name) a new display name</dd>
         <dt><code>--name &lt;NAME&gt;</code></dt><dd>The new display name used with --rename</dd>
+      </dl>
+    </section>
+    <section class="command" id="pm-vaults-import">
+      <h2><code>pm vaults import</code></h2>
+      <p>Add a copy of an encrypted vault file from elsewhere to this device.
+
+The file stays encrypted: open the new vault with `pm unlock` and the file&#39;s own master password or key file. The original is not changed. For a backup made with `pm backup create`, use `pm backup restore` instead.</p>
+      <pre><code>Usage: pm vaults import [OPTIONS] --path &lt;PATH&gt;</code></pre>
+      <dl class="flags">
+        <dt><code>--path &lt;PATH&gt;</code></dt><dd>Portable `.enc` vault file to copy</dd>
+        <dt><code>--name &lt;NAME&gt;</code></dt><dd>Display name for the vault on this device</dd>
       </dl>
     </section>
     <section class="command" id="pm-vaults-delete">
@@ -572,10 +587,12 @@ Without `--key`, securely prompts twice for a new master password of at least 14
       <h2><code>pm rekey</code></h2>
       <p>Protect the unlocked vault with a new master password or key file.
 
-Rewraps the vault&#39;s data key under the new credentials: only the small key header is rewritten, so sync and passkey PINs keep working and other devices receive the change with the next full upload. Someone who already copied the data key keeps it; see `pm storage rotate-key`. Existing external key files are never overwritten or removed.</p>
+Other devices keep syncing and receive the change with their next sync, without downloading the vault again. A key file itself is never synced: copy the new one to each device yourself, and keep the old one until they have all synced. Existing key files are never overwritten or removed.
+
+This changes what opens the vault, not the hidden data key that encrypts its items. If someone may have copied an unlocked vault, also use `pm storage rotate-key`.</p>
       <pre><code>Usage: pm rekey [OPTIONS]</code></pre>
       <dl class="flags">
-        <dt><code>--key &lt;KEY_PATH&gt;</code></dt><dd>Create a key outside application data; relative paths use the current directory</dd>
+        <dt><code>--key &lt;KEY_PATH&gt;</code></dt><dd>Create this new key file and use it instead of a password. It must be outside application data; relative paths use the current directory</dd>
       </dl>
     </section>
     <section class="command" id="pm-add">
@@ -593,6 +610,7 @@ Rewraps the vault&#39;s data key under the new credentials: only the small key h
         <dt><code>--tag &lt;TAG&gt;</code></dt><dd>Label the item with a tag; repeat for several (`--tag work --tag aws`)</dd>
         <dt><code>--favorite</code></dt><dd>Mark the item as a favorite</dd>
         <dt><code>--generate-password</code></dt><dd>Generate the password (or other secret) instead of prompting for it</dd>
+        <dt><code>--secret-file &lt;SECRET_FILE&gt;</code></dt><dd>Read the password (or other secret, such as an SSH private key) from this file instead of prompting for it. A whole key can also be pasted at the prompt</dd>
         <dt><code>--no-copy</code></dt><dd>Do not copy a newly added login password, overriding configuration Default: <code>false</code>.</dd>
         <dt><code>--copy</code></dt><dd>Copy the newly added password (or other secret) to the clipboard Default: <code>false</code>.</dd>
       </dl>
@@ -643,6 +661,7 @@ Rewraps the vault&#39;s data key under the new credentials: only the small key h
         <dt><code>--username &lt;USERNAME&gt;</code></dt><dd>Replace the username or secondary identifier; an empty value clears it</dd>
         <dt><code>--password</code></dt><dd>Prompt for and replace the password (or other secret) Default: <code>false</code>.</dd>
         <dt><code>--generate-password</code></dt><dd>Generate a replacement password instead of prompting (implies --password) Default: <code>false</code>.</dd>
+        <dt><code>--secret-file &lt;SECRET_FILE&gt;</code></dt><dd>Replace the password (or other secret, such as an SSH private key) with this file&#39;s contents (implies --password)</dd>
         <dt><code>--url &lt;URL&gt;</code></dt><dd>Replace the primary URL</dd>
         <dt><code>--notes &lt;NOTES&gt;</code></dt><dd>Replace the notes text; an empty value clears it</dd>
         <dt><code>ITEM &lt;NAME&gt;</code></dt><dd>Item name. Matches exactly, or ignoring case when only one item matches</dd>
@@ -660,6 +679,21 @@ Rewraps the vault&#39;s data key under the new credentials: only the small key h
         <dt><code>--clear-tags</code></dt><dd>Remove every tag (applied before --add-tag)</dd>
         <dt><code>--favorite</code></dt><dd>Mark the item as a favorite</dd>
         <dt><code>--unfavorite</code></dt><dd>Remove the item from favorites</dd>
+      </dl>
+    </section>
+    <section class="command" id="pm-bulk">
+      <h2><code>pm bulk</code></h2>
+      <p>Tag, star, unstar or trash several items in one change.
+
+Either every chosen item changes or none does.</p>
+      <pre><code>Usage: pm bulk &lt;NAME|--id &lt;ID&gt;&gt; &lt;--add-tag &lt;TAG&gt;|--favorite|--unfavorite|--trash&gt;</code></pre>
+      <dl class="flags">
+        <dt><code>ITEMS &lt;NAME&gt;</code></dt><dd>Item names. Each matches exactly, or ignoring case when only one item matches</dd>
+        <dt><code>--id &lt;ID&gt;</code></dt><dd>Select an item by its numeric ID (shown by `pm list`); repeat for several</dd>
+        <dt><code>--add-tag &lt;TAG&gt;</code></dt><dd>Add a tag to every item; repeat for several</dd>
+        <dt><code>--favorite</code></dt><dd>Mark every item as a favorite</dd>
+        <dt><code>--unfavorite</code></dt><dd>Remove every item from favorites</dd>
+        <dt><code>--trash</code></dt><dd>Move every item to the trash; `pm restore` brings an item back</dd>
       </dl>
     </section>
     <section class="command" id="pm-get">

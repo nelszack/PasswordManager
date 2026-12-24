@@ -16,7 +16,11 @@ internal class DuoScreens(private val host: ManagementActivity) {
             val mode =
                 labeledChoice(
                     "Passcode mode",
-                    listOf("hotp" to "Counter-based codes (HOTP)", "totp" to "Time-based codes (TOTP)"),
+                    listOf(
+                        "" to "Automatic (Duo's default)",
+                        "hotp" to "Counter-based codes (HOTP)",
+                        "totp" to "Time-based codes (TOTP)",
+                    ),
                 )
             val push = toggle("Enroll push credentials", true)
             val replace = toggle("Replace existing enrollment")
@@ -29,7 +33,7 @@ internal class DuoScreens(private val host: ManagementActivity) {
                             VaultCommands.duoEnroll(
                                 id,
                                 link,
-                                mode(),
+                                mode().ifEmpty { null },
                                 push.isChecked,
                                 replace.isChecked,
                             )

@@ -2,7 +2,7 @@ use super::output::Output;
 use clap::CommandFactory;
 use clap_complete::generate;
 use pm_service::{
-    cli::{Cli, CliCommands, NativeHostCommands},
+    cli::{Cli, CliCommands, NativeHostCommands, VaultsCommand},
     client,
     config::{self, try_update},
     docs, native_messaging,
@@ -63,6 +63,10 @@ pub(super) async fn run(
             rename,
             name,
         } => super::vaults::list_or_rename(conf, rename.as_deref(), name.as_deref(), console),
+        CliCommands::Vaults {
+            command: Some(VaultsCommand::Import { path, name }),
+            ..
+        } => super::vaults::import(&path, name.as_deref(), console),
         CliCommands::GenerateCommandContract { check } => {
             // The repository root, two levels above this crate.
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension");

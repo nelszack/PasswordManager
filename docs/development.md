@@ -1648,10 +1648,6 @@ reading the vault once against the reference route's second read, a one-item
 save, and biometric unlock after that save. Run it like the command above with
 `PM_BENCH_SIZES=1000,10000` and `mobile_storage_benchmarks` as the filter.
 
-Android JVM tests print `MOBILE_BENCH` lines for the fake-timed unlock-to-list,
-search-delay and passkey pre-consent flows; they assert only the ordering of the
-work, not device timings.
-
 Local IPC latency has its own opt-in runner, which builds release binaries and
 runs them against a synthetic profile in a fresh temporary data directory:
 

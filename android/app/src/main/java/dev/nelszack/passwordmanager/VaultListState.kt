@@ -1,5 +1,19 @@
 package dev.nelszack.passwordmanager
 
+/** The orders the vault list offers; [field] and [descending] are the shared list options. */
+internal enum class ListSort(val label: String, val field: String, val descending: Boolean) {
+    Name("Name (A to Z)", "name", false),
+    NameReversed("Name (Z to A)", "name", true),
+    Changed("Recently changed", "modified", true),
+    Added("Recently added", "created", true),
+    OldestPassword("Oldest password", "password-age", false);
+
+    companion object {
+        /** The order saved as [name], or the default for a missing or unknown one. */
+        fun saved(name: String?) = entries.firstOrNull { it.name == name } ?: Name
+    }
+}
+
 /** A list query; a cached list is shown again only for the same key. */
 internal data class ListKey(
     val query: String,
@@ -7,6 +21,7 @@ internal data class ListKey(
     val tag: String?,
     val favorites: Boolean,
     val selecting: Boolean,
+    val sort: ListSort = ListSort.Name,
 )
 
 /**
@@ -19,6 +34,8 @@ internal class ListFilters {
     var tag: String? = null
     /** Favorites combine with the type, tag, and text filters. */
     var favorites = false
+    /** The order is a saved preference, so clearing the filters keeps it. */
+    var sort = ListSort.Name
     /** Selection mode, and the chosen item IDs (like the desktop app). */
     var selecting = false
     val selectedIds = linkedSetOf<Long>()
@@ -26,7 +43,7 @@ internal class ListFilters {
     val filtered
         get() = query.isNotBlank() || kind != null || tag != null || favorites
 
-    fun key() = ListKey(query, kind, tag, favorites, selecting)
+    fun key() = ListKey(query, kind, tag, favorites, selecting, sort)
 
     fun clearFilters() {
         query = ""

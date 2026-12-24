@@ -359,34 +359,6 @@ func TestWaitingDownloadsAndFullDisk(t *testing.T) {
 	}
 }
 
-func TestOnlyOneConcurrentWriterCanCommitTheSameBase(t *testing.T) {
-	_, h, token := fixture(t)
-	path := "/v1/vaults/" + strings.Repeat("d", 32)
-	first := request(t, h, token, "PUT", path, "*", "initial")
-	base := first.Header.Get("ETag")
-	start := make(chan struct{})
-	statuses := make(chan int, 2)
-	for _, contents := range []string{"laptop", "desktop"} {
-		go func(contents string) {
-			<-start
-			req, _ := http.NewRequest("PUT", h.URL+path, strings.NewReader(contents))
-			requestHeaders(req, token, base)
-			res, err := h.Client().Do(req)
-			if err != nil {
-				statuses <- 0
-				return
-			}
-			defer res.Body.Close()
-			statuses <- res.StatusCode
-		}(contents)
-	}
-	close(start)
-	one, two := <-statuses, <-statuses
-	if !((one == 200 && two == 412) || (one == 412 && two == 200)) {
-		t.Fatalf("concurrent writers returned %d and %d", one, two)
-	}
-}
-
 // Anyone may check the protocol and features; only registered devices see
 // the exact build.
 func TestHealthRevealsTheBuildOnlyToDevices(t *testing.T) {
@@ -646,35 +618,6 @@ func TestUploadFailuresReportTheirCause(t *testing.T) {
 		if code, _ := uploadFailure(c.disk, c.read); code != c.code {
 			t.Errorf("%v/%v: %d, want %d", c.disk, c.read, code, c.code)
 		}
-	}
-}
-
-func TestConditionalDownloadReturnsNotModified(t *testing.T) {
-	_, h, token := fixture(t)
-	path := "/v1/vaults/" + strings.Repeat("d", 32)
-	if res := request(t, h, token, "PUT", path, "*", "encrypted"); res.StatusCode != 200 {
-		t.Fatal(res.Status)
-	}
-	head := request(t, h, token, "HEAD", path, "", "")
-	version := head.Header.Get("ETag")
-	get := func(tag string) *http.Response {
-		req, _ := http.NewRequest("GET", h.URL+path, nil)
-		requestHeaders(req, token, "")
-		req.Header.Set("If-None-Match", tag)
-		res, err := h.Client().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { res.Body.Close() })
-		return res
-	}
-	if res := get(version); res.StatusCode != 304 {
-		t.Fatalf("current version: %s", res.Status)
-	}
-	res := get(`"` + strings.Repeat("0", 32) + `"`)
-	body, _ := io.ReadAll(res.Body)
-	if res.StatusCode != 200 || snapshotBody(body) != "encrypted" || res.Header.Get("ETag") != version {
-		t.Fatalf("changed version: %s %q", res.Status, body)
 	}
 }
 

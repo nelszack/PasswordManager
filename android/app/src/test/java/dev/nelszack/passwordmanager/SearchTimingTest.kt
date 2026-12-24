@@ -24,10 +24,4 @@ class SearchTimingTest {
         assertEquals(25L, timing.typed("mailbox", 2000))
         assertEquals(0L, timing.typed("", 2010))
     }
-
-    @Test fun knownFastLargeVaultRemovesFixed220msFloor() {
-        val delays = (1..15).map { SearchTiming.delayMillis("synthetic", 5, 80) }.sorted()
-        println("MOBILE_BENCH search_delay median_before_ms=220 p95_before_ms=220 median_after_ms=${delays[7]} p95_after_ms=${delays[14]}")
-        assertTrue(delays.last() <= 110)
-    }
 }

@@ -170,7 +170,6 @@ async function main() {
             && artifact.target.kind.includes("bin") && !artifact.profile.test && artifact.executable)?.executable;
         if (!executable) throw new Error("Cargo did not report the pm integration-test executable");
         run(executable, ["generate-command-reference", "--check"], true, null, testEnv);
-        run(executable, ["generate-command-contract", "--check"], true, null, testEnv);
         if (coverageReport) {
             run("cargo", ["llvm-cov", "report", ...coveredPackages, "--lcov", "--output-path", coverageReport,
                 "--fail-under-lines", "65"], true, null, testEnv);

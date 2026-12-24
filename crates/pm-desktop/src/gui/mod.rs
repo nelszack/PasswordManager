@@ -480,12 +480,20 @@ enum Message {
     Disclosure(presentation::Disclosure),
     FilterKind(Option<ItemKind>),
     ItemPage(usize),
-    SortItems(bool),
+    SortItems(presentation::ItemSort),
     ScrollPane(String, f32),
     ListViewport(f32, f32),
     MoveListFocus(usize, bool),
     /// More of the list after its first page: endpoint, session, load and reply.
     ListRest(u64, String, u64, Arc<Result<Reply, Failure>>),
+    /// The list in the chosen order: endpoint, session, the order and list it
+    /// was requested for, and the reply.
+    ListOrder(
+        u64,
+        String,
+        (presentation::ItemSort, u64),
+        Arc<Result<Reply, Failure>>,
+    ),
     FocusOutsideList(bool),
     SettingsSection(presentation::SettingsSection),
     Appearance(pm_service::config::Appearance),
@@ -1126,6 +1134,15 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.apply(message);
+        // Any message can change the list or its order.
+        match self.load_order() {
+            Some(order) => Task::batch([task, order]),
+            None => task,
+        }
+    }
+
+    fn apply(&mut self, message: Message) -> Task<Message> {
         if edits_draft(&message) && self.vault.editor.is_some() && !self.busy() {
             self.workspace.prepared = None;
         }
@@ -1156,6 +1173,9 @@ impl App {
             Message::Finished(serial, job, result) => return self.finish(serial, job, result),
             Message::ListRest(endpoint, session, generation, result) => {
                 return self.complete_list_rest(endpoint, &session, generation, &result);
+            }
+            Message::ListOrder(endpoint, session, wanted, result) => {
+                self.complete_order(endpoint, &session, wanted, &result);
             }
             Message::StatusEvent(endpoint, event) => return self.status_event(endpoint, event),
             Message::Tick(now) => return self.tick(now),
@@ -1975,6 +1995,9 @@ impl App {
                 Reply::Names(names) => {
                     self.names = names;
                     self.notice = "Vault name saved on this device.".into();
+                }
+                Reply::VaultFileAdded { id, vaults, names } => {
+                    return self.vault_file_added(id, vaults, names);
                 }
                 Reply::WebsiteOpened => {
                     self.notice = "Website opened in your default browser.".into()

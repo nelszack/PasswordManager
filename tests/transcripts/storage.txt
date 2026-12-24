@@ -59,7 +59,7 @@ $ pm storage rotate-key --key {root}/main.key --yes
 ! Error: That master password or key file does not open the unlocked vault; nothing was changed.
 $ pm storage rotate-key --key {root}/rekeyed.key --yes
 ? 0
-Data key rotated; every stored object was rewritten under the new key. Backups and other devices keep their copies under the old key until they sync or are replaced.
+Data key rotated; every stored object was rewritten under the new key. Backups keep the old key. Synced devices must download the vault again (`pm sync pull --copy`).
 $ pm storage status
 ? 0
 Vault file: [..].enc

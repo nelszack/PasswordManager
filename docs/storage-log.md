@@ -243,9 +243,9 @@ written) only costs a full transfer.
 
 ## Credential change (rewrap) and data-key rotation
 
-| | Credential change (`pm rekey`, desktop and Android "change credentials") | Data-key rotation (`pm storage rotate-key`) |
+| | Credential change (`pm rekey`, desktop and Android "change credentials") | Data-key rotation (`pm storage rotate-key`, desktop and Android "Replace encryption key") |
 |---|---|---|
-| Needs | the unlocked session (+ the new password or key file) | the vault's current password or key file, re-verified under the unlock throttle |
+| Needs | the unlocked session (+ the new password or key file) | the vault's current password or key file, checked again (under the unlock throttle in the CLI and desktop) |
 | Data key | unchanged | new random key |
 | Writes | one manifest: new key block and one empty frame (revision + 1); checkpoint, log and epoch untouched | a compacting commit: new epoch, new generation, every object rewritten; old generations removed |
 | Sync | the next upload is one full snapshot carrying the new key block at the next credential generation (the sync base names the old block, so no delta); deltas resume after it | the same commit adds the previous write key to the storage manifest's write-key history; the next upload is a full snapshot that proves the old write key and replaces it on the server in the same server commit; other devices' sessions cannot decrypt it and ask to unlock a comparison copy with the vault's credentials |
@@ -823,5 +823,4 @@ boundary of embedded, spilled and compacting saves, rekey and deletion).
 
 ## Follow-up
 
-- Data-key rotation from the desktop and Android UI (CLI only for now).
 - Parallel chunked checkpoint encoding for very large vaults.
