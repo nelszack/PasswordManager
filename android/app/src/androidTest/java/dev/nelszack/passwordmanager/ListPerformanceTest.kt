@@ -319,10 +319,11 @@ class ListPerformanceTest {
         }
         // Starring one item from its page saves it and hands the change to sync.
         val synced = MobileRedesignFixtureActivity.syncedChanges.get()
-        screen.clickRow("Account 00004")
+        // A row that small screens show without scrolling.
+        screen.clickRow("Account 00002")
         screen.clickDescribed("Add to favorites")
         screen.waitForDescribed("Remove from favorites")
-        assertTrue(Vault.commandJson(VaultCommands.item(4)).getBoolean("favorite"))
+        assertTrue(Vault.commandJson(VaultCommands.item(2)).getBoolean("favorite"))
         assertEquals(synced + 1, MobileRedesignFixtureActivity.syncedChanges.get())
     }
 

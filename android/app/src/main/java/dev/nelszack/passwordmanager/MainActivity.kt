@@ -780,16 +780,25 @@ open class MainActivity : ManagementActivity() {
                     android.widget.ArrayAdapter(
                         this@MainActivity,
                         android.R.layout.simple_spinner_dropdown_item,
-                        ListSort.entries.map { "Sort: ${it.label}" },
+                        ListSort.entries.map { it.label },
                     )
                 minimumHeight = MobileUi.dp(this@MainActivity, 48)
-                background = MobileUi.shape(this@MainActivity, outline = true, radius = 12)
                 setSelection(filters.sort.ordinal)
             }
-        layout.addView(sorting, MobileUi.margins(this, 12))
         val options =
             listOf("All" to null) + profiles.keys.map { MobileUi.kindLabel(it) to it }
-        val count = label("Loading your items…", 13f)
+        val count = MobileUi.text(this, "Loading your items…", 13f, muted = true)
+        // One row, and no sorting next to the selection controls, so that small screens keep room
+        // for the items. A selection keeps the order chosen before it.
+        layout.addView(
+            android.widget.LinearLayout(this).apply {
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                addView(count, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
+                if (!filters.selecting)
+                    addView(sorting, android.widget.LinearLayout.LayoutParams(-2, -2))
+            },
+            MobileUi.margins(this, if (filters.selecting) 12 else 0),
+        )
         // Selection mode: tap rows to choose them, then tag or trash them together.
         val chosen = MobileUi.text(this, "", 14f, muted = true)
         lateinit var tagChosen: android.widget.Button
