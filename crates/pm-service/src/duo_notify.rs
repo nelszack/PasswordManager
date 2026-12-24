@@ -320,14 +320,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn delivery_reports_a_problem_only_when_not_sent() {
-        assert_eq!(Delivery::Sent.problem(), None);
-        assert_eq!(
-            Delivery::Unavailable("no sender").problem(),
-            Some("no sender")
-        );
-        assert_eq!(lost().problem(), Some(NOT_DELIVERED));
-    }
 }

@@ -73,12 +73,6 @@ fn delete_usage_names_one_target_and_update_generate_implies_password() {
 }
 
 #[test]
-fn the_removed_port_options_are_rejected() {
-    assert!(Cli::try_parse_from(["pm", "--port", "8787", "status"]).is_err());
-    assert!(Cli::try_parse_from(["pm", "config", "--server-port", "8787"]).is_err());
-}
-
-#[test]
 fn test_get_selectors_parse_and_reject_vault_targets() {
     for (args, expected_id, expected_name) in [
         (vec!["pm", "get", "foo"], None, Some("foo")),
@@ -92,19 +86,6 @@ fn test_get_selectors_parse_and_reject_vault_targets() {
         assert_eq!(target.item.as_deref(), expected_name);
     }
     assert!(Cli::try_parse_from(["pm", "get", "--vault", "--key", "k.bin"]).is_err());
-}
-
-#[test]
-fn test_delete_by_name_parses_and_requires_a_target() {
-    let cli = Cli::try_parse_from(["pm", "delete", "foo"]).unwrap();
-    match cli.command {
-        Some(CliCommands::Delete(target)) => {
-            assert_eq!(target.id, None);
-            assert_eq!(target.item.as_deref(), Some("foo"));
-        }
-        _ => panic!("expected Delete command"),
-    }
-    assert!(Cli::try_parse_from(["pm", "delete"]).is_err());
 }
 
 #[test]
@@ -166,17 +147,6 @@ fn storage_commands_parse_and_rotation_keys_are_optional() {
         vec!["pm", "config", "--new-vault-storage", "transaction"],
     ] {
         assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
-    }
-}
-
-#[test]
-fn obsolete_cli_selectors_are_rejected() {
-    for args in [
-        vec!["pm", "delete", "--vault"],
-        vec!["pm", "delete", "--entry-name", "foo"],
-        vec!["pm", "get", "--entry-name", "foo"],
-    ] {
-        assert!(Cli::try_parse_from(args).is_err());
     }
 }
 

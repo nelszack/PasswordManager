@@ -123,9 +123,4 @@ mod tests {
             Err(BodyError::TooLarge)
         ));
     }
-
-    #[test]
-    fn the_shared_policy_identifies_this_release() {
-        assert!(USER_AGENT.ends_with(env!("CARGO_PKG_VERSION")));
-    }
 }

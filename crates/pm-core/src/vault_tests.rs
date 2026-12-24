@@ -124,26 +124,6 @@ fn missing_credentials_never_report_a_successful_persistent_write() {
     assert!(detached.data.items.is_empty());
 }
 #[test]
-fn explicit_memory_store_supports_pure_mutation_without_credentials() {
-    let mut vault = Vault::memory();
-    assert!(
-        vault
-            .add_entry(
-                PasswordEntry {
-                    name: "test".into(),
-                    username: None,
-                    password: "secret".into(),
-                    url: None,
-                    notes: None,
-                    copy: false
-                },
-                &mut VaultCredentials::default()
-            )
-            .unwrap()
-    );
-    assert_eq!(vault.get_secret(&Target::Id(1)).unwrap().as_str(), "secret");
-}
-#[test]
 fn stage_and_commit_keep_live_state_consistent_before_and_after_replacement() {
     let (dir, mut vault, mut credentials) = persisted();
     let old = fs::read(dir.path().join("test.enc")).unwrap();

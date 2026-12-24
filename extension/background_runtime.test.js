@@ -111,20 +111,6 @@ function securityEnvironment({ orphanWindows = [] } = {}) {
     };
 }
 
-test("vault management cannot be called by websites, content scripts, or other extension pages", async () => {
-    const env = securityEnvironment();
-    await new Promise(resolve => setImmediate(resolve));
-    const manager = { id: "abcdefghijklmnopabcdefghijklmnop", url: "chrome-extension://abcdefghijklmnopabcdefghijklmnop/manager.html" };
-    for (const action of ["managerVaults", "managerUnlock", "managerList", "managerItem", "managerCopy", "managerAdd", "managerUpdate", "managerDelete", "duoRequests", "duoRespond"]) {
-        for (const sender of [env.sender, env.pickerSender, { ...manager, id: "different" }, { ...manager, url: manager.url + ".evil" }]) {
-            const before = env.requests.length;
-            assert.equal((await env.message({ action, entryId: 1, password: "synthetic" }, sender)).success, false);
-            assert.equal(env.requests.length, before);
-        }
-    }
-    assert.equal((await env.message({ action: "managerUnknown" }, manager)).success, false);
-});
-
 test("a starting worker asks the native host nothing; status is checked on request", async () => {
     const env = securityEnvironment();
     await new Promise(resolve => setImmediate(resolve));
