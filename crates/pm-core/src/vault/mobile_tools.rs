@@ -353,6 +353,23 @@ impl MobileState {
         Ok(json!({ "locked": true }))
     }
 
+    /// Replaces the data key, keeping the password or key file, which `key`
+    /// must supply again. The session stays open; biometric material made
+    /// before stops working, so the app asks for a new enrollment.
+    pub(super) fn rotate_data_key(
+        &mut self,
+        credential: Credential,
+        key: Payload,
+        confirmed: bool,
+    ) -> Result<Value, String> {
+        if !confirmed {
+            return Err("Confirm replacing the encryption key".into());
+        }
+        let current = existing_credentials(credential, key)?;
+        self.with_unlocked(|vault, credentials| vault.rotate_data_key_with(credentials, &current))?;
+        Ok(json!({ "rotated": true }))
+    }
+
     /// Counts this vault's recovery copies ([`persistence::recovery_copies`]):
     /// rekey copies and the copies sync and conflict resolution keep.
     pub(super) fn rekey_recovery(&self) -> Result<Value, String> {

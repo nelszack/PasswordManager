@@ -124,6 +124,7 @@ fn queued_current_vault_actions_cannot_dispatch_without_an_unlock_session() {
         Action::Backup,
         Action::Export,
         Action::Rekey,
+        Action::RotateKey,
         Action::Search,
         Action::Import,
         Action::PreviewImport,
@@ -145,6 +146,57 @@ fn queued_current_vault_actions_cannot_dispatch_without_an_unlock_session() {
     );
     app.workspace.files.review = Some("synthetic-review".into());
     assert!(app.workspace.prepare(Action::Import, &app).is_ok());
+}
+
+#[test]
+fn replacing_the_encryption_key_confirms_and_sends_the_existing_credentials() {
+    let mut app = app();
+    assert!(app.workspace.prepare(Action::RotateKey, &app).is_err());
+    app.workspace.credentials.password = "synthetic fixture password".into();
+    // The password already exists, so it is not typed twice.
+    let _ = app.workflow(Event::Run(Action::RotateKey));
+    assert!(!app.busy(), "nothing is sent before confirming");
+    let prepared = app.workspace.prepared.as_ref().unwrap();
+    assert!(
+        prepared
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .contains("Sync your other devices first")
+    );
+    assert!(matches!(
+        &prepared.command,
+        ServerCommand::Storage(pm_service::types::StorageCommand::RotateKey {
+            key: PasswordType::Password(password)
+        }) if password == "synthetic fixture password"
+    ));
+    let _ = app.workflow(Event::Confirm);
+    assert!(app.busy());
+    assert!(app.workspace.credentials.password.is_empty());
+}
+
+#[test]
+fn an_added_vault_file_is_selected_to_unlock_but_never_replaces_an_open_vault() {
+    let vaults = || vec!["added.enc".to_owned(), "selected.enc".to_owned()];
+    let names = || {
+        let mut names = crate::gui::vault_names::Names::default();
+        names.0.insert("added.enc".into(), "Work".into());
+        names
+    };
+    let mut app = app();
+    app.connection.vault = Some("selected.enc".into());
+    app.workspace.files.path = "/synthetic/copy.enc".into();
+    let _ = app.vault_file_added("added.enc".into(), vaults(), names());
+    assert_eq!(app.connection.vault.as_deref(), Some("selected.enc"));
+    assert_eq!(app.connection.vaults, vaults());
+    assert!(app.notice.contains("Work") && app.workspace.files.path.is_empty());
+
+    app.connection.session = None;
+    app.tab = Tab::Tools;
+    let _ = app.vault_file_added("added.enc".into(), vaults(), names());
+    assert_eq!(app.connection.vault.as_deref(), Some("added.enc"));
+    assert_eq!(app.tab, Tab::Vault);
+    assert!(app.notice.contains("Unlock it"));
 }
 
 #[test]

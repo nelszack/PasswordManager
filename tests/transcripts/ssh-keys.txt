@@ -1,0 +1,81 @@
+# An SSH private key is several lines; every line must be saved.
+$ pm new --key {root}/vault.key
+? 0
+Vault "Personal vault" ([..].enc) created and unlocked.
+Next: add an item with `pm add --name NAME`, or import with `pm import --path FILE`.
+Once it has items, keep a copy with `pm backup create --path FILE`.
+$ pm --password-stdin add --type ssh-key --name Piped
+< -----BEGIN OPENSSH PRIVATE KEY-----
+< c3ludGhldGljIHRyYW5zY3JpcHQga2V5LCBub3QgYSByZWFsIG9uZQ==
+< -----END OPENSSH PRIVATE KEY-----
+? 0
+Added "Piped".
+$ pm get Piped --password-only
+? 0
+-----BEGIN OPENSSH PRIVATE KEY-----
+c3ludGhldGljIHRyYW5zY3JpcHQga2V5LCBub3QgYSByZWFsIG9uZQ==
+-----END OPENSSH PRIVATE KEY-----
+% file id_synthetic
+-----BEGIN OPENSSH PRIVATE KEY-----
+c3ludGhldGljIHRyYW5zY3JpcHQga2V5LCBub3QgYSByZWFsIG9uZQ==
+-----END OPENSSH PRIVATE KEY-----
+% end
+$ pm add --type ssh-key --name Filed --secret-file {root}/id_synthetic
+? 0
+Added "Filed".
+$ pm get Filed --password-only
+? 0
+-----BEGIN OPENSSH PRIVATE KEY-----
+c3ludGhldGljIHRyYW5zY3JpcHQga2V5LCBub3QgYSByZWFsIG9uZQ==
+-----END OPENSSH PRIVATE KEY-----
+# A key cut off before its last line saves nothing.
+$ pm --password-stdin add --type ssh-key --name Cut
+< -----BEGIN OPENSSH PRIVATE KEY-----
+? 1
+! Error: The private key is incomplete: its "-----END OPENSSH PRIVATE KEY-----" line is missing. Nothing was saved
+$ pm --password-stdin update Piped --password
+< -----BEGIN OPENSSH PRIVATE KEY-----
+? 1
+! Error: The password is incomplete: its "-----END OPENSSH PRIVATE KEY-----" line is missing. Nothing was saved
+$ pm get Piped --password-only
+? 0
+-----BEGIN OPENSSH PRIVATE KEY-----
+c3ludGhldGljIHRyYW5zY3JpcHQga2V5LCBub3QgYSByZWFsIG9uZQ==
+-----END OPENSSH PRIVATE KEY-----
+$ pm update Piped --secret-file {root}/id_synthetic
+? 3
+! Error: Item not found or unchanged.
+! Did you mean: "Piped"? Or search with `pm search Piped`.
+$ pm update Piped --secret-file {root}/missing
+? 2
+! Error: Could not read the secret from {root}/missing: [..]
+% file id_cut
+-----BEGIN OPENSSH PRIVATE KEY-----
+c3ludGhldGljIHRyYW5zY3JpcHQga2V5LCBub3QgYSByZWFsIG9uZQ==
+% end
+$ pm update Piped --secret-file {root}/id_cut
+? 2
+! Error: The key in {root}/id_cut is incomplete: its "-----END OPENSSH PRIVATE KEY-----" line is missing. Nothing was saved
+# A key is one value: the next line is the secret field.
+$ pm --password-stdin add --type ssh-key --name Both --secret-field Passphrase
+< synthetic passphrase
+< -----BEGIN OPENSSH PRIVATE KEY-----
+< c3ludGhldGljIHRyYW5zY3JpcHQga2V5LCBub3QgYSByZWFsIG9uZQ==
+< -----END OPENSSH PRIVATE KEY-----
+? 0
+Added "Both".
+$ pm get Both --password-only
+? 0
+-----BEGIN OPENSSH PRIVATE KEY-----
+c3ludGhldGljIHRyYW5zY3JpcHQga2V5LCBub3QgYSByZWFsIG9uZQ==
+-----END OPENSSH PRIVATE KEY-----
+$ pm get Both --field Passphrase
+? 0
+synthetic passphrase
+$ pm list
+? 0
+#3  Both   SSH key
+#2  Filed  SSH key
+#1  Piped  SSH key
+
+3 items. Show one with `pm get NAME` or `pm get --id ID`.

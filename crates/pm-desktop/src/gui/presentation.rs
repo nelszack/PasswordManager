@@ -74,6 +74,80 @@ impl std::fmt::Display for SettingsSection {
     }
 }
 
+/// The order of the vault list. The list itself is kept in name order; the
+/// service supplies the others, since a summary carries no dates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum ItemSort {
+    #[default]
+    Name,
+    NameReversed,
+    Changed,
+    Added,
+    OldestPassword,
+}
+
+impl ItemSort {
+    pub const ALL: [Self; 5] = [
+        Self::Name,
+        Self::NameReversed,
+        Self::Changed,
+        Self::Added,
+        Self::OldestPassword,
+    ];
+
+    /// How to ask the service for this order: the field, and whether it is
+    /// descending. `None` when the name order already answers it.
+    pub fn requested(self) -> Option<(SortField, bool)> {
+        match self {
+            Self::Name | Self::NameReversed => None,
+            Self::Changed => Some((SortField::Modified, true)),
+            Self::Added => Some((SortField::Created, true)),
+            Self::OldestPassword => Some((SortField::PasswordAge, false)),
+        }
+    }
+
+    /// Which of `count` matching items the list shows at `position`.
+    pub fn index(self, position: usize, count: usize) -> usize {
+        if self == Self::NameReversed {
+            count - 1 - position
+        } else {
+            position
+        }
+    }
+}
+
+impl std::fmt::Display for ItemSort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Name => "A–Z",
+            Self::NameReversed => "Z–A",
+            Self::Changed => "Recently changed",
+            Self::Added => "Recently added",
+            Self::OldestPassword => "Oldest password",
+        })
+    }
+}
+
+/// Where the service placed each item in an order other than by name.
+struct ListOrder {
+    sort: ItemSort,
+    ranks: std::collections::HashMap<usize, usize, IdHash>,
+}
+
+impl ListOrder {
+    /// Items added since the order was read are the newest ones.
+    fn rank(&self, id: usize) -> usize {
+        self.ranks
+            .get(&id)
+            .copied()
+            .unwrap_or(if self.sort == ItemSort::OldestPassword {
+                usize::MAX
+            } else {
+                0
+            })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ScaleChoice(pub u16);
 impl std::fmt::Display for ScaleChoice {
@@ -143,6 +217,10 @@ pub(super) struct VaultView {
     pub pin_new: SecretString,
     pub pin_confirm: SecretString,
     matching: std::cell::RefCell<Option<MatchingItems>>,
+    order: Option<ListOrder>,
+    /// The order last asked for, and the `items_epoch` it was asked for, so a
+    /// changed list is ordered again but a failed request is not repeated.
+    pub order_requested: Option<(ItemSort, u64)>,
     /// Distinct tags of the loaded items, sorted; rebuilt when the items change.
     tags: std::cell::RefCell<Option<Vec<String>>>,
     search_text: std::cell::RefCell<std::collections::HashMap<usize, SearchText, IdHash>>,
@@ -180,7 +258,7 @@ impl VaultView {
 
 pub(super) struct State {
     choices: std::cell::RefCell<ChoiceCache>,
-    pub reverse_items: bool,
+    pub sort: ItemSort,
     /// Where closing the window stands.
     pub close: CloseFlow,
     pub transfer_generated: bool,
@@ -264,7 +342,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             choices: std::cell::RefCell::default(),
-            reverse_items: false,
+            sort: ItemSort::default(),
             close: CloseFlow::Open,
             transfer_generated: false,
             width: 1060.0,
@@ -480,6 +558,26 @@ impl App {
         self.vault.tags.get_mut().take();
     }
 
+    pub(super) fn sort_items(&mut self, sort: ItemSort) {
+        if self.ui.sort != sort {
+            // A reply for the previous choice is ignored, so choosing that
+            // order again has to ask again.
+            self.vault.order_requested = None;
+        }
+        self.ui.sort = sort;
+        self.vault.item_page = 0;
+        self.vault.matching.get_mut().take();
+    }
+
+    /// Show the list in the order of `ids`, which the service sorted by `sort`.
+    pub(super) fn order_items(&mut self, sort: ItemSort, ids: impl Iterator<Item = usize>) {
+        self.vault.order = Some(ListOrder {
+            sort,
+            ranks: ids.zip(1..).collect(),
+        });
+        self.vault.matching.get_mut().take();
+    }
+
     pub(super) fn replace_items(&mut self, items: Vec<ItemSummary>) {
         self.vault.items_epoch = next_epoch();
         self.vault.matching.get_mut().take();
@@ -541,7 +639,7 @@ impl App {
                 }
                 _ => Box::new(0..self.vault.items.len()),
             };
-            let indices =
+            let mut indices: Vec<usize> =
                 candidates
                     .filter(|&index| {
                         let item = &self.vault.items[index];
@@ -563,6 +661,11 @@ impl App {
                             })
                     })
                     .collect();
+            if let Some(order) = &self.vault.order
+                && order.sort == self.ui.sort
+            {
+                indices.sort_by_cached_key(|&index| order.rank(self.vault.items[index].id));
+            }
             self.vault.matches_epoch.set(next_epoch());
             *cache = Some(MatchingItems {
                 query: zeroize::Zeroizing::new(self.vault.query.clone()),

@@ -82,6 +82,18 @@ class SyntheticScreen<A : Activity>(
             it.performClick()
         }
 
+    /** Waits for the icon button described as [description]. */
+    fun waitForDescribed(description: String) = described(description) {}
+
+    fun clickDescribed(description: String) = described(description) { it.performClick() }
+
+    private fun described(description: String, action: (View) -> Unit) =
+        act(
+            "Expected icon button: $description",
+            { all -> all.firstOrNull { it.isClickable && it.contentDescription == description } },
+            action,
+        )
+
     /**
      * Taps the list row showing [text]. After a search the search field shows the same text, so
      * this waits for the row itself: the field alone must not satisfy the wait.

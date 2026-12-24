@@ -934,6 +934,15 @@ impl Vault {
         credentials: &mut VaultCredentials,
         credential: &PasswordType,
     ) -> Result<(), VaultError> {
+        self.rotate_data_key_with(credentials, &VaultCredentials::Unlock(credential.clone()))
+    }
+    /// [`Self::rotate_data_key`] for credentials a host supplied, such as the
+    /// contents of a picked key file.
+    pub(crate) fn rotate_data_key_with(
+        &mut self,
+        credentials: &mut VaultCredentials,
+        credential: &VaultCredentials,
+    ) -> Result<(), VaultError> {
         if credentials.is_locked() {
             return Err(VaultError::Locked);
         }
@@ -1109,6 +1118,12 @@ impl Vault {
         })
     }
 }
+/// A vault in use is a manifest beside a storage directory, so its `.enc`
+/// file alone holds no items and is refused.
+pub(super) const MANIFEST_IMPORT: &str = "this file is only part of a vault: its items are in the \
+folder beside it. Make an encrypted backup of that vault where it opens, then restore the backup \
+here";
+
 /// List opaque vault IDs without opening or decrypting their contents.
 pub fn list_vaults() -> Result<Vec<String>, VaultError> {
     list_vaults_in(&data_dir())
@@ -1118,6 +1133,33 @@ fn list_vaults_in(directory: &Path) -> Result<Vec<String>, VaultError> {
     crate::file::list_vault_files(directory).map_err(|error| {
         VaultError::Persistence(format!("could not list vault directory: {error}"))
     })
+}
+
+/// Add a copy of the portable encrypted vault file at `path` to this device,
+/// under a new vault ID. It is not decrypted: its own master password or key
+/// file opens it later.
+pub fn import_vault_file(path: &Path) -> Result<String, VaultError> {
+    let bytes = crate::file::read_bounded_file(path, MAX_VAULT_BYTES)
+        .map_err(|error| VaultError::InvalidInput(format!("could not read that file: {error}")))?;
+    import_vault_bytes(&data_dir(), &bytes)
+}
+
+/// [`import_vault_file`] for bytes a host already read.
+pub(super) fn import_vault_bytes(directory: &Path, bytes: &[u8]) -> Result<String, VaultError> {
+    if crate::encryption::is_storage_manifest(bytes) {
+        return Err(VaultError::InvalidInput(MANIFEST_IMPORT.into()));
+    }
+    if super::backup::is_backup(bytes) {
+        return Err(VaultError::InvalidInput(
+            "this file is an encrypted backup; restore it as a backup instead".into(),
+        ));
+    }
+    crate::encryption::validate_vault_header(bytes)
+        .map_err(|error| VaultError::InvalidInput(error.into()))?;
+    let name = format!("{}.enc", hex::encode(rand::random::<[u8; 16]>()));
+    crate::file::write_private(&directory.join(&name), bytes, false)
+        .map_err(VaultError::Persistence)?;
+    Ok(name)
 }
 
 pub fn validate_vault_filename(name: &str) -> Result<(), VaultError> {
@@ -2217,6 +2259,24 @@ mod tests {
         fs::create_dir(directory.path().join("directory.enc")).unwrap();
         assert_eq!(list_vaults_in(directory.path()).unwrap(), vec!["vault.enc"]);
         assert!(lookup_vault_in(directory.path(), &mut session(42), Some("link.enc")).is_err());
+    }
+    #[test]
+    fn a_portable_vault_file_is_added_as_its_own_vault() {
+        let (source, vault, mut key) = stored();
+        let snapshot = vault.sync_snapshot().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let name = import_vault_bytes(target.path(), &snapshot).unwrap();
+        assert_eq!(list_vaults_in(target.path()).unwrap(), vec![name.clone()]);
+        let (_, opened) = lookup_vault_in(target.path(), &mut key, Some(&name))
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.data.items, vault.data.items);
+        // A vault in use is a manifest whose items live beside it.
+        let manifest = fs::read(source.path().join("vault.enc")).unwrap();
+        for refused in [&manifest[..], b"", b"not a vault", &snapshot[..40]] {
+            assert!(import_vault_bytes(target.path(), refused).is_err());
+        }
+        assert_eq!(list_vaults_in(target.path()).unwrap(), vec![name]);
     }
     #[test]
     fn rekey_process_crash_helper() {

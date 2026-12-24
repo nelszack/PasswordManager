@@ -475,8 +475,8 @@ fn storage_command(
                 rotated?;
                 ResponsePayload::Message(
                     "Data key rotated; every stored object was rewritten under the new key. \
-                     Backups and other devices keep their copies under the old key until they \
-                     sync or are replaced."
+                     Backups keep the old key. Synced devices must download the vault again \
+                     (`pm sync pull --copy`)."
                         .into(),
                 )
             }

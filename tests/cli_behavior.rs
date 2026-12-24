@@ -1509,6 +1509,71 @@ fn deleting_a_selected_or_default_vault_preserves_other_vaults_and_shared_keys()
     assert!(keys[2].is_file());
 }
 
+/// The Android app's encrypted vault snapshot opens in the CLI as its own vault.
+#[test]
+fn a_vault_file_saved_by_the_android_app_is_added_and_opened() {
+    use password_manager::{
+        mobile::{Binary, MobileVault},
+        types::{ItemKind, PasswordEntry, ServerCommand, TypedEntry},
+    };
+    let phone = tempfile::tempdir().unwrap();
+    let api = MobileVault::new(phone.path().to_path_buf()).unwrap();
+    let call = |request: &str, key: Option<&[u8]>| {
+        let key = key.map(|key| key.to_vec().into());
+        let bytes = Binary { data: None, key };
+        api.call_binary(request, bytes).unwrap()
+    };
+    let (_, key) = call(r#"{"op":"new_key_file"}"#, None);
+    let key = key.unwrap();
+    call(r#"{"op":"create_key"}"#, Some(&key));
+    let add = ServerCommand::Add {
+        entry: TypedEntry {
+            entry: PasswordEntry {
+                name: "From the phone".into(),
+                username: None,
+                password: "synthetic-secret".into(),
+                url: None,
+                notes: None,
+                copy: false,
+            },
+            kind: ItemKind::Login,
+            additional_urls: vec![],
+            custom_fields: vec![],
+            tags: vec![],
+            favorite: false,
+        },
+        copy_timeout: 0,
+        check_strength: false,
+    };
+    call(
+        &serde_json::json!({"op": "vault", "command": add}).to_string(),
+        None,
+    );
+    let (_, snapshot) = call(r#"{"op":"snapshot"}"#, None);
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    std::fs::write(root.join("phone.key"), &*key).unwrap();
+    std::fs::write(root.join("phone.enc"), &*snapshot.unwrap()).unwrap();
+    let _server = ServerGuard::start(root);
+    create_unlocked_key_vault(root, None);
+    assert_success(&run(
+        root,
+        &["vaults", "import", "--path", "phone.enc", "--name", "Phone"],
+    ));
+    // The open vault stays open, and the added one keeps its own key file.
+    assert_success(&run(root, &["list"]));
+    assert_success(&run(root, &["lock"]));
+    assert_success(&run(
+        root,
+        &["unlock", "--vault", "Phone", "--key", "phone.key"],
+    ));
+    let listed = run(root, &["list"]);
+    assert_success(&listed);
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed.contains("From the phone"), "{listed}");
+}
+
 #[test]
 fn explicit_vault_selection_and_rekey_preserve_the_vault_id() {
     let root = tempfile::tempdir().unwrap();

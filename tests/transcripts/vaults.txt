@@ -50,3 +50,13 @@ $ pm vaults
 Personal  [..].enc
 
 Open one with `pm unlock --vault NAME`; rename with `pm vaults --rename FILE --name NAME`.
+# Only an encrypted vault file is added; anything else leaves the vaults alone.
+$ pm vaults import --path {root}/missing.enc
+? 2
+! Error: Not imported: could not read that file: [..]
+$ pm vaults import --path {root}/personal.key --name Copy
+? 2
+! Error: Not imported: invalid or truncated encrypted vault header
+$ pm vaults import --path {root}/personal.key --name ""
+? 2
+! Error: Choose a vault name with 1-80 characters and no line breaks.

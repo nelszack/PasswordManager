@@ -300,6 +300,35 @@ internal object MobileUi {
         return input
     }
 
+    /**
+     * Switches a secret [input] made by [field] between one hidden line and visible multi-line
+     * text, such as an SSH private key. Its text is kept.
+     */
+    fun multiline(input: EditText, enabled: Boolean, numeric: Boolean = false) {
+        input.inputType =
+            when {
+                enabled ->
+                    android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                        android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                numeric ->
+                    android.text.InputType.TYPE_CLASS_NUMBER or
+                        android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                else ->
+                    android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+        input.isSingleLine = !enabled
+        input.minLines = if (enabled) 5 else 1
+        layoutOf(input)?.endIconMode =
+            if (enabled) com.google.android.material.textfield.TextInputLayout.END_ICON_NONE
+            else com.google.android.material.textfield.TextInputLayout.END_ICON_PASSWORD_TOGGLE
+        // Last: everything above, removing the show/hide toggle too, resets how the text is shown.
+        input.transformationMethod =
+            if (enabled) null
+            else android.text.method.PasswordTransformationMethod.getInstance()
+    }
+
     /** Changes the label of an input made by [field] (the show/hide toggle follows it). */
     fun relabel(input: EditText, label: String) {
         layoutOf(input)?.hint = label

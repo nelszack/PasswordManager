@@ -677,3 +677,41 @@ fn config_arguments_map_to_the_same_config_changes() {
     assert_eq!(changes.default_vault.as_deref(), Some("work.enc"));
     assert!(changes.desktop_appearance.is_none() && changes.sync_server_url.is_none());
 }
+
+#[test]
+fn bulk_needs_items_and_exactly_one_kind_of_change() {
+    for args in [
+        &["a", "b", "--add-tag", "work", "--add-tag", "aws"][..],
+        &["--id", "1", "--id", "2", "--favorite"],
+        &["a", "--id", "2", "--trash"],
+        &["a", "--unfavorite"],
+    ] {
+        let args = ["pm", "bulk"].iter().chain(args);
+        assert!(Cli::try_parse_from(args).is_ok());
+    }
+    for args in [
+        &["a"][..],
+        &["--trash"],
+        &["a", "--trash", "--favorite"],
+        &["a", "--favorite", "--unfavorite"],
+        &["a", "--add-tag", "work", "--trash"],
+    ] {
+        let parsed = Cli::try_parse_from(["pm", "bulk"].iter().chain(args));
+        assert!(parsed.is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn a_secret_file_replaces_the_prompt_and_excludes_generation() {
+    let add = ["pm", "add", "--name", "key", "--secret-file", "id_ed25519"];
+    let update = ["pm", "update", "key", "--secret-file", "id_ed25519"];
+    for args in [&add[..], &update[..]] {
+        assert!(Cli::try_parse_from(args).is_ok());
+        assert!(Cli::try_parse_from(args.iter().chain(&["--generate"])).is_err());
+    }
+    assert_command!(
+        ["pm", "vaults", "import", "--path", "copy.enc", "--name", "Work"],
+        CliCommands::Vaults { command: Some(VaultsCommand::Import { ref name, .. }), .. }
+            if name.as_deref() == Some("Work")
+    );
+}

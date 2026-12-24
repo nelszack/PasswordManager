@@ -775,18 +775,24 @@ pub enum SortField {
     Id,
     /// Item name, compared case-insensitively.
     Name,
-    /// Creation time.
+    /// Creation time, oldest first.
     Created,
-    /// Last modification time.
+    /// Last modification time, oldest first.
     Modified,
-    /// Age of the current password.
+    /// Age of the current password, oldest first.
     PasswordAge,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BulkAction {
-    AddTags { tags: Vec<String> },
+    AddTags {
+        tags: Vec<String>,
+    },
+    /// Star or unstar every selected item.
+    Favorite {
+        favorite: bool,
+    },
     Trash,
 }
 

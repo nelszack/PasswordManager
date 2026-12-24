@@ -2503,15 +2503,36 @@ fn bulk_edits_are_atomic_and_reject_stale_or_invalid_selections() {
     assert_eq!(vault.data.revision, 1);
     assert_eq!(vault.item(1).unwrap().metadata.tags, ["Work"]);
     assert_eq!(vault.item(2).unwrap().metadata.tags, ["Work"]);
+    let starred = |vault: &Vault| [1, 2].map(|id| vault.item(id).unwrap().metadata.favorite);
+    let favorite = |favorite| BulkAction::Favorite { favorite };
+    assert!(
+        vault
+            .bulk_edit(vec![1, 2], 1, favorite(true), &mut key(42))
+            .unwrap()
+    );
+    assert_eq!((vault.data.revision, starred(&vault)), (2, [true, true]));
+    // Starring what is already starred changes nothing and says so.
+    assert!(
+        !vault
+            .bulk_edit(vec![1, 2], 2, favorite(true), &mut key(42))
+            .unwrap()
+    );
+    assert_eq!(vault.data.revision, 2);
+    assert!(
+        vault
+            .bulk_edit(vec![2], 2, favorite(false), &mut key(42))
+            .unwrap()
+    );
+    assert_eq!((vault.data.revision, starred(&vault)), (3, [true, false]));
     assert!(
         vault
             .bulk_edit(vec![1, 2], 0, BulkAction::Trash, &mut key(42))
             .is_err()
     );
     vault
-        .bulk_edit(vec![1, 2], 1, BulkAction::Trash, &mut key(42))
+        .bulk_edit(vec![1, 2], 3, BulkAction::Trash, &mut key(42))
         .unwrap();
-    assert_eq!(vault.data.revision, 2);
+    assert_eq!(vault.data.revision, 4);
     assert_eq!(vault.active_items().count(), 0);
 
     let mut vault = memory();

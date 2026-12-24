@@ -90,8 +90,9 @@ items** and **Tools → Password history** provide recovery afterward.
 Open **Advanced unlock options** to choose a key file or change the inactivity timeout for that session. With no vaults, the welcome screen offers creation and import/restore directly. Narrow windows show the item list and details one at a time; **Back to items** returns to the list. Search can be narrowed by item type, with **Advanced search** beside the list.
 
 Large item lists show 50 items per page. Use Previous/Next or enter a page
-number to jump directly; search still covers the whole vault. The A–Z/Z–A control
-changes name order. Ctrl/Cmd+R refreshes the list.
+number to jump directly; search still covers the whole vault. The sort control
+orders the list by name (A–Z or Z–A), most recently changed, most recently added,
+or oldest password first. Ctrl/Cmd+R refreshes the list.
 
 The Generator tab can transfer its exact output into a new or existing item
 draft without using the clipboard. Confirm replacement, review the item, then
@@ -115,7 +116,9 @@ FileChooser backend such as `xdg-desktop-portal-gtk` or
 `xdg-desktop-portal-kde`. If your desktop lacks a file-picker portal, enter
 the absolute key-file path directly. Windows and macOS use their native dialogs.
 
-The primary secret stays unchanged during edits unless **Replace primary secret** is checked. An empty replacement deliberately clears it.
+The saved secret stays unchanged during edits unless you choose **Change password**
+(or the button named for the item's secret, such as **Change private key**); **Keep the
+saved password** undoes that. An empty replacement deliberately clears it.
 **Generate a strong password** fills a new secret that is committed only
 when you save the item. The Generator tab also creates passwords and
 passphrases independently of the vault, with character-class controls, a custom
@@ -127,10 +130,10 @@ configured clipboard cleanup; see [clipboard behavior](#clipboard-behavior).
 
 Vault names are labels on this device, stored in `vault-names.json` beside the
 configuration. Encrypted filenames are unchanged; the advanced unlock section
-shows the underlying filename when needed. **Settings → Security → Save vault
-name** changes the selected vault's label. Names survive preference resets.
+shows the underlying filename when needed. **Settings → This vault → Save vault name** changes the selected vault's label. Names survive preference resets.
 
-Item details offers **Copy username**, **Copy secret**, and **Open website**.
+Item details offers **Copy username**, a copy button named for the item's secret
+(such as **Copy password** or **Copy card number**), and **Open website**.
 Website opening accepts explicit HTTP/HTTPS URLs without embedded credentials or
 wildcards and uses the system browser. Username copying checks the unlock session
 and item revision, follows the clipboard timeout, and is disabled at timeout zero.
@@ -154,9 +157,10 @@ open item draft and offers **Return to item draft**. Navigating to another
 item requires saving or explicitly discarding dirty changes.
 
 **Settings → Appearance** provides Dark, Light, and High contrast themes and
-100%, 115%, and 130% interface sizes. Appearance previews immediately and persists
-when you save settings. Settings are grouped into Appearance, Security,
-Passwords, Recovery, and Connection; Save remains visible in each section.
+interface sizes from 100% to 200%. Appearance previews immediately and persists
+when you save settings. Settings are grouped into Appearance, This vault,
+Security, Passwords, Recovery, Sync, and Browser & service; Save remains visible in
+each section.
 Section navigation scrolls with the settings content to leave room for controls
 at enlarged sizes. Very short windows scroll the whole page. The keyboard guide
 opens in the main content area and can be closed without moving the current form.
@@ -170,7 +174,7 @@ leave its context or the deleted item is restored or erased. Recovery dates use
 the same readable local format as item details. A health check with no login
 items explains that there is nothing to assess and does not display a score.
 
-Choose **Shortcuts** for the keyboard guide. Ctrl (Command on macOS) + F searches.
+Choose **Help** for common tasks and the keyboard guide. Ctrl (Command on macOS) + F searches.
 With that same modifier, N creates an item, S saves the current item or settings,
 1–4 switches between Vault, Generator, Tools, and Settings, E edits the selected
 item, and L locks the vault. Ctrl/Command+Shift+C copies the selected item's username,
@@ -217,13 +221,8 @@ other preferences. **Reset to defaults** resets every preference after confirmat
 Unsaved edits to other settings do not overwrite unrelated preferences changed
 through the CLI in the meantime.
 
-Stop the running server before changing its configured port, including when a
-reset would change that port. The GUI switches its connection to the new port
-after saving, unless the current connection uses a temporary port. The separate
-**Temporary connection port** control connects to an existing server without
-changing the saved port or starting a new server. Vault filenames appear on the
-unlock screen after connecting; the disconnected screen hides them. Recovery changes
-require a server restart. **Settings → Browser & service** provides **Stop local service…** and **Start local service**. Stopping requires confirmation because it locks the vault, discards an open draft, and disconnects the CLI and extension. Closing the window leaves the existing server
+Vault filenames appear on the unlock screen after connecting; the disconnected
+screen hides them. Recovery changes require a server restart. **Settings → Browser & service** provides **Stop local service…** and **Start local service**. Stopping requires confirmation because it locks the vault, discards an open draft, and disconnects the CLI and extension. Closing the window leaves the existing server
 and lock policy in effect.
 
 The local service notifies the window of CLI/extension locks and vault
@@ -264,8 +263,8 @@ in **Tools**:
 | Tools section | Available operations |
 | --- | --- |
 | History, trash & audit | Select an item and restore a saved password revision; restore or permanently purge trash; audit weak, reused, duplicate, stale, breached, or under-protected passwords of logins, API secrets, and Wi-Fi networks. |
-| Import, export & backups | Preview CSV/JSON/Bitwarden imports, choose conflict handling, import into the current or a new vault, export plaintext CSV or portable JSON, and create/restore complete encrypted backups. |
-| Vault security | Create a named vault with a password or key file and open it, rekey, or delete a vault. |
+| Import, export & backups | Preview CSV/JSON/Bitwarden imports, choose conflict handling, import into the current or a new vault, export plaintext CSV or portable JSON, create/restore complete encrypted backups, and add an encrypted vault file from elsewhere. |
+| Vault security | Create a named vault with a password or key file and open it, rekey, replace the encryption key, or delete a vault. |
 | Advanced search | Combine text/name/username/URL/notes, type, authenticator, weak/stale, and sorting filters; open a matching item in Vault. |
 | Browser integration | Register or update the native browser bridge and install the Linux application-menu shortcut. |
 | CLI utilities | Check any reported operation ID without retrying it; save Bash, Elvish, Fish, PowerShell, or Zsh completions to a new file. |
@@ -405,10 +404,13 @@ required for the password/passkey credential provider. iPhone is not implemented
 
 Choose **Set up your vault** or **Add or restore a vault**. You can download from
 your sync server, import an encrypted `.enc` file, create a vault, restore an
-encrypted backup, or use an external key file. Choose **Open a local vault** to
-select another vault already stored on this device. Unlock an existing vault
+encrypted backup, or use an external key file. Choose **Open a vault on this
+device** to select another vault already stored here. Unlock an existing vault
 with its original password or key file; your server credential is separate.
-Key-file contents are passed transiently to Rust and are not saved.
+Key-file contents are passed transiently to Rust and are not saved. **Import
+passwords into a new vault** creates a vault and goes straight to importing a
+CSV or JSON file into it. **Settings → Vault name** changes what a vault is
+called on this device.
 
 For cloud setup, open **Settings → Cloud sync settings / download vault**. Enter
 the full HTTPS server URL, including its port, and the credential issued for
@@ -421,8 +423,10 @@ Use the bottom navigation to switch between **Vault**, **Tools**, and **Settings
 The vault list searches as you type, and the search box stays at the top while the
 list scrolls. Swipe the type filters horizontally to see all eight types. Long-press
 an item to copy its username, password, or code without opening it. **Select items**
-lets you tap several items, then **Add tag…** or **Move to trash** (restore them from
-**Tools → Deleted items**). Long-press the app icon for **Search vault** and
+lets you tap several items, then **Add tag…**, star or unstar them, or **Move to
+trash** (restore them from **Tools → Deleted items**). The **Sort** picker orders the
+list by name, most recently changed, most recently added, or oldest password first,
+and is remembered on this device. Long-press the app icon for **Search vault** and
 **Generate** shortcuts. Open an item to reveal or copy its password, one-time code,
 notes, or custom fields. Passwords and notes start hidden; copy actions do not
 require revealing them first. TOTP codes refresh for each copy and display an
@@ -433,7 +437,9 @@ The details screen also lists attachments: tap one to save a copy, or use
 **Add attachment** to store a file of up to 5 MiB.
 
 Choose the floating **Add item** button or **Edit item** for typed editing, multiple website addresses,
-notes, comma-separated tags, the favorite mark, and custom fields. A new item
+notes, comma-separated tags, the favorite mark, and custom fields. **Edit as a
+multi-line secret** keeps the line breaks of a private key, and shows it while you
+edit; it is on for SSH keys. A new item
 starts with the fields suggested for its type, such as **Expiry** and **Security
 code** for a payment card; blank suggestions are not saved. The **★ Favorites**
 filter chip lists starred items, the tag picker below the chips lists items with
@@ -463,12 +469,17 @@ outcome must be checked at the login before retrying; live acceptance needs a
 dedicated test account. Use one device at a time for HOTP; counter conflicts need
 explicit sync reconciliation.
 
-**External-key vault tools** on the home screen first saves a new random key file,
-then asks you to choose that saved file to create a vault. **Vault credentials**
+**Add or restore a vault → Use a key file instead of a password** first saves a new
+random key file, then asks you to choose that saved file to create a vault. The same
+screen makes the new file when you want to change an existing vault's key file. **Vault credentials**
 requires an original password/key-file unlock for rekeying or local vault deletion.
 Rekeying preserves a private encrypted recovery snapshot (still opened by the old
 credentials) before the change, then locks the vault. Biometric enrollment is
-disabled and must be set up again.
+disabled and must be set up again. **Replace encryption key** keeps your password or key
+file and gives the vault a new hidden data key, for when someone may have had the
+old one (see
+[Change the Master Password or Key File](#change-the-master-password-or-key-file)).
+It also turns biometric unlock off, and the vault stays unlocked.
 Sync is opt-in for every vault, including recovery and comparison copies: turn
 it on under **Tools → Sync controls**. Old encrypted recovery copies still need
 their original credentials.
@@ -532,7 +543,7 @@ this vault on this device. The home and unlock screens also show its status.
 Enrollment is optional and local to the phone. Keep the original password/key
 for recovery after a credential change, new fingerprint enrollment, or new phone.
 
-Open **Settings → Enable password autofill** and select Password Manager in
+Open **Settings → Turn on password autofill** and select Password Manager in
 Android's settings. Chrome may also need its autofill preference changed to use
 other providers. On Android 14+, use **Enable password and passkey provider**
 for Credential Manager. These are separate system settings.
@@ -565,7 +576,7 @@ can reuse the unlock for up to five minutes, bounded by the vault inactivity
 timeout. Changing sites/callers, cancelling, backgrounding before completion,
 opening management, locking, screen-off, or process restart revokes the grant.
 Website-matched TOTP entries can fill explicit verification-code hints (including
-Google's `totpPin`) or offer **Copy verification code and return**. Issuer names
+Google's `totpPin`) or offer to copy the one-time code and return. Issuer names
 alone do not authorize filling. The vault must already contain the site's
 authenticator; automatic filling never advances HOTP counters.
 
@@ -619,7 +630,7 @@ screens support larger system text.
 | Preference | Default | Supported values / meaning |
 | --- | --- | --- |
 | Lock after inactivity | 5 minutes | 15 seconds–24 hours; leaving management or turning off the screen also locks. |
-| Clear copied secrets after | 30 seconds | 1–300 seconds; verification-code expiry may shorten it. Cleanup is best effort and never clears a newer clipboard value. |
+| Clear copied secrets after | 30 seconds | 0–300 seconds; verification-code expiry may shorten it. Cleanup is best effort and never clears a newer clipboard value. |
 | Previous passwords to keep | 10 per item | 0–1,000; zero stops keeping history on future password changes. |
 | Deleted-item retention | Off | 0–36,500 days; zero disables age-based purging. Apply it explicitly from Deleted items. |
 | Generated password length | 20 characters | 8–255 characters; existing passwords are unchanged. |
@@ -698,8 +709,7 @@ the process) before starting the new one.
 
 Check the server with `pm status`; stop it with `pm kill`. The server holds one
 unlocked vault at a time. Lock it before unlocking a different vault.
-Only one server can own an application data directory, including when different
-ports are requested. Its private `server.lock` file stays in place after shutdown;
+Only one server can own an application data directory. Its private `server.lock` file stays in place after shutdown;
 the operating system releases the lock when the server exits.
 
 ### Generate a Password
@@ -751,6 +761,16 @@ pm add --type wifi --name "Office Wi-Fi" --username WPA3
 pm add --type software-license --name "Design app" --username "Alice Example"
 pm add --type ssh-key --name "Production SSH" --username deploy
 pm add --type api-secret --name "Deployment API" --username key-id-123
+```
+
+A private key is several lines. Paste the whole key at the hidden prompt: input
+continues to its `-----END …-----` line. `--secret-file` saves a file's contents
+instead, and works on `pm update` too. A key without its last line is refused,
+and nothing is saved:
+
+```bash
+pm add --type ssh-key --name "Production SSH" --secret-file ~/.ssh/id_ed25519
+pm --password-stdin add --type ssh-key --name "CI key" < ci_key
 ```
 
 For secure notes the primary secret is the note body; for cards it is the card
@@ -814,6 +834,16 @@ only starred items. The general search term also matches tags.
 pm add --name "AWS console" --url https://aws.amazon.com --tag work --tag cloud --favorite
 pm update --id 3 --add-tag finance --remove-tag old --favorite
 pm update --id 3 --clear-tags --unfavorite
+```
+
+`pm bulk` makes one change to several items, named or chosen by ID: add tags,
+star or unstar them, or move them to trash. Either every item changes or none
+does:
+
+```bash
+pm bulk Mail Bank --id 12 --add-tag home
+pm bulk Mail Bank --favorite          # or --unfavorite
+pm bulk "Old forum" "Old shop" --trash
 ```
 
 New saves use vault document schema 3 on desktop, CLI, and Android, including
@@ -1345,7 +1375,17 @@ pm vaults --rename 0123456789abcdef0123456789abcdef.enc --name Work
 pm unlock --vault Work
 pm unlock --key ./keys/vault.key
 pm vaults delete Work          # permanently delete a whole vault (asks first)
+pm vaults import --path ./shared.enc --name Shared
 ```
+
+`pm vaults import` adds an encrypted vault file from elsewhere, such as the one
+Android's **Export encrypted vault snapshot** saves, as its own vault. It keeps
+the password or key file it was saved with, and the file you chose is not
+changed. On the desktop, use **Add a vault file from another device** on the
+unlock screen, or **Tools → Import, export & backups → Add a vault file**. The file of a
+vault in use is refused, because its items are kept beside it (see
+[Vault Storage](#vault-storage)); an encrypted backup is restored with
+`pm backup restore` instead.
 
 `pm --json vaults` returns one object per vault, `{"file": "….enc", "name":
 "Work", "default": true}`; earlier versions returned only the `.enc` file names,
@@ -1410,6 +1450,11 @@ New key files must be outside the application data directory, so copying the
 encrypted vault does not also copy its key. Relative paths are resolved from
 the directory where `pm` is run.
 
+Other devices keep syncing after a change and use the new password or key file once
+they have synced; you do not download the vault again. A key file is never synced:
+copy the new one to each device yourself, and keep the old one until every device
+has synced.
+
 Rekeying changes only how the vault's random data key is wrapped: one small
 header is rewritten, the stored items are not, and cloud sync, passkey PINs and
 the data on other devices keep working (they pick up the new password with the
@@ -1422,20 +1467,26 @@ interruption, verify which credential opens the vault: exactly one of them does.
 A rekey does **not** lock out anyone who already has the data key, for example
 someone who knew the old password and kept an old backup, cloud snapshot or
 recovery copy, or who read an unlocked device's memory. After a suspected
-compromise, also rotate the data key:
+compromise, also rotate the data key. That key is hidden: the app makes it, and your
+password or key file, which opens it, stays the same:
 
 ```bash
 pm storage rotate-key                  # asks for `yes` and the master password
 pm storage rotate-key --key ./work.key --yes
 ```
 
-Rotation re-verifies the vault's current master password or key file (with the
-same slowdown after wrong attempts as unlocking) and rewrites every stored
-record under a new key. Other devices then cannot read the vault's cloud copy
-with their open session: download a comparison copy (`pm sync pull ID --copy`)
-there and unlock it with the current credentials. Backups and snapshots made
-before the rotation keep the old key; Android biometric unlock must be set up
-again.
+The desktop has this under **Tools → Vault security → Replace encryption key**,
+and Android under **Tools → Vault credentials → Replace encryption key**.
+
+Sync your other devices first: a change that exists only on another device cannot
+be merged after the rotation. Rotation checks the vault's current master password
+or key file (the CLI and desktop slow down after wrong attempts, as for unlocking)
+and rewrites every stored record under a new key. Other devices then cannot read
+the vault's cloud copy with their open session: download it again there, and keep
+the old local vault until you have checked it for changes the new copy lacks
+([steps](cloud-sync-admin.md#after-replacing-the-encryption-key)). Backups and
+snapshots made before the rotation keep the old key; Android biometric unlock
+must be set up again.
 
 ### Vault Storage
 
@@ -1651,7 +1702,9 @@ uses an object containing `ok` plus `data` for records or `error` for failures;
 local display-only commands such as password generation use `output`. Mutation
 responses also include an operation receipt. Transport,
 vault, and availability failures exit with status 1; CLI or local-input errors
-use status 2; missing records use status 3; and conflicts use status 4. Quiet
+use status 2; missing records use status 3; conflicts use status 4; a saved change whose
+durability is uncertain uses status 5; and too many unlock attempts at once use
+status 6. Quiet
 mode still prints errors. Retrieve only a primary secret without clipboard
 activity with `get --password-only`:
 

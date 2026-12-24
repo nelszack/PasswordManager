@@ -48,4 +48,18 @@ class VaultListStateTest {
         assertEquals(unfiltered, filters.key())
         assertTrue(filters.selectedIds.isEmpty())
     }
+
+    @Test
+    fun theChosenOrderReloadsTheListAndSurvivesClearingFilters() {
+        val filters = ListFilters()
+        val byName = filters.key()
+        filters.sort = ListSort.Changed
+        assertNotEquals("a cached list in another order is not reused", byName, filters.key())
+        filters.clearFilters()
+        assertEquals(ListSort.Changed, filters.sort)
+        assertFalse("an order hides nothing", filters.filtered)
+        for (sort in ListSort.entries) assertEquals(sort, ListSort.saved(sort.name))
+        assertEquals(ListSort.Name, ListSort.saved(null))
+        assertEquals(ListSort.Name, ListSort.saved("removed-order"))
+    }
 }

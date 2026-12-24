@@ -9,6 +9,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private const val ROW_PAGE_SIZE = 50
+/** Preference holding the vault list's [ListSort]. */
+private const val LIST_SORT = "list_sort"
 /** Set by the autofill sheet: the site to add a login for. */
 internal const val EXTRA_ADD_LOGIN_ORIGIN = "dev.nelszack.passwordmanager.ADD_LOGIN_ORIGIN"
 /** From an empty card or identity picker: open a new item of that type after unlocking. */
@@ -187,8 +189,15 @@ open class MainActivity : ManagementActivity() {
         rootNavigation("Vault", false)
         label("YOUR PRIVATE VAULT", 12f)
         label(if (selectedVault.isBlank()) "Bring your vault\nwith you." else "Welcome back.", 32f)
-        if (selectedVault.isNotBlank())
-            label(VaultNames.label(this, selectedVault, listOf(selectedVault)), 18f)
+        if (selectedVault.isNotBlank()) {
+            val vault = selectedVault
+            val name = label(VaultNames.label(this, vault, listOf(vault)), 18f)
+            // An unnamed vault is numbered among the others, as in the unlock form.
+            if (!VaultNames.named(this, vault))
+                task({ (Vault.request("vaults") as JSONArray).strings() }) {
+                    name.text = VaultNames.label(this, vault, it)
+                }
+        }
         label("Your passwords, one-time codes and important details, together on this device.")
         pendingAddOrigin?.let {
             notice("Unlock to add a login for ${Uri.parse(it).host ?: it}.")
@@ -270,6 +279,13 @@ open class MainActivity : ManagementActivity() {
             restoreBackup()
         }
         actionRow(
+            "Import passwords into a new vault",
+            "Start from a CSV or JSON file from another password manager",
+            "files",
+        ) {
+            source { uri -> create(importing = uri) }
+        }
+        actionRow(
             "Use a key file instead of a password",
             "Create or open a vault protected by a key file",
             "key",
@@ -300,6 +316,10 @@ open class MainActivity : ManagementActivity() {
         settingsShown = unlocked
         rootNavigation("Settings", unlocked)
         label("Make the app work the way you do.")
+        if (selectedVault.isNotBlank())
+            actionRow("Vault name", "Change what this vault is called on this device", "vault") {
+                renameVault { settingsHome(unlocked) }
+            }
         section("Security")
         actionRow(
             "Biometric unlock",
@@ -392,6 +412,28 @@ open class MainActivity : ManagementActivity() {
         label("Password Manager · ${packageManager.getPackageInfo(packageName,0).versionName}", 12f)
     }
 
+    /** Names the selected vault on this device, like the desktop app and `pm vaults --rename`. */
+    private fun renameVault(back: () -> Unit) {
+        val vault = selectedVault
+        task({ (Vault.request("vaults") as JSONArray).strings() }) { vaults ->
+            page("Vault name")
+            pageBack = back
+            label("The name is kept on this device only. The encrypted vault is not changed.")
+            val name = edit("Vault name", VaultNames.label(this, vault, vaults))
+            primary("Save name") {
+                val problem = VaultNames.problem(name.text.toString())
+                if (problem != null) {
+                    name.error = problem
+                    name.requestFocus()
+                    return@primary
+                }
+                VaultNames.save(this, vault, name.text.toString())
+                back()
+            }
+            button("Cancel") { back() }
+        }
+    }
+
     private fun help(unlocked: Boolean) {
         page("Help & tips")
         pageBack = { settingsHome(unlocked) }
@@ -399,6 +441,8 @@ open class MainActivity : ManagementActivity() {
             listOf(
                 "Copy without opening an item" to
                     "Long-press an item in your vault list to copy its username, password or one-time code.",
+                "Change several items at once" to
+                    "Choose “Select items” in your vault list and tap the items. Then add a tag, star them from the top bar, or move them to the trash.",
                 "Autofill in apps and browsers" to
                     "In Settings, choose “Turn on password autofill” and pick Password Manager (the row then reads “Password autofill: on”). Only apps you allow can use it: open the app's sign-in screen once, then allow it in Settings → Allowed apps. When you sign in, tap the suggestion above the keyboard. If nothing matches, add the website or app to the login.",
                 "Switching apps" to
@@ -407,6 +451,10 @@ open class MainActivity : ManagementActivity() {
                     "Copied passwords and codes are cleared after the time in Mobile settings, and when the vault locks.",
                 "Sync with other devices" to
                     "Sync stores only encrypted vaults on your own server. You need its HTTPS address and a device credential from whoever runs it.",
+                "Change your password or key file" to
+                    "Use Tools → Vault credentials on one device and let the vault sync. A key file is never synced: copy the new one to your other devices yourself, and keep the old one until they have all synced.",
+                "Vault files from elsewhere" to
+                    "Add or restore a vault (shown while locked) opens an encrypted .enc vault file or a backup, or imports passwords from another password manager into a new vault.",
                 "Backups" to
                     "Tools → Files & backups creates an encrypted backup that restores everything. Keep its password safe.",
                 "Forgot the master password?" to
@@ -518,9 +566,12 @@ open class MainActivity : ManagementActivity() {
             .show()
     }
 
-    private fun create() {
+    /** Creates and opens a vault; [importing] is then previewed for import into it. */
+    private fun create(importing: Uri? = null) {
         page("Create vault")
         pageBack = { setupVault() }
+        if (importing != null)
+            label("First create the new vault. You review the import before anything is added to it.")
         val vaultName = edit("Vault name", "Personal vault")
         label("Choose a master password you can remember. Use at least 14 characters, such as several unrelated words.")
         val password = edit("Master password (at least 14 characters)", secret = true)
@@ -625,7 +676,10 @@ open class MainActivity : ManagementActivity() {
                 KeyMaterial.wipe(confirmation.text)
                 selectedVault = it.getString("vault")
                 VaultNames.save(this, selectedVault, label)
-                items(message = "Vault “${label.trim()}” is ready. Add your first item below.")
+                if (importing != null) {
+                    rootNavigation("Vault", true)
+                    importItems(importing)
+                } else items(message = "Vault “${label.trim()}” is ready. Add your first item below.")
             }
         }
         button("Back") { home() }
@@ -675,6 +729,7 @@ open class MainActivity : ManagementActivity() {
             return
         }
         filters.query = query
+        filters.sort = ListSort.saved(settings.getString(LIST_SORT, null))
         val cached = listScreen
         if (cached != null && cached.key == filters.key()) {
             page("Your vault")
@@ -718,6 +773,20 @@ open class MainActivity : ManagementActivity() {
                 orientation = android.widget.LinearLayout.VERTICAL
             }
         layout.addView(tagFilter)
+        val sorting =
+            android.widget.Spinner(this).apply {
+                contentDescription = "Sort items"
+                adapter =
+                    android.widget.ArrayAdapter(
+                        this@MainActivity,
+                        android.R.layout.simple_spinner_dropdown_item,
+                        ListSort.entries.map { "Sort: ${it.label}" },
+                    )
+                minimumHeight = MobileUi.dp(this@MainActivity, 48)
+                background = MobileUi.shape(this@MainActivity, outline = true, radius = 12)
+                setSelection(filters.sort.ordinal)
+            }
+        layout.addView(sorting, MobileUi.margins(this, 12))
         val options =
             listOf("All" to null) + profiles.keys.map { MobileUi.kindLabel(it) to it }
         val count = label("Loading your items…", 13f)
@@ -726,6 +795,47 @@ open class MainActivity : ManagementActivity() {
         lateinit var tagChosen: android.widget.Button
         lateinit var trashChosen: android.widget.Button
         lateinit var recoverSelection: (String) -> Unit
+        /** Runs a bulk [command], then leaves selection mode with [message]. */
+        fun applyBulk(command: JSONObject, message: String) {
+            task({
+                runCatching {
+                    Vault.command(command)
+                    afterToolChange()
+                }
+            }) { result ->
+                if (result.isFailure) {
+                    recoverSelection(
+                        "Review the refreshed selection. ${friendlyError(result.exceptionOrNull())}",
+                    )
+                    return@task
+                }
+                filters.endSelection()
+                items(message = message)
+            }
+        }
+        fun itemCount(n: Int) = "$n ${if (n == 1) "item" else "items"}"
+        /** The app bar's star, for the selected items. */
+        fun favoriteAction() =
+            barAction(R.drawable.pm_icon_star, "Favorite selected items") {
+                val ids = filters.selectedIds.toList()
+                val selectionRevision = model.revision
+                // The same limits as the pinned actions below the list.
+                if (!tagChosen.isEnabled) error("Select up to 1,000 items first.")
+                track(
+                    com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+                        .setTitle("Favorites: ${itemCount(ids.size)}")
+                        .setItems(arrayOf("Add to favorites", "Remove from favorites")) { _, which ->
+                            val add = which == 0
+                            applyBulk(
+                                VaultCommands.bulkFavorite(ids, selectionRevision, add),
+                                if (add) "Added ${itemCount(ids.size)} to favorites."
+                                else "Removed ${itemCount(ids.size)} from favorites.",
+                            )
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show(),
+                )
+            }
         // Every load, page and refresh goes through it and ends in its finish().
         val loader = ListLoader()
         fun updateChosen() {
@@ -773,26 +883,10 @@ open class MainActivity : ManagementActivity() {
                             .setPositiveButton("Add tag") { _, _ ->
                                 val tags = VaultCommands.parseTags(input.text.toString())
                                 if (tags.isEmpty()) return@setPositiveButton
-                                task({
-                                    runCatching {
-                                        Vault.command(
-                                            VaultCommands.bulkTags(ids, selectionRevision, tags),
-                                        )
-                                        afterToolChange()
-                                    }
-                                }) { result ->
-                                    if (result.isFailure) {
-                                        recoverSelection(
-                                            "Review the refreshed selection. ${friendlyError(result.exceptionOrNull())}",
-                                        )
-                                        return@task
-                                    }
-                                    filters.endSelection()
-                                    items(
-                                        message =
-                                            "Tagged ${ids.size} ${if (ids.size == 1) "item" else "items"} “${tags.joinToString(", ")}”.",
-                                    )
-                                }
+                                applyBulk(
+                                    VaultCommands.bulkTags(ids, selectionRevision, tags),
+                                    "Tagged ${itemCount(ids.size)} “${tags.joinToString(", ")}”.",
+                                )
                             }
                             .show(),
                     )
@@ -805,27 +899,14 @@ open class MainActivity : ManagementActivity() {
                         "Move ${ids.size} items to encrypted trash? You can restore them from Deleted items.",
                         "Move to trash",
                     ) {
-                        task({
-                            runCatching {
-                                Vault.command(VaultCommands.bulkTrash(ids, selectionRevision))
-                                afterToolChange()
-                            }
-                        }) { result ->
-                            if (result.isFailure) {
-                                recoverSelection(
-                                    "Review the refreshed selection. ${friendlyError(result.exceptionOrNull())}",
-                                )
-                                return@task
-                            }
-                            filters.endSelection()
-                            items(
-                                message =
-                                    "Moved ${ids.size} items to the trash. Restore them from Deleted items.",
-                            )
-                        }
+                        applyBulk(
+                            VaultCommands.bulkTrash(ids, selectionRevision),
+                            "Moved ${itemCount(ids.size)} to the trash. Restore from Deleted items.",
+                        )
                     }
                 }
             pinActions(tagChosen, trashChosen)
+            favoriteAction()
             updateChosen()
         } else {
             pinListHeader(
@@ -834,7 +915,7 @@ open class MainActivity : ManagementActivity() {
                         filters.selectedIds.clear()
                         items()
                     }
-                    .apply { contentDescription = "Select several items to tag or move to trash" },
+                    .apply { contentDescription = "Select several items to tag, favorite or move to trash" },
             )
             floatingAction("Add item") { typedEditor(null) }
         }
@@ -1052,6 +1133,7 @@ open class MainActivity : ManagementActivity() {
             val kind = filters.kind
             val tag = filters.tag
             val favorites = filters.favorites
+            val sort = filters.sort
             val first = loader.restart(ListLoader.Phase.LoadingFirst)
             if (filters.selecting) updateChosen()
             fetchPage = fetch@{ token, offset, cursor, targetCount ->
@@ -1082,7 +1164,8 @@ open class MainActivity : ManagementActivity() {
                                     VaultCommands.search(
                                         query = needle.ifBlank { null },
                                         kind = kind,
-                                        sort = "name",
+                                        sort = sort.field,
+                                        descending = sort.descending,
                                         tags = listOfNotNull(tag),
                                         favorite = if (favorites) true else null,
                                         offset = offset,
@@ -1172,8 +1255,10 @@ open class MainActivity : ManagementActivity() {
         }
         val restoreChrome = {
             pinned.forEach(::pinHeader)
-            if (filters.selecting) pinActions(tagChosen, trashChosen)
-            else floatingAction("Add item") { typedEditor(null) }
+            if (filters.selecting) {
+                pinActions(tagChosen, trashChosen)
+                favoriteAction()
+            } else floatingAction("Add item") { typedEditor(null) }
         }
         screen =
             ListScreen(
@@ -1228,6 +1313,24 @@ open class MainActivity : ManagementActivity() {
                 },
             )
         list.screen = screen
+        sorting.onItemSelectedListener =
+            object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: android.widget.AdapterView<*>?,
+                    view: android.view.View?,
+                    position: Int,
+                    id: Long,
+                ) {
+                    val chosen = ListSort.entries[position]
+                    // The first call only reports the order already shown.
+                    if (chosen == filters.sort) return
+                    filters.sort = chosen
+                    settings.edit().putString(LIST_SORT, chosen.name).apply()
+                    load(ROW_PAGE_SIZE)
+                }
+
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+            }
         recycler.addOnScrollListener(
             object : androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
                 override fun onScrollStateChanged(
@@ -1551,6 +1654,7 @@ open class MainActivity : ManagementActivity() {
                                 VaultCommands.setFavorite(id, !starred),
                                 entry.getLong("revision"),
                             )
+                            afterToolChange()
                         }
                     }) { result ->
                         result.fold({ detail(id) }, { showFailure(it) })

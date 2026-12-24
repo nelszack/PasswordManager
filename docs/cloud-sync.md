@@ -78,6 +78,22 @@ On Android, use **List cloud vaults** and **Download** from the connection page.
 A comparison download is a separate vault with sync disabled. Review conflicts
 from **Settings → Review sync conflicts** after unlocking.
 
+## Change the password or key file of a synced vault
+
+Change it on one device (`pm rekey`, **Tools → Vault security** on the desktop, or
+**Tools → Vault credentials** on Android) and let that device sync. The others
+receive the change with their next sync and open with the new password or key
+file from then on; nothing is downloaded by hand. A key file is never uploaded:
+copy the new one to each device yourself, and keep the old one until every
+device has synced.
+
+**Replace encryption key** (`pm storage rotate-key`) is a different operation. It
+keeps your password or key file and replaces the hidden key that encrypts the
+items, for when someone may have copied an unlocked vault. Sync every device
+first: afterwards the others stop syncing until you download the vault again
+there, and changes that only they have cannot be merged. See
+[After replacing the encryption key](cloud-sync-admin.md#after-replacing-the-encryption-key).
+
 ## Connection troubleshooting
 
 - **Unauthorized:** the server rejected the device token. Use the complete token

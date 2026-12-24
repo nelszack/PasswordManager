@@ -74,3 +74,5 @@ internal class VaultListModel {
 }
 
 internal fun JSONArray.objects(): List<JSONObject> = (0 until length()).map(::getJSONObject)
+
+internal fun JSONArray.strings(): List<String> = (0 until length()).map(::getString)

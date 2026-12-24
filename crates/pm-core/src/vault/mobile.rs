@@ -45,11 +45,6 @@ const MAX_KEY_BYTES: usize = 1024 * 1024;
 /// enrollment after one.
 const KEY_BYTES: usize = 32;
 const MATERIAL_BYTES: usize = KEY_BYTES + 16;
-/// A system file picker hands over one document; local storage is a
-/// manifest plus a directory, so its manifest alone is refused.
-const MANIFEST_IMPORT: &str = "This file is the manifest of a vault's local storage and cannot \
-be imported on its own. On the desktop, export an encrypted vault snapshot or an encrypted \
-backup and import that file instead";
 
 /// File content sent with a request: raw bytes from [`MobileVault::call_binary`],
 /// or the base64url `data` field of a JSON request, decoded before routing.
@@ -353,6 +348,15 @@ enum Request {
         #[serde(skip)]
         key: Payload,
     },
+    /// Replaces the vault's data key and rewrites every stored object under
+    /// it. `key` is the vault's current password or key file.
+    RotateDataKey {
+        credential: Credential,
+        #[serde(skip)]
+        key: Payload,
+        #[serde(default)]
+        confirmed: bool,
+    },
     /// Counts this vault's recovery copies still encrypted with old credentials.
     RekeyRecovery,
     DeleteRekeyRecovery {
@@ -645,7 +649,8 @@ impl Request {
             | Self::RestoreBackup { key, .. }
             | Self::Passcheck { key }
             | Self::BackupCreate { key, .. }
-            | Self::Rekey { key, .. } => Some(key),
+            | Self::Rekey { key, .. }
+            | Self::RotateDataKey { key, .. } => Some(key),
             _ => None,
         }
     }
@@ -1516,17 +1521,11 @@ impl MobileState {
             }
             Request::NewKeyFile => Ok(tools::new_key_file()),
             Request::ImportVault { data } => {
-                // A picked document is one portable file. A transaction-storage
-                // manifest is meaningless without its storage directory.
-                if crate::encryption::is_storage_manifest(&data) {
-                    return Err(MANIFEST_IMPORT.into());
-                }
-                crate::encryption::validate_vault_header(&data)?;
                 if data.len() > MAX_MOBILE_TRANSFER_BYTES {
                     return Err("Vault exceeds the 16 MiB mobile transfer limit".into());
                 }
-                let name = format!("{}.enc", hex::encode(rand::random::<[u8; 16]>()));
-                crate::file::write_private(&self.path(&name)?, &data, false)?;
+                let name = persistence::import_vault_bytes(&self.directory, &data)
+                    .map_err(|error| error.to_string())?;
                 Ok(json!({ "vault": name }))
             }
             Request::RestoreBackup {
@@ -1731,6 +1730,11 @@ impl MobileState {
             Request::Rekey { credential, key } => {
                 self.rekey(tools::new_credentials(credential, key)?)
             }
+            Request::RotateDataKey {
+                credential,
+                key,
+                confirmed,
+            } => self.rotate_data_key(credential, key, confirmed),
             Request::RekeyRecovery => self.rekey_recovery(),
             Request::DeleteRekeyRecovery { confirmed } => self.delete_rekey_recovery(confirmed),
             Request::DismissCredentialNotice { notice } => {

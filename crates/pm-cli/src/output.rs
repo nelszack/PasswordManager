@@ -258,7 +258,8 @@ impl Output {
         client: &AuthenticatedClient,
         command: ServerCommand,
     ) -> Result<(), i32> {
-        self.send_command_with_hint(client, command, None).map(drop)
+        self.send_command_with_hint(client, command, None, None)
+            .map(drop)
     }
 
     /// Like [`Self::send_command`]; `empty_hint` replaces the empty-vault text
@@ -269,8 +270,10 @@ impl Output {
         client: &AuthenticatedClient,
         command: ServerCommand,
         empty_hint: Option<&str>,
+        expected_session: Option<String>,
     ) -> Result<Option<u8>, i32> {
-        let envelope = zeroize::Zeroizing::new(RequestEnvelope::new(command));
+        let mut envelope = zeroize::Zeroizing::new(RequestEnvelope::new(command));
+        envelope.expected_session = expected_session;
         let operation_id = envelope.operation_id.clone();
         let response = match super::request(client, &envelope, self) {
             Ok(r) => r,

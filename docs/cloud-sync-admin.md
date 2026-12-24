@@ -224,12 +224,8 @@ The resolved vault is saved locally and uploaded against the reviewed cloud
 version. A later remote edit is preserved as another conflict; an offline upload
 remains pending. Check current state before retrying an uncertain operation.
 If another device rotated the vault's data key so this session cannot decrypt
-the cloud version, download an independent copy and unlock it with its current
-credentials:
-
-```bash
-pm sync pull CLOUD_VAULT_ID --copy
-```
+the cloud version, follow
+[After replacing the encryption key](#after-replacing-the-encryption-key) there.
 
 Do not edit sync checkpoint files to bypass conflict checks.
 
@@ -251,13 +247,28 @@ file still opens: the resolution message (CLI and desktop), the desktop's cloud
 warning after a background sync, or a dialog in the Android app. Unlock with the
 password that won from then on.
 
-A password change does **not** revoke anyone who already obtained
+Changing the password or key file does **not** revoke anyone who already obtained
 the data key, for example with the old password and an older snapshot, recovery
 copy or backup: run `pm storage rotate-key` on one device to replace the data
-key itself. After a rotation, other devices cannot decrypt the new snapshot with
-their session; they preserve their local vault and report an error. Use `pull
---copy` and unlock that copy with the vault's current credentials, then delete
-the stale local vault.
+key itself.
+
+### After replacing the encryption key
+
+Sync every device **before** you run `pm storage rotate-key` (or **Replace
+encryption key** in the desktop and Android apps). Afterwards the other devices
+cannot decrypt the new snapshot with their session, so a change that exists only
+on one of them can no longer be merged. They keep their local vault and report an
+error. Let the device that replaced the key sync, then on each of the others:
+
+1. Download a separate copy with `pm sync pull CLOUD_VAULT_ID --copy`, and unlock
+   it with the vault's current password or key file.
+2. Turn sync on for the new copy (`pm sync enable`), then run `pm sync now` and
+   wait for it to succeed. A copy starts with sync off and can lack the newest
+   changes until its first sync; editing it before that can cause a sync conflict.
+3. Compare it with the old local vault, and copy over by hand anything only the
+   old one has, such as items added or changed while that device was offline.
+4. Sync the new copy again. Delete the old local vault only after that succeeds
+   and nothing in it is missing from the new one.
 
 The server cannot forge authenticated vault contents, but it can withhold or
 replay old encrypted data. Every saved change, conflict resolution, and password

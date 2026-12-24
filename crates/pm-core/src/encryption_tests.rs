@@ -432,8 +432,8 @@ fn rewrap_keeps_the_data_key_and_only_the_new_credential_opens_the_new_block() {
 fn rotation_needs_the_sessions_own_credential_and_replaces_the_data_key() {
     let mut session = password("rotate-me");
     try_encrypt_file_in_place(&mut session, b"payload".to_vec()).unwrap();
-    assert!(rotate(&session, &PasswordType::Password("wrong".into())).is_err());
-    let rotated = rotate(&session, &PasswordType::Password("rotate-me".into())).unwrap();
+    assert!(rotate(&session, &PasswordType::Password("wrong".into()).into()).is_err());
+    let rotated = rotate(&session, &PasswordType::Password("rotate-me".into()).into()).unwrap();
     assert!(!same_data_key(&session, &rotated));
     assert!(password_matches(&rotated, "rotate-me"));
     let encrypted = try_encrypt_file_in_place(&mut rotated.clone(), b"new".to_vec()).unwrap();
@@ -531,7 +531,11 @@ fn credential_changes_advance_an_authenticated_generation() {
     assert_eq!(generation_of(&first), 1);
     let second = rewrap(&first, &password("generation-two")).unwrap();
     assert_eq!(generation_of(&second), 2);
-    let third = rotate(&second, &PasswordType::Password("generation-two".into())).unwrap();
+    let third = rotate(
+        &second,
+        &PasswordType::Password("generation-two".into()).into(),
+    )
+    .unwrap();
     assert_eq!(generation_of(&third), 3);
     assert!(password_matches(&third, "generation-two"));
 

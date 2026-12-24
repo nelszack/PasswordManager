@@ -61,6 +61,11 @@ pub fn restore_encrypted_backup(path: &str, key: &mut PasswordType) -> Result<St
 
 /// Restore a backup as a new vault with its own identity in `directory`,
 /// keeping the backup's data key and credentials. Returns its filename.
+/// Whether `bytes` start like an encrypted backup of any version.
+pub(super) fn is_backup(bytes: &[u8]) -> bool {
+    bytes.starts_with(BACKUP_MAGIC)
+}
+
 pub(super) fn decode_backup(
     bytes: &[u8],
     key: &mut VaultCredentials,

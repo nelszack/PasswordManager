@@ -248,6 +248,85 @@ class ListPerformanceTest {
     }
 
     @Test
+    fun theListSortsAndStarsTheSelectedItems() {
+        vault.requireUnlocked()
+        fixture(5)
+        Vault.command(VaultCommands.update(3, "Account 00003", "synthetic-3", "changed-secret"))
+        val scenario = vault.launch(MobileRedesignFixtureActivity::class.java)
+        val screen = SyntheticScreen(scenario, vault)
+        screen.waitFor("5 items in your vault")
+        fun sort(order: ListSort) =
+            scenario.onActivity { a ->
+                screen
+                    .views(a.window.decorView)
+                    .filterIsInstance<android.widget.Spinner>()
+                    .single { it.contentDescription == "Sort items" }
+                    .setSelection(order.ordinal)
+            }
+        fun awaitFirst(name: String) {
+            val end = SystemClock.elapsedRealtime() + 15000
+            var shown = emptyList<String>()
+            while (shown.firstOrNull() != name && SystemClock.elapsedRealtime() < end) {
+                Thread.sleep(50)
+                vault.drain()
+                scenario.onActivity { a ->
+                    shown =
+                        screen
+                            .views(a.window.decorView)
+                            .filterIsInstance<androidx.recyclerview.widget.RecyclerView>()
+                            .flatMap(screen::views)
+                            .filterIsInstance<android.widget.TextView>()
+                            .filter { it.text.startsWith("Account ") }
+                            .sortedBy { v -> IntArray(2).also(v::getLocationOnScreen)[1] }
+                            .map { it.text.lineSequence().first() }
+                }
+            }
+            assertEquals("Shown: $shown", name, shown.firstOrNull())
+        }
+        try {
+            awaitFirst("Account 00001")
+            sort(ListSort.NameReversed)
+            awaitFirst("Account 00005")
+            sort(ListSort.Changed)
+            awaitFirst("Account 00003")
+            // The item whose password changed now has the newest one.
+            sort(ListSort.OldestPassword)
+            awaitFirst("Account 00001")
+        } finally {
+            sort(ListSort.Name)
+        }
+        for ((choice, starred) in listOf(0 to 2, 1 to 0)) {
+            screen.click("Select items")
+            // Starred rows say so.
+            val star = if (choice == 0) "" else "★ "
+            screen.click("${star}Account 00001")
+            screen.click("${star}Account 00002")
+            scenario.onActivity { a ->
+                screen
+                    .views(a.window.decorView)
+                    .single { it.contentDescription == "Favorite selected items" }
+                    .performClick()
+            }
+            val dialog = screen.latestDialog()
+            scenario.onActivity {
+                dialog.listView.performItemClick(null, choice, choice.toLong())
+            }
+            screen.waitFor(
+                if (choice == 0) "Added 2 items to favorites." else "Removed 2 items from favorites.",
+            )
+            val items = Vault.commandJson(VaultCommands.search()).getJSONArray("items").objects()
+            assertEquals(starred, items.count { it.optBoolean("favorite") })
+        }
+        // Starring one item from its page saves it and hands the change to sync.
+        val synced = MobileRedesignFixtureActivity.syncedChanges.get()
+        screen.clickRow("Account 00004")
+        screen.clickDescribed("Add to favorites")
+        screen.waitForDescribed("Remove from favorites")
+        assertTrue(Vault.commandJson(VaultCommands.item(4)).getBoolean("favorite"))
+        assertEquals(synced + 1, MobileRedesignFixtureActivity.syncedChanges.get())
+    }
+
+    @Test
     fun cachedSearchShortcutFocusesAndConsumesTheRequest() {
         vault.requireUnlocked()
         fixture(10)

@@ -34,7 +34,7 @@ impl App {
                 }
             }
             Message::SelectAllShown if self.vault.selection.is_some() => {
-                // The same rows the list shows, including its reverse (Z–A) order.
+                // The same rows the list shows, in the same order.
                 let shown: Vec<usize> = {
                     let matching = self.matching_items();
                     let count = matching.len();
@@ -42,11 +42,7 @@ impl App {
                     window
                         .range
                         .map(|offset| {
-                            let index = if self.ui.reverse_items {
-                                count - 1 - offset
-                            } else {
-                                offset
-                            };
+                            let index = self.ui.sort.index(offset, count);
                             self.vault.items[matching[index]].id
                         })
                         .collect()
@@ -173,10 +169,7 @@ impl App {
             Message::ItemPage(page) => {
                 self.vault.item_page = page;
             }
-            Message::SortItems(reverse) => {
-                self.ui.reverse_items = reverse;
-                self.vault.item_page = 0;
-            }
+            Message::SortItems(sort) => self.sort_items(sort),
 
             Message::Search(query) => {
                 self.vault.query = query;
@@ -542,14 +535,8 @@ impl App {
         let (position, id) = {
             let matching = self.matching_items();
             let len = matching.len();
-            // List position `p` shows matching[p], or matching[len - 1 - p] reversed.
-            let flip = |p: usize| {
-                if self.ui.reverse_items {
-                    len - 1 - p
-                } else {
-                    p
-                }
-            };
+            // Converts between a list position and an index into `matching`, both ways.
+            let flip = |position: usize| self.ui.sort.index(position, len);
             let current = self.vault.item.as_ref().and_then(|item| {
                 matching
                     .iter()
@@ -677,11 +664,7 @@ impl App {
         presentation::Page::items(self.vault.item_page, count)
             .range
             .map(|offset| {
-                let index = if self.ui.reverse_items {
-                    count - 1 - offset
-                } else {
-                    offset
-                };
+                let index = self.ui.sort.index(offset, count);
                 self.vault.items[matching[index]].id
             })
             .collect()
@@ -750,13 +733,24 @@ impl App {
         let (Some(loading), Some(session)) = (&self.vault.loading, &self.connection.session) else {
             return Task::none();
         };
-        let envelope = self.envelope(Job::List, list_command(), None);
-        let client = self.connection.client.clone();
         let (endpoint, session, generation) = (
             self.connection.endpoint,
             session.clone(),
             loading.generation,
         );
+        self.list_in_background(list_command(), move |result| {
+            Message::ListRest(endpoint, session.clone(), generation, Arc::new(result))
+        })
+    }
+
+    /// Request a list for the current session without marking the window busy.
+    fn list_in_background(
+        &self,
+        command: ServerCommand,
+        reply: impl Fn(Result<Reply, Failure>) -> Message + Send + 'static,
+    ) -> Task<Message> {
+        let envelope = self.envelope(Job::List, command, None);
+        let client = self.connection.client.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || backend::request(&client, envelope))
@@ -765,10 +759,54 @@ impl App {
                         Err(Failure::from("The item list stopped loading.".to_owned()))
                     })
             },
-            move |result| {
-                Message::ListRest(endpoint, session.clone(), generation, Arc::new(result))
-            },
+            reply,
         )
+    }
+
+    /// Ask the service for the chosen order when it is not by name and the
+    /// list, or the choice, changed since it was last asked for.
+    pub(super) fn load_order(&mut self) -> Option<Task<Message>> {
+        let sort = self.ui.sort;
+        let (field, descending) = sort.requested()?;
+        let session = self.connection.session.clone()?;
+        let wanted = (sort, self.vault.items_epoch);
+        if self.vault.loading.is_some()
+            || self.vault.items.is_empty()
+            || self.vault.order_requested == Some(wanted)
+        {
+            return None;
+        }
+        self.vault.order_requested = Some(wanted);
+        let endpoint = self.connection.endpoint;
+        Some(
+            self.list_in_background(sorted_list_command(field, descending), move |result| {
+                Message::ListOrder(endpoint, session.clone(), wanted, Arc::new(result))
+            }),
+        )
+    }
+
+    /// Apply an order requested by [`Self::load_order`], unless the session,
+    /// the list or the chosen order changed meanwhile.
+    pub(super) fn complete_order(
+        &mut self,
+        endpoint: u64,
+        session: &str,
+        wanted: (presentation::ItemSort, u64),
+        result: &Result<Reply, Failure>,
+    ) {
+        if endpoint != self.connection.endpoint
+            || self.connection.session.as_deref() != Some(session)
+            || self.vault.order_requested != Some(wanted)
+            || (self.ui.sort, self.vault.items_epoch) != wanted
+        {
+            return;
+        }
+        match listed_page(result, session) {
+            Some(page) => self.order_items(wanted.0, page.items.iter().map(|item| item.id)),
+            None => {
+                self.report_error("The list could not be sorted. Refresh the vault to try again.");
+            }
+        }
     }
 
     /// Replace the first page with the whole list loaded by
@@ -788,18 +826,7 @@ impl App {
         }) {
             return Task::none();
         }
-        let page = match result {
-            Ok(Reply::Server { response, .. })
-                if response.code == ResponseCode::Success as i32
-                    && response.session_id.as_deref() == Some(session) =>
-            {
-                match &response.payload {
-                    ResponsePayload::ItemPage(page) => Some(page),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
+        let page = listed_page(result, session);
         self.list_loaded();
         match page {
             Some(page) => {
@@ -957,10 +984,34 @@ pub(super) fn first_page_command() -> ServerCommand {
     command
 }
 
+/// The list in a successful background reply for `session`.
+fn listed_page<'a>(
+    result: &'a Result<Reply, Failure>,
+    session: &str,
+) -> Option<&'a pm_service::vault::ItemPage> {
+    match result {
+        Ok(Reply::Server { response, .. })
+            if response.code == ResponseCode::Success as i32
+                && response.session_id.as_deref() == Some(session) =>
+        {
+            match &response.payload {
+                ResponsePayload::ItemPage(page) => Some(page),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn list_command() -> ServerCommand {
+    sorted_list_command(SortField::Name, false)
+}
+
+fn sorted_list_command(sort: SortField, descending: bool) -> ServerCommand {
     ServerCommand::List(SearchFilter {
         list: ListOptions {
-            sort: SortField::Name,
+            sort,
+            descending,
             ..Default::default()
         },
         ..Default::default()

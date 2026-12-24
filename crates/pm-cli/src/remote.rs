@@ -12,18 +12,26 @@ use pm_service::{
     vault,
 };
 
-pub(super) fn confirmed_password(console: &Output, label: &str, require_minimum: bool) -> String {
-    try_prompt_for_confirmed_password(label, require_minimum, |message| {
-        console.print_warning(message)
-    })
-    .unwrap_or_else(|failure| {
-        // A rejected value is invalid input (2); a prompt that could not run is a failure (1).
-        let code = match failure {
-            PromptFailure::Rejected(_) => 2,
-            PromptFailure::Unavailable(_) => 1,
-        };
-        console.exit_error(&failure.to_string(), code)
-    })
+pub(super) fn confirmed_password(console: &Output, label: &str) -> String {
+    try_prompt_for_confirmed_password(label, |message| console.print_warning(message))
+        .unwrap_or_else(|failure| {
+            // A rejected value is invalid input (2); a prompt that could not run is a failure (1).
+            let code = match failure {
+                PromptFailure::Rejected(_) => 2,
+                PromptFailure::Unavailable(_) => 1,
+            };
+            console.exit_error(&failure.to_string(), code)
+        })
+}
+
+/// A new item secret: from `file` when given, otherwise typed or pasted.
+fn item_secret(console: &Output, label: &str, file: Option<&str>) -> String {
+    match file {
+        Some(path) => crate::prompt::secret_from_file(path)
+            .unwrap_or_else(|error| console.exit_error(&error, 2)),
+        None => crate::prompt::confirmed_secret(label, |message| console.print_warning(message))
+            .unwrap_or_else(|error| console.exit_error(&error, 1)),
+    }
 }
 
 fn hidden(console: &Output, prompt: &str, what: &str) -> String {
@@ -70,7 +78,8 @@ fn custom_fields(
         if name.is_empty() {
             return Err("custom field names cannot be empty".to_string());
         }
-        let value = crate::prompt::hidden(&format!("{name}: "), &format!("custom field {name:?}"))?;
+        let value =
+            crate::prompt::hidden_secret(&format!("{name}: "), &format!("custom field {name:?}"))?;
         parsed.retain(|existing| !existing.name.eq_ignore_ascii_case(name));
         parsed.push(CustomField {
             name: name.to_string(),
@@ -152,7 +161,12 @@ pub(super) async fn run(
                 super::vaults::create(client, conf, name, key_path, locked, console);
                 return;
             }
-            TRASH_CLIENT.with(|slot| *slot.borrow_mut() = Some(client.clone()));
+            LOOKUP.with(|slot| {
+                *slot.borrow_mut() = Some(Lookup {
+                    client: client.clone(),
+                    session: None,
+                })
+            });
             let suggest_for = match &command {
                 CliCommands::Get { target, .. }
                 | CliCommands::History { target }
@@ -169,6 +183,9 @@ pub(super) async fn run(
                     .or(args
                         .id
                         .map(|id| format!("Undo with `pm restore --id {id}`."))),
+                CliCommands::Bulk(args) if args.trash => {
+                    Some("`pm trash` lists the moved items; `pm restore` brings one back.".into())
+                }
                 _ => None,
             };
             let reveal_notes = matches!(
@@ -190,7 +207,8 @@ pub(super) async fn run(
             };
             let console = &console.revealing_notes(reveal_notes);
             let command = prepare_command(command, conf, console);
-            match console.send_command_with_hint(client, command, empty_hint.as_deref()) {
+            let session = LOOKUP.with(|slot| slot.borrow_mut().take()?.session);
+            match console.send_command_with_hint(client, command, empty_hint.as_deref(), session) {
                 Ok(score) => {
                     if let (Some(name), Some(score)) = (weak_check, score) {
                         warn_if_weak(&name, score, console);
@@ -387,7 +405,7 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
         CliCommands::Rekey { key_path } => ServerCommand::Rekey(if let Some(kp) = key_path {
             resolved_new_key(kp, console)
         } else {
-            PasswordType::Password(confirmed_password(console, "master password", true))
+            PasswordType::Password(confirmed_password(console, "master password"))
         }),
 
         CliCommands::Add {
@@ -401,11 +419,14 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
             tags,
             favorite,
             generate_password,
+            secret_file,
             copy,
             no_copy,
         } => {
-            if matches!(kind, types::ItemKind::Identity) && generate_password {
-                console.exit_error("identity items do not have a primary secret to generate", 2);
+            if matches!(kind, types::ItemKind::Identity)
+                && (generate_password || secret_file.is_some())
+            {
+                console.exit_error("identity items do not have a primary secret", 2);
             }
             let custom_fields = match custom_fields(fields, secret_fields) {
                 Ok(fields) => fields,
@@ -418,7 +439,7 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
             let password = if matches!(kind, types::ItemKind::Identity) {
                 String::new()
             } else if !generate_password {
-                let typed = confirmed_password(console, &secret_label(kind), false);
+                let typed = item_secret(console, &secret_label(kind), secret_file.as_deref());
                 warn_if_duplicate(&name, console);
                 typed
             } else {
@@ -454,6 +475,7 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
             (None, Some(n)) => ServerCommand::Delete(Target::Name(n)),
             _ => unreachable!("clap requires exactly one delete target"),
         },
+        CliCommands::Bulk(args) => bulk_command(args, console),
         CliCommands::Vaults {
             command:
                 Some(pm_service::cli::VaultsCommand::Delete {
@@ -568,7 +590,7 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
             } => ServerCommand::Backup(BackupRequest {
                 path: resolved_file(path, console),
                 key_pass: key_path.map_or_else(
-                    || PasswordType::Password(confirmed_password(console, "backup password", true)),
+                    || PasswordType::Password(confirmed_password(console, "backup password")),
                     |path| resolved_key(path, console),
                 ),
                 force,
@@ -599,11 +621,11 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
         } => {
             let password = if add.generate_password {
                 Some(make_password(conf.genpass.length))
-            } else if add.password {
+            } else if add.password || add.secret_file.is_some() {
                 let label = metadata
                     .kind
                     .map_or_else(|| "password".to_owned(), secret_label);
-                Some(confirmed_password(console, &label, false))
+                Some(item_secret(console, &label, add.secret_file.as_deref()))
             } else {
                 None
             };
@@ -693,9 +715,7 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
             } else {
                 Some(match key_path {
                     Some(path) => resolved_new_key(path, console),
-                    None => {
-                        PasswordType::Password(confirmed_password(console, "master password", true))
-                    }
+                    None => PasswordType::Password(confirmed_password(console, "master password")),
                 })
             };
             ServerCommand::Import(ImportRequest {
@@ -713,14 +733,89 @@ fn prepare_command(command: CliCommands, conf: &config::Config, console: &Output
     }
 }
 
+/// `pm bulk`: the chosen items and the revision they were read at, so a
+/// change made in between is refused instead of applied to other items.
+fn bulk_command(args: pm_service::cli::BulkArgs, console: &Output) -> ServerCommand {
+    let response = look_up(ServerCommand::List(SearchFilter::default()))
+        .unwrap_or_else(|error| console.exit_error(&error, 1));
+    let pm_service::protocol::ResponsePayload::ItemPage(page) = response.payload else {
+        console.exit_error(&response.error_message(), 1)
+    };
+    let names: Vec<_> = page
+        .items
+        .iter()
+        .map(|item| (item.id, item.name.as_str()))
+        .collect();
+    let ids = bulk_ids(&names, &args.items, &args.ids)
+        .unwrap_or_else(|(error, code)| console.exit_error(&error, code));
+    ServerCommand::Bulk {
+        ids,
+        base_revision: page.revision,
+        action: if args.trash {
+            types::BulkAction::Trash
+        } else if args.favorite || args.unfavorite {
+            types::BulkAction::Favorite {
+                favorite: args.favorite,
+            }
+        } else {
+            types::BulkAction::AddTags {
+                tags: args.add_tags,
+            }
+        },
+    }
+}
+
+/// The distinct IDs of the items chosen by name or ID, or the error and exit
+/// code. Names follow the rule for one item: exact, else a single match
+/// ignoring case.
+fn bulk_ids(
+    items: &[(usize, &str)],
+    names: &[String],
+    ids: &[usize],
+) -> Result<Vec<usize>, (String, i32)> {
+    let mut chosen = Vec::with_capacity(names.len() + ids.len());
+    for &id in ids {
+        if !items.iter().any(|(known, _)| *known == id) {
+            return Err((format!("No item has the ID {id}. See `pm list`."), 3));
+        }
+        chosen.push(id);
+    }
+    for name in names {
+        let matching = |same: &dyn Fn(&str) -> bool| -> Vec<usize> {
+            items
+                .iter()
+                .filter(|(_, candidate)| same(candidate))
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        let mut found = matching(&|candidate| candidate == name);
+        if found.is_empty() {
+            found = matching(&|candidate| candidate.eq_ignore_ascii_case(name));
+        }
+        match found[..] {
+            [id] => chosen.push(id),
+            [] => return Err((format!("No item is named {name:?}. See `pm list`."), 3)),
+            _ => {
+                let ids: Vec<_> = found.iter().map(ToString::to_string).collect();
+                return Err((
+                    format!(
+                        "Several items are named {name:?} (IDs {}). Choose with --id.",
+                        ids.join(", ")
+                    ),
+                    2,
+                ));
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    chosen.retain(|id| seen.insert(*id));
+    Ok(chosen)
+}
+
 /// The trash ID for a name, resolved the same way as item names elsewhere.
 fn trashed_id(name: &str, console: &Output) -> usize {
-    let client = TRASH_CLIENT.with(|client| client.borrow().clone());
-    let Some(client) = client else {
-        console.exit_error("could not read the trash", 1)
-    };
-    let response = super::send_command(&client, ServerCommand::Trash)
-        .unwrap_or_else(|error| console.exit_error(&error, 1));
+    let response =
+        look_up(ServerCommand::Trash).unwrap_or_else(|error| console.exit_error(&error, 1));
     let pm_service::protocol::ResponsePayload::Trash(page) = response.payload else {
         console.exit_error(&response.error_message(), 1)
     };
@@ -750,15 +845,36 @@ fn trashed_id(name: &str, console: &Output) -> usize {
     }
 }
 
+/// Lookups made while preparing a command, before it is sent.
+struct Lookup {
+    client: client::AuthenticatedClient,
+    /// The unlock the IDs in the command were read from. IDs mean other items
+    /// in another vault, so the command is sent for this session only.
+    session: Option<String>,
+}
+
 thread_local! {
-    /// The client for lookups made while preparing a command.
-    static TRASH_CLIENT: std::cell::RefCell<Option<client::AuthenticatedClient>> =
-        const { std::cell::RefCell::new(None) };
+    static LOOKUP: std::cell::RefCell<Option<Lookup>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Read what the command being prepared needs to name its items by ID, and
+/// keep that command to the unlock session that answered.
+fn look_up(command: ServerCommand) -> Result<pm_service::protocol::ProtocolResponse, String> {
+    LOOKUP.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let lookup = slot.as_mut().ok_or("could not read the vault")?;
+        let response = super::send_command(&lookup.client, command)?;
+        if response.code == 0 {
+            let session = response.session_id.clone();
+            lookup.session = Some(session.ok_or("server response is missing an unlock session")?);
+        }
+        Ok(response)
+    })
 }
 
 /// Two items with one name make every later `pm get NAME` ambiguous; say so.
 fn warn_if_duplicate(name: &str, console: &Output) {
-    let client = TRASH_CLIENT.with(|client| client.borrow().clone());
+    let client = LOOKUP.with(|slot| slot.borrow().as_ref().map(|lookup| lookup.client.clone()));
     let Some(client) = client else { return };
     let Ok(response) = client.request_response(ServerCommand::List(SearchFilter {
         name: Some(name.to_owned()),
@@ -877,10 +993,11 @@ fn storage_command(command: pm_service::cli::StorageCommands, console: &Output) 
         StorageCommands::RotateKey { key: path, yes } => {
             confirm_irreversible(
                 yes,
-                "Rotate this vault's data key? Everything stored on this device is rewritten \
-                 under a new random key and the next sync uploads a full copy. Other devices \
-                 must download the vault again with its password; backups and older server \
-                 copies keep the old key.",
+                "Rotate this vault's hidden data key? Your master password or key file stays the \
+                 same. Everything stored on this device is rewritten under a new data key and the \
+                 next sync uploads a full copy. Sync your other devices first: they must download \
+                 the vault again, and changes only they have cannot be merged afterwards. Backups \
+                 and older server copies keep the old data key.",
                 "Rotation canceled; nothing was changed.",
                 console,
             );
@@ -958,6 +1075,91 @@ mod tests {
         let wire = serde_json::to_value(&update.entry).unwrap();
         assert_eq!(wire["password"].as_str(), Some(secret.as_str()));
         assert!(wire["update"].get("generate_password").is_none());
+    }
+
+    #[test]
+    fn bulk_targets_resolve_like_single_items_and_appear_once() {
+        let items = [
+            (1, "GitHub"),
+            (2, "github"),
+            (3, "Mail"),
+            (4, "Twin"),
+            (5, "Twin"),
+        ];
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let ids = |wanted: &[&str], ids: &[usize]| bulk_ids(&items, &names(wanted), ids);
+        assert_eq!(ids(&["github", "mail"], &[3]).unwrap(), [3, 2]);
+        assert_eq!(ids(&[], &[5, 4, 5]).unwrap(), [5, 4]);
+        assert_eq!(ids(&["missing"], &[]).unwrap_err().1, 3);
+        assert_eq!(ids(&["mail"], &[9]).unwrap_err().1, 3);
+        let (error, code) = ids(&["Twin"], &[]).unwrap_err();
+        assert!(code == 2 && error.contains("4, 5"), "{error}");
+        // No exact match and two that differ only in case.
+        assert_eq!(ids(&["GITHUB"], &[]).unwrap_err().1, 2);
+    }
+
+    /// IDs read from one vault never act on another one opened meanwhile: the
+    /// service refuses a request whose expected session is no longer open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commands_naming_items_are_kept_to_the_unlock_they_were_read_from() {
+        use crate::session::fake;
+        use pm_service::protocol::{ResponseCode, ResponsePayload, RpcResponse};
+
+        let session = "ab".repeat(32);
+        let page = serde_json::json!({"revision": 7, "total": 1, "items": [{
+            "id": 4, "revision": 1, "name": "Mail", "username": null, "kind": "login",
+            "urls": [], "has_totp": false, "has_duo": false,
+        }]});
+        let trash = serde_json::json!({"trash": [{
+            "id": 4, "name": "Mail", "kind": "login", "username": null,
+            "deleted": "", "has_totp": false,
+        }]});
+        for (arguments, lookup) in [
+            (
+                &["pm", "bulk", "Mail", "--trash"][..],
+                ResponsePayload::ItemPage(serde_json::from_value(page).unwrap()),
+            ),
+            (
+                &["pm", "restore", "Mail"],
+                ResponsePayload::Trash(serde_json::from_value(trash).unwrap()),
+            ),
+        ] {
+            let (_root, listener, client) = fake::service();
+            let opened = session.clone();
+            let service = std::thread::spawn(move || {
+                fake::answer(&listener, |envelope| {
+                    assert_eq!(envelope.expected_session, None);
+                    let mut response = RpcResponse::new(ResponseCode::Success, lookup);
+                    response.session_id = Some(opened.clone());
+                    response
+                });
+                fake::answer(&listener, |envelope| {
+                    assert_eq!(envelope.expected_session.as_ref(), Some(&opened));
+                    assert!(
+                        matches!(
+                            &envelope.command,
+                            ServerCommand::Bulk { ids, base_revision: 7, .. } if ids[..] == [4]
+                        ) || matches!(envelope.command, ServerCommand::RestoreTrash(4))
+                    );
+                    RpcResponse::message(ResponseCode::Success, "done")
+                });
+            });
+            let command = Cli::try_parse_from(arguments).unwrap().command.unwrap();
+            run(
+                command,
+                &config::Config::default(),
+                &client,
+                &Output::default(),
+            )
+            .await;
+            service.join().unwrap();
+        }
     }
 
     #[test]

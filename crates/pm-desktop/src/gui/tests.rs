@@ -2500,7 +2500,7 @@ fn adjacent_selection_follows_list_order_and_stops_at_the_ends() {
     app.vault.item = None;
     assert_eq!(app.adjacent_item(true), Some(1));
     assert_eq!(app.adjacent_item(false), Some(3));
-    app.ui.reverse_items = true;
+    app.ui.sort = presentation::ItemSort::NameReversed;
     assert_eq!(
         app.adjacent_item(true),
         Some(3),
@@ -3136,7 +3136,7 @@ fn attachment_removal_is_bound_to_the_item_it_was_asked_on() {
 }
 
 fn list_page(
-    ids: std::ops::RangeInclusive<usize>,
+    ids: impl Iterator<Item = usize>,
     total: usize,
     cursor: Option<&str>,
     revision: u64,
@@ -3317,4 +3317,87 @@ fn tab_between_rows_scrolls_only_when_the_next_row_is_hidden() {
     );
     let _ = app.move_list_focus(rows[1], true);
     assert_eq!(app.vault.scroll_y, 0.0);
+}
+
+/// Deliver the reply to the order the list last asked for.
+fn list_order(app: &mut App, result: Result<Reply, Failure>) {
+    let message = Message::ListOrder(
+        app.connection.endpoint,
+        "a".repeat(64),
+        app.vault.order_requested.expect("an order was requested"),
+        Arc::new(result),
+    );
+    let _ = app.update(message);
+}
+
+#[test]
+fn the_list_follows_the_service_order_and_asks_again_when_it_changes() {
+    use presentation::ItemSort;
+    let mut app = unlocked();
+    app.vault.query.clear();
+    app.vault.item = None;
+    app.vault.editor = Editor::Closed;
+    app.replace_items(vec![summary(1), summary(2), summary(3)]);
+    let _ = app.update(Message::SortItems(ItemSort::NameReversed));
+    assert!(app.vault.order_requested.is_none(), "names need no request");
+    assert_eq!(app.page_rows(), [3, 2, 1]);
+
+    let _ = app.update(Message::SortItems(ItemSort::Changed));
+    assert!(!app.busy(), "sorting never blocks the window");
+    list_order(&mut app, Ok(list_page([2, 3, 1].into_iter(), 3, None, 7)));
+    assert_eq!(app.page_rows(), [2, 3, 1]);
+    assert_eq!(app.adjacent_item(true), Some(2));
+
+    // Searching keeps the order; clearing the search restores every item.
+    let _ = app.update(Message::Search("no such item".into()));
+    assert!(app.page_rows().is_empty());
+    let _ = app.update(Message::Search(String::new()));
+    assert_eq!(app.page_rows(), [2, 3, 1]);
+
+    // A changed list is ordered again; until then a new item comes first.
+    let first = app.vault.order_requested.unwrap();
+    app.replace_items(vec![summary(1), summary(2), summary(3), summary(4)]);
+    let _ = app.update(Message::HideSecrets);
+    assert_ne!(app.vault.order_requested, Some(first));
+    assert_eq!(app.page_rows(), [4, 2, 3, 1]);
+    // The reply for the older list is ignored.
+    let _ = app.update(Message::ListOrder(
+        app.connection.endpoint,
+        "a".repeat(64),
+        first,
+        Arc::new(Ok(list_page([1, 2, 3].into_iter(), 3, None, 7))),
+    ));
+    assert_eq!(app.page_rows(), [4, 2, 3, 1]);
+
+    // A refused order is reported once, not requested in a loop.
+    let asked = app.vault.order_requested;
+    list_order(&mut app, Err(Failure::from("refused".to_owned())));
+    assert!(app.notice.contains("could not be sorted"));
+    assert_eq!(app.vault.order_requested, asked);
+
+    // The name order needs nothing from the service.
+    let _ = app.update(Message::SortItems(ItemSort::Name));
+    assert_eq!(app.page_rows(), [1, 2, 3, 4]);
+
+    // Leaving an order before its reply arrives does not keep it from loading
+    // when it is chosen again.
+    let _ = app.update(Message::SortItems(ItemSort::Changed));
+    let left = app
+        .vault
+        .order_requested
+        .expect("asked again after a refusal");
+    let _ = app.update(Message::SortItems(ItemSort::Name));
+    let _ = app.update(Message::ListOrder(
+        app.connection.endpoint,
+        "a".repeat(64),
+        left,
+        Arc::new(Ok(list_page([3, 1, 4, 2].into_iter(), 4, None, 7))),
+    ));
+    assert_eq!(app.page_rows(), [1, 2, 3, 4]);
+    let _ = app.update(Message::SortItems(ItemSort::Changed));
+    list_order(
+        &mut app,
+        Ok(list_page([3, 1, 4, 2].into_iter(), 4, None, 7)),
+    );
+    assert_eq!(app.page_rows(), [3, 1, 4, 2]);
 }

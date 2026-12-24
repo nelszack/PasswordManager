@@ -143,7 +143,14 @@ fn app_private_vaults_open_save_and_unlock_every_way() {
     let error = importer
         .call_binary(r#"{"op":"import_vault"}"#, Binary::content(Some(picked)))
         .unwrap_err();
-    assert_eq!(error, MANIFEST_IMPORT);
+    assert!(error.contains(persistence::MANIFEST_IMPORT), "{error}");
+    let backup = request(&api, json!({"op": "backup_create", "password": PASSWORD})).unwrap();
+    let error = request(
+        &importer,
+        json!({"op": "import_vault", "data": backup["data"]}),
+    )
+    .unwrap_err();
+    assert!(error.contains("restore it as a backup"), "{error}");
 }
 
 #[test]
@@ -207,11 +214,17 @@ fn biometric_material_binds_the_data_key_across_rewraps_until_a_rotation() {
     // Rotating the data key makes the material stale.
     api.lock();
     unlock(&api, &name).unwrap();
-    api.state()
-        .with_unlocked(|vault, credentials| {
-            vault.rotate_data_key(credentials, &PasswordType::Password(PASSWORD.into()))
-        })
-        .unwrap();
+    // It needs the current password again and a confirmation.
+    let expected = data(&api).unwrap();
+    let wrong = json!({"op": "rotate_data_key", "password": "wrong", "confirmed": true});
+    assert!(request(&api, wrong).unwrap_err().contains("does not open"));
+    let rotate =
+        |confirmed| json!({"op": "rotate_data_key", "password": PASSWORD, "confirmed": confirmed});
+    assert!(request(&api, rotate(false)).is_err());
+    let unchanged = request(&api, json!({"op": "biometric_material"})).unwrap()["data"].clone();
+    assert_eq!(unchanged, material, "a refused rotation changes nothing");
+    request(&api, rotate(true)).unwrap();
+    assert_eq!(data(&api).unwrap().items, expected.items);
     let expected = data(&api).unwrap();
     api.lock();
     let stale = request(&api, biometric).unwrap_err();

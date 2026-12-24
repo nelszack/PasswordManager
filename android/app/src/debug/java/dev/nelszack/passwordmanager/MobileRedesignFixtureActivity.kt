@@ -5,6 +5,9 @@ class MobileRedesignFixtureActivity : MainActivity() {
     companion object {
         var previewNight: Boolean? = null
         var previewFontScale: Float? = null
+
+        /** Changes handed to sync, across every instance. */
+        val syncedChanges = java.util.concurrent.atomic.AtomicInteger()
     }
 
     override fun attachBaseContext(base: android.content.Context) {
@@ -19,7 +22,10 @@ class MobileRedesignFixtureActivity : MainActivity() {
         super.attachBaseContext(base.createConfigurationContext(config))
     }
 
-    override fun afterToolChange() = "Saved in synthetic vault"
+    override fun afterToolChange(): String {
+        syncedChanges.incrementAndGet()
+        return "Saved in synthetic vault"
+    }
 
     override fun onCreate(state: android.os.Bundle?) {
         super.onCreate(state)

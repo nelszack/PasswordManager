@@ -8,13 +8,14 @@ XChaCha20-Poly1305 encryption.
 
 - Store logins, secure notes, payment cards, identities, Wi-Fi credentials,
   software licenses, SSH keys, and API secrets, with multiple URLs and custom fields;
-  organize them with tags and favorites, and attach small encrypted files.
+  organize them with tags and favorites, change several at once, and attach small
+  encrypted files.
 - Generate passwords or passphrases; search, filter, and audit logins, API
   secrets, and Wi-Fi passwords for weak, reused, duplicate, stale, or breached
   passwords and missing authenticators.
 - Use TOTP/HOTP codes and experimental Duo passcode and manual Push enrollment.
 - Serve Ed25519 SSH keys to `ssh` and `git` through a built-in SSH agent
-  (Linux and macOS, opt-in).
+  (Linux, macOS and Windows; opt-in).
 - Create and use passkeys from the browser extension (ES256, shared with Android).
 - Autofill logins, cards, identities, and OTP codes; generate signup passwords
   and save credentials through site-scoped desktop browser prompts. Manage vaults

@@ -27,6 +27,9 @@ internal object VaultNames {
             if (all.size <= 1) "Personal vault" else "Vault ${all.indexOf(id).coerceAtLeast(0) + 1}"
         }
 
+    /** Whether [id] was given a name on this device. */
+    fun named(context: Context, id: String): Boolean = names(context).optString(id).isNotBlank()
+
     /** Validation shared with the desktop: 1–80 characters on one line. */
     fun problem(name: String): String? {
         val trimmed = name.trim()

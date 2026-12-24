@@ -458,6 +458,14 @@ fn shortcuts() -> Element<'static, Message> {
             Message::OpenSettings(presentation::SettingsSection::Sync),
         ),
         (
+            "Change your password or key file",
+            "Change it on one device and let the vault sync. A key file is never synced: copy the \
+             new one to your other devices yourself, and keep the old one until they have all \
+             synced.",
+            "Vault security",
+            Message::OpenTools(workflows::Section::Security),
+        ),
+        (
             "Recover something",
             "Deleted items stay in the trash until you erase them, and each item keeps its \
              previous passwords.",
@@ -680,6 +688,11 @@ fn unlock(app: &App) -> Element<'_, Message> {
                                 enabled
                             ),
                             action(
+                                "Add a vault file from another device",
+                                Message::OpenFileTool(workflows::FileOperation::OpenVault),
+                                enabled
+                            ),
+                            action(
                                 "Download my vault from a sync server",
                                 Message::OpenSettings(presentation::SettingsSection::Sync),
                                 enabled
@@ -864,6 +877,11 @@ fn unlock(app: &App) -> Element<'_, Message> {
             .push(action(
                 "Restore an encrypted backup",
                 Message::OpenFileTool(workflows::FileOperation::Restore),
+                enabled,
+            ))
+            .push(action(
+                "Add a vault file from another device",
+                Message::OpenFileTool(workflows::FileOperation::OpenVault),
                 enabled,
             ));
         form = form.push(disclosure(
@@ -1055,17 +1073,17 @@ fn item_sidebar(app: &App) -> Column<'_, Message> {
             .size(13)
             .width(Fill),
             pick_list(
-                ["A–Z", "Z–A"],
-                Some(if app.ui.reverse_items {
-                    "Z–A"
-                } else {
-                    "A–Z"
-                }),
-                |value| Message::SortItems(value == "Z–A")
+                presentation::ItemSort::ALL,
+                Some(app.ui.sort),
+                Message::SortItems
             )
             .placeholder("Sort items")
             .padding(8)
-            .width(85),
+            .width(165),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+        row![
             action(
                 "Advanced search",
                 Message::OpenTools(workflows::Section::Search),
@@ -1445,7 +1463,7 @@ struct RowsKey<'a> {
     open: Option<usize>,
     selection: Option<&'a std::collections::BTreeSet<usize>>,
     enabled: bool,
-    reverse: bool,
+    sort: presentation::ItemSort,
     page: usize,
     width: u32,
     rows: std::ops::Range<usize>,
@@ -1464,7 +1482,7 @@ fn item_entries(app: &App) -> Element<'_, Message> {
         open: app.vault.item.as_ref().map(|item| item.id),
         selection: app.vault.selection.as_ref().map(|selection| &selection.ids),
         enabled: !app.busy(),
-        reverse: app.ui.reverse_items,
+        sort: app.ui.sort,
         page: window.index,
         width: app.ui.width.to_bits(),
         rows: row_window(app, window.range.len()),
@@ -1490,11 +1508,7 @@ fn item_rows(app: &App, rows: std::ops::Range<usize>) -> Element<'static, Messag
     let room = (list_width - 100.0).max(120.0);
     let mut entries = iced::widget::keyed::Column::new().spacing(6);
     for offset in window.range.start + rows.start..window.range.start + rows.end {
-        let index = if app.ui.reverse_items {
-            count - 1 - offset
-        } else {
-            offset
-        };
+        let index = app.ui.sort.index(offset, count);
         let item = &app.vault.items[matching[index]];
         // In selection mode a row shows whether it is chosen; otherwise, which is open.
         let picked = app
@@ -2847,7 +2861,7 @@ fn appearance_settings<'a>(app: &'a App, form: Column<'a, Message>) -> Column<'a
 fn passwords_settings<'a>(app: &'a App, form: Column<'a, Message>) -> Column<'a, Message> {
     form.push(settings_field(
         app,
-        "Default password length (1–255)",
+        "Default password length (8–255)",
         &app.settings.length,
         SettingsField::Length,
     ))
