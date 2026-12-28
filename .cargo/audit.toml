@@ -1,9 +1,5 @@
 # Reviewed exceptions for `cargo audit --deny warnings` (see .github/workflows/security.yml).
+# List each ignored advisory with the reason it does not apply and the check
+# that shows when it can be removed.
 [advisories]
-ignore = [
-    # chrono is unmaintained. This project uses jiff instead; chrono remains in
-    # the lockfiles only as a wasm32-only dependency of zxcvbn, which no build
-    # target compiles (`cargo tree -i chrono --target <target>` is empty for
-    # Linux, Windows, macOS, and Android). Remove once zxcvbn drops it.
-    "RUSTSEC-2026-0543",
-]
+ignore = []
